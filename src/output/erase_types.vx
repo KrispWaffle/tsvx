@@ -1,0 +1,556 @@
+// Takes out of a file what is only there for types.
+//
+// What is left can still have enums, namespaces and parameter properties, which need code in the
+// output. The next transform writes that.
+import core::marker;
+import std::vec;
+import tsvx::output::draft;
+import tsvx::output::facts;
+import tsvx::output::make;
+import tsvx::output::options;
+import tsvx::output::rewrite;
+import tsvx::output::visit;
+import tsvx::syntax::declarations;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::kind_groups;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::namespace_contents;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+
+struct TypeEraser {
+  work: Rewrite,
+  options: OutputOptions,
+  // The node that is being visited, and the one around it.
+  current: Node,
+  parent: Node,
+}
+
+/// Takes the types out of `file`, and gives the new file.
+pub fn erase_types(work: Rewrite, options: OutputOptions, file: Node) -> (Rewrite, Node) {
+  let mut eraser = TypeEraser {
+    work: work,
+    options: options,
+    current: Node::none(),
+    parent: Node::none()
+  };
+  let erased = visit_node(&mut eraser, file);
+  return (eraser.work, erased);
+}
+
+impl Transform for TypeEraser {
+  fn visit(self: &mut TypeEraser, node: Node) -> Node {
+    if !self.work.has(node, HAS_TYPESCRIPT) {
+      return node;
+    }
+    let kind = self.work.draft.tree.kind(node);
+    let is_whole_statement = is_statement(kind) || is_declaration_statement(kind);
+    if is_whole_statement && has_modifier(self.work.tree(), node, MODIFIER_AMBIENT) {
+      return new_removed_statement(&mut self.work.draft, node);
+    }
+    let outer = self.parent;
+    let around = self.current;
+    self.parent = around;
+    self.current = node;
+    let erased = self.erase(node, kind);
+    self.current = around;
+    self.parent = outer;
+    return erased;
+  }
+}
+
+impl TypeEraser {
+  fn erase(self: &mut TypeEraser, node: Node, kind: SyntaxKind) -> Node {
+    return match kind {
+      SyntaxKind::InKeyword => {
+        // As an operator it stays. As a modifier it belongs to a type parameter.
+        if self.work.draft.tree.is(self.parent, SyntaxKind::BinaryExpression) {
+          node
+        } else {
+          Node::none()
+        }
+      },
+      SyntaxKind::JSImportDeclaration => {
+        Node::none()
+      },
+      SyntaxKind::TypeAliasDeclaration => {
+        new_removed_statement(&mut self.work.draft, node)
+      },
+      SyntaxKind::JSTypeAliasDeclaration => {
+        new_removed_statement(&mut self.work.draft, node)
+      },
+      SyntaxKind::InterfaceDeclaration => {
+        new_removed_statement(&mut self.work.draft, node)
+      },
+      SyntaxKind::NamespaceExportDeclaration => {
+        Node::none()
+      },
+      SyntaxKind::ModuleDeclaration => {
+        self.erase_namespace(node)
+      },
+      SyntaxKind::ExpressionWithTypeArguments => {
+        self.erase_type_arguments(node)
+      },
+      SyntaxKind::CallExpression => {
+        self.erase_type_arguments(node)
+      },
+      SyntaxKind::NewExpression => {
+        self.erase_type_arguments(node)
+      },
+      SyntaxKind::TaggedTemplateExpression => {
+        self.erase_type_arguments(node)
+      },
+      SyntaxKind::JsxSelfClosingElement => {
+        self.erase_type_arguments(node)
+      },
+      SyntaxKind::JsxOpeningElement => {
+        self.erase_type_arguments(node)
+      },
+      SyntaxKind::PropertyDeclaration => {
+        self.erase_property(node)
+      },
+      SyntaxKind::Constructor => {
+        self.erase_constructor(node)
+      },
+      SyntaxKind::MethodDeclaration => {
+        if self.has_body(node) {
+          self.erase_function(node)
+        } else {
+          Node::none()
+        }
+      },
+      SyntaxKind::GetAccessor => {
+        self.erase_accessor(node)
+      },
+      SyntaxKind::SetAccessor => {
+        self.erase_accessor(node)
+      },
+      SyntaxKind::FunctionDeclaration => {
+        if self.has_body(node) {
+          self.erase_function(node)
+        } else {
+          new_removed_statement(&mut self.work.draft, node)
+        }
+      },
+      SyntaxKind::FunctionExpression => {
+        self.erase_function(node)
+      },
+      SyntaxKind::ArrowFunction => {
+        self.erase_function(node)
+      },
+      SyntaxKind::VariableDeclaration => {
+        self.erase_variable(node)
+      },
+      SyntaxKind::HeritageClause => {
+        if self.work.draft.tree.token(node) == SyntaxKind::ImplementsKeyword {
+          Node::none()
+        } else {
+          visit_children(self, node)
+        }
+      },
+      SyntaxKind::ClassDeclaration => {
+        self.erase_class(node)
+      },
+      SyntaxKind::ClassExpression => {
+        self.erase_class(node)
+      },
+      SyntaxKind::Parameter => {
+        self.erase_parameter(node)
+      },
+      SyntaxKind::NonNullExpression => {
+        self.erase_cast(node)
+      },
+      SyntaxKind::TypeAssertionExpression => {
+        self.erase_cast(node)
+      },
+      SyntaxKind::AsExpression => {
+        self.erase_cast(node)
+      },
+      SyntaxKind::SatisfiesExpression => {
+        self.erase_cast(node)
+      },
+      SyntaxKind::ParenthesizedExpression => {
+        self.erase_parentheses(node)
+      },
+      SyntaxKind::ImportEqualsDeclaration => {
+        if self.work.draft.tree.has_detail(node, TYPE_ONLY) {
+          Node::none()
+        } else {
+          visit_children(self, node)
+        }
+      },
+      SyntaxKind::ImportDeclaration => {
+        self.erase_import(node)
+      },
+      SyntaxKind::ImportClause => {
+        self.erase_import_clause(node)
+      },
+      SyntaxKind::NamedImports => {
+        self.erase_names(node)
+      },
+      SyntaxKind::NamedExports => {
+        self.erase_names(node)
+      },
+      SyntaxKind::ImportSpecifier => {
+        if self.work.draft.tree.has_detail(node, TYPE_ONLY) {
+          Node::none()
+        } else {
+          node
+        }
+      },
+      SyntaxKind::ExportSpecifier => {
+        if self.work.draft.tree.has_detail(node, TYPE_ONLY) {
+          Node::none()
+        } else {
+          node
+        }
+      },
+      SyntaxKind::ExportDeclaration => {
+        self.erase_export(node)
+      },
+      SyntaxKind::ExportAssignment => {
+        self.erase_export_assignment(node)
+      },
+      SyntaxKind::EnumDeclaration => {
+        self.erase_enum(node)
+      },
+      _ => {
+        if is_only_for_types(kind) {
+          Node::none()
+        } else {
+          visit_children(self, node)
+        }
+      }
+    };
+  }
+
+  fn visit_field(self: &mut TypeEraser, change: &mut Change, field: Field) -> void {
+    visit_field(self, change, field);
+  }
+
+  fn drop_field(self: &mut TypeEraser, change: &mut Change, field: Field) -> void {
+    change.set(&mut self.work.draft, field, Node::none());
+  }
+
+  // A body that the parser had to make up is at one place in the text, and counts as none.
+  fn has_body(self: &TypeEraser, node: Node) -> bool {
+    let body = self.work.draft.tree.body(node);
+    return body.exists() && !self.work.draft.tree.is_missing(body);
+  }
+
+  fn erase_namespace(self: &mut TypeEraser, node: Node) -> Node {
+    let tree = self.work.tree();
+    let mut inner = node;
+    while tree.is(tree.body(inner), SyntaxKind::ModuleDeclaration) {
+      inner = tree.body(inner);
+    }
+    let has_code = match contents_of_namespace(tree, node) {
+      NamespaceContents::Types => {
+        false
+      },
+      NamespaceContents::ConstEnums => {
+        self.options.keeps_const_enums
+      },
+      NamespaceContents::Values => {
+        true
+      }
+    };
+    if !tree.is(tree.name(node), SyntaxKind::Identifier) || !has_code || !tree.body(inner).exists() {
+      return new_removed_statement(&mut self.work.draft, node);
+    }
+    return visit_children(self, node);
+  }
+
+  // `f<T>(a)`, `new C<T>(a)`, `C<T>`, and tags of templates and of JSX.
+  fn erase_type_arguments(self: &mut TypeEraser, node: Node) -> Node {
+    let mut change = Change::of(node);
+    let types = self.work.draft.tree.part_number(node, Field::TypeArguments);
+    let dot = self.work.draft.tree.part_number(node, Field::QuestionDotToken);
+    for number in 0..self.work.draft.tree.part_count(node) {
+      if number == types {
+        change.set_list(&mut self.work.draft, Field::TypeArguments, NodeList::none());
+      } else if number != dot {
+        visit_numbered(self, &mut change, number);
+      }
+    }
+    return change.result();
+  }
+
+  fn erase_property(self: &mut TypeEraser, node: Node) -> Node {
+    let modifiers = modifiers_of(self.work.tree(), node);
+    let has_no_code = modifiers & (MODIFIER_AMBIENT | MODIFIER_ABSTRACT) != 0;
+    // The decorators of a property without code still run.
+    let is_for_decorators = self.options.has_old_decorators && modifiers & MODIFIER_DECORATOR != 0;
+    if has_no_code && !is_for_decorators {
+      return Node::none();
+    }
+    let mut change = Change::of(node);
+    self.visit_field(&mut change, Field::Modifiers);
+    self.visit_field(&mut change, Field::Name);
+    self.drop_field(&mut change, Field::PostfixToken);
+    self.drop_field(&mut change, Field::Type);
+    self.visit_field(&mut change, Field::Initializer);
+    let erased = change.result();
+    if has_no_code && erased != node && modifiers & MODIFIER_AMBIENT == 0 {
+      // `abstract` is gone now, so this says that the property has no code.
+      self.work.draft.tree.add_flags(erased, NODE_AMBIENT);
+    }
+    return erased;
+  }
+
+  fn erase_constructor(self: &mut TypeEraser, node: Node) -> Node {
+    if !self.has_body(node) {
+      return Node::none();
+    }
+    let mut change = Change::of(node);
+    change.set_list(&mut self.work.draft, Field::Modifiers, NodeList::none());
+    self.erase_signature(&mut change);
+    return change.result();
+  }
+
+  // The parameters and the body stay, without the types around them.
+  fn erase_signature(self: &mut TypeEraser, change: &mut Change) -> void {
+    change.set_list(&mut self.work.draft, Field::TypeParameters, NodeList::none());
+    self.visit_field(change, Field::Parameters);
+    self.drop_field(change, Field::Type);
+    self.drop_field(change, Field::FullSignature);
+    self.visit_field(change, Field::Body);
+  }
+
+  fn erase_function(self: &mut TypeEraser, node: Node) -> Node {
+    let kind = self.work.draft.tree.kind(node);
+    let mut change = Change::of(node);
+    self.visit_field(&mut change, Field::Modifiers);
+    if kind != SyntaxKind::ArrowFunction {
+      self.visit_field(&mut change, Field::Name);
+    }
+    if kind == SyntaxKind::MethodDeclaration {
+      self.drop_field(&mut change, Field::PostfixToken);
+    }
+    self.erase_signature(&mut change);
+    return change.result();
+  }
+
+  fn erase_accessor(self: &mut TypeEraser, node: Node) -> Node {
+    if !self.has_body(node) && has_modifier(self.work.tree(), node, MODIFIER_ABSTRACT) {
+      return Node::none();
+    }
+    let mut change = Change::of(node);
+    self.visit_field(&mut change, Field::Modifiers);
+    self.visit_field(&mut change, Field::Name);
+    self.erase_signature(&mut change);
+    if !self.work.draft.tree.body(change.result()).exists() {
+      let nothing = self.work.draft.add_list(&Vec<Node>::new());
+      let body = new_block(&mut self.work.draft, nothing, false);
+      change.set(&mut self.work.draft, Field::Body, body);
+    }
+    return change.result();
+  }
+
+  fn erase_variable(self: &mut TypeEraser, node: Node) -> Node {
+    let mut change = Change::of(node);
+    self.visit_field(&mut change, Field::Name);
+    self.drop_field(&mut change, Field::ExclamationToken);
+    self.drop_field(&mut change, Field::Type);
+    self.visit_field(&mut change, Field::Initializer);
+    let erased = change.result();
+    let old_type = self.work.draft.tree.type_node(node);
+    if old_type.exists() {
+      let name = self.work.draft.tree.name(erased);
+      self.work.draft.set_type_node(name, old_type);
+    }
+    return erased;
+  }
+
+  fn erase_class(self: &mut TypeEraser, node: Node) -> Node {
+    let mut change = Change::of(node);
+    self.visit_field(&mut change, Field::Modifiers);
+    self.visit_field(&mut change, Field::Name);
+    change.set_list(&mut self.work.draft, Field::TypeParameters, NodeList::none());
+    self.visit_field(&mut change, Field::HeritageClauses);
+    self.visit_field(&mut change, Field::Members);
+    return change.result();
+  }
+
+  fn erase_parameter(self: &mut TypeEraser, node: Node) -> Node {
+    if is_this_parameter(self.work.tree(), node) {
+      return Node::none();
+    }
+    let modifiers = self.erase_parameter_modifiers(node);
+    let mut change = Change::of(node);
+    change.set_list(&mut self.work.draft, Field::Modifiers, modifiers);
+    self.visit_field(&mut change, Field::Name);
+    self.drop_field(&mut change, Field::QuestionToken);
+    self.drop_field(&mut change, Field::Type);
+    self.visit_field(&mut change, Field::Initializer);
+    return change.result();
+  }
+
+  // The modifiers of a parameter property stay for the next transform, and decorators for the one
+  // after that.
+  fn erase_parameter_modifiers(self: &mut TypeEraser, node: Node) -> NodeList {
+    let tree = self.work.tree();
+    let old = tree.modifiers(node);
+    let flags = modifiers_of(tree, node);
+    let is_property = flags & MODIFIER_PARAMETER_PROPERTY != 0 && tree.is(self.parent, SyntaxKind::Constructor);
+    let has_decorators = flags & MODIFIER_DECORATOR != 0;
+    let mut kept = Vec<Node>::new();
+    if is_property {
+      for modifier in tree.items(old) {
+        if modifier_flag(tree.kind(modifier)) & MODIFIER_PARAMETER_PROPERTY != 0 {
+          kept.push(modifier);
+        }
+      }
+    }
+    if !has_decorators {
+      if !is_property {
+        return NodeList::none();
+      }
+      return if kept.len() == tree.count(old) {
+        old
+      } else {
+        self.work.draft.add_list_at(&kept, old)
+      };
+    }
+    for i in 0..self.work.draft.tree.count(old) {
+      let modifier = self.work.draft.tree.item(old, i);
+      if self.work.draft.tree.is(modifier, SyntaxKind::Decorator) {
+        let visited = self.visit(modifier);
+        push_visited(self.work.tree(), &mut kept, visited);
+      }
+    }
+    return self.work.draft.add_list(&kept);
+  }
+
+  // `a as T`, `<T>a`, `a satisfies T` and `a!`.
+  fn erase_cast(self: &mut TypeEraser, node: Node) -> Node {
+    let expression = visit_node(self, self.work.draft.tree.expression(node));
+    let partial = new_around(&mut self.work.draft, SyntaxKind::PartiallyEmittedExpression, expression);
+    self.work.draft.set_original(partial, node);
+    self.work.draft.put_at(partial, node);
+    return partial;
+  }
+
+  // The parentheses of `(a as T).b` were there for the cast.
+  fn erase_parentheses(self: &mut TypeEraser, node: Node) -> Node {
+    let tree = self.work.tree();
+    let mut inner = tree.expression(node);
+    while tree.is(inner, SyntaxKind::ParenthesizedExpression) || tree.is(inner, SyntaxKind::PartiallyEmittedExpression) {
+      inner = tree.expression(inner);
+    }
+    if is_cast(tree.kind(inner)) {
+      return self.erase_cast(node);
+    }
+    return visit_children(self, node);
+  }
+
+  fn erase_import(self: &mut TypeEraser, node: Node) -> Node {
+    let clause = self.work.draft.tree.import_clause(node);
+    if !clause.exists() {
+      // `import "module"` runs the module.
+      return node;
+    }
+    let erased = visit_node(self, clause);
+    if !erased.exists() {
+      return erased;
+    }
+    let mut change = Change::of(node);
+    change.set(&mut self.work.draft, Field::ImportClause, erased);
+    return change.result();
+  }
+
+  fn erase_import_clause(self: &mut TypeEraser, node: Node) -> Node {
+    if self.work.draft.tree.token(node) == SyntaxKind::TypeKeyword {
+      return Node::none();
+    }
+    let name = self.work.draft.tree.name(node);
+    let old = self.work.draft.tree.named_bindings(node);
+    let mut bindings = visit_node(self, old);
+    let tree = self.work.tree();
+    let is_empty_now = tree.is(bindings, SyntaxKind::NamedImports) && tree.count(tree.elements(bindings)) == 0;
+    if name.exists() && is_empty_now && tree.count(tree.elements(old)) != 0 {
+      // The name keeps the import, so `{}` is not needed.
+      bindings = Node::none();
+    }
+    if !name.exists() && !bindings.exists() {
+      return Node::none();
+    }
+    let mut change = Change::of(node);
+    change.set(&mut self.work.draft, Field::NamedBindings, bindings);
+    return change.result();
+  }
+
+  // `{ a, type B }` of an import or export. Without names that stay it goes away, but `{}` in the
+  // source stays.
+  fn erase_names(self: &mut TypeEraser, node: Node) -> Node {
+    let old = self.work.draft.tree.elements(node);
+    if self.work.draft.tree.count(old) == 0 {
+      return node;
+    }
+    let elements = visit_list(self, old);
+    if !self.options.keeps_imports && self.work.draft.tree.count(elements) == 0 {
+      return Node::none();
+    }
+    let mut change = Change::of(node);
+    change.set_list(&mut self.work.draft, Field::Elements, elements);
+    return change.result();
+  }
+
+  fn erase_export(self: &mut TypeEraser, node: Node) -> Node {
+    if self.work.draft.tree.has_detail(node, TYPE_ONLY) {
+      return Node::none();
+    }
+    let old = self.work.draft.tree.export_clause(node);
+    let clause = visit_node(self, old);
+    if old.exists() && !clause.exists() {
+      return clause;
+    }
+    let mut change = Change::of(node);
+    change.set_list(&mut self.work.draft, Field::Modifiers, NodeList::none());
+    change.set(&mut self.work.draft, Field::ExportClause, clause);
+    self.visit_field(&mut change, Field::ModuleSpecifier);
+    self.visit_field(&mut change, Field::Attributes);
+    return change.result();
+  }
+
+  fn erase_export_assignment(self: &mut TypeEraser, node: Node) -> Node {
+    let mut change = Change::of(node);
+    self.visit_field(&mut change, Field::Modifiers);
+    self.drop_field(&mut change, Field::Type);
+    self.visit_field(&mut change, Field::Expression);
+    return change.result();
+  }
+
+  fn erase_enum(self: &mut TypeEraser, node: Node) -> Node {
+    if !has_modifier(self.work.tree(), node, MODIFIER_CONST) {
+      return visit_children(self, node);
+    }
+    if !self.options.keeps_const_enums {
+      return node;
+    }
+    // `const` stays for the next transform.
+    let mut change = Change::of(node);
+    self.visit_field(&mut change, Field::Members);
+    return change.result();
+  }
+}
+
+fn is_cast(kind: SyntaxKind) -> bool {
+  return kind == SyntaxKind::AsExpression || kind == SyntaxKind::TypeAssertionExpression || kind == SyntaxKind::SatisfiesExpression;
+}
+
+/// Types, and the modifiers that JavaScript does not have.
+fn is_only_for_types(kind: SyntaxKind) -> bool {
+  let code = kind.code();
+  if code >= SyntaxKind::TypePredicate.code() && code <= SyntaxKind::ImportType.code() {
+    return true;
+  }
+  if modifier_flag(kind) & MODIFIER_TYPESCRIPT != 0 {
+    return true;
+  }
+  let is_word = kind == SyntaxKind::AnyKeyword || kind == SyntaxKind::UnknownKeyword || kind == SyntaxKind::BooleanKeyword || kind == SyntaxKind::StringKeyword || kind == SyntaxKind::NumberKeyword || kind == SyntaxKind::NeverKeyword || kind == SyntaxKind::VoidKeyword || kind == SyntaxKind::SymbolKeyword;
+  let is_from_comment = kind == SyntaxKind::JSDocNullableType || kind == SyntaxKind::JSDocNonNullableType || kind == SyntaxKind::JSDocOptionalType || kind == SyntaxKind::JSDocVariadicType;
+  return is_word || is_from_comment || kind == SyntaxKind::TypeParameter || kind == SyntaxKind::IndexSignature;
+}

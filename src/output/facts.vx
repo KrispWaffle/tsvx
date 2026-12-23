@@ -1,0 +1,622 @@
+// What kinds of syntax there are somewhere in a node, so that a transform can leave out the parts of
+// the tree in which it has nothing to change.
+//
+// The facts about a node are those about its parts, and those about the node itself. Some facts end at
+// a node. For example `this` in a function is not the `this` of the code around the function, so
+// `HAS_THIS` is a fact about the function and not about the statement that holds it.
+import core::convert;
+import std::vec;
+import tsvx::output::patterns;
+import tsvx::syntax::declarations;
+import tsvx::syntax::kind;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::token_flags;
+import tsvx::syntax::tree;
+
+/// Something that JavaScript does not have.
+pub const HAS_TYPESCRIPT : i32 = 1;
+pub const HAS_JSX : i32 = 2;
+/// `using` or `await using`
+pub const HAS_USING : i32 = 4;
+/// `&&=`, `||=` or `??=`
+pub const HAS_LOGICAL_ASSIGNMENT : i32 = 8;
+/// `??`
+pub const HAS_NULLISH : i32 = 16;
+/// `?.`
+pub const HAS_OPTIONAL_CHAIN : i32 = 32;
+/// `catch` without a variable.
+pub const HAS_BARE_CATCH : i32 = 64;
+/// `{ ...a }` at any depth.
+pub const HAS_NESTED_OBJECT_SPREAD : i32 = 128;
+/// `for await`, or something that is different in an `async function*`.
+pub const HAS_FOR_AWAIT : i32 = 256;
+/// An `async` function or `await`.
+pub const HAS_ASYNC : i32 = 512;
+/// `**`
+pub const HAS_POWER : i32 = 1024;
+pub const HAS_THIS : i32 = 2048;
+pub const HAS_SUPER : i32 = 4096;
+/// `...` in a list or in a pattern.
+pub const HAS_SPREAD : i32 = 8192;
+/// `{ ...a }` in the same function.
+pub const HAS_OBJECT_SPREAD : i32 = 16384;
+/// `await` in the same function.
+pub const HAS_AWAIT : i32 = 32768;
+/// `import(..)`
+pub const HAS_IMPORT_CALL : i32 = 65536;
+/// Fields, private names or static blocks.
+pub const HAS_CLASS_FIELDS : i32 = 131072;
+pub const HAS_DECORATORS : i32 = 262144;
+pub const HAS_IDENTIFIER : i32 = 524288;
+/// `a.#b` or `#b in a`
+pub const HAS_PRIVATE_ACCESS : i32 = 1048576;
+/// A template with an escape that means nothing, which only a tag can take.
+pub const HAS_BAD_TEMPLATE_ESCAPE : i32 = 2097152;
+pub const HAS_THIS_OR_SUPER : i32 = 6144;
+
+// Marks the facts about a node as found.
+const KNOWN : i32 = 1073741824;
+
+// Facts that end at a node.
+const ENDS_AT_FUNCTION : i32 = 55296;
+const ENDS_AT_ARROW : i32 = 49152;
+
+/// The facts about a node. `known` holds those that were found before, by the number of the node.
+pub fn facts_of(tree: &Tree, known: &mut Vec<i32>, node: Node) -> i32 {
+  while known.len() < tree.len() {
+    known.push(0);
+  }
+  return find_facts(tree, known, node);
+}
+
+fn find_facts(tree: &Tree, known: &mut Vec<i32>, node: Node) -> i32 {
+  if !node.exists() {
+    return 0;
+  }
+  let before = known[node.index()];
+  if before != 0 {
+    return before ^ KNOWN;
+  }
+  let found = new_facts(tree, known, node);
+  known[node.index()] = found | KNOWN;
+  return found;
+}
+
+// The facts about a node that are also facts about what holds it.
+fn facts_outside(tree: &Tree, known: &mut Vec<i32>, node: Node) -> i32 {
+  let facts = find_facts(tree, known, node);
+  return match tree.kind(node) {
+    SyntaxKind::FunctionDeclaration => {
+      without(facts, ENDS_AT_FUNCTION)
+    },
+    SyntaxKind::FunctionExpression => {
+      without(facts, ENDS_AT_FUNCTION)
+    },
+    SyntaxKind::Constructor => {
+      without(facts, ENDS_AT_FUNCTION)
+    },
+    // The name of a member is not in the member.
+    SyntaxKind::MethodDeclaration => {
+      without(facts, ENDS_AT_FUNCTION) | facts_outside(tree, known, tree.name(node))
+    },
+    SyntaxKind::GetAccessor => {
+      without(facts, ENDS_AT_FUNCTION) | facts_outside(tree, known, tree.name(node))
+    },
+    SyntaxKind::SetAccessor => {
+      without(facts, ENDS_AT_FUNCTION) | facts_outside(tree, known, tree.name(node))
+    },
+    SyntaxKind::PropertyDeclaration => {
+      without(facts, HAS_THIS_OR_SUPER) | facts_outside(tree, known, tree.name(node))
+    },
+    SyntaxKind::ModuleDeclaration => {
+      without(facts, HAS_THIS_OR_SUPER)
+    },
+    SyntaxKind::ArrowFunction => {
+      without(facts, ENDS_AT_ARROW)
+    },
+    SyntaxKind::ObjectLiteralExpression => {
+      without(facts, HAS_OBJECT_SPREAD)
+    },
+    SyntaxKind::VariableDeclarationList => {
+      without(facts, HAS_OBJECT_SPREAD)
+    },
+    SyntaxKind::CatchClause => {
+      without(facts, HAS_OBJECT_SPREAD)
+    },
+    SyntaxKind::ObjectBindingPattern => {
+      without(facts, HAS_SPREAD)
+    },
+    SyntaxKind::ArrayBindingPattern => {
+      without(facts, HAS_SPREAD)
+    },
+    _ => {
+      facts
+    }
+  };
+}
+
+fn without(facts: i32, some: i32) -> i32 {
+  return facts & (some ^ -1);
+}
+
+fn facts_of_parts(tree: &Tree, known: &mut Vec<i32>, node: Node) -> i32 {
+  let mut facts = 0;
+  let mut walk = tree.walk(node);
+  let mut part = tree.next_child(&mut walk);
+  while part.exists() {
+    facts |= facts_outside(tree, known, part);
+    part = tree.next_child(&mut walk);
+  }
+  return facts;
+}
+
+fn new_facts(tree: &Tree, known: &mut Vec<i32>, node: Node) -> i32 {
+  let kind = tree.kind(node);
+  let code = kind.code();
+  if code < SyntaxKind::QualifiedName.code() {
+    return facts_of_token(tree, node, kind);
+  }
+  if is_type_syntax(kind) {
+    return HAS_TYPESCRIPT;
+  }
+  return match kind {
+    // These have nothing in them that a transform looks for.
+    SyntaxKind::BreakStatement => {
+      0
+    },
+    SyntaxKind::ContinueStatement => {
+      0
+    },
+    SyntaxKind::MissingDeclaration => {
+      0
+    },
+    SyntaxKind::Decorator => {
+      facts_of_parts(tree, known, node) | HAS_TYPESCRIPT | HAS_DECORATORS
+    },
+    SyntaxKind::ForInStatement => {
+      facts_of_parts(tree, known, node) | when(tree.await_modifier(node).exists(), HAS_FOR_AWAIT)
+    },
+    SyntaxKind::ForOfStatement => {
+      facts_of_parts(tree, known, node) | when(tree.await_modifier(node).exists(), HAS_FOR_AWAIT)
+    },
+    // A `return` in an `async function*` waits for its value.
+    SyntaxKind::ReturnStatement => {
+      facts_of_parts(tree, known, node) | HAS_FOR_AWAIT
+    },
+    SyntaxKind::YieldExpression => {
+      facts_of_parts(tree, known, node) | HAS_FOR_AWAIT
+    },
+    SyntaxKind::AwaitExpression => {
+      facts_of_parts(tree, known, node) | HAS_AWAIT | HAS_ASYNC | HAS_FOR_AWAIT
+    },
+    SyntaxKind::CatchClause => {
+      facts_of_parts(tree, known, node) | when(!tree.variable_declaration(node).exists(), HAS_BARE_CATCH)
+    },
+    SyntaxKind::VariableDeclaration => {
+      facts_of_parts(tree, known, node) | when(tree.exclamation_token(node).exists(), HAS_TYPESCRIPT)
+    },
+    SyntaxKind::VariableDeclarationList => {
+      facts_of_parts(tree, known, node) | when(tree.has_flag(node, NODE_USING), HAS_USING)
+    },
+    SyntaxKind::ObjectBindingPattern => {
+      facts_of_object_pattern(tree, known, node)
+    },
+    SyntaxKind::ArrayBindingPattern => {
+      without(facts_of_parts(tree, known, node), HAS_SPREAD)
+    },
+    SyntaxKind::BindingElement => {
+      facts_of_parts(tree, known, node) | when(tree.dot_dot_dot_token(node).exists(), HAS_SPREAD)
+    },
+    SyntaxKind::Parameter => {
+      facts_of_parameter(tree, known, node)
+    },
+    SyntaxKind::ImportEqualsDeclaration => {
+      facts_of_import_equals(tree, known, node)
+    },
+    SyntaxKind::ImportClause => {
+      facts_unless_type(tree, known, node, tree.token(node) == SyntaxKind::TypeKeyword)
+    },
+    SyntaxKind::ImportSpecifier => {
+      facts_unless_type(tree, known, node, tree.has_detail(node, TYPE_ONLY))
+    },
+    SyntaxKind::ExportSpecifier => {
+      facts_unless_type(tree, known, node, tree.has_detail(node, TYPE_ONLY))
+    },
+    SyntaxKind::ExportDeclaration => {
+      facts_of_parts(tree, known, node) | when(tree.has_detail(node, TYPE_ONLY), HAS_TYPESCRIPT)
+    },
+    SyntaxKind::ExportAssignment => {
+      facts_of_parts(tree, known, node) | when(tree.has_detail(node, EXPORT_EQUALS), HAS_TYPESCRIPT)
+    },
+    SyntaxKind::HeritageClause => {
+      facts_of_heritage(tree, known, node)
+    },
+    SyntaxKind::VariableStatement => {
+      facts_unless_type(tree, known, node, has_modifier(tree, node, MODIFIER_AMBIENT))
+    },
+    SyntaxKind::ClassDeclaration => {
+      facts_of_class(tree, known, node)
+    },
+    SyntaxKind::ClassExpression => {
+      facts_of_class(tree, known, node)
+    },
+    SyntaxKind::EnumMember => {
+      facts_of_parts(tree, known, node) | HAS_TYPESCRIPT
+    },
+    SyntaxKind::EnumDeclaration => {
+      facts_unless_type(tree, known, node, has_modifier(tree, node, MODIFIER_AMBIENT)) | HAS_TYPESCRIPT
+    },
+    SyntaxKind::ModuleDeclaration => {
+      facts_unless_type(tree, known, node, has_modifier(tree, node, MODIFIER_AMBIENT)) | HAS_TYPESCRIPT
+    },
+    SyntaxKind::PropertyDeclaration => {
+      facts_of_parts(tree, known, node) | HAS_CLASS_FIELDS | when(tree.postfix_token(node).exists(), HAS_TYPESCRIPT)
+    },
+    SyntaxKind::ClassStaticBlockDeclaration => {
+      facts_of_parts(tree, known, node) | HAS_CLASS_FIELDS
+    },
+    SyntaxKind::FunctionDeclaration => {
+      facts_of_function(tree, known, node)
+    },
+    SyntaxKind::FunctionExpression => {
+      facts_of_function(tree, known, node)
+    },
+    SyntaxKind::ArrowFunction => {
+      facts_of_function(tree, known, node)
+    },
+    SyntaxKind::Constructor => {
+      facts_of_function(tree, known, node)
+    },
+    SyntaxKind::MethodDeclaration => {
+      facts_of_function(tree, known, node)
+    },
+    SyntaxKind::GetAccessor => {
+      facts_of_function(tree, known, node)
+    },
+    SyntaxKind::SetAccessor => {
+      facts_of_function(tree, known, node)
+    },
+    SyntaxKind::BinaryExpression => {
+      facts_of_binary(tree, known, node)
+    },
+    SyntaxKind::PropertyAccessExpression => {
+      facts_of_parts(tree, known, node) | when(!tree.is(tree.name(node), SyntaxKind::Identifier), HAS_PRIVATE_ACCESS)
+    },
+    SyntaxKind::CallExpression => {
+      facts_with_type_arguments(tree, known, node) | when(tree.is(tree.expression(node), SyntaxKind::ImportKeyword), HAS_IMPORT_CALL)
+    },
+    SyntaxKind::NewExpression => {
+      facts_with_type_arguments(tree, known, node)
+    },
+    SyntaxKind::TaggedTemplateExpression => {
+      facts_with_type_arguments(tree, known, node)
+    },
+    SyntaxKind::ExpressionWithTypeArguments => {
+      facts_with_type_arguments(tree, known, node)
+    },
+    SyntaxKind::AsExpression => {
+      facts_outside(tree, known, tree.expression(node)) | HAS_TYPESCRIPT
+    },
+    SyntaxKind::SatisfiesExpression => {
+      facts_outside(tree, known, tree.expression(node)) | HAS_TYPESCRIPT
+    },
+    SyntaxKind::TypeAssertionExpression => {
+      facts_outside(tree, known, tree.expression(node)) | HAS_TYPESCRIPT
+    },
+    SyntaxKind::NonNullExpression => {
+      facts_of_parts(tree, known, node) | HAS_TYPESCRIPT
+    },
+    SyntaxKind::MetaProperty => {
+      without(facts_of_parts(tree, known, node), HAS_IDENTIFIER)
+    },
+    SyntaxKind::SpreadElement => {
+      facts_of_parts(tree, known, node) | HAS_SPREAD
+    },
+    SyntaxKind::SpreadAssignment => {
+      facts_of_parts(tree, known, node) | HAS_OBJECT_SPREAD | HAS_NESTED_OBJECT_SPREAD
+    },
+    // A modifier here is an error, and stays in the output.
+    SyntaxKind::PropertyAssignment => {
+      facts_outside(tree, known, tree.name(node)) | facts_outside(tree, known, tree.type_node(node)) | facts_outside(tree, known, tree.initializer(node))
+    },
+    // The name can be one of a namespace or enum, which then needs that before it.
+    SyntaxKind::ShorthandPropertyAssignment => {
+      facts_outside(tree, known, tree.name(node)) | facts_outside(tree, known, tree.type_node(node)) | facts_outside(tree, known, tree.object_assignment_initializer(node)) | HAS_TYPESCRIPT
+    },
+    SyntaxKind::JsxSelfClosingElement => {
+      facts_with_type_arguments(tree, known, node) | HAS_JSX
+    },
+    SyntaxKind::JsxOpeningElement => {
+      facts_with_type_arguments(tree, known, node) | HAS_JSX
+    },
+    _ => {
+      facts_of_parts(tree, known, node) | when(is_jsx(kind), HAS_JSX)
+    }
+  };
+}
+
+fn when(is_so: bool, facts: i32) -> i32 {
+  return if is_so { facts } else { 0 };
+}
+
+// Nodes that are only for types, whatever they hold.
+fn is_type_syntax(kind: SyntaxKind) -> bool {
+  let code = kind.code();
+  if code >= SyntaxKind::TypePredicate.code() && code <= SyntaxKind::ImportType.code() {
+    return true;
+  }
+  if code >= SyntaxKind::JSDocTypeExpression.code() && code <= SyntaxKind::JSDocVariadicType.code() {
+    return true;
+  }
+  return match kind {
+    SyntaxKind::TypeParameter => {
+      true
+    },
+    SyntaxKind::PropertySignature => {
+      true
+    },
+    SyntaxKind::MethodSignature => {
+      true
+    },
+    SyntaxKind::CallSignature => {
+      true
+    },
+    SyntaxKind::ConstructSignature => {
+      true
+    },
+    SyntaxKind::IndexSignature => {
+      true
+    },
+    SyntaxKind::InterfaceDeclaration => {
+      true
+    },
+    SyntaxKind::TypeAliasDeclaration => {
+      true
+    },
+    SyntaxKind::JSTypeAliasDeclaration => {
+      true
+    },
+    SyntaxKind::NamespaceExportDeclaration => {
+      true
+    },
+    _ => {
+      false
+    }
+  };
+}
+
+fn is_jsx(kind: SyntaxKind) -> bool {
+  let code = kind.code();
+  return code >= SyntaxKind::JsxElement.code() && code <= SyntaxKind::JsxNamespacedName.code();
+}
+
+fn facts_of_token(tree: &Tree, node: Node, kind: SyntaxKind) -> i32 {
+  return match kind {
+    SyntaxKind::Identifier => {
+      HAS_IDENTIFIER
+    },
+    SyntaxKind::PrivateIdentifier => {
+      HAS_CLASS_FIELDS
+    },
+    SyntaxKind::JsxText => {
+      HAS_JSX
+    },
+    SyntaxKind::NoSubstitutionTemplateLiteral => {
+      facts_of_template_text(tree, node)
+    },
+    SyntaxKind::TemplateHead => {
+      facts_of_template_text(tree, node)
+    },
+    SyntaxKind::TemplateMiddle => {
+      facts_of_template_text(tree, node)
+    },
+    SyntaxKind::TemplateTail => {
+      facts_of_template_text(tree, node)
+    },
+    SyntaxKind::UsingKeyword => {
+      HAS_USING
+    },
+    SyntaxKind::AccessorKeyword => {
+      HAS_CLASS_FIELDS
+    },
+    SyntaxKind::AsyncKeyword => {
+      HAS_ASYNC
+    },
+    SyntaxKind::SuperKeyword => {
+      HAS_SUPER
+    },
+    SyntaxKind::ThisKeyword => {
+      HAS_THIS
+    },
+    SyntaxKind::AsteriskAsteriskToken => {
+      HAS_POWER
+    },
+    SyntaxKind::AsteriskAsteriskEqualsToken => {
+      HAS_POWER
+    },
+    SyntaxKind::QuestionQuestionToken => {
+      HAS_NULLISH
+    },
+    SyntaxKind::QuestionDotToken => {
+      HAS_OPTIONAL_CHAIN
+    },
+    SyntaxKind::InKeyword => {
+      HAS_TYPESCRIPT
+    },
+    SyntaxKind::OutKeyword => {
+      HAS_TYPESCRIPT
+    },
+    SyntaxKind::ConstKeyword => {
+      HAS_TYPESCRIPT
+    },
+    SyntaxKind::ExportKeyword => {
+      HAS_TYPESCRIPT
+    },
+    SyntaxKind::DeclareKeyword => {
+      HAS_TYPESCRIPT
+    },
+    SyntaxKind::AbstractKeyword => {
+      HAS_TYPESCRIPT
+    },
+    SyntaxKind::OverrideKeyword => {
+      HAS_TYPESCRIPT
+    },
+    SyntaxKind::ReadonlyKeyword => {
+      HAS_TYPESCRIPT
+    },
+    SyntaxKind::PublicKeyword => {
+      HAS_TYPESCRIPT
+    },
+    SyntaxKind::PrivateKeyword => {
+      HAS_TYPESCRIPT
+    },
+    SyntaxKind::ProtectedKeyword => {
+      HAS_TYPESCRIPT
+    },
+    SyntaxKind::AnyKeyword => {
+      HAS_TYPESCRIPT
+    },
+    SyntaxKind::BigIntKeyword => {
+      HAS_TYPESCRIPT
+    },
+    SyntaxKind::BooleanKeyword => {
+      HAS_TYPESCRIPT
+    },
+    SyntaxKind::IntrinsicKeyword => {
+      HAS_TYPESCRIPT
+    },
+    SyntaxKind::NeverKeyword => {
+      HAS_TYPESCRIPT
+    },
+    SyntaxKind::NumberKeyword => {
+      HAS_TYPESCRIPT
+    },
+    SyntaxKind::ObjectKeyword => {
+      HAS_TYPESCRIPT
+    },
+    SyntaxKind::StringKeyword => {
+      HAS_TYPESCRIPT
+    },
+    SyntaxKind::SymbolKeyword => {
+      HAS_TYPESCRIPT
+    },
+    SyntaxKind::UndefinedKeyword => {
+      HAS_TYPESCRIPT
+    },
+    SyntaxKind::UnknownKeyword => {
+      HAS_TYPESCRIPT
+    },
+    SyntaxKind::VoidKeyword => {
+      HAS_TYPESCRIPT
+    },
+    _ => {
+      when(is_logical_assignment(kind), HAS_LOGICAL_ASSIGNMENT)
+    }
+  };
+}
+
+fn facts_of_template_text(tree: &Tree, node: Node) -> i32 {
+  return when(tree.has_detail(node, CONTAINS_INVALID_ESCAPE), HAS_BAD_TEMPLATE_ESCAPE);
+}
+
+// The facts about something that is there only for types when `is_type` is true.
+fn facts_unless_type(tree: &Tree, known: &mut Vec<i32>, node: Node, is_type: bool) -> i32 {
+  return if is_type { HAS_TYPESCRIPT } else { facts_of_parts(tree, known, node) };
+}
+
+// `<>` with nothing in it is a mistake, and goes away too.
+fn facts_with_type_arguments(tree: &Tree, known: &mut Vec<i32>, node: Node) -> i32 {
+  return facts_of_parts(tree, known, node) | when(tree.type_arguments(node).exists(), HAS_TYPESCRIPT);
+}
+
+fn facts_of_object_pattern(tree: &Tree, known: &mut Vec<i32>, node: Node) -> i32 {
+  let facts = facts_of_parts(tree, known, node);
+  if facts & HAS_SPREAD == 0 {
+    return facts;
+  }
+  return without(facts, HAS_SPREAD) | HAS_OBJECT_SPREAD | HAS_NESTED_OBJECT_SPREAD;
+}
+
+fn facts_of_parameter(tree: &Tree, known: &mut Vec<i32>, node: Node) -> i32 {
+  if is_this_parameter(tree, node) {
+    return HAS_TYPESCRIPT;
+  }
+  return facts_of_parts(tree, known, node) | when(tree.question_token(node).exists(), HAS_TYPESCRIPT);
+}
+
+fn facts_of_import_equals(tree: &Tree, known: &mut Vec<i32>, node: Node) -> i32 {
+  let is_import = tree.is(tree.module_reference(node), SyntaxKind::ExternalModuleReference);
+  return facts_unless_type(tree, known, node, tree.has_detail(node, TYPE_ONLY) || !is_import);
+}
+
+fn facts_of_heritage(tree: &Tree, known: &mut Vec<i32>, node: Node) -> i32 {
+  return facts_unless_type(tree, known, node, tree.token(node) == SyntaxKind::ImplementsKeyword);
+}
+
+fn facts_of_class(tree: &Tree, known: &mut Vec<i32>, node: Node) -> i32 {
+  let is_type = has_modifier(tree, node, MODIFIER_AMBIENT);
+  return facts_unless_type(tree, known, node, is_type) | when(tree.type_parameters(node).exists(), HAS_TYPESCRIPT);
+}
+
+fn facts_of_function(tree: &Tree, known: &mut Vec<i32>, node: Node) -> i32 {
+  let kind = tree.kind(node);
+  let modifiers = modifiers_of(tree, node);
+  let is_declared = kind == SyntaxKind::FunctionDeclaration && modifiers & MODIFIER_AMBIENT != 0;
+  if is_declared || !tree.body(node).exists() {
+    return HAS_TYPESCRIPT;
+  }
+  let mut facts = facts_of_parts(tree, known, node);
+  if tree.type_parameters(node).exists() || kind == SyntaxKind::MethodDeclaration && tree.postfix_token(node).exists() {
+    facts |= HAS_TYPESCRIPT;
+  }
+  let can_be_async = kind != SyntaxKind::Constructor && !is_accessor(kind);
+  if can_be_async && modifiers & MODIFIER_ASYNC != 0 {
+    facts |= if tree.asterisk_token(node).exists() {
+      HAS_FOR_AWAIT
+    } else {
+      HAS_ASYNC
+    };
+  }
+  return facts;
+}
+
+fn facts_of_binary(tree: &Tree, known: &mut Vec<i32>, node: Node) -> i32 {
+  let mut facts = facts_of_parts(tree, known, node);
+  let operator = binary_operator(tree, node);
+  let left = tree.left(node);
+  if operator == SyntaxKind::InKeyword && tree.is(left, SyntaxKind::PrivateIdentifier) {
+    facts |= HAS_CLASS_FIELDS | HAS_PRIVATE_ACCESS;
+  }
+  if operator == SyntaxKind::EqualsToken && is_assignment_pattern(tree.kind(left)) && find_object_spread(tree, known, left) {
+    facts |= HAS_OBJECT_SPREAD;
+  }
+  return facts;
+}
+
+/// Whether there is a `{ ...a }` in the pattern, or in a pattern inside it.
+pub fn has_object_spread(tree: &Tree, known: &mut Vec<i32>, pattern: Node) -> bool {
+  let facts = facts_of(tree, known, pattern);
+  if facts & (HAS_OBJECT_SPREAD | HAS_NESTED_OBJECT_SPREAD) == 0 {
+    return false;
+  }
+  return find_object_spread(tree, known, pattern);
+}
+
+fn find_object_spread(tree: &Tree, known: &mut Vec<i32>, pattern: Node) -> bool {
+  let facts = find_facts(tree, known, pattern);
+  if facts & HAS_OBJECT_SPREAD != 0 {
+    return true;
+  }
+  if facts & HAS_NESTED_OBJECT_SPREAD == 0 {
+    return false;
+  }
+  for element in tree.items(pattern_elements(tree, pattern)) {
+    let target = pattern_target(tree, element);
+    if target.exists() && is_assignment_pattern(tree.kind(target)) && find_object_spread(tree, known, target) {
+      return true;
+    }
+  }
+  return false;
+}

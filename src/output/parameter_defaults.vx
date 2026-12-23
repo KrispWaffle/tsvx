@@ -1,0 +1,90 @@
+// Moves the default values and the patterns of parameters into the body of the function.
+//
+// The code for a default value cannot use a variable of the body. So when a transform needs a
+// variable for a parameter, `function f(a = b?.c)` becomes
+//
+//   function f(a) { var _a; if (a === void 0) { a = ..; } }
+import core::marker;
+import std::string;
+import std::vec;
+import tsvx::output::draft;
+import tsvx::output::make;
+import tsvx::output::print_flags;
+import tsvx::output::rewrite;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+
+/// Takes the default values and patterns out of a list of parameters.
+pub fn move_defaults(work: &mut Rewrite, parameters: NodeList) -> NodeList {
+  let mut moved = Vec<Node>::new();
+  let mut is_same = true;
+  for i in 0..work.draft.tree.count(parameters) {
+    let parameter = work.draft.tree.item(parameters, i);
+    let new = move_default(work, parameter);
+    is_same = is_same && new == parameter;
+    moved.push(new);
+  }
+  if is_same {
+    return parameters;
+  }
+  return work.draft.add_list_at(&moved, parameters);
+}
+
+fn move_default(work: &mut Rewrite, parameter: Node) -> Node {
+  if work.draft.tree.dot_dot_dot_token(parameter).exists() {
+    return parameter;
+  }
+  if is_binding_pattern(work.draft.tree.kind(work.draft.tree.name(parameter))) {
+    return move_pattern(work, parameter);
+  }
+  if work.draft.tree.initializer(parameter).exists() {
+    return move_value(work, parameter);
+  }
+  return parameter;
+}
+
+// `var { a } = _a === void 0 ? value : _a;`
+fn move_pattern(work: &mut Rewrite, parameter: Node) -> Node {
+  let d = &mut work.draft;
+  let value = d.tree.initializer(parameter);
+  let mut source = new_name_of(d, parameter);
+  if value.exists() {
+    let is_missing = new_binary(d, source, SyntaxKind::EqualsEqualsEqualsToken, new_void_zero(d));
+    source = new_conditional(d, is_missing, value, new_name_of(d, parameter));
+  }
+  let variable = new_variable(d, d.tree.name(parameter), source);
+  d.tree.attach(variable, Field::Type, d.tree.type_node(parameter));
+  let statement = new_variable_statement(d, &one(variable), NODE_NONE);
+  let name = new_name_of(d, parameter);
+  let mut change = Change::of(parameter);
+  change.set(d, Field::Name, name);
+  change.set(d, Field::Initializer, Node::none());
+  work.add_statement_at_start(statement);
+  return change.result();
+}
+
+// `if (a === void 0) { a = value; }`
+fn move_value(work: &mut Rewrite, parameter: Node) -> Node {
+  let d = &mut work.draft;
+  let value = d.tree.initializer(parameter);
+  let name = d.tree.name(parameter);
+  d.add_print_flags(value, NOT_IN_MAP | NO_COMMENTS);
+  let target = new_copy(d, name);
+  d.add_print_flags(target, NOT_IN_MAP);
+  let assignment = new_assignment(d, target, value);
+  d.put_at(assignment, parameter);
+  d.add_print_flags(assignment, NO_COMMENTS);
+  let statement = new_around(d, SyntaxKind::ExpressionStatement, assignment);
+  let block = new_block(d, d.add_list(&one(statement)), false);
+  d.put_at(block, parameter);
+  d.add_print_flags(block, PRINT_ON_ONE_LINE | NO_END_IN_MAP | TOKENS_NOT_IN_MAP | NO_COMMENTS);
+  let is_missing = new_binary(d, new_copy(d, name), SyntaxKind::EqualsEqualsEqualsToken, new_void_zero(d));
+  let check = new_if(d, is_missing, block);
+  let mut change = Change::of(parameter);
+  change.set(d, Field::Initializer, Node::none());
+  work.add_statement_at_start(check);
+  return change.result();
+}

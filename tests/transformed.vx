@@ -1,0 +1,139 @@
+// Changes source files into JavaScript with some of the transforms, for tools/check/compare.py, which
+// compares the text and the source maps with those of TypeScript.
+//
+// Use: transformed <file with paths> <steps> [show]
+//
+// The steps are names with commas between them, such as `types,enums`. They run in that order. A name
+// can also be an option, such as `keep-const-enums`. For each file the program prints a number that
+// depends on the text and the map. With `show` it prints them too.
+import core::convert;
+import core::option;
+import core::result;
+import std::io;
+import std::root;
+import std::string;
+import std::vec;
+import tsvx::files::kinds;
+import tsvx::files::read;
+import tsvx::output::draft;
+import tsvx::output::erase_types;
+import tsvx::output::options;
+import tsvx::output::print_modules;
+import tsvx::output::printer;
+import tsvx::output::rewrite;
+import tsvx::syntax::source_file;
+import tsvx::text::characters;
+import tsvx::text::number;
+
+import tsvx::syntax::tree;
+struct Steps {
+  options: OutputOptions,
+  erases_types: bool,
+}
+
+fn has_step(steps: &String, name: String) -> bool {
+  let all = steps.to_bytes();
+  let wanted = name.to_bytes();
+  let mut start = 0;
+  for i in 0..all.len() + 1 {
+    if i < all.len() && i32::from(all[i]) != COMMA {
+      continue;
+    }
+    let mut is_same = i - start == wanted.len();
+    for j in 0..wanted.len() {
+      is_same = is_same && all[start + j] == wanted[j];
+    }
+    if is_same {
+      return true;
+    }
+    start = i + 1;
+  }
+  return false;
+}
+
+fn read_steps(text: &String) -> Steps {
+  let mut options = OutputOptions::new();
+  options.keeps_const_enums = has_step(text, String::from_literal("keep-const-enums"));
+  options.has_old_decorators = has_step(text, String::from_literal("old-decorators"));
+  options.keeps_imports = has_step(text, String::from_literal("keep-imports"));
+  return Steps {
+    options: options,
+    erases_types: has_step(text, String::from_literal("types"))
+  };
+}
+
+fn transform(file: &SourceFile, steps: &Steps) -> (Rewrite, Node) {
+  let mut state = (Rewrite::new(Draft::of_file(file)), file.root);
+  if steps.erases_types {
+    let (work, root) = state;
+    state = erase_types(work, steps.options, root);
+  }
+  return state;
+}
+
+fn print_transformed(text: &Vec<u8>, file: &SourceFile, steps: &Steps, out: &mut Vec<u8>) -> void {
+  let mut source = Vec<u8>::new();
+  push_range(&mut source, text, 0, text.len());
+  let mut options = PrintOptions::new();
+  options.makes_map = true;
+  let (work, root) = transform(file, steps);
+  let mut printer = Printer::for_file(source, file, work.draft, options);
+  print_file(&mut printer, root);
+  let printed = printer.text();
+  push_range(out, printed, 0, printed.len());
+  out.push(LINE_FEED as u8);
+  let map = printer.mappings();
+  push_range(out, map, 0, map.len());
+  out.push(LINE_FEED as u8);
+}
+
+fn hash_of(bytes: &Vec<u8>) -> u32 {
+  let mut hash : u32 = 2166136261;
+  for i in 0..bytes.len() {
+    hash = (hash ^ u32::from(bytes[i])) * 16777619u32;
+  }
+  return hash;
+}
+
+fn main(root: Root, args: Vec<String>) -> i32 {
+  if args.len() < 3 {
+    eprintln!("Use: transformed <file with paths> <steps> [show]");
+    return 2;
+  }
+  let shows = args.len() > 3;
+  let list = read_file(&root.files, args.get_ref(1)).expect("cannot read the list of files");
+  let steps = read_steps(args.get_ref(2));
+  let mut output = root.stdout;
+  let mut start = 0;
+  for i in 0..list.len() {
+    if i32::from(list[i]) != LINE_FEED {
+      continue;
+    }
+    let mut path = Vec<u8>::new();
+    push_range(&mut path, &list, start, i);
+    start = i + 1;
+    let path_text = String::from_utf8(&path).expect("a path is not UTF-8");
+    let text = read_file(&root.files, &path_text).expect("cannot read a file");
+    let file = parse_source_file(
+      &text,
+      ParseOptions {
+        script: script_kind_of(&path),
+        is_declaration: is_declaration_file(&path),
+        is_always_module: false,
+        is_module_with_jsx: false
+      }
+    );
+    let mut printed = Vec<u8>::new();
+    print_transformed(&text, &file, &steps, &mut printed);
+    let mut out = Vec<u8>::new();
+    push_decimal(&mut out, u64::from(hash_of(&printed)), 1);
+    out.push(SPACE as u8);
+    push_range(&mut out, &path, 0, path.len());
+    out.push(LINE_FEED as u8);
+    if shows {
+      push_range(&mut out, &printed, 0, printed.len());
+    }
+    output.write_all(&out).expect("cannot write the output");
+  }
+  return 0;
+}

@@ -1,0 +1,358 @@
+// What all transforms of a file share: the draft that they change, what is known about its nodes, and
+// the declarations that wait for the start of a function or block.
+//
+// A transform that needs a variable for a value asks for it where it needs it. The variable is then
+// declared at the start of the function that the transform is in.
+import core::marker;
+import core::option;
+import core::panic;
+import std::vec;
+import tsvx::output::draft;
+import tsvx::output::facts;
+import tsvx::output::make;
+import tsvx::output::print_flags;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+
+/// What waits for the start of a function. The order is the one in the output.
+enum Waiting {
+  Function,
+  Variable,
+  // A statement that has to run first.
+  Statement,
+}
+
+impl Copy for Waiting {}
+
+struct WaitingNode {
+  what: Waiting,
+  node: Node,
+}
+
+impl Copy for WaitingNode {}
+
+/// A function, or the file, whose parts are being visited.
+struct FunctionScope {
+  // Where the nodes for this one start in `waiting`. Those of the functions inside it are gone from
+  // there when it gets one.
+  first: i32,
+  is_in_parameters: bool,
+  has_variable_from_parameters: bool,
+}
+
+impl Copy for FunctionScope {}
+
+pub struct Rewrite {
+  pub draft: Draft,
+  facts: Vec<i32>,
+  waiting: Vec<WaitingNode>,
+  functions: Vec<FunctionScope>,
+  // The `let` variables that wait for the start of a block, and where those of each block start.
+  block_variables: Vec<Node>,
+  blocks: Vec<i32>,
+}
+
+impl Rewrite {
+  pub fn new(draft: Draft) -> Rewrite {
+    return Rewrite {
+      draft: draft,
+      facts: Vec<i32>::new(),
+      waiting: Vec<WaitingNode>::new(),
+      functions: Vec<FunctionScope>::new(),
+      block_variables: Vec<Node>::new(),
+      blocks: Vec<i32>::new()
+    };
+  }
+
+  pub fn tree(self: &Rewrite) -> &Tree {
+    return &self.draft.tree;
+  }
+
+  /// Whether the node has some of the syntax that `facts` stands for, a sum of bits of `facts.vx`.
+  pub fn has(self: &mut Rewrite, node: Node, facts: i32) -> bool {
+    return facts_of(&self.draft.tree, &mut self.facts, node) & facts != 0;
+  }
+
+  /// Whether there is a `{ ...a }` in a pattern.
+  pub fn has_object_spread(self: &mut Rewrite, pattern: Node) -> bool {
+    return has_object_spread(&self.draft.tree, &mut self.facts, pattern);
+  }
+
+  pub fn open_function(self: &mut Rewrite) -> void {
+    self.functions.push(FunctionScope {
+      first: self.waiting.len(),
+      is_in_parameters: false,
+      has_variable_from_parameters: false
+    });
+    self.open_block();
+  }
+
+  /// Ends a function, and gives the statements that belong at its start.
+  pub fn close_function(self: &mut Rewrite) -> Vec<Node> {
+    let scope = self.functions.pop().expect("a function was closed that was not open");
+    let mut statements = Vec<Node>::new();
+    let mut variables = Vec<Node>::new();
+    for i in scope.first..self.waiting.len() {
+      let next = self.waiting[i];
+      match next.what {
+        Waiting::Function => {
+          statements.push(next.node);
+        },
+        Waiting::Variable => {
+          variables.push(next.node);
+        },
+        Waiting::Statement => {},
+      }
+    }
+    if !variables.is_empty() {
+      statements.push(self.new_first_statement(&variables, NODE_NONE));
+    }
+    for i in scope.first..self.waiting.len() {
+      let next = self.waiting[i];
+      match next.what {
+        Waiting::Statement => {
+          statements.push(next.node);
+        },
+        _ => {},
+      }
+    }
+    self.waiting.truncate(scope.first);
+    let in_block = self.close_block();
+    for i in 0..in_block.len() {
+      statements.push(in_block[i]);
+    }
+    return statements;
+  }
+
+  pub fn open_block(self: &mut Rewrite) -> void {
+    self.blocks.push(self.block_variables.len());
+  }
+
+  /// Ends a block, and gives the statements that belong at its start.
+  pub fn close_block(self: &mut Rewrite) -> Vec<Node> {
+    let first = self.blocks.pop().expect("a block was closed that was not open");
+    let mut variables = Vec<Node>::new();
+    for i in first..self.block_variables.len() {
+      variables.push(self.block_variables[i]);
+    }
+    self.block_variables.truncate(first);
+    let mut statements = Vec<Node>::new();
+    if !variables.is_empty() {
+      statements.push(self.new_first_statement(&variables, NODE_LET));
+    }
+    return statements;
+  }
+
+  fn new_first_statement(self: &mut Rewrite, variables: &Vec<Node>, flags: i32) -> Node {
+    let statement = new_variable_statement(&mut self.draft, variables, flags);
+    self.draft.set_print_flags(statement, ADDED_AT_START);
+    return statement;
+  }
+
+  fn new_waiting_variable(self: &mut Rewrite, name: Node) -> Node {
+    let variable = new_variable(&mut self.draft, name, Node::none());
+    self.draft.set_print_flags(variable, NO_PARTS_IN_MAP);
+    return variable;
+  }
+
+  fn wait(self: &mut Rewrite, what: Waiting, node: Node) -> void {
+    if self.functions.is_empty() {
+      panic("a declaration was added outside of the file");
+    }
+    self.waiting.push(WaitingNode { what: what, node: node });
+  }
+
+  /// Declares a variable at the start of the function.
+  pub fn declare(self: &mut Rewrite, name: Node) -> void {
+    let variable = self.new_waiting_variable(name);
+    self.wait(Waiting::Variable, variable);
+    let current = self.functions.len() - 1;
+    if self.functions[current].is_in_parameters {
+      self.functions[current].has_variable_from_parameters = true;
+    }
+  }
+
+  /// Declares a variable with a short name at the start of the function, and gives the name.
+  pub fn declare_short_name(self: &mut Rewrite) -> Node {
+    let name = new_short_name(&mut self.draft);
+    self.declare(name);
+    return name;
+  }
+
+  /// Declares a variable with `let` at the start of the block.
+  pub fn declare_in_block(self: &mut Rewrite, name: Node) -> void {
+    let variable = self.new_waiting_variable(name);
+    self.block_variables.push(variable);
+  }
+
+  /// Adds a function at the start of the function.
+  pub fn add_function_at_start(self: &mut Rewrite, function: Node) -> void {
+    self.draft.set_print_flags(function, ADDED_AT_START);
+    self.wait(Waiting::Function, function);
+  }
+
+  /// Adds a statement at the start of the function, after its variables.
+  pub fn add_statement_at_start(self: &mut Rewrite, statement: Node) -> void {
+    self.draft.add_print_flags(statement, ADDED_AT_START);
+    self.wait(Waiting::Statement, statement);
+  }
+
+  /// Says that the parameters of the function come now, whose variables need a place in the body.
+  pub fn enter_parameters(self: &mut Rewrite) -> void {
+    let current = self.functions.len() - 1;
+    self.functions[current].is_in_parameters = true;
+  }
+
+  /// Says that the parameters are over, and gives whether one of them needed a variable.
+  pub fn leave_parameters(self: &mut Rewrite) -> bool {
+    let current = self.functions.len() - 1;
+    self.functions[current].is_in_parameters = false;
+    return self.functions[current].has_variable_from_parameters;
+  }
+
+  fn is_added_function(self: &Rewrite, statement: Node) -> bool {
+    return self.draft.has_print_flag(statement, ADDED_AT_START) && self.draft.tree.is(statement, SyntaxKind::FunctionDeclaration);
+  }
+
+  /// Whether the statement is one that only declares variables, and that was added.
+  fn is_added_variables(self: &Rewrite, statement: Node) -> bool {
+    let tree = &self.draft.tree;
+    if !self.draft.has_print_flag(statement, ADDED_AT_START) || !tree.is(statement, SyntaxKind::VariableStatement) {
+      return false;
+    }
+    for variable in tree.items(tree.declarations(tree.declaration_list(statement))) {
+      if !tree.is(tree.name(variable), SyntaxKind::Identifier) || tree.initializer(variable).exists() {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  fn layers(self: &Rewrite, statements: &Vec<Node>) -> Layers {
+    let count = statements.len();
+    let mut at = 0;
+    while at < count && is_directive(&self.draft.tree, statements[at]) {
+      at += 1;
+    }
+    let directives = at;
+    while at < count && self.is_added_function(statements[at]) {
+      at += 1;
+    }
+    let functions = at;
+    while at < count && self.is_added_variables(statements[at]) {
+      at += 1;
+    }
+    return Layers {
+      directives: directives,
+      functions: functions,
+      variables: at
+    };
+  }
+
+  fn has_directive(self: &Rewrite, statements: &Vec<Node>, count: i32, directive: Node) -> bool {
+    let tree = &self.draft.tree;
+    let text = tree.text(tree.expression(directive));
+    for i in 0..count {
+      if tree.text(tree.expression(statements[i])) == text {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// Puts statements at the start of others. Each kind of statement goes before those of the same
+  /// kind that are there: directives, functions, variables, and the rest.
+  pub fn with_start(self: &Rewrite, statements: &Vec<Node>, start: &Vec<Node>) -> Vec<Node> {
+    let old = self.layers(statements);
+    let new = self.layers(start);
+    let mut all = Vec<Node>::with_capacity(statements.len() + start.len());
+    for i in 0..new.directives {
+      if !self.has_directive(statements, old.directives, start[i]) {
+        all.push(start[i]);
+      }
+    }
+    push_nodes(&mut all, statements, 0, old.directives);
+    push_nodes(&mut all, start, new.directives, new.functions);
+    push_nodes(&mut all, statements, old.directives, old.functions);
+    push_nodes(&mut all, start, new.functions, new.variables);
+    push_nodes(&mut all, statements, old.functions, old.variables);
+    push_nodes(&mut all, start, new.variables, start.len());
+    push_nodes(&mut all, statements, old.variables, statements.len());
+    return all;
+  }
+
+  /// The same for a list, which stays at its place in the text.
+  pub fn list_with_start(self: &mut Rewrite, statements: NodeList, start: &Vec<Node>) -> NodeList {
+    if start.is_empty() {
+      return statements;
+    }
+    let all = self.with_start(&nodes_of(&self.draft.tree, statements), start);
+    if all.len() == self.draft.tree.count(statements) {
+      return statements;
+    }
+    return self.draft.add_list_at(&all, statements);
+  }
+}
+
+/// Where the statements of each kind end that a transform added at the start of a body.
+struct Layers {
+  directives: i32,
+  functions: i32,
+  variables: i32,
+}
+
+/// The nodes of a list.
+pub fn nodes_of(tree: &Tree, list: NodeList) -> Vec<Node> {
+  let mut nodes = Vec<Node>::with_capacity(tree.count(list));
+  for node in tree.items(list) {
+    nodes.push(node);
+  }
+  return nodes;
+}
+
+pub fn push_nodes(to: &mut Vec<Node>, from: &Vec<Node>, start: i32, end: i32) -> void {
+  for i in start..end {
+    to.push(from[i]);
+  }
+}
+
+/// A node that is about to be changed. The copy is made when the first part is different.
+pub struct Change {
+  pub get node : Node,
+  copy: Node,
+}
+
+impl Change {
+  pub fn of(node: Node) -> Change {
+    return Change { node: node, copy: Node::none() };
+  }
+
+  /// Puts `part` in the place of part `number`.
+  pub fn put(self: &mut Change, draft: &mut Draft, number: i32, part: Part) -> void {
+    if draft.tree.part(self.node, number) == part {
+      return;
+    }
+    if !self.copy.exists() {
+      self.copy = draft.add_changed(self.node);
+    }
+    draft.tree.attach_part(self.copy, number, part);
+  }
+
+  pub fn set(self: &mut Change, draft: &mut Draft, field: Field, node: Node) -> void {
+    let number = draft.tree.part_number(self.node, field);
+    self.put(draft, number, Part::of_node(node));
+  }
+
+  pub fn set_list(self: &mut Change, draft: &mut Draft, field: Field, list: NodeList) -> void {
+    let number = draft.tree.part_number(self.node, field);
+    self.put(draft, number, Part::of_list(list));
+  }
+
+  /// The changed node, or the node itself when all its parts are the same.
+  pub fn result(self: &Change) -> Node {
+    return if self.copy.exists() { self.copy } else { self.node };
+  }
+}

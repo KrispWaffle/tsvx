@@ -1,0 +1,216 @@
+// Makes the nodes that the transforms put into the output. They are at no place in the text.
+import core::marker;
+import std::string;
+import std::vec;
+import tsvx::output::draft;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::tree;
+import tsvx::text::characters;
+import tsvx::text::names;
+
+pub fn one(node: Node) -> Vec<Node> {
+  let mut nodes = Vec<Node>::with_capacity(1);
+  nodes.push(node);
+  return nodes;
+}
+
+pub fn two(first: Node, second: Node) -> Vec<Node> {
+  let mut nodes = Vec<Node>::with_capacity(2);
+  nodes.push(first);
+  nodes.push(second);
+  return nodes;
+}
+
+/// Several nodes as one, for a transform that puts them in the place of one node.
+pub fn new_group(d: &mut Draft, nodes: &Vec<Node>) -> Node {
+  let node = d.add(SyntaxKind::SyntaxList);
+  let list = d.add_list(nodes);
+  d.tree.attach_list(node, Field::Children, list);
+  return node;
+}
+
+/// Another node that is the same as this one, also in its made-up name.
+pub fn new_copy(d: &mut Draft, node: Node) -> Node {
+  let copy = d.add_changed(node);
+  d.share_made_up_name(copy, node);
+  return copy;
+}
+
+pub fn new_identifier(d: &mut Draft, name: Name) -> Node {
+  let node = d.add(SyntaxKind::Identifier);
+  d.tree.set_text(node, name);
+  return node;
+}
+
+/// An identifier with a text that is written in the compiler.
+pub fn new_identifier_of(d: &mut Draft, text: String) -> Node {
+  let name = d.names.intern_all(&text.to_bytes());
+  return new_identifier(d, name);
+}
+
+pub fn new_string(d: &mut Draft, value: Name) -> Node {
+  let node = d.add(SyntaxKind::StringLiteral);
+  d.tree.set_text(node, value);
+  return node;
+}
+
+pub fn new_string_of(d: &mut Draft, value: String) -> Node {
+  let name = d.names.intern_all(&value.to_bytes());
+  return new_string(d, name);
+}
+
+/// A string with the text of a name or literal.
+pub fn new_string_from(d: &mut Draft, source: Node) -> Node {
+  let node = new_string(d, d.tree.text(source));
+  d.set_text_source(node, source);
+  return node;
+}
+
+pub fn new_number(d: &mut Draft, value: i32) -> Node {
+  let node = d.add(SyntaxKind::NumericLiteral);
+  let name = d.names.intern_all(&value.to_string().to_bytes());
+  d.tree.set_text(node, name);
+  return node;
+}
+
+/// `void 0`
+pub fn new_void_zero(d: &mut Draft) -> Node {
+  let node = d.add(SyntaxKind::VoidExpression);
+  let zero = new_number(d, 0);
+  d.tree.attach(node, Field::Expression, zero);
+  return node;
+}
+
+/// A name that is short and stands for a value that is needed twice.
+pub fn new_short_name(d: &mut Draft) -> Node {
+  return new_made_up_name(d, MadeUpName::new(NameStyle::Short));
+}
+
+/// `text`, or `text_1` when that is in use.
+pub fn new_numbered_name(d: &mut Draft, text: Name) -> Node {
+  let node = new_identifier(d, text);
+  d.make_up_name(node, MadeUpName::new(NameStyle::Numbered));
+  return node;
+}
+
+/// The name of a declaration, or a name that is made from it.
+pub fn new_name_of(d: &mut Draft, declaration: Node) -> Node {
+  let mut name = MadeUpName::new(NameStyle::OfNode);
+  name.node = declaration;
+  return new_made_up_name(d, name);
+}
+
+pub fn new_made_up_name(d: &mut Draft, name: MadeUpName) -> Node {
+  let node = d.add(SyntaxKind::Identifier);
+  d.make_up_name(node, name);
+  return node;
+}
+
+pub fn new_binary(d: &mut Draft, left: Node, operator: SyntaxKind, right: Node) -> Node {
+  let node = d.add(SyntaxKind::BinaryExpression);
+  let token = d.add(operator);
+  d.tree.attach(node, Field::Left, left);
+  d.tree.attach(node, Field::OperatorToken, token);
+  d.tree.attach(node, Field::Right, right);
+  return node;
+}
+
+pub fn new_assignment(d: &mut Draft, target: Node, value: Node) -> Node {
+  return new_binary(d, target, SyntaxKind::EqualsToken, value);
+}
+
+/// `condition ? when_true : when_false`
+pub fn new_conditional(d: &mut Draft, condition: Node, when_true: Node, when_false: Node) -> Node {
+  let node = d.add(SyntaxKind::ConditionalExpression);
+  let question = d.add(SyntaxKind::QuestionToken);
+  let colon = d.add(SyntaxKind::ColonToken);
+  d.tree.attach(node, Field::Condition, condition);
+  d.tree.attach(node, Field::QuestionToken, question);
+  d.tree.attach(node, Field::WhenTrue, when_true);
+  d.tree.attach(node, Field::ColonToken, colon);
+  d.tree.attach(node, Field::WhenFalse, when_false);
+  return node;
+}
+
+/// A node with one expression in it, such as `(a)`, `typeof a`, `return a` or `a;`.
+pub fn new_around(d: &mut Draft, kind: SyntaxKind, expression: Node) -> Node {
+  let node = d.add(kind);
+  d.tree.attach(node, Field::Expression, expression);
+  return node;
+}
+
+pub fn new_call(d: &mut Draft, function: Node, arguments: &Vec<Node>) -> Node {
+  let node = d.add(SyntaxKind::CallExpression);
+  let list = d.add_list(arguments);
+  d.tree.attach(node, Field::Expression, function);
+  d.tree.attach_list(node, Field::Arguments, list);
+  return node;
+}
+
+/// `object.name`
+pub fn new_access(d: &mut Draft, object: Node, name: Node) -> Node {
+  let node = d.add(SyntaxKind::PropertyAccessExpression);
+  d.tree.attach(node, Field::Expression, object);
+  d.tree.attach(node, Field::Name, name);
+  return node;
+}
+
+/// `object[key]`
+pub fn new_element_access(d: &mut Draft, object: Node, key: Node) -> Node {
+  let node = d.add(SyntaxKind::ElementAccessExpression);
+  d.tree.attach(node, Field::Expression, object);
+  d.tree.attach(node, Field::ArgumentExpression, key);
+  return node;
+}
+
+pub fn new_block(d: &mut Draft, statements: NodeList, is_multi_line: bool) -> Node {
+  let node = d.add(SyntaxKind::Block);
+  d.tree.attach_list(node, Field::Statements, statements);
+  if is_multi_line {
+    d.tree.set_details(node, MULTI_LINE);
+  }
+  return node;
+}
+
+/// `if (condition) then_statement`
+pub fn new_if(d: &mut Draft, condition: Node, then_statement: Node) -> Node {
+  let node = d.add(SyntaxKind::IfStatement);
+  d.tree.attach(node, Field::Expression, condition);
+  d.tree.attach(node, Field::ThenStatement, then_statement);
+  return node;
+}
+
+/// `name = value` for a `var` or `let`. The value can be none.
+pub fn new_variable(d: &mut Draft, name: Node, value: Node) -> Node {
+  let node = d.add(SyntaxKind::VariableDeclaration);
+  d.tree.attach(node, Field::Name, name);
+  d.tree.attach(node, Field::Initializer, value);
+  return node;
+}
+
+/// `var a, b`. The flags say whether it is `let` or `const`.
+pub fn new_variable_list(d: &mut Draft, variables: &Vec<Node>, flags: i32) -> Node {
+  let node = d.add(SyntaxKind::VariableDeclarationList);
+  let list = d.add_list(variables);
+  d.tree.attach_list(node, Field::Declarations, list);
+  d.tree.add_flags(node, flags);
+  return node;
+}
+
+/// `var a, b;`
+pub fn new_variable_statement(d: &mut Draft, variables: &Vec<Node>, flags: i32) -> Node {
+  let node = d.add(SyntaxKind::VariableStatement);
+  let list = new_variable_list(d, variables, flags);
+  d.tree.attach(node, Field::DeclarationList, list);
+  return node;
+}
+
+/// A statement that is not in the output, but whose comments can be.
+pub fn new_removed_statement(d: &mut Draft, old: Node) -> Node {
+  let node = d.add(SyntaxKind::NotEmittedStatement);
+  d.put_at(node, old);
+  d.set_original(node, old);
+  d.set_comment_place(node, d.comment_place(old));
+  return node;
+}
