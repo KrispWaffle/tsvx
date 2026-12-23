@@ -11,6 +11,7 @@ import tsvx::checking::declared_before_use;
 import tsvx::checking::declared_types;
 import tsvx::checking::each_type;
 import tsvx::checking::entity_names;
+import tsvx::checking::flow_fields;
 import tsvx::checking::indexed_access;
 import tsvx::checking::late_members;
 import tsvx::checking::library_features;
@@ -26,6 +27,7 @@ import tsvx::diagnostics::messages;
 import tsvx::modules::found;
 import tsvx::options::option_table;
 import tsvx::syntax::assigned_members;
+import tsvx::syntax::assignments;
 import tsvx::syntax::declarations;
 import tsvx::syntax::decorators;
 import tsvx::syntax::kind;
@@ -121,7 +123,8 @@ fn search(c: &mut Checker, place: Node, name: Name, flags: i32) -> FoundName {
     let new_symbol = c.require_symbol;
     found.symbol = new_symbol;
   }
-  if found.symbol.exists() && !found.is_in_itself {
+  // `a = 1` is no use of `a`.
+  if found.symbol.exists() && !found.is_in_itself && !is_only_written(&c.tree, place) {
     let known = c.references.edit(found.symbol);
     *known = *known | flags;
   }
@@ -773,7 +776,41 @@ pub fn is_before_use(c: &mut Checker, declaration: Node, usage: Node) -> bool {
   if c.tree.has_flag(usage, NODE_JSDOC) || is_in_type_query(&c.tree, usage) || is_in_ambient_or_type(&c.tree, usage) {
     return true;
   }
-  return is_declared_before_use(&c.tree, &c.options, declaration, usage);
+  if is_declared_before_use(&c.tree, &c.options, declaration, usage) {
+    return true;
+  }
+  if !is_set_in_static_block(c, declaration, usage) {
+    return false;
+  }
+  return !c.options.has_class_fields() || !is_used_in_declaration(&c.tree, declaration, usage, true);
+}
+
+// Whether a static block sets the field `declaration` before the static field with `usage` in it gets its
+// value.
+fn is_set_in_static_block(c: &mut Checker, declaration: Node, usage: Node) -> bool {
+  let name = c.tree.name(declaration);
+  let has_word = c.tree.is(name, SyntaxKind::Identifier) || c.tree.is(name, SyntaxKind::PrivateIdentifier);
+  if !c.tree.is(declaration, SyntaxKind::PropertyDeclaration) || !has_word {
+    return false;
+  }
+  let class = c.tree.parent(declaration);
+  let mut value = usage;
+  while value.exists() && !c.tree.is(c.tree.parent(value), SyntaxKind::PropertyDeclaration) {
+    value = c.tree.parent(value);
+  }
+  let field = c.tree.parent(value);
+  if !value.exists() || c.tree.initializer(field) != value || !is_static(&c.tree, field) || c.tree.parent(field) != class {
+    return false;
+  }
+  let symbol = symbol_of(c, declaration);
+  let t = type_of_symbol(c, symbol);
+  for member in c.tree.nodes_of(c.tree.members(class)) {
+    let is_before = c.tree.start(member) <= c.tree.start(value);
+    if is_before && c.tree.is(member, SyntaxKind::ClassStaticBlockDeclaration) && is_set_at_end(c, name, t, member) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /// Whether a part of a name is in `typeof a.b` as a type.

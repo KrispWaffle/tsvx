@@ -77,6 +77,10 @@ pub fn only_properties(scope: Scope) -> Members {
 /// Writes the members of a type down.
 pub fn set_members(c: &mut Checker, t: Type, members: Members) -> void {
   c.types.add_object_flags(t, OBJECT_MEMBERS_RESOLVED);
+  // To find out what an alias in the scope stands for, the members may be needed already.
+  let shape = c.types.edit_shape(t);
+  let scope = members.scope;
+  shape.members = scope;
   let mut properties = named_members(c, members.scope);
   sort_symbols(c, &mut properties);
   set_all(c, t, members, &properties);
@@ -207,6 +211,17 @@ pub fn declared_properties(c: &mut Checker, t: Type) -> Vec<Symbol> {
   return named_members(c, c.types.interface(t).declared_members);
 }
 
+/// A class, an interface or a reference to one whose members are being put together.
+pub struct ResolvingObject {
+  t: Type,
+  // The members that are written in it.
+  own: Members,
+  // What it inherits from.
+  bases: TypeList,
+}
+
+impl Copy for ResolvingObject {}
+
 fn resolve_object_members(c: &mut Checker, t: Type) -> void {
   let target = target_or_self(c, t);
   let mut parameters = TypeList::none();
@@ -221,43 +236,103 @@ fn resolve_object_members(c: &mut Checker, t: Type) -> void {
       arguments = c.lists.list(&with_this);
     }
   }
-  resolve_declared_members(c, target);
-  let interface = c.types.interface(target);
   let is_same = parameters == arguments || c.lists.is_empty(parameters) && c.lists.is_empty(arguments);
-  let mut members = Members {
-    scope: interface.declared_members,
-    calls: interface.declared_calls,
-    constructs: interface.declared_constructs,
-    infos: interface.declared_infos
-  };
   let mapper = if is_same { Mapper::none() } else { type_mapper(c, parameters, arguments) };
-  if !is_same {
-    members.scope = instantiate_scope(c, members.scope, mapper);
-    members.calls = instantiate_signatures(c, members.calls, mapper);
-    members.constructs = instantiate_signatures(c, members.constructs, mapper);
-    members.infos = instantiate_infos(c, members.infos, mapper);
-  }
+  let around = place_of_resolving(c, t);
+  let own = if around >= 0 { c.resolving_objects[around].own } else { own_members(c, target, mapper) };
   let bases = base_types_of(c, target);
-  let mut properties = named_members(c, members.scope);
-  c.types.add_object_flags(t, OBJECT_MEMBERS_RESOLVED);
-  set_all(c, t, members, &properties);
   if c.lists.is_empty(bases) {
+    finish_object(c, t, own, bases);
     return;
   }
-  if !members.scope.exists() || members.scope == interface.declared_members {
-    members.scope = c.symbols.extended_scope(members.scope);
-  }
+  // The types it inherits from can have members that depend on what is written in the type itself.
+  let place = c.resolving_objects.len();
+  c.resolving_objects.push(ResolvingObject { t: t, own: own, bases: TypeList::none() });
   let has_this = !c.lists.is_empty(arguments);
+  let mut instances = Vec<Type>::with_capacity(c.lists.count(bases));
   for i in 0..c.lists.count(bases) {
     let mut base = c.lists.at(bases, i);
     if has_this {
       let instance = instantiate_type(c, base, mapper);
       base = with_this_type(c, instance, c.lists.last(arguments), false);
     }
+    instances.push(base);
+  }
+  let list = c.lists.list(&instances);
+  c.resolving_objects[place].bases = list;
+  for base in instances.iter() {
+    properties_of_type(c, *base);
+  }
+  // One of them can have needed all members of this type, and then they are known already.
+  if !c.types.has(t, OBJECT_MEMBERS_RESOLVED) {
+    finish_object(c, t, own, list);
+  }
+  c.resolving_objects.pop();
+}
+
+/// The members that are written in a class or interface, for one instance of it.
+fn own_members(c: &mut Checker, target: Type, mapper: Mapper) -> Members {
+  resolve_declared_members(c, target);
+  let interface = c.types.interface(target);
+  let mut members = Members {
+    scope: interface.declared_members,
+    calls: interface.declared_calls,
+    constructs: interface.declared_constructs,
+    infos: interface.declared_infos
+  };
+  if mapper.exists() {
+    members.scope = instantiate_scope(c, members.scope, mapper);
+    members.calls = instantiate_signatures(c, members.calls, mapper);
+    members.constructs = instantiate_signatures(c, members.constructs, mapper);
+    members.infos = instantiate_infos(c, members.infos, mapper);
+  }
+  return members;
+}
+
+/// Writes down the members of a type together with those that it inherits.
+fn finish_object(c: &mut Checker, t: Type, own: Members, bases: TypeList) -> void {
+  let mut members = own;
+  let mut properties = named_members(c, members.scope);
+  c.types.add_object_flags(t, OBJECT_MEMBERS_RESOLVED);
+  if !c.lists.is_empty(bases) {
+    members.scope = c.symbols.extended_scope(members.scope);
+  }
+  for i in 0..c.lists.count(bases) {
+    let base = c.lists.at(bases, i);
     inherit_properties(c, &mut properties, members.scope, base);
     members = with_inherited(c, members, base);
-    set_all(c, t, members, &properties);
   }
+  set_all(c, t, members, &properties);
+}
+
+// The place of the last type `t` among those whose members are being put together, or -1.
+fn place_of_resolving(c: &Checker, t: Type) -> i32 {
+  let mut place = c.resolving_objects.len() - 1;
+  while place >= 0 && c.resolving_objects.get_ref(place).t != t {
+    place -= 1;
+  }
+  return place;
+}
+
+/// A property of a type whose members are being put together, or none. What is written in the type itself
+/// is known by then.
+pub fn property_of_resolving(c: &mut Checker, t: Type, name: Name) -> Symbol {
+  let place = place_of_resolving(c, t);
+  if place < 0 {
+    return Symbol::none();
+  }
+  let resolving = c.resolving_objects[place];
+  let own = c.symbols.find(resolving.own.scope, name);
+  if own.exists() && is_named_member(c, name, own) {
+    return own;
+  }
+  for i in 0..c.lists.count(resolving.bases) {
+    let inherited = property_of_type_with(c, c.lists.at(resolving.bases, i), name, true, false);
+    if inherited.exists() && !is_static_private(c, inherited) {
+      return inherited;
+    }
+  }
+  return Symbol::none();
 }
 
 fn inherit_properties(

@@ -110,7 +110,7 @@ func showError(problem *ast.Diagnostic, depth int) {
 	for _, detail := range problem.MessageChain() {
 		showError(detail, depth+1)
 	}
-	if depth > 1 {
+	if depth > 0 {
 		return // They are the same as those of the whole.
 	}
 	for _, related := range problem.RelatedInformation() {
