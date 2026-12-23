@@ -34,6 +34,7 @@ import tsvx::program::output_paths;
 import tsvx::program::program;
 import tsvx::text::bytes;
 import tsvx::text::characters;
+import tsvx::types::link_records;
 
 /// How the compiler ends, as the number that it gives to the system.
 pub const ALL_WELL : i32 = 0;
@@ -98,7 +99,7 @@ fn check_program(
   }
   // The output needs what the checker knows, also in a program that is wrong.
   let is_never_written = settings.is_on(OPTION_NO_EMIT) || settings.is_on(OPTION_NO_EMIT_ON_ERROR);
-  let has_state = !build_info_path(settings).is_empty();
+  let has_state = !build_info_path(settings).is_empty() || follows_changes(settings);
   if is_only_list || has_syntax_errors && is_never_written && !has_state {
     return CheckedProgram {
       program: program,
@@ -268,6 +269,25 @@ fn list_files(program: &Program, folder: &Vec<u8>) -> Vec<u8> {
   return out;
 }
 
+/// What a run can start with.
+pub enum EarlierState {
+  // What the `.tsbuildinfo` file says.
+  OnDisk,
+  // Nothing, so that all is new.
+  Forgotten,
+  // What is still known from the last run, because the compiler did not end since then.
+  Known(BuildState),
+}
+
+/// What the next run starts with when the compiler waits for changes.
+pub struct Trail {
+  pub state: Option<BuildState>,
+  // The files of the program.
+  pub files: Vec<Vec<u8>>,
+  // All places that the run looked at.
+  pub seen: Vec<Vec<u8>>,
+}
+
 /// What became of a program.
 pub struct Outcome {
   // The number for the system.
@@ -279,6 +299,8 @@ pub struct Outcome {
   pub written: Vec<Vec<u8>>,
   // Whether there is a declaration file that is not what it was before.
   pub has_new_declaration: bool,
+  // Only complete with the option `watch`.
+  pub trail: Trail,
 }
 
 /// The state after the last run, which is in the file `path`. There is none when this run cannot use it.
@@ -337,8 +359,29 @@ fn text_to_keep(
   };
 }
 
-/// Compiles what the user asks for, and shows the messages. `errors` are those in `tsconfig.json`. With
-/// `forgets_state`, the last run does not count.
+/// The places that matter for a program: its own files, and all that imports could have led to.
+fn trail_of(program: &Program) -> Trail {
+  let mut trail = Trail {
+    state: Option<BuildState>::None,
+    files: Vec<Vec<u8>>::new(),
+    seen: Vec<Vec<u8>>::new()
+  };
+  if !program.settings.is_on(OPTION_WATCH) {
+    return trail;
+  }
+  for i in 0..program.files.len() {
+    trail.files.push(copy_bytes(&program.files.get_ref(i).path));
+  }
+  trail.seen = copy_texts(program.places.resolver.seen_places());
+  let packages = program.places.resolver.seen_packages();
+  for i in 0..packages.len() {
+    trail.seen.push(copy_bytes(&packages.get_ref(i).folder));
+    trail.seen.push(packages.get_ref(i).path());
+  }
+  return trail;
+}
+
+/// Compiles what the user asks for, and shows the messages. `errors` are those in `tsconfig.json`.
 pub fn compile(
   files: &Files,
   screen: &mut Screen,
@@ -346,15 +389,21 @@ pub fn compile(
   library_folder: Vec<u8>,
   errors: Vec<Diagnostic>,
   known_sources: Sources,
-  forgets_state: bool
+  earlier: EarlierState
 ) -> Outcome {
   let mut sources = known_sources;
   let folder = copy_bytes(&screen.folder);
   let state_path = build_info_path(&wish.settings);
-  let old = if forgets_state {
-    Option<BuildState>::None
-  } else {
-    old_state(files, &state_path, &wish.settings, &library_folder)
+  let old = match earlier {
+    EarlierState::OnDisk => {
+      old_state(files, &state_path, &wish.settings, &library_folder)
+    },
+    EarlierState::Forgotten => {
+      Option<BuildState>::None
+    },
+    EarlierState::Known(state) => {
+      Option<BuildState>::Some(state)
+    }
   };
   let loaded = load_program(files, wish, library_folder);
   for i in 0..loaded.traces.len() {
@@ -373,13 +422,16 @@ pub fn compile(
   }
   let mut state_text = Vec<u8>::new();
   let mut has_new_declaration = false;
+  let mut trail = trail_of(&program);
   match checked.state {
     Option::Some(found) => {
       let mut state = found;
       has_new_declaration = state.has_new_declaration;
-      if !has_text(&option_errors.blocked, &state_path) {
+      if !state_path.is_empty() && !has_text(&option_errors.blocked, &state_path) {
         state_text = text_to_keep(files, &program, &mut state, &old, &state_path);
+        state.needs_writing = false;
       }
+      trail.state = Option<BuildState>::Some(state);
     },
     Option::None => {}
   }
@@ -420,7 +472,8 @@ pub fn compile(
     messages: sorted,
     sources: sources,
     written: result.written,
-    has_new_declaration: has_new_declaration
+    has_new_declaration: has_new_declaration,
+    trail: trail
   };
 }
 

@@ -1,0 +1,178 @@
+// Which projects a change is about, for `--build` with `--watch`.
+import std::fs;
+import std::vec;
+import tsvx::building::projects;
+import tsvx::diagnostics::sources;
+import tsvx::files::disk;
+import tsvx::files::path;
+import tsvx::options::settings;
+import tsvx::text::bytes;
+import tsvx::watching::folder_watch;
+import tsvx::watching::wanted_folders;
+
+fn has_change(changes: &Changes, path: &Vec<u8>) -> bool {
+  for i in 0..changes.list.len() {
+    if &changes.list.get_ref(i).path == path {
+      return true;
+    }
+  }
+  return false;
+}
+
+fn has_change_among(changes: &Changes, paths: &Vec<Vec<u8>>) -> bool {
+  for i in 0..paths.len() {
+    if has_change(changes, paths.get_ref(i)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// Whether one of the `package.json` files has changed, or is gone with a folder around it.
+fn has_new_package(changes: &Changes, packages: &Vec<Vec<u8>>) -> bool {
+  for i in 0..packages.len() {
+    let path = packages.get_ref(i);
+    for j in 0..changes.list.len() {
+      let change = changes.list.get_ref(j);
+      if &change.path == path || change.is_gone && is_in_folder(path, &change.path) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+pub fn paths_of_projects(graph: &BuildGraph) -> Vec<Vec<u8>> {
+  let mut paths = Vec<Vec<u8>>::new();
+  for i in 0..graph.projects.len() {
+    paths.push(copy_bytes(&graph.projects.get_ref(i).path));
+  }
+  return paths;
+}
+
+/// The projects whose `tsconfig.json` has changed, or a file that it extends.
+pub fn projects_with_new_config(graph: &BuildGraph, changes: &Changes) -> Vec<Vec<u8>> {
+  let mut paths = Vec<Vec<u8>>::new();
+  for i in 0..graph.projects.len() {
+    let project = graph.projects.get_ref(i);
+    if has_change(changes, &project.path) || has_change_among(changes, &project.extended) {
+      paths.push(copy_bytes(&project.path));
+    }
+  }
+  return paths;
+}
+
+/// Has the next run look at the projects with a file that has changed. Says whether there is one.
+pub fn reset_changed_projects(
+  files: &Files,
+  graph: &mut BuildGraph,
+  changes: &Changes,
+  command_line: &Settings
+) -> bool {
+  let mut has_work = false;
+  for i in 0..graph.projects.len() {
+    let is_there = graph.projects.get_ref(i).is_there;
+    if is_there && is_changed(files, graph, i, changes, command_line) {
+      graph.reset(i);
+      has_work = true;
+    }
+  }
+  if has_work {
+    return true;
+  }
+  for i in 0..changes.list.len() {
+    if has_folder(files, &changes.list.get_ref(i).path) {
+      for j in 0..graph.projects.len() {
+        graph.reset(j);
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+fn is_changed(
+  files: &Files,
+  graph: &mut BuildGraph,
+  number: i32,
+  changes: &Changes,
+  command_line: &Settings
+) -> bool {
+  let project = graph.projects.get_ref(number);
+  let has_new_input = has_change_among(changes, &project.files) || has_change_among(changes, &project.info.inputs);
+  if has_new_input || has_new_package(changes, &project.info.packages) {
+    return true;
+  }
+  let mut ignored = Sources::new();
+  let path = copy_bytes(&project.path);
+  let now = read_project(files, &path, command_line, &mut ignored);
+  if now.files == graph.projects.get_ref(number).files {
+    return false;
+  }
+  let found = now.files;
+  graph.projects[number].files = found;
+  return true;
+}
+
+/// The folders in which a change can matter for one of the projects.
+pub fn wanted_folders_of(
+  files: &Files,
+  graph: &BuildGraph,
+  library_folder: &Vec<u8>
+) -> WantedFolders {
+  let mut wanted = WantedFolders::new();
+  for i in 0..graph.projects.len() {
+    let project = graph.projects.get_ref(i);
+    let folder = folder_of(&project.path);
+    wanted.add(&real_path(files, &folder), false);
+    for j in 0..project.extended.len() {
+      wanted.add(&folder_of(&real_path(files, project.extended.get_ref(j))), false);
+    }
+    for j in 0..project.folders.len() {
+      let inner = project.folders.get_ref(j);
+      wanted.add(&real_path(files, &inner.path), inner.is_deep);
+    }
+  }
+  for i in 0..graph.projects.len() {
+    let project = graph.projects.get_ref(i);
+    for j in 0..project.files.len() {
+      wanted.add_folder_of(project.files.get_ref(j));
+    }
+    for j in 0..project.info.inputs.len() {
+      let path = project.info.inputs.get_ref(j);
+      if &folder_of(path) != library_folder {
+        wanted.add_folder_of(&real_path(files, path));
+      }
+    }
+    for j in 0..project.info.packages.len() {
+      add_folders_of_package(&mut wanted, project.info.packages.get_ref(j));
+    }
+  }
+  return wanted.that_are_there(files);
+}
+
+/// Adds the folder of a `package.json`, and those around it up to the one that has the `node_modules`.
+fn add_folders_of_package(wanted: &mut WantedFolders, path: &Vec<u8>) -> void {
+  let folder = folder_of(path);
+  wanted.add_possible(&folder);
+  let mark = bytes_of("/node_modules/");
+  let start = find_text(path, &mark, 0);
+  if start < 0 {
+    return;
+  }
+  let mut last = start;
+  loop {
+    let next = find_text(path, &mark, last + 1);
+    if next < 0 {
+      break;
+    }
+    last = next;
+  }
+  // The folder that has the last `node_modules`.
+  let end = part_of(path, 0, last);
+  let mut at = folder;
+  while at != end && folder_of(&at) != at {
+    at = folder_of(&at);
+    wanted.add_possible(&at);
+  }
+}

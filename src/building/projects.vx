@@ -10,7 +10,10 @@ import tsvx::building::project_status;
 import tsvx::diagnostics::diagnostic;
 import tsvx::diagnostics::messages;
 import tsvx::diagnostics::sources;
+import tsvx::incremental::build_state;
+import tsvx::incremental::start_state;
 import tsvx::options::config_file;
+import tsvx::options::config_patterns;
 import tsvx::options::settings;
 import tsvx::program::referenced_projects;
 import tsvx::text::bytes;
@@ -35,15 +38,51 @@ pub struct BuildInfo {
   pub declaration: Vec<u8>,
   // When that was in this run, or 0 when the time of the file says it.
   pub declaration_time: i64,
+  // The files of the program, and the `package.json` files that count for it, also those that are not there.
+  pub inputs: Vec<Vec<u8>>,
+  pub packages: Vec<Vec<u8>>,
+}
+
+/// Messages of an earlier run, with the texts that they are about.
+pub struct ShownMessages {
+  pub list: Vec<Diagnostic>,
+  pub sources: Sources,
 }
 
 impl BuildInfo {
+  /// What is known about a project before anybody looks.
+  pub fn none() -> BuildInfo {
+    return BuildInfo {
+      path: Vec<u8>::new(),
+      time: 0i64,
+      declaration: Vec<u8>::new(),
+      declaration_time: 0i64,
+      inputs: Vec<Vec<u8>>::new(),
+      packages: Vec<Vec<u8>>::new()
+    };
+  }
+
+  /// Notes what the state of the program says.
+  pub fn note_state(self: &mut BuildInfo, state: &BuildState) -> void {
+    self.declaration = copy_bytes(&state.latest_declaration);
+    if keeps_state(&state.settings) {
+      self.inputs = copy_texts(&state.paths);
+    }
+    let mut packages = copy_texts(&state.packages);
+    for i in 0..state.missing_packages.len() {
+      packages.push(copy_bytes(state.missing_packages.get_ref(i)));
+    }
+    self.packages = packages;
+  }
+
   pub fn copy(self: &BuildInfo) -> BuildInfo {
     return BuildInfo {
       path: copy_bytes(&self.path),
       time: self.time,
       declaration: copy_bytes(&self.declaration),
-      declaration_time: self.declaration_time
+      declaration_time: self.declaration_time,
+      inputs: copy_texts(&self.inputs),
+      packages: copy_texts(&self.packages)
     };
   }
 }
@@ -58,11 +97,17 @@ pub struct BuildProject {
   pub references: Vec<ProjectReference>,
   // The files that `tsconfig.json` extends.
   pub extended: Vec<Vec<u8>>,
+  // The folders in which new files can belong to the project.
+  pub folders: Vec<PatternFolder>,
   // What is wrong with `tsconfig.json`.
   pub errors: Vec<Diagnostic>,
   pub needs: Vec<NeededProject>,
   pub status: ProjectStatus,
   pub info: BuildInfo,
+  // Whether the next run has to look at the project. Later runs only do that after a change.
+  pub is_waiting: bool,
+  // The messages of the last run.
+  pub shown: Option<ShownMessages>,
   // Whether the project is in the order, or on the way from the first project to the one that is looked at.
   is_placed: bool,
   is_on_way: bool,
@@ -95,7 +140,7 @@ pub fn read_projects(files: &Files, paths: &Vec<Vec<u8>>, command_line: &Setting
   return graph;
 }
 
-fn read_project(
+pkg fn read_project(
   files: &Files,
   path: &Vec<u8>,
   command_line: &Settings,
@@ -108,15 +153,13 @@ fn read_project(
     files: Vec<Vec<u8>>::new(),
     references: Vec<ProjectReference>::new(),
     extended: Vec<Vec<u8>>::new(),
+    folders: Vec<PatternFolder>::new(),
     errors: Vec<Diagnostic>::new(),
     needs: Vec<NeededProject>::new(),
     status: ProjectStatus::Unknown,
-    info: BuildInfo {
-      path: Vec<u8>::new(),
-      time: 0i64,
-      declaration: Vec<u8>::new(),
-      declaration_time: 0i64
-    },
+    info: BuildInfo::none(),
+    is_waiting: true,
+    shown: Option<ShownMessages>::None,
     is_placed: false,
     is_on_way: false
   };
@@ -130,6 +173,7 @@ fn read_project(
       project.files = copy_texts(&config.files);
       project.references = copy_references(&config.project.references);
       project.extended = copy_texts(&config.project.extended);
+      project.folders = config.project.patterns.folders(&config.project.source.folder);
       project.errors = errors;
     },
     Option::None => {}
@@ -148,9 +192,30 @@ fn joined_lines(lines: &Vec<Vec<u8>>) -> Vec<u8> {
   return text;
 }
 
+impl BuildProject {
+  pub fn needs_project(self: &BuildProject, number: i32) -> bool {
+    for i in 0..self.needs.len() {
+      if self.needs[i].project == number {
+        return true;
+      }
+    }
+    return false;
+  }
+}
+
 impl BuildGraph {
+  /// The status of a project. After that, nothing is known about it.
+  pub fn take_status(self: &mut BuildGraph, number: i32) -> ProjectStatus {
+    return replace(&mut self.projects[number].status, ProjectStatus::Unknown);
+  }
+
   /// The number of the project with this `tsconfig.json`, which is read when it was not yet.
-  fn number_of(self: &mut BuildGraph, files: &Files, path: &Vec<u8>, command_line: &Settings) -> i32 {
+  fn number_of(
+    self: &mut BuildGraph,
+    files: &Files,
+    path: &Vec<u8>,
+    command_line: &Settings
+  ) -> i32 {
     match self.numbers.get(path) {
       Option::Some(number) => {
         return *number;
@@ -194,10 +259,7 @@ impl BuildGraph {
       let needed_path = path_of_reference(reference);
       let project = self.place(files, &needed_path, command_line, may_circle || reference.is_circular, way);
       if project >= 0 {
-        needs.push(NeededProject {
-          project: project,
-          reference: i
-        });
+        needs.push(NeededProject { project: project, reference: i });
       }
     }
     let _path = way.pop();
@@ -205,6 +267,37 @@ impl BuildGraph {
     self.projects[number].is_placed = true;
     self.order.push(number);
     return number;
+  }
+
+  /// Has the next run look at a project as if it was new.
+  pub fn reset(self: &mut BuildGraph, number: i32) -> void {
+    self.projects[number].status = ProjectStatus::Unknown;
+    self.projects[number].is_waiting = true;
+    self.projects[number].shown = Option<ShownMessages>::None;
+  }
+
+  /// Takes over what is known about the projects of an older graph, but not about those in `changed`.
+  pub fn take_from(self: &mut BuildGraph, old: BuildGraph, changed: &Vec<Vec<u8>>) -> void {
+    let projects = old.projects;
+    for project in projects {
+      let number = match self.numbers.get(&project.path) {
+        Option::Some(number) => {
+          *number
+        },
+        Option::None => {
+          -1
+        }
+      };
+      if number >= 0 && !has_text(changed, &project.path) {
+        let status = project.status;
+        let info = project.info;
+        let shown = project.shown;
+        self.projects[number].status = status;
+        self.projects[number].info = info;
+        self.projects[number].shown = shown;
+        self.projects[number].is_waiting = project.is_waiting;
+      }
+    }
   }
 
   /// What the program of a project has to know about the projects that it needs.

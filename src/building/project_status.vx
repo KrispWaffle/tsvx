@@ -5,14 +5,28 @@ import tsvx::diagnostics::diagnostic;
 import tsvx::diagnostics::messages;
 import tsvx::files::path;
 import tsvx::incremental::write_state;
+import tsvx::program::referenced_projects;
 import tsvx::text::bytes;
 
-/// The newest input and the oldest output of a project that is up to date.
+/// The newest input and the oldest output of a project that is up to date. When the project was built in this run,
+/// the input is empty and there are no times.
 pub struct Span {
   pub input: Vec<u8>,
   pub input_time: i64,
   pub output: Vec<u8>,
   pub output_time: i64,
+}
+
+impl Span {
+  /// For a project that was just built.
+  pub fn after_build(output: Vec<u8>) -> Span {
+    return Span {
+      input: Vec<u8>::new(),
+      input_time: 0i64,
+      output: output,
+      output_time: 0i64
+    };
+  }
 }
 
 /// An input that is the reason to build a project, and the output that does not fit to it.
@@ -32,8 +46,6 @@ pub enum ProjectStatus {
   NeedNotBuilt(Vec<u8>),
   // The project has no files, only other projects.
   OnlyReferences,
-  // The project was just built.
-  Built,
   UpToDate(Span),
   // Only the times have to change, because the text of all input is what it was.
   SameDeclarations(Span),
@@ -112,6 +124,17 @@ impl ProjectStatus {
     };
   }
 
+  pub fn is_unknown(self: &ProjectStatus) -> bool {
+    return match self {
+      ProjectStatus::Unknown => {
+        true
+      },
+      _ => {
+        false
+      }
+    };
+  }
+
   /// When the newest input was changed, or 0 when the project was built since then.
   pub fn input_time(self: &ProjectStatus) -> i64 {
     return match self {
@@ -125,6 +148,62 @@ impl ProjectStatus {
   }
 }
 
+/// The status of a project after one that it needs was built. `path` is that of the other one, and
+/// `has_new_declaration` says whether its declarations are other ones than before.
+pub fn status_after_need(
+  status: ProjectStatus,
+  path: &Vec<u8>,
+  has_new_declaration: bool
+) -> ProjectStatus {
+  return match status {
+    ProjectStatus::UpToDate(span) => {
+      if has_new_declaration {
+        newer_need(path, span)
+      } else {
+        ProjectStatus::SameDeclarations(span)
+      }
+    },
+    ProjectStatus::SameDeclarations(span) => {
+      if has_new_declaration {
+        newer_need(path, span)
+      } else {
+        ProjectStatus::SameDeclarations(span)
+      }
+    },
+    ProjectStatus::SameText(span) => {
+      if has_new_declaration {
+        newer_need(path, span)
+      } else {
+        ProjectStatus::SameText(span)
+      }
+    },
+    ProjectStatus::NeedHasErrors(other) => {
+      if config_path_of(&other) == *path {
+        ProjectStatus::Unknown
+      } else {
+        ProjectStatus::NeedHasErrors(other)
+      }
+    },
+    ProjectStatus::NeedNotBuilt(other) => {
+      if config_path_of(&other) == *path {
+        ProjectStatus::Unknown
+      } else {
+        ProjectStatus::NeedNotBuilt(other)
+      }
+    },
+    other => {
+      other
+    }
+  };
+}
+
+fn newer_need(path: &Vec<u8>, span: Span) -> ProjectStatus {
+  return ProjectStatus::InputNewer(Mismatch {
+    input: copy_bytes(path),
+    output: span.output
+  });
+}
+
 /// The message with the reason why the project at `path` is built or not, or none when there is nothing to say.
 pub fn message_about_status(
   status: &ProjectStatus,
@@ -135,9 +214,6 @@ pub fn message_about_status(
   arguments.push(relative_path(path, folder));
   let message = match status {
     ProjectStatus::Unknown => {
-      return Option<Diagnostic>::None;
-    },
-    ProjectStatus::Built => {
       return Option<Diagnostic>::None;
     },
     ProjectStatus::OnlyReferences => {
@@ -158,6 +234,9 @@ pub fn message_about_status(
       Message::Project_0_can_t_be_built_because_its_dependency_1_was_not_built
     },
     ProjectStatus::UpToDate(span) => {
+      if span.input_time == 0 {
+        return Option<Diagnostic>::None;
+      }
       arguments.push(relative_path(&span.input, folder));
       arguments.push(relative_path(&span.output, folder));
       Message::Project_0_is_up_to_date_because_newest_input_1_is_older_than_output_2

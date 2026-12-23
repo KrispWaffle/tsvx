@@ -1,0 +1,282 @@
+// Compiles a program, and compiles it again each time when one of its files has changed.
+import core::option;
+import std::fs;
+import std::hash_set;
+import std::vec;
+import tsvx::command::compile;
+import tsvx::command::screen;
+import tsvx::diagnostics::diagnostic;
+import tsvx::diagnostics::messages;
+import tsvx::diagnostics::sources;
+import tsvx::files::disk;
+import tsvx::files::path;
+import tsvx::incremental::build_state;
+import tsvx::options::command_line;
+import tsvx::options::config_file;
+import tsvx::options::config_patterns;
+import tsvx::options::settings;
+import tsvx::program::loader;
+import tsvx::program::referenced_projects;
+import tsvx::text::bytes;
+import tsvx::text::number;
+import tsvx::watching::folder_watch;
+import tsvx::watching::wanted_folders;
+
+struct ProgramWatch {
+  command_line: Settings,
+  // The files that the user named, as absolute paths and as they are written.
+  named: Vec<Vec<u8>>,
+  written_names: Vec<Vec<u8>>,
+  // The `tsconfig.json` of the program, or nothing when the user named the files.
+  config: Vec<u8>,
+  library_folder: Vec<u8>,
+  folders: FolderWatch,
+  // What the last run left for the next one.
+  settings: Settings,
+  patterns: ConfigPatterns,
+  state: Option<BuildState>,
+  // The files that the program started from, and all that it has.
+  roots: Vec<Vec<u8>>,
+  files: Vec<Vec<u8>>,
+  // The places that the runs looked at, and the folders that these are in.
+  seen: Vec<Vec<u8>>,
+  seen_places: HashSet<Vec<u8>>,
+  seen_folders: HashSet<Vec<u8>>,
+  // `tsconfig.json` and the files that it extends.
+  configs: Vec<Vec<u8>>,
+  // The output of all runs. It is no reason to compile again.
+  output: HashSet<Vec<u8>>,
+}
+
+/// Compiles the files in the arguments or those of `config`, over and over. Ends only with the process.
+pub fn watch_program(
+  files: &Files,
+  screen: &mut Screen,
+  line: CommandLine,
+  config: Vec<u8>,
+  library_folder: Vec<u8>
+) -> void {
+  let mut named = Vec<Vec<u8>>::new();
+  for i in 0..line.files.len() {
+    named.push(absolute(line.files.get_ref(i), &screen.folder));
+  }
+  let mut watch = ProgramWatch {
+    command_line: line.settings,
+    named: named,
+    written_names: line.files,
+    config: config,
+    library_folder: library_folder,
+    folders: FolderWatch::new(),
+    settings: Settings::new(),
+    patterns: ConfigPatterns::new(),
+    state: Option<BuildState>::None,
+    roots: Vec<Vec<u8>>::new(),
+    files: Vec<Vec<u8>>::new(),
+    seen: Vec<Vec<u8>>::new(),
+    seen_places: HashSet<Vec<u8>>::new(),
+    seen_folders: HashSet<Vec<u8>>::new(),
+    configs: Vec<Vec<u8>>::new(),
+    output: HashSet<Vec<u8>>::new()
+  };
+  screen.show_watch_status(files, &Diagnostic::new(Message::Starting_compilation_in_watch_mode, 0, 0));
+  let mut is_first = true;
+  loop {
+    let count = watch.compile_once(files, screen, is_first);
+    is_first = false;
+    screen.show_watch_status(files, &message_about_count(count));
+    let wanted = watch.wanted_folders(files, &screen.folder);
+    watch.folders.follow(files, &wanted);
+    watch.wait(files);
+    if watch.config.is_empty() || has_file(files, &watch.config) {
+      screen.show_watch_status(files, &Diagnostic::new(Message::File_change_detected_Starting_incremental_compilation, 0, 0));
+    }
+  }
+}
+
+/// The message at the end of a run with this many errors.
+pub fn message_about_count(count: i32) -> Diagnostic {
+  let message = if count == 1 {
+    Message::Found_1_error_Watching_for_file_changes
+  } else {
+    Message::Found_0_errors_Watching_for_file_changes
+  };
+  return Diagnostic::about(message, 0, 0, decimal_text(count));
+}
+
+fn set_of(paths: &Vec<Vec<u8>>) -> HashSet<Vec<u8>> {
+  let mut set = HashSet<Vec<u8>>::new();
+  for i in 0..paths.len() {
+    let _is_new = set.insert(copy_bytes(paths.get_ref(i)));
+  }
+  return set;
+}
+
+impl ProgramWatch {
+  /// Compiles the program, and gives the number of messages. The first run starts with what is on the disk.
+  fn compile_once(
+    self: &mut ProgramWatch,
+    files: &Files,
+    screen: &mut Screen,
+    is_first: bool
+  ) -> i32 {
+    let mut sources = Sources::new();
+    let mut errors = Vec<Diagnostic>::new();
+    let wish = if self.config.is_empty() {
+      self.wish_for_files(&screen.folder)
+    } else {
+      match read_config_file(files, &self.config, &self.command_line, &mut sources, &mut errors) {
+        Option::Some(config) => {
+          self.wish_for_config(files, config, &mut sources)
+        },
+        Option::None => {
+          screen.show(&errors, &sources);
+          return errors.len();
+        }
+      }
+    };
+    self.roots = copy_texts(&wish.files);
+    self.settings = wish.settings.copy();
+    let earlier = self.take_state(is_first);
+    let outcome = compile(files, screen, wish, copy_bytes(&self.library_folder), errors, sources, earlier);
+    let count = outcome.messages.len();
+    for i in 0..outcome.written.len() {
+      let _is_new = self.output.insert(copy_bytes(outcome.written.get_ref(i)));
+    }
+    self.note_trail(outcome.trail);
+    return count;
+  }
+
+  fn take_state(self: &mut ProgramWatch, is_first: bool) -> EarlierState {
+    if is_first {
+      return EarlierState::OnDisk;
+    }
+    return match self.state.take() {
+      Option::Some(known) => {
+        EarlierState::Known(known)
+      },
+      Option::None => {
+        EarlierState::Forgotten
+      }
+    };
+  }
+
+  fn wish_for_files(self: &ProgramWatch, folder: &Vec<u8>) -> Wish {
+    return Wish {
+      settings: self.command_line.copy(),
+      folder: copy_bytes(folder),
+      files: copy_texts(&self.named),
+      written: copy_texts(&self.written_names),
+      project: Option<Project>::None,
+      referenced: ReferencedProjects::new()
+    };
+  }
+
+  fn wish_for_config(
+    self: &mut ProgramWatch,
+    files: &Files,
+    config: ConfigFile,
+    sources: &mut Sources
+  ) -> Wish {
+    let mut configs = copy_texts(&config.project.extended);
+    configs.push(copy_bytes(&self.config));
+    self.configs = configs;
+    self.patterns = config.project.patterns.copy();
+    let referenced = read_referenced_projects(files, &config.project, &Settings::new(), sources);
+    return Wish {
+      settings: config.settings,
+      folder: copy_bytes(&config.project.source.folder),
+      files: copy_texts(&config.files),
+      written: config.files,
+      project: Option<Project>::Some(config.project),
+      referenced: referenced
+    };
+  }
+
+  fn note_trail(self: &mut ProgramWatch, trail: Trail) -> void {
+    let state = trail.state;
+    self.state = state;
+    let mut seen = trail.seen;
+    for i in 0..trail.files.len() {
+      seen.push(copy_bytes(trail.files.get_ref(i)));
+    }
+    for i in 0..self.roots.len() {
+      seen.push(copy_bytes(self.roots.get_ref(i)));
+    }
+    for i in 0..self.configs.len() {
+      seen.push(copy_bytes(self.configs.get_ref(i)));
+    }
+    let own = trail.files;
+    self.files = own;
+    self.seen_folders = HashSet<Vec<u8>>::new();
+    for i in 0..seen.len() {
+      let mut folder = folder_of(seen.get_ref(i));
+      while self.seen_folders.insert(copy_bytes(&folder)) {
+        folder = folder_of(&folder);
+      }
+    }
+    self.seen_places = set_of(&seen);
+    self.seen = seen;
+  }
+
+  /// The folders in which a change can matter for the program.
+  fn wanted_folders(self: &ProgramWatch, files: &Files, folder: &Vec<u8>) -> WantedFolders {
+    let mut wanted = WantedFolders::new();
+    if self.config.is_empty() {
+      wanted.add(&real_path(files, folder), false);
+      for i in 0..self.named.len() {
+        wanted.add(&folder_of(&real_path(files, self.named.get_ref(i))), false);
+      }
+    } else {
+      let folders = self.patterns.folders(&folder_of(&self.config));
+      for i in 0..folders.len() {
+        wanted.add(&real_path(files, &folders.get_ref(i).path), folders.get_ref(i).is_deep);
+      }
+      wanted.add(&folder_of(&real_path(files, &self.config)), false);
+      for i in 0..self.configs.len() {
+        wanted.add(&folder_of(&real_path(files, self.configs.get_ref(i))), false);
+      }
+    }
+    let mut all = wanted.that_are_there(files);
+    for i in 0..self.roots.len() {
+      all.add_folder_of(self.roots.get_ref(i));
+    }
+    for i in 0..self.files.len() {
+      let path = self.files.get_ref(i);
+      if &folder_of(path) != &self.library_folder {
+        all.add_folder_of(path);
+      }
+    }
+    for i in 0..self.seen.len() {
+      if folder_of(self.seen.get_ref(i)) != self.library_folder {
+        all.add_possible(&folder_of(self.seen.get_ref(i)));
+      }
+    }
+    return all.that_are_there(files);
+  }
+
+  /// Waits for a change that matters.
+  fn wait(self: &mut ProgramWatch, files: &Files) -> void {
+    loop {
+      let changes = self.folders.wait(files);
+      if changes.is_incomplete {
+        return;
+      }
+      for i in 0..changes.list.len() {
+        if self.matters(files, &changes.list.get_ref(i).path) {
+          return;
+        }
+      }
+    }
+  }
+
+  fn matters(self: &ProgramWatch, files: &Files, path: &Vec<u8>) -> bool {
+    if self.seen_places.contains(path) || self.seen_folders.contains(path) {
+      return true;
+    }
+    let folder = folder_of(&self.config);
+    if has_folder(files, path) {
+      return self.config.is_empty() || !self.patterns.leaves_out(&folder, path);
+    }
+    return !self.config.is_empty() && !self.output.contains(path) && self.patterns.means(&self.settings, &folder, path);
+  }
+}
