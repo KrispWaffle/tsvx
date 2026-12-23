@@ -1,0 +1,1238 @@
+// Checks what is in a regular expression: its groups, repetitions, classes of characters and flags.
+import core::option;
+import std::vec;
+import tsvx::diagnostics::diagnostic;
+import tsvx::diagnostics::messages;
+import tsvx::text::bytes;
+import tsvx::text::characters;
+import tsvx::text::number;
+import tsvx::text::spelling;
+import tsvx::text::unicode_properties;
+
+// The flags after the last `/`.
+const HAS_INDICES : i32 = 1;
+const GLOBAL : i32 = 2;
+const IGNORE_CASE : i32 = 4;
+const MULTILINE : i32 = 8;
+const DOT_ALL : i32 = 16;
+const UNICODE : i32 = 32;
+const UNICODE_SETS : i32 = 64;
+const STICKY : i32 = 128;
+const UNICODE_MODES : i32 = 96;
+// Those that `(?i:..)` can change for a part.
+const PART_FLAGS : i32 = 28;
+
+// What a member of `[..]` stands for, when it is not the code of one character.
+const CLASS_OF_CHARACTERS : i32 = -1;
+const SEVERAL_CHARACTERS : i32 = -2;
+
+const ES2018 : i32 = 2018;
+const ES2022 : i32 = 2022;
+const ES2024 : i32 = 2024;
+const ES2025 : i32 = 2025;
+
+/// A place in the expression that names a group.
+struct GroupReference {
+  start: i32,
+  end: i32,
+  // The number of the name in `names`, or the number of the group.
+  group: i32,
+}
+
+impl Copy for GroupReference {}
+
+struct PatternCheck {
+  // The whole literal, with its flags.
+  text: Vec<u8>,
+  at: i32,
+  // Where the pattern ends.
+  end: i32,
+  target: i32,
+  flags: i32,
+  // Whether the flag `u` or `v` is there, which makes the rules stricter.
+  is_unicode: bool,
+  has_named_groups: bool,
+  // Whether the last part of a class can stand for more than one character.
+  can_be_long: bool,
+  group_count: i32,
+  // All names of groups. The others lists have their numbers.
+  names: Vec<Vec<u8>>,
+  defined: Vec<i32>,
+  // The names in the alternatives around this place, the innermost last.
+  scopes: Vec<Vec<i32>>,
+  name_references: Vec<GroupReference>,
+  number_references: Vec<GroupReference>,
+  // Without `u` a character outside the first 65536 is two. This is the second one, when it comes next.
+  pending: i32,
+  errors: Vec<Diagnostic>,
+}
+
+/// What is wrong in the regular expression `literal`, with places in the file where it starts at `start`.
+/// `target` is the version of JavaScript that has to understand it.
+pub fn pattern_errors(literal: &Vec<u8>, start: i32, target: i32) -> Vec<Diagnostic> {
+  let end = end_of_pattern(literal);
+  let mut p = PatternCheck {
+    text: copy_bytes(literal),
+    at: end.at + 1,
+    end: literal.len(),
+    target: target,
+    flags: 0,
+    is_unicode: false,
+    has_named_groups: end.has_named_groups,
+    can_be_long: false,
+    group_count: 0,
+    names: Vec<Vec<u8>>::new(),
+    defined: Vec<i32>::new(),
+    scopes: Vec<Vec<i32>>::new(),
+    name_references: Vec<GroupReference>::new(),
+    number_references: Vec<GroupReference>::new(),
+    pending: 0,
+    errors: Vec<Diagnostic>::new()
+  };
+  p.check_flags();
+  p.is_unicode = p.flags & UNICODE_MODES != 0;
+  p.at = 1;
+  p.end = end.at;
+  p.check_choices(false);
+  p.check_references();
+  for i in 0..p.errors.len() {
+    p.errors[i].move_by(start);
+  }
+  return p.errors;
+}
+
+struct PatternEnd {
+  at: i32,
+  has_named_groups: bool,
+}
+
+// Finds the `/` after the pattern.
+fn end_of_pattern(text: &Vec<u8>) -> PatternEnd {
+  let mut is_escaped = false;
+  let mut is_in_class = false;
+  let mut has_named_groups = false;
+  let mut at = 1;
+  while at < text.len() {
+    let code = code_at(text, at);
+    if is_escaped {
+      is_escaped = false;
+    } else if code == SLASH && !is_in_class {
+      break;
+    } else if code == OPEN_BRACKET {
+      is_in_class = true;
+    } else if code == BACKSLASH {
+      is_escaped = true;
+    } else if code == CLOSE_BRACKET {
+      is_in_class = false;
+    } else if code == OPEN_PAREN && !is_in_class && code_at(text, at + 1) == QUESTION && code_at(text, at + 2) == LESS_THAN {
+      let after = code_at(text, at + 3);
+      has_named_groups = has_named_groups || after != EQUALS && after != EXCLAMATION;
+    }
+    at += 1;
+  }
+  return PatternEnd { at: at, has_named_groups: has_named_groups };
+}
+
+// Whether the character is one of those in `set`.
+fn is_in_set(code: i32, set: *const i8) -> bool {
+  return code >= 0 && find_code(&bytes_of(set), 0, code) >= 0;
+}
+
+fn is_letter(code: i32) -> bool {
+  let lower = to_lower(code);
+  return lower >= LOWER_A && lower <= LOWER_Z;
+}
+
+// The flag for a letter, or 0.
+fn flag_of(code: i32) -> i32 {
+  let index = find_code(&bytes_of("dgimsuvy"), 0, code);
+  return if code < 0 || index < 0 { 0 } else { 1 << index };
+}
+
+fn character_text(code: i32) -> Vec<u8> {
+  let mut text = Vec<u8>::new();
+  push_character(&mut text, code);
+  return text;
+}
+
+fn none() -> Vec<Vec<u8>> {
+  return Vec<Vec<u8>>::new();
+}
+
+fn one(text: Vec<u8>) -> Vec<Vec<u8>> {
+  let mut texts = Vec<Vec<u8>>::new();
+  texts.push(text);
+  return texts;
+}
+
+impl PatternCheck {
+  // The byte here, or -1 at the end.
+  fn code(self: &PatternCheck) -> i32 {
+    return self.code_after(0);
+  }
+
+  fn code_after(self: &PatternCheck, count: i32) -> i32 {
+    return if self.at + count < self.end { code_at(&self.text, self.at + count) } else { -1 };
+  }
+
+  // Whether the next two characters are both `code`.
+  fn is_double(self: &PatternCheck, code: i32) -> bool {
+    return self.code() == code && self.code_after(1) == code;
+  }
+
+  // Keeps an error, if it is not at the place of the last one.
+  fn report(self: &mut PatternCheck, message: Message, start: i32, end: i32, texts: Vec<Vec<u8>>) -> void {
+    let count = self.errors.len();
+    if count == 0 || self.errors.get_ref(count - 1).start != start {
+      self.errors.push(Diagnostic::with(message, start, end - start, texts));
+    }
+  }
+
+  // Adds the word that is most like the one that was reported last.
+  fn suggest(self: &mut PatternCheck, word: &Vec<u8>, names: &Vec<Vec<u8>>, start: i32, end: i32) -> void {
+    let mut speller = Speller::new(word);
+    let mut best = -1;
+    for i in 0..names.len() {
+      match speller.try_word(names.get_ref(i)) {
+        Fit::Better => {
+          best = i;
+        },
+        _ => {
+        },
+      }
+    }
+    if best < 0 {
+      return;
+    }
+    let count = self.errors.len();
+    if self.errors.get_ref(count - 1).start == start && self.errors.get_ref(count - 1).length == end - start {
+      self.errors[count - 1].relate(Diagnostic::with(Message::Did_you_mean_0, start, end - start, one(copy_bytes(names.get_ref(best)))));
+    }
+  }
+
+  fn expect(self: &mut PatternCheck, code: i32) -> void {
+    if self.code() == code {
+      self.at += 1;
+    } else {
+      let at = self.at;
+      self.report(Message::X_0_expected, at, at, one(character_text(code)));
+    }
+  }
+
+  // Flags.
+
+  fn check_flags(self: &mut PatternCheck) -> void {
+    while self.at < self.end {
+      let found = character_at(&self.text, self.at);
+      let start = self.at;
+      let end = start + found.size;
+      let flag = flag_of(found.code);
+      if flag == 0 {
+        self.report(Message::Unknown_regular_expression_flag, start, end, none());
+      } else if self.flags & flag != 0 {
+        self.report(Message::Duplicate_regular_expression_flag, start, end, none());
+      } else if (self.flags | flag) & UNICODE_MODES == UNICODE_MODES {
+        self.report(Message::The_Unicode_u_flag_and_the_Unicode_Sets_v_flag_cannot_be_set_simultaneously, start, end, none());
+      } else {
+        self.flags = self.flags | flag;
+        self.check_version_of_flag(flag, start);
+      }
+      self.at = end;
+    }
+  }
+
+  fn check_version_of_flag(self: &mut PatternCheck, flag: i32, start: i32) -> void {
+    let is_new = flag == HAS_INDICES && self.target < ES2022 || flag == DOT_ALL && self.target < ES2018 || flag == UNICODE_SETS && self.target < ES2024;
+    if !is_new {
+      return;
+    }
+    let version = if flag == HAS_INDICES {
+      bytes_of("es2022")
+    } else if flag == DOT_ALL {
+      bytes_of("es2018")
+    } else {
+      bytes_of("es2024")
+    };
+    self.report(Message::This_regular_expression_flag_is_only_available_when_targeting_0_or_later, start, start + 1, one(version));
+  }
+
+  // Reads the flags of `(?i-m:..)`. `known` has those that were there before.
+  fn check_part_flags(self: &mut PatternCheck, known: i32) -> i32 {
+    let mut flags = known;
+    while self.at < self.end {
+      let found = character_at(&self.text, self.at);
+      if !is_identifier_part(found.code) {
+        break;
+      }
+      let start = self.at;
+      let end = start + found.size;
+      let flag = flag_of(found.code);
+      if flag == 0 {
+        self.report(Message::Unknown_regular_expression_flag, start, end, none());
+      } else if flags & flag != 0 {
+        self.report(Message::Duplicate_regular_expression_flag, start, end, none());
+      } else if flag & PART_FLAGS == 0 {
+        self.report(Message::This_regular_expression_flag_cannot_be_toggled_within_a_subpattern, start, end, none());
+      } else {
+        flags = flags | flag;
+      }
+      self.at = end;
+    }
+    return flags;
+  }
+
+  // Parts of the pattern.
+
+  // Reads `a|b|c`. Only one of them matches, so different ones can have groups with the same name.
+  fn check_choices(self: &mut PatternCheck, is_in_group: bool) -> void {
+    let mut found = Vec<i32>::new();
+    loop {
+      self.scopes.push(Vec<i32>::new());
+      self.check_parts(is_in_group);
+      let last = self.scopes.len() - 1;
+      for name in self.scopes.get_ref(last).iter() {
+        found.push(*name);
+      }
+      self.scopes.truncate(last);
+      if self.code() != BAR {
+        break;
+      }
+      self.at += 1;
+    }
+    let count = self.scopes.len();
+    if is_in_group && count > 0 {
+      for name in found.iter() {
+        self.scopes[count - 1].push(*name);
+      }
+    }
+  }
+
+  // Reads parts such as `a*` and `(b)` up to the end of the group or the next `|`.
+  fn check_parts(self: &mut PatternCheck, is_in_group: bool) -> void {
+    let mut can_repeat = false;
+    while self.at < self.end {
+      let start = self.at;
+      let code = self.code();
+      if code == SLASH || code == BAR || code == CLOSE_PAREN && is_in_group {
+        return;
+      }
+      if code == CARET || code == DOLLAR {
+        self.at += 1;
+        can_repeat = false;
+      } else if code == BACKSLASH {
+        self.at += 1;
+        can_repeat = !is_in_set(self.code(), "bB");
+        if can_repeat {
+          self.check_escape();
+        } else {
+          self.at += 1;
+        }
+      } else if code == OPEN_PAREN {
+        self.at += 1;
+        can_repeat = self.check_start_of_group();
+        self.check_choices(true);
+        self.expect(CLOSE_PAREN);
+      } else if code == OPEN_BRACE && !self.check_count() {
+        can_repeat = true;
+      } else if code == OPEN_BRACE || is_in_set(code, "*+?") {
+        self.at += 1;
+        if self.code() == QUESTION {
+          self.at += 1;
+        }
+        if !can_repeat {
+          let end = self.at;
+          self.report(Message::There_is_nothing_available_for_repetition, start, end, none());
+        }
+        can_repeat = false;
+      } else if code == OPEN_BRACKET {
+        self.at += 1;
+        if self.flags & UNICODE_SETS != 0 {
+          self.check_set();
+        } else {
+          self.check_ranges();
+          self.pending = 0;
+        }
+        self.expect(CLOSE_BRACKET);
+        can_repeat = true;
+      } else if is_in_set(code, ")]}") {
+        if self.is_unicode || code == CLOSE_PAREN {
+          self.report(Message::Unexpected_0_Did_you_mean_to_escape_it_with_backslash, start, start + 1, one(character_text(code)));
+        }
+        self.at += 1;
+        can_repeat = true;
+      } else {
+        self.read_character();
+        can_repeat = true;
+      }
+    }
+  }
+
+  // Reads what comes after `(` before the content of the group. It gives whether the group can repeat.
+  fn check_start_of_group(self: &mut PatternCheck) -> bool {
+    if self.code() != QUESTION {
+      self.group_count += 1;
+      return true;
+    }
+    self.at += 1;
+    let start = self.at;
+    if is_in_set(self.code(), "=!") {
+      self.at += 1;
+      return !self.is_unicode;
+    }
+    if self.code() == LESS_THAN {
+      self.at += 1;
+      if is_in_set(self.code(), "=!") {
+        self.at += 1;
+        return false;
+      }
+      self.check_group_name(false);
+      self.expect(GREATER_THAN);
+      if self.target < ES2018 {
+        let end = self.at;
+        self.report(Message::Named_capturing_groups_are_only_available_when_targeting_ES2018_or_later, start, end, none());
+      }
+      self.group_count += 1;
+      return true;
+    }
+    let added = self.check_part_flags(0);
+    if self.code() == MINUS {
+      self.at += 1;
+      self.check_part_flags(added);
+      if self.at == start + 1 {
+        self.report(Message::Subpattern_flags_must_be_present_when_there_is_a_minus_sign, start, start + 1, none());
+      }
+    }
+    let end = self.at;
+    if end != start && self.target < ES2025 {
+      self.report(Message::Regular_expression_pattern_modifiers_are_only_available_when_targeting_0_or_later, start, end, one(bytes_of("es2025")));
+    }
+    self.expect(COLON);
+    return true;
+  }
+
+  // Reads `{2,3}` up to its `}`. It gives false when the `{` is only a character.
+  fn check_count(self: &mut PatternCheck) -> bool {
+    let start = self.at;
+    self.at += 1;
+    let digits = self.at;
+    self.skip_digits();
+    let least = part_of(&self.text, digits, self.at);
+    if !self.is_unicode && least.is_empty() {
+      return false;
+    }
+    let brace = one(character_text(OPEN_BRACE));
+    if self.code() == COMMA {
+      self.at += 1;
+      let second = self.at;
+      self.skip_digits();
+      let most = part_of(&self.text, second, self.at);
+      if least.is_empty() {
+        if most.is_empty() && self.code() != CLOSE_BRACE {
+          self.report(Message::Unexpected_0_Did_you_mean_to_escape_it_with_backslash, start, start + 1, brace);
+          return false;
+        }
+        self.report(Message::Incomplete_quantifier_Digit_expected, digits, digits, none());
+      } else if !most.is_empty() && is_larger(&least, &most) && (self.is_unicode || self.code() == CLOSE_BRACE) {
+        let end = self.at;
+        self.report(Message::Numbers_out_of_order_in_quantifier, digits, end, none());
+      }
+    } else if least.is_empty() {
+      self.report(Message::Unexpected_0_Did_you_mean_to_escape_it_with_backslash, start, start + 1, brace);
+      return false;
+    }
+    if self.code() != CLOSE_BRACE {
+      if !self.is_unicode {
+        return false;
+      }
+      let at = self.at;
+      self.report(Message::X_0_expected, at, at, one(character_text(CLOSE_BRACE)));
+      self.at -= 1;
+    }
+    return true;
+  }
+
+  fn skip_digits(self: &mut PatternCheck) -> void {
+    while is_digit(self.code()) {
+      self.at += 1;
+    }
+  }
+
+  // Groups.
+
+  fn check_group_name(self: &mut PatternCheck, is_reference: bool) -> void {
+    let start = self.at;
+    let name = self.read_group_name();
+    let end = self.at;
+    if name.is_empty() {
+      self.report(Message::Expected_a_capturing_group_name, end, end, none());
+      return;
+    }
+    let number = self.number_of_name(name);
+    if is_reference {
+      self.name_references.push(GroupReference { start: start, end: end, group: number });
+      return;
+    }
+    for i in 0..self.scopes.len() {
+      if index_in(self.scopes.get_ref(i), number) >= 0 {
+        self.report(Message::Named_capturing_groups_with_the_same_name_must_be_mutually_exclusive_to_each_other, start, end, none());
+        return;
+      }
+    }
+    if index_in(&self.defined, number) >= 0 && self.target >= ES2018 && self.target < ES2025 {
+      self.report(Message::Duplicate_named_capturing_groups_are_only_available_when_targeting_0_or_later, start, end, one(bytes_of("es2025")));
+    }
+    let count = self.scopes.len();
+    self.scopes[count - 1].push(number);
+    self.defined.push(number);
+  }
+
+  // Reads a name as a program could have, where `\u` can stand for its characters.
+  fn read_group_name(self: &mut PatternCheck) -> Vec<u8> {
+    let mut name = Vec<u8>::new();
+    loop {
+      let before = self.at;
+      let found = character_at(&self.text, self.at);
+      let mut code = if self.at < self.end { found.code } else { -1 };
+      if code == BACKSLASH {
+        code = self.read_escaped_letter();
+      } else {
+        self.at += found.size;
+      }
+      let is_fine = if name.is_empty() { is_identifier_start(code) } else { is_identifier_part(code) };
+      if code < 0 || !is_fine {
+        self.at = before;
+        return name;
+      }
+      push_character(&mut name, code);
+    }
+    return name;
+  }
+
+  // Reads `\u0061` or `\u{61}` in a name. Two halves of a character count as one.
+  fn read_escaped_letter(self: &mut PatternCheck) -> i32 {
+    if self.code_after(1) != LOWER_U {
+      return -1;
+    }
+    let has_brace = self.code_after(2) == OPEN_BRACE;
+    let code = self.read_unicode_escape(false);
+    if has_brace || !is_high_surrogate(code) || self.code() != BACKSLASH || self.code_after(1) != LOWER_U || self.code_after(2) == OPEN_BRACE {
+      return code;
+    }
+    let second = self.read_unicode_escape(false);
+    return if is_low_surrogate(second) { join_surrogates(code, second) } else { -1 };
+  }
+
+  fn number_of_name(self: &mut PatternCheck, name: Vec<u8>) -> i32 {
+    for i in 0..self.names.len() {
+      if *self.names.get_ref(i) == name {
+        return i;
+      }
+    }
+    self.names.push(name);
+    return self.names.len() - 1;
+  }
+
+  // Checks that all groups that something refers to are there.
+  fn check_references(self: &mut PatternCheck) -> void {
+    for i in 0..self.name_references.len() {
+      let place = self.name_references[i];
+      if index_in(&self.defined, place.group) >= 0 {
+        continue;
+      }
+      let name = copy_bytes(self.names.get_ref(place.group));
+      self.report(Message::There_is_no_capturing_group_named_0_in_this_regular_expression, place.start, place.end, one(copy_bytes(&name)));
+      let mut defined = Vec<Vec<u8>>::new();
+      for number in self.defined.iter() {
+        defined.push(copy_bytes(self.names.get_ref(*number)));
+      }
+      self.suggest(&name, &defined, place.start, place.end);
+    }
+    let count = self.group_count;
+    for i in 0..self.number_references.len() {
+      let place = self.number_references[i];
+      if place.group <= count {
+        continue;
+      }
+      if count == 0 {
+        self.report(Message::This_backreference_refers_to_a_group_that_does_not_exist_There_are_no_capturing_groups_in_this_regular_expression, place.start, place.end, none());
+      } else {
+        let mut digits = Vec<u8>::new();
+        push_decimal(&mut digits, count as u64, 1);
+        self.report(Message::This_backreference_refers_to_a_group_that_does_not_exist_There_are_only_0_capturing_groups_in_this_regular_expression, place.start, place.end, one(digits));
+      }
+    }
+  }
+
+  // Escapes. The backslash is before this place.
+
+  // Reads an escape outside `[..]`.
+  fn check_escape(self: &mut PatternCheck) -> void {
+    let start = self.at - 1;
+    let code = self.code();
+    if is_in_set(code, "k") {
+      self.at += 1;
+      if self.code() == LESS_THAN {
+        self.at += 1;
+        self.check_group_name(true);
+        self.expect(GREATER_THAN);
+      } else if self.is_unicode || self.has_named_groups {
+        self.report(Message::X_k_must_be_followed_by_a_capturing_group_name_enclosed_in_angle_brackets, start, start + 2, none());
+      }
+      return;
+    }
+    if is_in_set(code, "q") && self.flags & UNICODE_SETS != 0 {
+      self.at += 1;
+      self.report(Message::X_q_is_only_available_inside_character_class, start, start + 2, none());
+      return;
+    }
+    if self.check_class_escape() {
+      return;
+    }
+    if is_in_set(code, "123456789") {
+      let digits = self.at;
+      let mut number = 0;
+      while is_digit(self.code()) {
+        // Larger numbers only have to stay too large.
+        number = if number > 100000000 { number } else { number * 10 + hex_value(self.code()) };
+        self.at += 1;
+      }
+      self.number_references.push(GroupReference { start: digits, end: self.at, group: number });
+      return;
+    }
+    self.read_escape(true);
+  }
+
+  // Reads the escape of one character and gives its code.
+  fn read_escape(self: &mut PatternCheck, is_outside: bool) -> i32 {
+    let start = self.at - 1;
+    let code = self.code();
+    if code < 0 {
+      self.report(Message::Undetermined_character_escape, start, start + 1, none());
+      return BACKSLASH;
+    }
+    if is_in_set(code, "c") {
+      self.at += 1;
+      let letter = self.code();
+      if is_letter(letter) {
+        self.at += 1;
+        return letter & 31;
+      }
+      if self.is_unicode {
+        self.report(Message::X_c_must_be_followed_by_an_ASCII_letter, start, start + 2, none());
+      } else if is_outside {
+        self.at -= 1;
+        return BACKSLASH;
+      }
+      return letter;
+    }
+    if is_in_set(code, "^$/\\.*+?()[]{}|") {
+      self.at += 1;
+      return code;
+    }
+    if is_digit(code) {
+      return self.read_number_escape(start, code, is_outside);
+    }
+    if code == LOWER_U {
+      return self.read_letter_escape(start);
+    }
+    if code == LOWER_X {
+      return self.read_byte_escape();
+    }
+    let control = find_code(&bytes_of("btnvfr"), 0, code);
+    if control >= 0 {
+      self.at += 1;
+      return control_character(control);
+    }
+    let found = character_at(&self.text, self.at);
+    self.at += found.size;
+    if self.is_unicode && !is_in_set(found.code, "'\"") {
+      let end = self.at;
+      self.report(Message::This_character_cannot_be_escaped_in_a_regular_expression, start, end, none());
+    }
+    return found.code;
+  }
+
+  // Reads `\0` and old escapes such as `\12`, whose digits are a number with the base 8.
+  fn read_number_escape(self: &mut PatternCheck, start: i32, first: i32, is_outside: bool) -> i32 {
+    self.at += 1;
+    if first == DIGIT_0 && !is_digit(self.code()) {
+      return 0;
+    }
+    if first >= DIGIT_8 {
+      let end = self.at;
+      if is_outside {
+        self.report(Message::Escape_sequence_0_is_not_allowed, start, end, one(part_of(&self.text, start, end)));
+      } else {
+        self.report(Message::Decimal_escape_sequences_and_backreferences_are_not_allowed_in_a_character_class, start, end, none());
+      }
+      return first;
+    }
+    let mut code = first - DIGIT_0;
+    let most = if first < DIGIT_0 + 4 { 3 } else { 2 };
+    while self.at < start + 1 + most && is_octal_digit(self.code()) {
+      code = code * 8 + self.code() - DIGIT_0;
+      self.at += 1;
+    }
+    let end = self.at;
+    let mut better = bytes_of("\\x");
+    push_hex(&mut better, code / 16);
+    push_hex(&mut better, code % 16);
+    if is_outside || first == DIGIT_0 {
+      self.report(Message::Octal_escape_sequences_are_not_allowed_Use_the_syntax_0, start, end, one(better));
+    } else {
+      self.report(Message::Octal_escape_sequences_and_backreferences_are_not_allowed_in_a_character_class_If_this_was_intended_as_an_escape_sequence_use_the_syntax_0_instead, start, end, one(better));
+    }
+    return code;
+  }
+
+  // Reads `\u0061` or `\u{61}`.
+  fn read_letter_escape(self: &mut PatternCheck, start: i32) -> i32 {
+    self.at = start;
+    let has_brace = self.code_after(2) == OPEN_BRACE;
+    let code = self.read_unicode_escape(true);
+    if has_brace && !self.is_unicode {
+      let end = self.at;
+      self.report(Message::Unicode_escape_sequences_are_only_available_when_the_Unicode_u_flag_or_the_Unicode_Sets_v_flag_is_set, start, end, none());
+    }
+    if code < 0 {
+      return SEVERAL_CHARACTERS;
+    }
+    let is_pair = !has_brace && self.is_unicode && is_high_surrogate(code) && self.code() == BACKSLASH && self.code_after(1) == LOWER_U && self.code_after(2) != OPEN_BRACE;
+    if !is_pair {
+      return code;
+    }
+    let before = self.at;
+    let second = self.read_unicode_escape(true);
+    if is_low_surrogate(second) {
+      return join_surrogates(code, second);
+    }
+    self.at = before;
+    return code;
+  }
+
+  // Reads the escape whose backslash is here. It gives -1 for a bad one.
+  fn read_unicode_escape(self: &mut PatternCheck, reports: bool) -> i32 {
+    self.at += 2;
+    let has_brace = self.code() == OPEN_BRACE;
+    if has_brace {
+      self.at += 1;
+    }
+    let start = self.at;
+    let mut code = 0;
+    while (has_brace || self.at < start + 4) && hex_value(self.code()) >= 0 {
+      // The largest character is 0x10FFFF. A larger number only has to stay too large.
+      code = if code > 1114111 { code } else { code * 16 + hex_value(self.code()) };
+      self.at += 1;
+    }
+    let at = self.at;
+    if at == start || !has_brace && at < start + 4 {
+      return self.bad_escape(Message::Hexadecimal_digit_expected, at, at, reports);
+    }
+    if !has_brace {
+      return code;
+    }
+    if code > 1114111 {
+      self.bad_escape(Message::An_extended_Unicode_escape_value_must_be_between_0x0_and_0x10FFFF_inclusive, start, at, reports);
+    }
+    if self.code() < 0 {
+      return self.bad_escape(Message::Unexpected_end_of_text, at, at, reports);
+    }
+    if self.code() != CLOSE_BRACE {
+      return self.bad_escape(Message::Unterminated_Unicode_escape_sequence, at, at, reports);
+    }
+    self.at += 1;
+    return if code > 1114111 { -1 } else { code };
+  }
+
+  fn bad_escape(self: &mut PatternCheck, message: Message, start: i32, end: i32, reports: bool) -> i32 {
+    if reports {
+      self.report(message, start, end, none());
+    }
+    return -1;
+  }
+
+  // Reads `\x61`, whose `x` is here.
+  fn read_byte_escape(self: &mut PatternCheck) -> i32 {
+    self.at += 1;
+    let mut code = 0;
+    for _i in 0..2 {
+      let digit = hex_value(self.code());
+      if digit < 0 {
+        let at = self.at;
+        self.report(Message::Hexadecimal_digit_expected, at, at, none());
+        return SEVERAL_CHARACTERS;
+      }
+      code = code * 16 + digit;
+      self.at += 1;
+    }
+    return code;
+  }
+
+  // Reads `\d`, `\p{L}` and the like. It gives false for other escapes.
+  fn check_class_escape(self: &mut PatternCheck) -> bool {
+    let start = self.at - 1;
+    let code = self.code();
+    if is_in_set(code, "dDsSwW") {
+      self.at += 1;
+      return true;
+    }
+    if !is_in_set(code, "pP") {
+      return false;
+    }
+    self.at += 1;
+    if self.code() != OPEN_BRACE {
+      if self.is_unicode {
+        self.report(Message::X_0_must_be_followed_by_a_Unicode_property_value_expression_enclosed_in_braces, start, start + 2, one(character_text(code)));
+        return true;
+      }
+      self.at -= 1;
+      return false;
+    }
+    self.at += 1;
+    self.check_property(is_in_set(code, "P"));
+    self.expect(CLOSE_BRACE);
+    if !self.is_unicode {
+      let end = self.at;
+      self.report(Message::Unicode_property_value_expressions_are_only_available_when_the_Unicode_u_flag_or_the_Unicode_Sets_v_flag_is_set, start, end, none());
+    }
+    return true;
+  }
+
+  fn read_word(self: &mut PatternCheck) -> Vec<u8> {
+    let start = self.at;
+    while is_letter(self.code()) || is_digit(self.code()) || self.code() == UNDERSCORE {
+      self.at += 1;
+    }
+    return part_of(&self.text, start, self.at);
+  }
+
+  // Reads what is in `\p{..}`.
+  fn check_property(self: &mut PatternCheck, is_opposite: bool) -> void {
+    let start = self.at;
+    let word = self.read_word();
+    let end = self.at;
+    if self.code() == EQUALS {
+      self.check_property_value(&word, start);
+      return;
+    }
+    if word.is_empty() {
+      self.report(Message::Expected_a_Unicode_property_name_or_value, start, start, none());
+    } else if is_text_property(&word) {
+      if self.flags & UNICODE_SETS == 0 {
+        self.report(Message::Any_Unicode_property_that_would_possibly_match_more_than_a_single_character_is_only_available_when_the_Unicode_Sets_v_flag_is_set, start, end, none());
+      } else if is_opposite {
+        self.report(Message::Anything_that_would_possibly_match_more_than_a_single_character_is_invalid_inside_a_negated_character_class, start, end, none());
+      } else {
+        self.can_be_long = true;
+      }
+    } else if !is_category(&word) && !is_character_property(&word) {
+      self.report(Message::Unknown_Unicode_property_name_or_value, start, end, none());
+      self.suggest(&word, &lone_property_names(), start, end);
+    }
+  }
+
+  // Reads the value in `\p{Script=Greek}`, whose `=` is here.
+  fn check_property_value(self: &mut PatternCheck, name: &Vec<u8>, start: i32) -> void {
+    let equals = self.at;
+    let names = "General_Category gc Script sc Script_Extensions scx";
+    let is_known = is_one_of(name, names);
+    if name.is_empty() {
+      self.report(Message::Expected_a_Unicode_property_name, start, start, none());
+    } else if !is_known {
+      self.report(Message::Unknown_Unicode_property_name, start, equals, none());
+      self.suggest(name, &split_at_code(&bytes_of(names), SPACE), start, equals);
+    }
+    self.at += 1;
+    let value_start = self.at;
+    let value = self.read_word();
+    let end = self.at;
+    if value.is_empty() {
+      self.report(Message::Expected_a_Unicode_property_value, end, end, none());
+      return;
+    }
+    if !is_known {
+      return;
+    }
+    let is_script = !is_one_of(name, "General_Category gc");
+    let is_fine = if is_script { is_letter_script(&value) } else { is_category(&value) };
+    if !is_fine {
+      self.report(Message::Unknown_Unicode_property_value, value_start, end, none());
+      self.suggest(&value, &property_values(is_script), value_start, end);
+    }
+  }
+
+  // Characters.
+
+  // Reads one character. It gives its code, or `CLASS_OF_CHARACTERS` when there is none.
+  fn read_character(self: &mut PatternCheck) -> i32 {
+    if self.at >= self.end {
+      return CLASS_OF_CHARACTERS;
+    }
+    let found = character_at(&self.text, self.at);
+    if self.is_unicode {
+      self.at += found.size;
+      return found.code;
+    }
+    if self.pending != 0 {
+      let second = self.pending;
+      self.pending = 0;
+      self.at += found.size;
+      return second;
+    }
+    if found.code < 65536 {
+      self.at += found.size;
+      return found.code;
+    }
+    // The first half does not move on, so that the next call gives the second one.
+    self.pending = 56320 + (found.code - 65536 & 1023);
+    return 55296 + (found.code - 65536 >> 10);
+  }
+
+  // Classes without the flag `v`: `[a-z\d]`.
+
+  fn check_ranges(self: &mut PatternCheck) -> void {
+    self.pending = 0;
+    if self.code() == CARET {
+      self.at += 1;
+    }
+    while self.at < self.end && self.code() != CLOSE_BRACKET {
+      let start = self.at;
+      let first = self.read_class_member();
+      if self.code() != MINUS {
+        continue;
+      }
+      let first_end = self.at;
+      self.at += 1;
+      if self.at >= self.end || self.code() == CLOSE_BRACKET {
+        return;
+      }
+      if first == CLASS_OF_CHARACTERS && self.is_unicode {
+        self.report(Message::A_character_class_range_must_not_be_bounded_by_another_character_class, start, first_end, none());
+      }
+      let second_start = self.at;
+      let second = self.read_class_member();
+      let end = self.at;
+      if second == CLASS_OF_CHARACTERS && self.is_unicode {
+        self.report(Message::A_character_class_range_must_not_be_bounded_by_another_character_class, second_start, end, none());
+      } else {
+        self.check_order(first, second, start);
+      }
+    }
+  }
+
+  // Reports `z-a`, which starts at `start` and ends here.
+  fn check_order(self: &mut PatternCheck, first: i32, second: i32, start: i32) -> void {
+    if first >= 0 && second >= 0 && first > second {
+      let end = self.at;
+      self.report(Message::Range_out_of_order_in_character_class, start, end, none());
+    }
+  }
+
+  fn read_class_member(self: &mut PatternCheck) -> i32 {
+    if self.code() != BACKSLASH {
+      return self.read_character();
+    }
+    self.at += 1;
+    let code = self.code();
+    if code == LOWER_B || code == MINUS {
+      self.at += 1;
+      return if code == MINUS { MINUS } else { BACKSPACE };
+    }
+    return if self.check_class_escape() { CLASS_OF_CHARACTERS } else { self.read_escape(false) };
+  }
+
+  // Classes with the flag `v`, which have other classes in them: `[\w--[a-z]]`.
+
+  fn is_at_end_of_set(self: &PatternCheck) -> bool {
+    return self.at >= self.end || self.code() == CLOSE_BRACKET;
+  }
+
+  // Reports a text of several characters in `[^..]`.
+  fn check_opposite(self: &mut PatternCheck, is_opposite: bool, start: i32) -> void {
+    if is_opposite && self.can_be_long {
+      let end = self.at;
+      self.report(Message::Anything_that_would_possibly_match_more_than_a_single_character_is_invalid_inside_a_negated_character_class, start, end, none());
+    }
+  }
+
+  fn report_mixed(self: &mut PatternCheck, start: i32, end: i32) -> void {
+    self.report(Message::Operators_must_not_be_mixed_within_a_character_class_Wrap_it_in_a_nested_class_instead, start, end, none());
+  }
+
+  // Reads what is between `[` and `]`.
+  fn check_set(self: &mut PatternCheck) -> void {
+    let is_opposite = self.code() == CARET;
+    if is_opposite {
+      self.at += 1;
+    }
+    if self.is_at_end_of_set() {
+      return;
+    }
+    let start = self.at;
+    let mut member = CLASS_OF_CHARACTERS;
+    if self.is_double(MINUS) || self.is_double(AMPERSAND) {
+      self.report(Message::Expected_a_class_set_operand, start, start, none());
+      self.can_be_long = false;
+    } else {
+      member = self.read_set_member();
+    }
+    if self.is_double(MINUS) {
+      self.check_opposite(is_opposite, start);
+      let can_be_long = self.can_be_long;
+      self.check_operations(MINUS);
+      self.can_be_long = !is_opposite && can_be_long;
+      return;
+    }
+    if self.is_double(AMPERSAND) {
+      self.check_operations(AMPERSAND);
+      self.check_opposite(is_opposite, start);
+      self.can_be_long = !is_opposite && self.can_be_long;
+      return;
+    }
+    let mut can_be_long = false;
+    if self.code() != MINUS && self.code() != AMPERSAND {
+      self.check_opposite(is_opposite, start);
+      can_be_long = self.can_be_long;
+    }
+    can_be_long = self.check_union(is_opposite, start, member) || can_be_long;
+    self.can_be_long = !is_opposite && can_be_long;
+  }
+
+  // Reads the other members of a set without operators. `first` is the one before this place.
+  fn check_union(self: &mut PatternCheck, is_opposite: bool, first_start: i32, first: i32) -> bool {
+    let mut start = first_start;
+    let mut member = first;
+    let mut can_be_long = false;
+    while self.at < self.end {
+      if self.is_double(MINUS) || self.is_double(AMPERSAND) {
+        let sign = self.code();
+        start = self.at;
+        self.at += 2;
+        self.report_mixed(start, start + 2);
+        if sign == AMPERSAND {
+          self.skip_third_ampersand();
+        }
+        member = SEVERAL_CHARACTERS;
+        continue;
+      }
+      if self.code() == MINUS {
+        let end = self.at;
+        self.at += 1;
+        if self.is_at_end_of_set() {
+          return can_be_long;
+        }
+        if member == CLASS_OF_CHARACTERS {
+          self.report(Message::A_character_class_range_must_not_be_bounded_by_another_character_class, start, end, none());
+        }
+        let second_start = self.at;
+        let second = self.read_set_member();
+        self.check_opposite(is_opposite, second_start);
+        can_be_long = can_be_long || self.can_be_long;
+        if second == CLASS_OF_CHARACTERS {
+          let second_end = self.at;
+          self.report(Message::A_character_class_range_must_not_be_bounded_by_another_character_class, second_start, second_end, none());
+        } else {
+          self.check_order(member, second, start);
+        }
+      }
+      if self.is_at_end_of_set() {
+        break;
+      }
+      start = self.at;
+      if self.is_double(MINUS) || self.is_double(AMPERSAND) {
+        self.at += 2;
+        self.report_mixed(start, start + 2);
+        member = SEVERAL_CHARACTERS;
+      } else {
+        member = self.read_set_member();
+        self.check_opposite(is_opposite, start);
+        can_be_long = can_be_long || self.can_be_long;
+      }
+    }
+    return can_be_long;
+  }
+
+  fn skip_third_ampersand(self: &mut PatternCheck) -> void {
+    if self.code() == AMPERSAND {
+      let at = self.at;
+      self.report(Message::Unexpected_0_Did_you_mean_to_escape_it_with_backslash, at, at + 1, one(character_text(AMPERSAND)));
+      self.at += 1;
+    }
+  }
+
+  // Reads the rest of `a--b--c` or `a&&b&&c`. `sign` is the character of the operator.
+  fn check_operations(self: &mut PatternCheck, sign: i32) -> void {
+    let mut can_be_long = self.can_be_long;
+    while !self.is_at_end_of_set() {
+      let code = self.code();
+      let at = self.at;
+      if code == MINUS || code == AMPERSAND {
+        let is_double = self.is_double(code);
+        self.at += if is_double { 2 } else { 1 };
+        if is_double {
+          if code != sign {
+            self.report_mixed(at, at + 2);
+          }
+          if code == AMPERSAND {
+            self.skip_third_ampersand();
+          }
+        } else if code == MINUS {
+          self.report_mixed(at, at + 1);
+        } else {
+          self.report(Message::Unexpected_0_Did_you_mean_to_escape_it_with_backslash, at, at + 1, one(character_text(AMPERSAND)));
+        }
+      } else {
+        self.report(Message::X_0_expected, at, at, one(if sign == MINUS { bytes_of("--") } else { bytes_of("&&") }));
+      }
+      if self.is_at_end_of_set() {
+        let end = self.at;
+        self.report(Message::Expected_a_class_set_operand, end, end, none());
+        break;
+      }
+      self.read_set_member();
+      if sign == AMPERSAND {
+        can_be_long = can_be_long && self.can_be_long;
+      }
+    }
+    self.can_be_long = can_be_long;
+  }
+
+  // Reads a class or a character in a set.
+  fn read_set_member(self: &mut PatternCheck) -> i32 {
+    self.can_be_long = false;
+    if self.code() == OPEN_BRACKET {
+      self.at += 1;
+      self.check_set();
+      self.expect(CLOSE_BRACKET);
+      return CLASS_OF_CHARACTERS;
+    }
+    if self.code() != BACKSLASH {
+      return self.read_set_character();
+    }
+    let start = self.at;
+    self.at += 1;
+    if self.check_class_escape() {
+      return CLASS_OF_CHARACTERS;
+    }
+    if !is_in_set(self.code(), "q") {
+      self.at = start;
+      return self.read_set_character();
+    }
+    let letter = self.code();
+    self.at += 1;
+    if self.code() != OPEN_BRACE {
+      self.report(Message::X_q_must_be_followed_by_string_alternatives_enclosed_in_braces, start, start + 2, none());
+      return letter;
+    }
+    self.at += 1;
+    self.check_texts();
+    self.expect(CLOSE_BRACE);
+    return CLASS_OF_CHARACTERS;
+  }
+
+  // Reads the texts in `\q{ab|c}`.
+  fn check_texts(self: &mut PatternCheck) -> void {
+    let mut count = 0;
+    while self.at < self.end {
+      let code = self.code();
+      if code != CLOSE_BRACE && code != BAR {
+        self.read_set_character();
+        count += 1;
+        continue;
+      }
+      if count != 1 {
+        self.can_be_long = true;
+      }
+      if code == CLOSE_BRACE {
+        return;
+      }
+      self.at += 1;
+      count = 0;
+    }
+  }
+
+  fn read_set_character(self: &mut PatternCheck) -> i32 {
+    let start = self.at;
+    let code = self.code();
+    if code == BACKSLASH {
+      self.at += 1;
+      let escaped = self.code();
+      if escaped == LOWER_B || is_in_set(escaped, "&-!#%,:;<=>@`~") {
+        self.at += 1;
+        return if escaped == LOWER_B { BACKSPACE } else { escaped };
+      }
+      return self.read_escape(false);
+    }
+    if is_in_set(code, "&!#%*+,.:;<=>?@`~") && self.is_double(code) {
+      self.at += 2;
+      self.report(Message::A_character_class_must_not_contain_a_reserved_double_punctuator_Did_you_mean_to_escape_it_with_backslash, start, start + 2, none());
+      return SEVERAL_CHARACTERS;
+    }
+    if is_in_set(code, "/()[]{}-|") {
+      self.at += 1;
+      self.report(Message::Unexpected_0_Did_you_mean_to_escape_it_with_backslash, start, start + 1, one(character_text(code)));
+      return code;
+    }
+    return self.read_character();
+  }
+}
+
+fn index_in(numbers: &Vec<i32>, number: i32) -> i32 {
+  for i in 0..numbers.len() {
+    if numbers[i] == number {
+      return i;
+    }
+  }
+  return -1;
+}
+
+fn control_character(index: i32) -> i32 {
+  return match index {
+    0 => {
+      BACKSPACE
+    },
+    1 => {
+      TAB
+    },
+    2 => {
+      LINE_FEED
+    },
+    3 => {
+      VERTICAL_TAB
+    },
+    4 => {
+      FORM_FEED
+    },
+    _ => {
+      CARRIAGE_RETURN
+    }
+  };
+}
+
+fn push_hex(out: &mut Vec<u8>, digit: i32) -> void {
+  let code = if digit < 10 { DIGIT_0 + digit } else { LOWER_A + digit - 10 };
+  out.push(code as u8);
+}
+
+// Whether the first of two texts of digits is the larger number.
+fn is_larger(first: &Vec<u8>, second: &Vec<u8>) -> bool {
+  let a = without_zeros(first);
+  let b = without_zeros(second);
+  if a.len() != b.len() {
+    return a.len() > b.len();
+  }
+  for i in 0..a.len() {
+    if a[i] != b[i] {
+      return a[i] > b[i];
+    }
+  }
+  return false;
+}
+
+fn without_zeros(digits: &Vec<u8>) -> Vec<u8> {
+  let mut start = 0;
+  while code_at(digits, start) == DIGIT_0 {
+    start += 1;
+  }
+  return part_of(digits, start, digits.len());
+}

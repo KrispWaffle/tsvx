@@ -1,0 +1,204 @@
+// The rules for imports, exports and their attributes.
+import tsvx::checking::check_modules;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::function_grammar;
+import tsvx::checking::module_formats;
+import tsvx::diagnostics::messages;
+import tsvx::modules::resolver;
+import tsvx::options::compiler_options;
+import tsvx::syntax::declarations;
+import tsvx::syntax::kind;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::text::bytes;
+
+/// Checks what is between `import` and `from`.
+pub fn check_import_clause_grammar(c: &mut Checker, node: Node) -> bool {
+  let name = c.tree.name(node);
+  let bindings = c.tree.named_bindings(node);
+  return match c.tree.token(node) {
+    SyntaxKind::TypeKeyword => {
+      if name.exists() && bindings.exists() && !c.tree.has_flag(node, NODE_JSDOC) {
+        grammar_error(c, node, Message::A_type_only_import_can_specify_a_default_import_or_named_bindings_but_not_both)
+      } else {
+        bindings.exists() && c.tree.is(bindings, SyntaxKind::NamedImports) && check_type_only_names_grammar(c, bindings)
+      }
+    },
+    SyntaxKind::DeferKeyword => {
+      check_deferred_import(c, node, name, bindings)
+    },
+    SyntaxKind::SourceKeyword => {
+      check_source_import(c, node, name, bindings)
+    },
+    _ => {
+      false
+    },
+  };
+}
+
+fn has_deferred_imports(kind: i32) -> bool {
+  return kind == MODULE_ESNEXT || kind == MODULE_PRESERVE;
+}
+
+fn has_source_imports(kind: i32) -> bool {
+  return has_deferred_imports(kind) || kind == MODULE_NODE_NEXT;
+}
+
+// `import defer * as a from "a"`
+fn check_deferred_import(c: &mut Checker, node: Node, name: Node, bindings: Node) -> bool {
+  if name.exists() {
+    return grammar_error(c, node, Message::Default_imports_are_not_allowed_in_a_deferred_import);
+  }
+  if !bindings.exists() {
+    return grammar_error(c, node, Message::A_deferred_import_must_specify_a_namespace_binding);
+  }
+  if c.tree.is(bindings, SyntaxKind::NamedImports) {
+    return grammar_error(c, node, Message::Named_imports_are_not_allowed_in_a_deferred_import);
+  }
+  return !has_deferred_imports(c.module_kind) && grammar_error(c, node, Message::Deferred_imports_are_only_supported_when_the_module_flag_is_set_to_esnext_or_preserve);
+}
+
+// `import source a from "a"`
+fn check_source_import(c: &mut Checker, node: Node, name: Node, bindings: Node) -> bool {
+  if bindings.exists() {
+    return grammar_error(c, node, Message::Named_and_namespace_imports_are_not_allowed_in_a_source_phase_import);
+  }
+  if !name.exists() {
+    return grammar_error(c, node, Message::A_source_phase_import_must_specify_a_local_binding);
+  }
+  if !has_source_imports(c.module_kind) {
+    return grammar_error(c, node, Message::Source_phase_imports_are_only_supported_when_the_module_option_is_set_to_esnext_nodenext_or_preserve);
+  }
+  let mode = emit_mode(c, c.tree.module_specifier(c.tree.parent(node)));
+  return match mode {
+    ImportMode::CommonJs => {
+      grammar_error(c, node, Message::Source_phase_imports_are_not_allowed_on_statements_that_compile_to_CommonJS_require_calls)
+    },
+    _ => {
+      false
+    },
+  };
+}
+
+/// Reports `import type { type A }` and the same for exports.
+pub fn check_type_only_names_grammar(c: &mut Checker, bindings: Node) -> bool {
+  for node in c.tree.nodes_of(c.tree.elements(bindings)) {
+    if c.tree.has_detail(node, TYPE_ONLY) {
+      let is_import = c.tree.is(node, SyntaxKind::ImportSpecifier);
+      return grammar_error_at_token(c, node, if is_import { Message::The_type_modifier_cannot_be_used_on_a_named_import_when_import_type_is_used_on_its_import_statement } else { Message::The_type_modifier_cannot_be_used_on_a_named_export_when_export_type_is_used_on_its_export_statement });
+    }
+  }
+  return false;
+}
+
+// Attributes.
+
+/// Checks that the values in `with { a: "b" }` are strings.
+pub fn check_attribute_values_grammar(c: &mut Checker, node: Node) -> bool {
+  let mut is_wrong = false;
+  for attribute in c.tree.nodes_of(c.tree.attribute_list(node)) {
+    let value = c.tree.value(attribute);
+    if !c.tree.is(value, SyntaxKind::StringLiteral) {
+      error(c, value, Message::Import_attribute_values_must_be_string_literal_expressions);
+      is_wrong = true;
+    }
+  }
+  return is_wrong;
+}
+
+/// Checks the type of the attributes of a `declare module`.
+pub fn check_attributes_type_grammar(c: &mut Checker, node: Node) -> bool {
+  for member in c.tree.nodes_of(c.tree.members(node)) {
+    if !c.tree.is(member, SyntaxKind::PropertySignature) {
+      return grammar_error(c, member, Message::An_import_attributes_type_may_only_contain_property_signatures);
+    }
+    for modifier in c.tree.nodes_of(c.tree.modifiers(member)) {
+      if c.tree.is(modifier, SyntaxKind::ReadonlyKeyword) {
+        return grammar_error(c, modifier, Message::An_import_attributes_property_cannot_have_a_readonly_modifier);
+      }
+    }
+    let written = c.tree.type_node(member);
+    if !written.exists() {
+      return grammar_error(c, member, Message::An_import_attributes_property_must_have_a_type_annotation);
+    }
+    if has_question(&c.tree, member) {
+      return grammar_error(c, member, Message::An_import_attributes_property_cannot_be_optional);
+    }
+    let name = c.tree.name(member);
+    if !is_string_literal(c.tree.kind(name)) && !c.tree.is(name, SyntaxKind::Identifier) {
+      return grammar_error(c, name, Message::An_import_attributes_property_must_have_a_string_literal_or_identifier_name);
+    }
+    let text = text_of(c, c.tree.text(name));
+    if is_text(&text, "resolution-mode") {
+      return grammar_error_with(c, name, Message::X_0_is_not_a_valid_key_for_an_import_attributes_type, texts1(text));
+    }
+    let is_text_type = c.tree.is(written, SyntaxKind::LiteralType) && c.tree.is(c.tree.literal(written), SyntaxKind::StringLiteral);
+    if !is_text_type {
+      return grammar_error(c, written, Message::An_import_attributes_property_must_have_a_string_literal_type_annotation);
+    }
+  }
+  return false;
+}
+
+// `import(..)`
+
+/// Checks `import("a")`, `import.defer("a")` and `import.source("a")`.
+pub fn check_import_call_grammar(c: &mut Checker, node: Node) -> bool {
+  let kind = c.module_kind;
+  if c.options.verbatim_module_syntax && kind == MODULE_COMMONJS {
+    return grammar_error(c, node, message_for_module_syntax(c, node));
+  }
+  let called = c.tree.expression(node);
+  let is_phase = c.tree.is(called, SyntaxKind::MetaProperty);
+  let is_source = is_phase && is_text(&text_of(c, c.tree.text(c.tree.name(called))), "source");
+  if is_source && !has_source_imports(kind) {
+    return grammar_error(c, node, Message::Source_phase_imports_are_only_supported_when_the_module_option_is_set_to_esnext_nodenext_or_preserve);
+  }
+  if is_phase && !is_source && !has_deferred_imports(kind) {
+    return grammar_error(c, node, Message::Deferred_imports_are_only_supported_when_the_module_flag_is_set_to_esnext_or_preserve);
+  }
+  if !is_phase && kind == MODULE_ES2015 {
+    return grammar_error(c, node, Message::Dynamic_imports_are_only_supported_when_the_module_flag_is_set_to_es2020_es2022_esnext_commonjs_amd_system_umd_node16_node18_node20_or_nodenext);
+  }
+  let question = c.tree.question_dot_token(node);
+  if is_source && question.exists() {
+    return grammar_error(c, question, Message::Optional_chaining_cannot_be_used_with_import_source);
+  }
+  if c.tree.type_arguments(node).exists() {
+    return grammar_error(c, node, Message::This_use_of_import_is_invalid_import_calls_can_be_written_but_they_must_have_parentheses_and_cannot_have_type_arguments);
+  }
+  let list = c.tree.arguments(node);
+  let count = c.tree.count(list);
+  let is_node = kind >= MODULE_NODE16 && kind <= MODULE_NODE_NEXT;
+  if !is_node && kind != MODULE_ESNEXT && kind != MODULE_PRESERVE {
+    has_wrong_last_comma(c, list, Message::Trailing_comma_not_allowed);
+    if count > 1 {
+      return grammar_error(c, c.tree.item(list, 1), Message::Dynamic_imports_only_support_a_second_argument_when_the_module_option_is_set_to_esnext_node16_node18_node20_nodenext_or_preserve);
+    }
+  }
+  if count == 0 || count > 2 {
+    return grammar_error(c, node, Message::Dynamic_imports_can_only_accept_a_module_specifier_and_an_optional_set_of_attributes_as_arguments);
+  }
+  for argument in c.tree.nodes_of(list) {
+    if c.tree.is(argument, SyntaxKind::SpreadElement) {
+      return grammar_error(c, argument, Message::Argument_of_dynamic_import_cannot_be_spread_element);
+    }
+  }
+  return false;
+}
+
+/// Checks the value of `with { "resolution-mode": .. }`.
+pub fn check_resolution_mode(c: &mut Checker, attributes: Node) -> bool {
+  for attribute in c.tree.nodes_of(c.tree.attribute_list(attributes)) {
+    if !is_text(&text_of(c, c.tree.text(c.tree.name(attribute))), "resolution-mode") {
+      continue;
+    }
+    let value = c.tree.value(attribute);
+    let text = text_of(c, c.tree.text(value));
+    let is_fine = !is_string_literal(c.tree.kind(value)) || is_text(&text, "import") || is_text(&text, "require");
+    return !is_fine && grammar_error(c, value, Message::X_resolution_mode_should_be_either_require_or_import);
+  }
+  return false;
+}

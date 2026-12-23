@@ -1,0 +1,299 @@
+// The rules for expressions, such as where `await` and `yield` can be.
+import std::vec;
+import tsvx::checking::check_members;
+import tsvx::checking::check_statements;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::contextual_types;
+import tsvx::checking::function_grammar;
+import tsvx::checking::identifiers;
+import tsvx::checking::module_formats;
+import tsvx::checking::names_in_code;
+import tsvx::diagnostics::messages;
+import tsvx::options::compiler_options;
+import tsvx::syntax::declarations;
+import tsvx::syntax::error_range;
+import tsvx::syntax::kind;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::regular_expressions;
+import tsvx::syntax::tree;
+import tsvx::syntax::trivia;
+import tsvx::syntax::value_places;
+import tsvx::text::bytes;
+
+// `await`
+
+/// What the options say about `await` outside all functions.
+pub enum TopLevelAwait {
+  Allowed,
+  InCommonJs,
+  WrongOptions,
+}
+
+/// Whether the file of the node can have `await` outside all functions.
+pub fn top_level_await(c: &Checker, node: Node) -> TopLevelAwait {
+  let kind = c.module_kind;
+  let is_node = kind >= MODULE_NODE16 && kind <= MODULE_NODE_NEXT;
+  if is_node && is_commonjs_file(c, file_of(c, node)) {
+    return TopLevelAwait::InCommonJs;
+  }
+  let is_modern = is_node || kind == MODULE_ES2022 || kind == MODULE_ESNEXT || kind == MODULE_PRESERVE || kind == MODULE_SYSTEM;
+  return if is_modern && c.target >= TARGET_ES2017 { TopLevelAwait::Allowed } else { TopLevelAwait::WrongOptions };
+}
+
+/// Whether the file is a module, so that `await` can wait for other modules in it.
+pub fn is_module_with_await(c: &Checker, node: Node) -> bool {
+  let file = file_of(c, node);
+  if c.files.get_ref(file).is_module() {
+    return true;
+  }
+  let can_be_commonjs = c.module_kind == MODULE_COMMONJS || c.module_kind >= MODULE_NODE16 && c.module_kind <= MODULE_NODE_NEXT;
+  return can_be_commonjs && is_commonjs_module(c, node);
+}
+
+/// Adds to an error that the function around it could be `async`.
+pub fn suggest_async(c: &mut Checker, number: ErrorNumber, function: Node) -> void {
+  if function.exists() && !c.tree.is(function, SyntaxKind::Constructor) && !has_async_word(&c.tree, function) {
+    relate(c, number, function, Message::Did_you_mean_to_mark_this_function_as_async, Vec<Vec<u8>>::new());
+  }
+}
+
+// Reports something about the word `await` at the start of the node.
+fn await_error(c: &mut Checker, node: Node, in_expression: Message, in_using: Message) -> ErrorNumber {
+  let start = c.tree.start(node);
+  let file = file_of(c, node);
+  let range = range_of_token(&c.program.files.get_ref(file).text, c.files.get_ref(file).script, start);
+  let message = if c.tree.is(node, SyntaxKind::AwaitExpression) { in_expression } else { in_using };
+  let report = message_in(c, node, range.start, range.end, message, Vec<Vec<u8>>::new());
+  return add_error(c, report);
+}
+
+/// Checks where `await a` and `await using a` are.
+pub fn check_await_grammar(c: &mut Checker, node: Node) -> bool {
+  let is_expression = c.tree.is(node, SyntaxKind::AwaitExpression);
+  let holder = function_or_static_block(&c.tree, node);
+  let mut is_wrong = false;
+  if holder.exists() && c.tree.is(holder, SyntaxKind::ClassStaticBlockDeclaration) {
+    error(c, node, if is_expression { Message::X_await_expression_cannot_be_used_inside_a_class_static_block } else { Message::X_await_using_statements_cannot_be_used_inside_a_class_static_block });
+    is_wrong = true;
+  } else if !c.tree.has_flag(node, NODE_AWAIT_CONTEXT) && !has_syntax_errors(c, node) {
+    if is_at_top_level(&c.tree, node) {
+      is_wrong = check_top_level_await(c, node);
+    } else {
+      let number = await_error(
+        c,
+        node,
+        Message::X_await_expressions_are_only_allowed_within_async_functions_and_at_the_top_levels_of_modules,
+        Message::X_await_using_statements_are_only_allowed_within_async_functions_and_at_the_top_levels_of_modules
+      );
+      suggest_async(c, number, holder);
+      is_wrong = true;
+    }
+  }
+  if is_expression && is_in_parameter_value(&c.tree, node) {
+    error(c, node, Message::X_await_expressions_cannot_be_used_in_a_parameter_initializer);
+    is_wrong = true;
+  }
+  return is_wrong;
+}
+
+fn check_top_level_await(c: &mut Checker, node: Node) -> bool {
+  let is_module = is_module_with_await(c, node);
+  if !is_module {
+    await_error(
+      c,
+      node,
+      Message::X_await_expressions_are_only_allowed_at_the_top_level_of_a_file_when_that_file_is_a_module_but_this_file_has_no_imports_or_exports_Consider_adding_an_empty_export_to_make_this_file_a_module,
+      Message::X_await_using_statements_are_only_allowed_at_the_top_level_of_a_file_when_that_file_is_a_module_but_this_file_has_no_imports_or_exports_Consider_adding_an_empty_export_to_make_this_file_a_module
+    );
+  }
+  match top_level_await(c, node) {
+    TopLevelAwait::Allowed => {
+      return !is_module;
+    },
+    TopLevelAwait::InCommonJs => {
+      let message = Message::The_current_file_is_a_CommonJS_module_and_cannot_use_await_at_the_top_level;
+      await_error(c, node, message, message);
+    },
+    TopLevelAwait::WrongOptions => {
+      await_error(
+        c,
+        node,
+        Message::Top_level_await_expressions_are_only_allowed_when_the_module_option_is_set_to_es2022_esnext_system_node16_node18_node20_nodenext_or_preserve_and_the_target_option_is_set_to_es2017_or_higher,
+        Message::Top_level_await_using_statements_are_only_allowed_when_the_module_option_is_set_to_es2022_esnext_system_node16_node18_node20_nodenext_or_preserve_and_the_target_option_is_set_to_es2017_or_higher
+      );
+    },
+  }
+  return true;
+}
+
+// Whether the expression runs for a parameter that is not given, before the function around it starts.
+fn is_in_parameter_value(tree: &Tree, node: Node) -> bool {
+  let mut is_in_value = false;
+  let mut at = node;
+  let mut holder = tree.parent(at);
+  while holder.exists() && !is_function_like(tree.kind(holder)) {
+    let kind = tree.kind(holder);
+    let is_value = (kind == SyntaxKind::Parameter || kind == SyntaxKind::BindingElement) && tree.initializer(holder) == at;
+    if kind == SyntaxKind::Parameter && (is_in_value || is_value) {
+      return true;
+    }
+    is_in_value = is_in_value || is_value;
+    at = holder;
+    holder = tree.parent(at);
+  }
+  return false;
+}
+
+/// Checks where `yield a` is.
+pub fn check_yield_grammar(c: &mut Checker, node: Node) -> void {
+  if !c.tree.has_flag(node, NODE_YIELD_CONTEXT) {
+    grammar_error_at_token(c, node, Message::A_yield_expression_is_only_allowed_in_a_generator_body);
+  }
+  if is_in_parameter_value(&c.tree, node) {
+    error(c, node, Message::X_yield_expressions_cannot_be_used_in_a_parameter_initializer);
+  }
+}
+
+// Names and literals.
+
+/// Checks `#a` where it is not a member of something.
+pub fn check_private_name_grammar(c: &mut Checker, node: Node) -> bool {
+  if !class_around(&c.tree, node).exists() {
+    return grammar_error(c, node, Message::Private_identifiers_are_not_allowed_outside_class_bodies);
+  }
+  let holder = c.tree.parent(node);
+  if c.tree.is(holder, SyntaxKind::ForInStatement) {
+    return false;
+  }
+  if !is_expression_node(&c.tree, node) {
+    return grammar_error(c, node, Message::Private_identifiers_are_only_allowed_in_class_bodies_and_may_only_be_used_as_part_of_a_class_member_declaration_property_access_or_on_the_left_hand_side_of_an_in_expression);
+  }
+  let is_in = c.tree.is(holder, SyntaxKind::BinaryExpression) && c.tree.is(c.tree.operator_token(holder), SyntaxKind::InKeyword);
+  if is_in || symbol_of_private_name(c, node).exists() {
+    return false;
+  }
+  return grammar_error1(c, node, Message::Cannot_find_name_0);
+}
+
+/// Checks `new.target` and `import.meta`.
+pub fn check_meta_property_grammar(c: &mut Checker, node: Node) -> bool {
+  let name = c.tree.name(node);
+  let text = text_of(c, c.tree.text(name));
+  if c.tree.token(node) == SyntaxKind::NewKeyword {
+    return !is_text(&text, "target") && grammar_error_with(c, name, Message::X_0_is_not_a_valid_meta_property_for_keyword_1_Did_you_mean_2, texts3(text, bytes_of("new"), bytes_of("target")));
+  }
+  if is_text(&text, "meta") {
+    return false;
+  }
+  let call = c.tree.parent(node);
+  let is_called = c.tree.is(call, SyntaxKind::CallExpression) && c.tree.expression(call) == node;
+  if is_text(&text, "defer") || is_text(&text, "source") {
+    if is_called || has_syntax_errors(c, node) {
+      return false;
+    }
+    let report = empty_message(c, node, c.tree.end(node), Message::X_0_expected, texts1(bytes_of("(")));
+    add_error(c, report);
+    return true;
+  }
+  if is_called {
+    return grammar_error_with(c, name, Message::X_0_is_not_a_valid_meta_property_for_keyword_import_Did_you_mean_meta_defer_or_source, texts1(text));
+  }
+  return grammar_error_with(c, name, Message::X_0_is_not_a_valid_meta_property_for_keyword_1_Did_you_mean_2, texts3(text, bytes_of("import"), bytes_of("meta")));
+}
+
+/// Checks numbers such as `1n`, which older targets do not have.
+pub fn check_number_grammar(c: &mut Checker, node: Node) -> bool {
+  if !c.tree.is(node, SyntaxKind::BigIntLiteral) || c.target >= TARGET_ES2020 || c.tree.has_flag(node, NODE_AMBIENT) {
+    return false;
+  }
+  let mut holder = c.tree.parent(node);
+  if c.tree.is(holder, SyntaxKind::PrefixUnaryExpression) {
+    holder = c.tree.parent(holder);
+  }
+  return !c.tree.is(holder, SyntaxKind::LiteralType) && grammar_error(c, node, Message::BigInt_literals_are_not_available_when_targeting_lower_than_ES2020);
+}
+
+// Types in expressions.
+
+/// Checks `<T>a`, which some files cannot have.
+pub fn check_assertion_grammar(c: &mut Checker, node: Node) -> void {
+  if !c.tree.is(node, SyntaxKind::TypeAssertionExpression) {
+    return;
+  }
+  if is_module_script(c, node) {
+    grammar_error(c, node, Message::This_syntax_is_reserved_in_files_with_the_mts_or_cts_extension_Use_an_as_expression_instead);
+  }
+  if checks_erasable_syntax(c, node) {
+    let start = c.tree.start(node);
+    let end = c.tree.start(c.tree.expression(node));
+    let report = message_in(c, node, start, end, Message::This_syntax_is_not_allowed_when_erasableSyntaxOnly_is_enabled, Vec<Vec<u8>>::new());
+    add_error(c, report);
+  }
+}
+
+/// Checks `unique symbol` and `readonly T[]`.
+pub fn check_type_operator_grammar(c: &mut Checker, node: Node) -> bool {
+  let inner = c.tree.type_node(node);
+  let word = c.tree.token(node);
+  if word == SyntaxKind::ReadonlyKeyword {
+    let is_list = c.tree.is(inner, SyntaxKind::ArrayType) || c.tree.is(inner, SyntaxKind::TupleType);
+    return !is_list && grammar_error_at_token(c, node, Message::X_readonly_type_modifier_is_only_permitted_on_array_and_tuple_literal_types);
+  }
+  if word != SyntaxKind::UniqueKeyword {
+    return false;
+  }
+  if !c.tree.is(inner, SyntaxKind::SymbolKeyword) {
+    return grammar_error_with(c, inner, Message::X_0_expected, texts1(bytes_of("symbol")));
+  }
+  let mut holder = c.tree.parent(node);
+  while c.tree.is(holder, SyntaxKind::ParenthesizedType) {
+    holder = c.tree.parent(holder);
+  }
+  let kind = c.tree.kind(holder);
+  if kind == SyntaxKind::VariableDeclaration {
+    let name = c.tree.name(holder);
+    let list = c.tree.parent(holder);
+    if !c.tree.is(name, SyntaxKind::Identifier) {
+      return grammar_error(c, node, Message::X_unique_symbol_types_may_not_be_used_on_a_variable_declaration_with_a_binding_name);
+    }
+    let is_statement = c.tree.is(list, SyntaxKind::VariableDeclarationList) && c.tree.is(c.tree.parent(list), SyntaxKind::VariableStatement);
+    if !is_statement {
+      return grammar_error(c, node, Message::X_unique_symbol_types_are_only_allowed_on_variables_in_a_variable_statement);
+    }
+    return !c.tree.has_flag(list, NODE_CONST) && grammar_error(c, name, Message::A_variable_whose_type_is_a_unique_symbol_type_must_be_const);
+  }
+  if kind == SyntaxKind::PropertyDeclaration {
+    let is_fine = is_static(&c.tree, holder) && has_modifier(&c.tree, holder, MODIFIER_READONLY);
+    return !is_fine && grammar_error(c, c.tree.name(holder), Message::A_property_of_a_class_whose_type_is_a_unique_symbol_type_must_be_both_static_and_readonly);
+  }
+  if kind == SyntaxKind::PropertySignature {
+    let is_fine = has_modifier(&c.tree, holder, MODIFIER_READONLY);
+    return !is_fine && grammar_error(c, c.tree.name(holder), Message::A_property_of_an_interface_or_type_literal_whose_type_is_a_unique_symbol_type_must_be_readonly);
+  }
+  return grammar_error(c, node, Message::X_unique_symbol_types_are_not_allowed_here);
+}
+
+/// Checks that `{ [K in T]: U }` has no other members.
+pub fn check_mapped_type_grammar(c: &mut Checker, node: Node) -> bool {
+  let members = c.tree.members(node);
+  return !c.tree.is_empty(members) && grammar_error(c, c.tree.first(members), Message::A_mapped_type_may_not_declare_properties_or_methods);
+}
+
+/// Checks what is in a regular expression.
+pub fn check_regular_expression(c: &mut Checker, node: Node) -> void {
+  if has_syntax_errors(c, node) {
+    return;
+  }
+  let file = file_of(c, node);
+  let start = skip_trivia(&c.program.files.get_ref(file).text, c.tree.start(node));
+  let literal = part_of(&c.program.files.get_ref(file).text, start, c.tree.end(node));
+  let errors = pattern_errors(&literal, start, c.target);
+  for i in 0..errors.len() {
+    let mut found = errors.get_ref(i).copy();
+    found.set_file(file);
+    add_error(c, found);
+  }
+}

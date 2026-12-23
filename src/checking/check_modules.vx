@@ -2,9 +2,13 @@
 import core::option;
 import std::string;
 import std::vec;
+import tsvx::binding::binder;
 import tsvx::binding::symbol_flags;
 import tsvx::binding::symbols;
 import tsvx::checking::alias_targets;
+import tsvx::checking::check_aliases;
+import tsvx::checking::check_element;
+import tsvx::checking::check_helpers;
 import tsvx::checking::check_members;
 import tsvx::checking::check_types;
 import tsvx::checking::checker;
@@ -15,8 +19,9 @@ import tsvx::checking::expressions;
 import tsvx::checking::find_name;
 import tsvx::checking::global_types;
 import tsvx::checking::import_attributes;
+import tsvx::checking::import_grammar;
 import tsvx::checking::late_members;
-import tsvx::checking::later;
+import tsvx::checking::modifier_grammar;
 import tsvx::checking::module_exports;
 import tsvx::checking::module_formats;
 import tsvx::checking::module_names;
@@ -27,6 +32,7 @@ import tsvx::checking::relations;
 import tsvx::checking::resolve_alias;
 import tsvx::checking::type_nodes;
 import tsvx::checking::type_text;
+import tsvx::checking::unions;
 import tsvx::diagnostics::messages;
 import tsvx::files::kinds;
 import tsvx::modules::resolver;
@@ -45,7 +51,6 @@ import tsvx::text::bytes;
 import tsvx::text::names;
 import tsvx::types::cache;
 import tsvx::types::numbers;
-import tsvx::types::type_flags;
 
 // Whether the statement is where a module or a namespace can have it.
 fn check_module_place(c: &mut Checker, node: Node, message: Message) -> bool {
@@ -414,7 +419,7 @@ pub fn check_import_attributes(c: &mut Checker, node: Node) -> void {
   let wanted = library_type(c, "ImportAttributes");
   if wanted != c.empty_object_type {
     let own = type_of_import_attributes(c, attributes);
-    let optional = nullable_type(c, wanted, TYPE_UNDEFINED);
+    let optional = union_of_two(c, wanted, c.undefined_type);
     check_assignable_to(c, own, optional, attributes);
   }
   let has_mode = has_resolution_mode(c, node);
@@ -437,7 +442,7 @@ pub fn check_import_attributes(c: &mut Checker, node: Node) -> void {
 
 // Whether it is `import type` or `export type`.
 fn is_type_only_statement(tree: &Tree, node: Node) -> bool {
-  return if tree.is(node, SyntaxKind::ExportDeclaration) { tree.is_type_only(node) } else { is_type_only_import(tree, node) };
+  return if tree.is(node, SyntaxKind::ExportDeclaration) { tree.has_detail(node, TYPE_ONLY) } else { is_type_only_import(tree, node) };
 }
 
 /// Checks `import a = ..`.
@@ -458,7 +463,7 @@ pub fn check_import_equals(c: &mut Checker, node: Node) -> void {
     return;
   }
   check_import_binding(c, node);
-  let is_type_only = c.tree.is_type_only(node);
+  let is_type_only = c.tree.has_detail(node, TYPE_ONLY);
   if is_required {
     if c.module_kind >= MODULE_ES2015 && c.module_kind <= MODULE_ESNEXT && !is_type_only && !is_ambient {
       grammar_error(c, node, Message::Import_assignment_cannot_be_used_when_targeting_ECMAScript_modules_Consider_using_import_Asterisk_as_ns_from_mod_import_a_from_mod_import_d_from_mod_or_another_module_format_instead);
@@ -504,7 +509,7 @@ pub fn check_export(c: &mut Checker, node: Node) -> void {
   let clause = c.tree.export_clause(node);
   let specifier = c.tree.module_specifier(node);
   let has_names = c.tree.is(clause, SyntaxKind::NamedExports);
-  if has_names && c.tree.is_type_only(node) {
+  if has_names && c.tree.has_detail(node, TYPE_ONLY) {
     check_type_only_names_grammar(c, clause);
   }
   if !specifier.exists() || check_module_name(c, node) {
@@ -536,7 +541,7 @@ fn check_exported_names(c: &mut Checker, node: Node, clause: Node, specifier: No
 fn check_export_of_all(c: &mut Checker, node: Node, clause: Node, specifier: Node) -> void {
   let attributes = type_of_import_attributes(c, c.tree.attributes(node));
   let module = module_named(c, node, specifier, false, attributes);
-  if module.exists() && own_export(c, module, NAME_FOR_EXPORT_EQUALS).exists() {
+  if module.exists() && own_export(c, module, NAME_EXPORT_EQUALS).exists() {
     let text = symbol_text(c, module);
     error1(c, specifier, Message::Module_0_uses_export_and_cannot_be_used_with_export_Asterisk, text);
   } else if clause.exists() {
@@ -577,7 +582,7 @@ fn check_export_specifier(c: &mut Checker, node: Node, is_from_module: bool) -> 
 
 /// Checks `export default a` and `export = a`.
 pub fn check_export_assignment(c: &mut Checker, node: Node) -> void {
-  let is_equals = c.tree.is_export_equals(node);
+  let is_equals = c.tree.has_detail(node, EXPORT_EQUALS);
   let value = c.tree.expression(node);
   let t = check_expression_cached(c, value);
   let message = if is_equals {
@@ -695,10 +700,10 @@ fn check_exported_value(c: &mut Checker, node: Node, value: Node, is_equals: boo
 /// Checks that a module exports no name twice, and nothing else next to `export =`.
 pub fn check_module_exports(c: &mut Checker, node: Node) -> void {
   let module = symbol_of(c, node);
-  if !module.exists() || !c.cache.is_first(key1(CHECKED_DECLARATIONS, module.index())) {
+  if !module.exists() || !c.cache.is_first(key1(CHECKED_MODULE, module.index())) {
     return;
   }
-  let equals = own_export(c, module, NAME_FOR_EXPORT_EQUALS);
+  let equals = own_export(c, module, NAME_EXPORT_EQUALS);
   if equals.exists() && (has_exports_of_kind(c, module, SYMBOL_VALUE) || hides_namespace(c, equals)) {
     let mut declaration = declaration_of_alias(c, equals);
     if !declaration.exists() {
@@ -749,7 +754,7 @@ fn is_not_overload(tree: &Tree, node: Node) -> bool {
 
 fn has_exports_of_kind(c: &mut Checker, module: Symbol, flags: i32) -> bool {
   for binding in c.symbols.bindings(c.symbols.exports(module)).iter() {
-    if !binding.name.is(NAME_FOR_EXPORT_EQUALS) && symbol_flags(c, binding.symbol) & flags != 0 {
+    if !binding.name.is(NAME_EXPORT_EQUALS) && symbol_flags(c, binding.symbol) & flags != 0 {
       return true;
     }
   }

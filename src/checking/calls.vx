@@ -4,6 +4,8 @@ import std::vec;
 import tsvx::binding::symbols;
 import tsvx::checking::arrays;
 import tsvx::checking::call_errors;
+import tsvx::checking::check_element;
+import tsvx::checking::check_helpers;
 import tsvx::checking::checker;
 import tsvx::checking::checker_errors;
 import tsvx::checking::class_bases;
@@ -16,9 +18,11 @@ import tsvx::checking::effects;
 import tsvx::checking::entity_names;
 import tsvx::checking::expressions;
 import tsvx::checking::flow_types;
+import tsvx::checking::function_grammar;
 import tsvx::checking::generic_arguments;
 import tsvx::checking::global_types;
 import tsvx::checking::identifiers;
+import tsvx::checking::import_grammar;
 import tsvx::checking::indexed_access;
 import tsvx::checking::iterations;
 import tsvx::checking::late_members;
@@ -40,6 +44,7 @@ import tsvx::checking::this_and_super;
 import tsvx::checking::type_nodes;
 import tsvx::checking::type_text;
 import tsvx::diagnostics::messages;
+import tsvx::syntax::assigned_members;
 import tsvx::syntax::declarations;
 import tsvx::syntax::decorators;
 import tsvx::syntax::kind;
@@ -55,6 +60,10 @@ import tsvx::types::type_flags;
 
 /// The type of `f(a)` or `new A(b)`.
 pub fn check_call(c: &mut Checker, node: Node, mode: i32) -> Type {
+  if c.tree.has_flag(node, NODE_JAVASCRIPT_FILE) && is_require_call(&c.tree, node) {
+    let specifier = c.tree.first(c.tree.arguments(node));
+    check_changed_extension(c, node, specifier);
+  }
   check_type_arguments_grammar(c, node);
   let signature = resolved_signature_with(c, node, mode);
   if signature == c.resolving_signature {
@@ -125,6 +134,15 @@ pub fn check_tagged_template(c: &mut Checker, node: Node) -> Type {
   return return_type_of(c, signature);
 }
 
+// The output changes `.ts` in the name of a module. Only when the program runs, it knows a name such as
+// `import(a)`, and then it takes a helper function.
+fn check_changed_extension(c: &mut Checker, node: Node, specifier: Node) -> void {
+  let is_known = is_string_literal(c.tree.kind(specifier));
+  if c.options.rewrite_relative_import_extensions && !c.options.disable_dynamic_import_extension_rewriting && !is_known {
+    check_helpers(c, node, "__rewriteRelativeImportExtension");
+  }
+}
+
 /// The type of `import("a")`.
 pub fn check_import_call(c: &mut Checker, node: Node) -> Type {
   check_import_call_grammar(c, node);
@@ -135,6 +153,7 @@ pub fn check_import_call(c: &mut Checker, node: Node) -> Type {
     return promise_result(c, node, any);
   }
   let specifier = c.tree.first(list);
+  check_changed_extension(c, node, specifier);
   let t = check_expression_cached(c, specifier);
   let mut attributes = Type::none();
   for i in 1..count {
@@ -425,7 +444,7 @@ fn report_hidden_constructor(c: &mut Checker, node: Node, signatures: &Vec<Signa
 
 // Whether the class of the symbol is one that the class `t` extends, directly or through others.
 fn comes_from_symbol(c: &mut Checker, t: Type, symbol: Symbol) -> bool {
-  let bases = base_types_of(c, reference_target(c, t));
+  let bases = base_types_of(c, target_or_self(c, t));
   if c.lists.is_empty(bases) {
     return false;
   }

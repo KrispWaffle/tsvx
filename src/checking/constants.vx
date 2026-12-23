@@ -112,6 +112,8 @@ pub trait Evaluation {
   // Whether the symbol is the one with this name from the library of JavaScript.
   fn is_from_library(self: &mut Self, symbol: Symbol, name: Name) -> bool;
   fn is_same_file(self: &Self, a: Node, b: Node) -> bool;
+  // Says that the value of a member needs its own value, or that of a member further down.
+  fn report_early_use(self: &mut Self, expression: Node, member: Symbol, is_itself: bool) -> void;
 }
 
 /// The value of an expression. `user` is the enum member or variable that it is for, or none.
@@ -320,7 +322,7 @@ fn evaluate_name<E: Scoping + Evaluation>(e: &mut E, node: Node, user: Node) -> 
     }
   }
   if e.symbols().has_flag(symbol, SYMBOL_ENUM_MEMBER) {
-    return evaluate_member(e, symbol, user);
+    return evaluate_member(e, node, symbol, user);
   }
   let declaration = e.symbols().value_declaration(symbol);
   if !e.symbols().has_flag(symbol, SYMBOL_VARIABLE) || !is_plain_constant(e.tree(), declaration) {
@@ -364,19 +366,21 @@ fn evaluate_element<E: Scoping + Evaluation>(e: &mut E, node: Node, user: Node) 
   if !e.symbols().has_flag(member, SYMBOL_ENUM_MEMBER) {
     return Constant::unknown();
   }
-  return evaluate_member(e, member, user);
+  return evaluate_member(e, node, member, user);
 }
 
-fn evaluate_member<E: Scoping + Evaluation>(e: &mut E, symbol: Symbol, user: Node) -> Constant {
+fn evaluate_member<E: Scoping + Evaluation>(e: &mut E, node: Node, symbol: Symbol, user: Node) -> Constant {
   let member = e.symbols().value_declaration(symbol);
   if !user.exists() {
     return value_of_member(e, member);
   }
   if !member.exists() || member == user {
+    e.report_early_use(node, symbol, true);
     return Constant::unknown();
   }
   let options = e.options();
   if e.is_same_file(member, user) && !is_declared_before_use(e.tree(), &options, member, user) {
+    e.report_early_use(node, symbol, false);
     return Constant::of(ConstantValue::Number(0.0));
   }
   let mut constant = value_of_member(e, member);

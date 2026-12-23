@@ -1,0 +1,359 @@
+// The rules for statements and variables.
+import std::vec;
+import tsvx::checking::check_classes;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::expression_grammar;
+import tsvx::checking::function_grammar;
+import tsvx::checking::member_grammar;
+import tsvx::checking::module_formats;
+import tsvx::diagnostics::messages;
+import tsvx::options::compiler_options;
+import tsvx::options::option_table;
+import tsvx::syntax::declarations;
+import tsvx::syntax::function_contents;
+import tsvx::syntax::kind;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::text::bytes;
+
+// Files and places without code.
+
+/// Checks that the declarations in a declaration file start with `declare` or `export`.
+pub fn check_file_grammar(c: &mut Checker, root: Node) -> bool {
+  if !c.tree.has_flag(root, NODE_AMBIENT) {
+    return false;
+  }
+  for node in c.tree.nodes_of(c.tree.statements(root)) {
+    let kind = c.tree.kind(node);
+    let is_checked = is_declaration_statement(kind) || kind == SyntaxKind::VariableStatement;
+    if is_checked && !can_stand_alone(kind) && !has_modifier(&c.tree, node, MODIFIER_AMBIENT | MODIFIER_EXPORT | MODIFIER_DEFAULT) {
+      return grammar_error_at_token(c, node, Message::Top_level_declarations_in_d_ts_files_must_start_with_either_a_declare_or_export_modifier);
+    }
+  }
+  return false;
+}
+
+// Whether the declaration needs no `declare`.
+fn can_stand_alone(kind: SyntaxKind) -> bool {
+  return match kind {
+    SyntaxKind::InterfaceDeclaration => {
+      true
+    },
+    SyntaxKind::TypeAliasDeclaration => {
+      true
+    },
+    SyntaxKind::ImportDeclaration => {
+      true
+    },
+    SyntaxKind::ImportEqualsDeclaration => {
+      true
+    },
+    SyntaxKind::ExportDeclaration => {
+      true
+    },
+    SyntaxKind::ExportAssignment => {
+      true
+    },
+    SyntaxKind::NamespaceExportDeclaration => {
+      true
+    },
+    _ => {
+      false
+    },
+  };
+}
+
+/// Reports a statement where only declarations can be. There is one message for each block.
+pub fn check_ambient_statement(c: &mut Checker, node: Node) -> bool {
+  if !c.tree.has_flag(node, NODE_AMBIENT) {
+    return false;
+  }
+  let block = c.tree.parent(node);
+  let kind = c.tree.kind(block);
+  if !c.node_links.get(node).has_ambient_error && is_function_like(kind) {
+    let is_reported = grammar_error_at_token(c, node, Message::An_implementation_cannot_be_declared_in_ambient_contexts);
+    c.node_links.edit(node).has_ambient_error = is_reported;
+    return is_reported;
+  }
+  let is_in_block = kind == SyntaxKind::Block || kind == SyntaxKind::ModuleBlock || kind == SyntaxKind::SourceFile;
+  if !is_in_block || c.node_links.get(block).has_ambient_error {
+    return false;
+  }
+  let is_reported = grammar_error_at_token(c, node, Message::Statements_are_not_allowed_in_ambient_contexts);
+  c.node_links.edit(block).has_ambient_error = is_reported;
+  return is_reported;
+}
+
+// Jumps.
+
+fn is_loop(tree: &Tree, node: Node) -> bool {
+  let kind = tree.kind(node);
+  return kind == SyntaxKind::DoStatement || kind == SyntaxKind::WhileStatement || kind == SyntaxKind::ForStatement || is_for_in_or_of(kind);
+}
+
+// The statement after all labels.
+fn labeled_statement(tree: &Tree, node: Node) -> Node {
+  let mut at = node;
+  while tree.is(at, SyntaxKind::LabeledStatement) {
+    at = tree.statement(at);
+  }
+  return at;
+}
+
+/// Checks that `break` and `continue` have something to leave or repeat.
+pub fn check_jump_grammar(c: &mut Checker, node: Node) -> bool {
+  let label = c.tree.label(node);
+  let is_break = c.tree.is(node, SyntaxKind::BreakStatement);
+  let mut at = node;
+  while at.exists() {
+    let kind = c.tree.kind(at);
+    if is_function_like(kind) || kind == SyntaxKind::ClassStaticBlockDeclaration {
+      return grammar_error(c, node, Message::Jump_target_cannot_cross_function_boundary);
+    }
+    if !label.exists() {
+      if is_loop(&c.tree, at) || is_break && kind == SyntaxKind::SwitchStatement {
+        return false;
+      }
+    } else if kind == SyntaxKind::LabeledStatement && c.tree.text(c.tree.label(at)) == c.tree.text(label) {
+      let can_repeat = is_loop(&c.tree, labeled_statement(&c.tree, at));
+      return !is_break && !can_repeat && grammar_error(c, node, Message::A_continue_statement_can_only_jump_to_a_label_of_an_enclosing_iteration_statement);
+    }
+    at = c.tree.parent(at);
+  }
+  let message = if label.exists() {
+    if is_break { Message::A_break_statement_can_only_jump_to_a_label_of_an_enclosing_statement } else { Message::A_continue_statement_can_only_jump_to_a_label_of_an_enclosing_iteration_statement }
+  } else {
+    if is_break { Message::A_break_statement_can_only_be_used_within_an_enclosing_iteration_or_switch_statement } else { Message::A_continue_statement_can_only_be_used_within_an_enclosing_iteration_statement }
+  };
+  return grammar_error(c, node, message);
+}
+
+// Loops over keys and values.
+
+/// Checks what is before `in` or `of`.
+pub fn check_for_in_or_of_grammar(c: &mut Checker, node: Node) -> bool {
+  if check_ambient_statement(c, node) {
+    return true;
+  }
+  let is_in = c.tree.is(node, SyntaxKind::ForInStatement);
+  let is_awaited = c.tree.has_flag(node, NODE_AWAIT_CONTEXT);
+  if !is_in && !is_awaited && c.tree.await_modifier(node).exists() && check_for_await_grammar(c, node) {
+    return true;
+  }
+  let start = c.tree.initializer(node);
+  if !is_in && !is_awaited && c.tree.is(start, SyntaxKind::Identifier) && is_text(&text_of(c, c.tree.text(start)), "async") {
+    grammar_error(c, start, Message::The_left_hand_side_of_a_for_of_statement_may_not_be_async);
+    return false;
+  }
+  if !c.tree.is(start, SyntaxKind::VariableDeclarationList) || check_variable_list_grammar(c, start) {
+    return false;
+  }
+  let list = c.tree.declarations(start);
+  if c.tree.is_empty(list) {
+    return false;
+  }
+  if c.tree.count(list) > 1 {
+    let message = if is_in { Message::Only_a_single_variable_declaration_is_allowed_in_a_for_in_statement } else { Message::Only_a_single_variable_declaration_is_allowed_in_a_for_of_statement };
+    return grammar_error_at_token(c, c.tree.item(list, 1), message);
+  }
+  let variable = c.tree.first(list);
+  if c.tree.initializer(variable).exists() {
+    let message = if is_in { Message::The_variable_declaration_of_a_for_in_statement_cannot_have_an_initializer } else { Message::The_variable_declaration_of_a_for_of_statement_cannot_have_an_initializer };
+    return grammar_error(c, c.tree.name(variable), message);
+  }
+  if c.tree.type_node(variable).exists() {
+    let message = if is_in { Message::The_left_hand_side_of_a_for_in_statement_cannot_use_a_type_annotation } else { Message::The_left_hand_side_of_a_for_of_statement_cannot_use_a_type_annotation };
+    return grammar_error(c, variable, message);
+  }
+  return false;
+}
+
+// Checks `for await` outside an async function.
+fn check_for_await_grammar(c: &mut Checker, node: Node) -> bool {
+  if has_syntax_errors(c, node) {
+    return false;
+  }
+  let word = c.tree.await_modifier(node);
+  if !is_at_top_level(&c.tree, node) {
+    let number = error(c, word, Message::X_for_await_loops_are_only_allowed_within_async_functions_and_at_the_top_levels_of_modules);
+    suggest_async(c, number, function_around(&c.tree, node));
+    return true;
+  }
+  if !is_module_with_await(c, node) {
+    error(c, word, Message::X_for_await_loops_are_only_allowed_at_the_top_level_of_a_file_when_that_file_is_a_module_but_this_file_has_no_imports_or_exports_Consider_adding_an_empty_export_to_make_this_file_a_module);
+  }
+  match top_level_await(c, node) {
+    TopLevelAwait::Allowed => {
+    },
+    TopLevelAwait::InCommonJs => {
+      error(c, word, Message::The_current_file_is_a_CommonJS_module_and_cannot_use_await_at_the_top_level);
+    },
+    TopLevelAwait::WrongOptions => {
+      error(c, word, Message::Top_level_for_await_loops_are_only_allowed_when_the_module_option_is_set_to_es2022_esnext_system_node16_node18_node20_nodenext_or_preserve_and_the_target_option_is_set_to_es2017_or_higher);
+    },
+  }
+  return false;
+}
+
+// Variables.
+
+/// Checks `[a, ...b]` and `{ a, ...b }` in a declaration.
+pub fn check_binding_grammar(c: &mut Checker, node: Node) -> bool {
+  if !c.tree.dot_dot_dot_token(node).exists() {
+    return false;
+  }
+  let list = c.tree.elements(c.tree.parent(node));
+  if node != c.tree.last(list) {
+    return grammar_error(c, node, Message::A_rest_element_must_be_last_in_a_destructuring_pattern);
+  }
+  has_wrong_last_comma(c, list, Message::A_rest_parameter_or_binding_pattern_may_not_have_a_trailing_comma);
+  if c.tree.property_name(node).exists() {
+    return grammar_error(c, c.tree.name(node), Message::A_rest_element_cannot_have_a_property_name);
+  }
+  let value = c.tree.initializer(node);
+  if !value.exists() {
+    return false;
+  }
+  // This is about the `=`.
+  let start = c.tree.start(value);
+  return grammar_error_in(c, node, start - 1, start, Message::A_rest_element_cannot_have_an_initializer);
+}
+
+// The word for the `NODE_..` flag of a declaration.
+fn declaration_word(flags: i32) -> Vec<u8> {
+  if flags == NODE_AWAIT_USING {
+    return bytes_of("await using");
+  }
+  if flags == NODE_USING {
+    return bytes_of("using");
+  }
+  return if flags == NODE_CONST { bytes_of("const") } else { bytes_of("let") };
+}
+
+fn is_using(flags: i32) -> bool {
+  return flags == NODE_USING || flags == NODE_AWAIT_USING;
+}
+
+/// Checks one variable of a declaration.
+pub fn check_variable_grammar(c: &mut Checker, node: Node) -> bool {
+  let name = c.tree.name(node);
+  let flags = all_flags_of(&c.tree, node);
+  let scope = flags & NODE_BLOCK_SCOPED;
+  let has_pattern = is_binding_pattern(c.tree.kind(name));
+  let value = c.tree.initializer(node);
+  let is_ambient = flags & NODE_AMBIENT != 0;
+  let statement = c.tree.parent(c.tree.parent(node));
+  if has_pattern && is_using(scope) {
+    return grammar_error_with(c, node, Message::X_0_declarations_may_not_have_binding_patterns, texts1(declaration_word(scope)));
+  }
+  if !is_for_in_or_of(c.tree.kind(statement)) {
+    if is_ambient {
+      check_ambient_value(c, node);
+    } else if !value.exists() {
+      if has_pattern {
+        return grammar_error(c, node, Message::A_destructuring_declaration_must_have_an_initializer);
+      }
+      if scope != 0 && scope != NODE_LET {
+        return grammar_error_with(c, node, Message::X_0_declarations_must_be_initialized, texts1(declaration_word(scope)));
+      }
+    }
+  }
+  let mark = c.tree.exclamation_token(node);
+  if mark.exists() {
+    if value.exists() {
+      return grammar_error(c, mark, Message::Declarations_with_initializers_cannot_also_have_definite_assignment_assertions);
+    }
+    if !c.tree.type_node(node).exists() {
+      return grammar_error(c, mark, Message::Declarations_with_definite_assignment_assertions_must_also_have_type_annotations);
+    }
+    if is_ambient || !c.tree.is(statement, SyntaxKind::VariableStatement) {
+      return grammar_error(c, mark, Message::A_definite_assignment_assertion_is_not_permitted_in_this_context);
+    }
+  }
+  let is_old_format = output_format(c, node).module < MODULE_SYSTEM;
+  if is_old_format && !c.tree.has_flag(statement, NODE_AMBIENT) && has_modifier(&c.tree, statement, MODIFIER_EXPORT) {
+    check_module_mark(c, name);
+  }
+  if scope != 0 {
+    check_name_let(c, name);
+  }
+  return false;
+}
+
+// The output uses the name `__esModule` itself.
+fn check_module_mark(c: &mut Checker, name: Node) -> void {
+  if c.tree.is(name, SyntaxKind::Identifier) {
+    if !c.program.settings.is_on(OPTION_NO_EMIT) && is_text(&text_of(c, c.tree.text(name)), "__esModule") {
+      grammar_error(c, name, Message::Identifier_expected_esModule_is_reserved_as_an_exported_marker_when_transforming_ECMAScript_modules);
+    }
+    return;
+  }
+  for element in c.tree.nodes_of(c.tree.elements(name)) {
+    let inner = c.tree.name(element);
+    if inner.exists() {
+      check_module_mark(c, inner);
+      return;
+    }
+  }
+}
+
+// Reports `let let`.
+fn check_name_let(c: &mut Checker, name: Node) -> void {
+  if c.tree.is(name, SyntaxKind::Identifier) {
+    if is_text(&text_of(c, c.tree.text(name)), "let") {
+      grammar_error(c, name, Message::X_let_is_not_allowed_to_be_used_as_a_name_in_let_or_const_declarations);
+    }
+    return;
+  }
+  for element in c.tree.nodes_of(c.tree.elements(name)) {
+    let inner = c.tree.name(element);
+    if inner.exists() {
+      check_name_let(c, inner);
+    }
+  }
+}
+
+/// Checks `let a, b`.
+pub fn check_variable_list_grammar(c: &mut Checker, node: Node) -> bool {
+  let list = c.tree.declarations(node);
+  if has_wrong_last_comma(c, list, Message::Trailing_comma_not_allowed) {
+    return true;
+  }
+  if c.tree.is_empty(list) {
+    if has_syntax_errors(c, node) {
+      return false;
+    }
+    let start = c.tree.list_start(list);
+    let report = empty_message(c, node, start, Message::Variable_declaration_list_cannot_be_empty, Vec<Vec<u8>>::new());
+    add_error(c, report);
+    return true;
+  }
+  let scope = c.tree.flags(node) & NODE_BLOCK_SCOPED;
+  if !is_using(scope) {
+    return false;
+  }
+  let is_awaited = scope == NODE_AWAIT_USING;
+  let statement = c.tree.parent(node);
+  let holder = c.tree.kind(c.tree.parent(statement));
+  if c.tree.is(statement, SyntaxKind::ForInStatement) {
+    return grammar_error(c, node, if is_awaited { Message::The_left_hand_side_of_a_for_in_statement_cannot_be_an_await_using_declaration } else { Message::The_left_hand_side_of_a_for_in_statement_cannot_be_a_using_declaration });
+  }
+  if c.tree.has_flag(node, NODE_AMBIENT) {
+    return grammar_error(c, node, if is_awaited { Message::X_await_using_declarations_are_not_allowed_in_ambient_contexts } else { Message::X_using_declarations_are_not_allowed_in_ambient_contexts });
+  }
+  if c.tree.is(statement, SyntaxKind::VariableStatement) && (holder == SyntaxKind::CaseClause || holder == SyntaxKind::DefaultClause) {
+    return grammar_error(c, node, if is_awaited { Message::X_await_using_declarations_are_not_allowed_in_case_or_default_clauses_unless_contained_within_a_block } else { Message::X_using_declarations_are_not_allowed_in_case_or_default_clauses_unless_contained_within_a_block });
+  }
+  return is_awaited && check_await_grammar(c, node);
+}
+
+/// Checks that `let` and `const` are not the only statement after `if (..)` and the like.
+pub fn check_variable_place_grammar(c: &mut Checker, node: Node) -> void {
+  let scope = all_flags_of(&c.tree, c.tree.declaration_list(node)) & NODE_BLOCK_SCOPED;
+  if scope != 0 && !allows_block_scoped(&c.tree, c.tree.parent(node)) {
+    error1(c, node, Message::X_0_declarations_can_only_be_declared_inside_a_block, declaration_word(scope));
+  }
+}

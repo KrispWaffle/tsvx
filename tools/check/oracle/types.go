@@ -160,6 +160,11 @@ func show(folder tspath.RootedDirectoryPath, arguments []string, library string)
 			fmt.Fprintln(out, "file", file.FileName())
 			if mode == "relations" {
 				showRelations(c, file.AsNode())
+			} else if mode == "errors" {
+				for _, problem := range c.GetDiagnostics(context.Background(), file) {
+					fmt.Fprintf(out, "%d %d ", problem.Pos(), problem.Len())
+					showError(problem, 0)
+				}
 			} else if mode == "expressions" {
 				showExpressions(c, file.AsNode())
 			} else {

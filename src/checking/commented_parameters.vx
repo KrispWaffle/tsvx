@@ -1,0 +1,124 @@
+// The `@param` tags of functions in JavaScript files, whose names must be those of parameters.
+import std::vec;
+import tsvx::checking::arrays;
+import tsvx::checking::check_element;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::entity_names;
+import tsvx::checking::identifiers;
+import tsvx::checking::type_nodes;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::kind;
+import tsvx::syntax::known_names;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::syntax::type_places;
+import tsvx::text::names;
+
+/// Reports `@param` tags about parameters that the function does not have.
+pub fn check_commented_parameters(c: &mut Checker, function: Node) -> void {
+  if !c.tree.has_flag(function, NODE_JAVASCRIPT_FILE) {
+    return;
+  }
+  let tags = parameter_tags(c, function);
+  if tags.is_empty() {
+    return;
+  }
+  let parameters = c.tree.nodes_of(c.tree.parameters(function));
+  if uses_arguments(c, function) {
+    let last = tags.len() - 1;
+    check_last_tag(c, tags[last], is_about_parameter(&c.tree, &parameters, tags[last], last));
+    return;
+  }
+  for i in 0..tags.len() {
+    let tag = tags[i];
+    if is_about_parameter(&c.tree, &parameters, tag, i) {
+      continue;
+    }
+    let name = c.tree.name(tag);
+    if c.tree.is(name, SyntaxKind::QualifiedName) {
+      let whole = dotted_text(c, name);
+      let object = dotted_text(c, c.tree.left(name));
+      error2(c, name, Message::Qualified_name_0_is_not_allowed_without_a_leading_param_object_1, whole, object);
+    } else if !c.tree.has_detail(tag, NAME_FIRST) {
+      error1(c, name, Message::JSDoc_param_tag_has_name_0_but_there_is_no_parameter_with_that_name, text_of(c, c.tree.text(name)));
+    }
+  }
+}
+
+fn parameter_tags(c: &Checker, function: Node) -> Vec<Node> {
+  let mut found = Vec<Node>::new();
+  for comment in comments_about(c, function).iter() {
+    for tag in c.tree.items(c.tree.tags(*comment)) {
+      if !c.tree.is(tag, SyntaxKind::JSDocParameterTag) {
+        continue;
+      }
+      let name = c.tree.name(tag);
+      if !c.tree.is(name, SyntaxKind::Identifier) || c.tree.text(name) != Name::empty() {
+        found.push(tag);
+      }
+    }
+  }
+  return found;
+}
+
+// Whether a parameter has the name of the tag. A pattern has none, so any tag at its place is about it.
+fn is_about_parameter(tree: &Tree, parameters: &Vec<Node>, tag: Node, index: i32) -> bool {
+  if index < parameters.len() && is_binding_pattern(tree.kind(tree.name(parameters[index]))) {
+    return true;
+  }
+  let name = tree.name(tag);
+  if !tree.is(name, SyntaxKind::Identifier) {
+    return false;
+  }
+  for parameter in parameters.iter() {
+    let own = tree.name(*parameter);
+    if tree.is(own, SyntaxKind::Identifier) && tree.text(own) == tree.text(name) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// In a function that uses `arguments` the last tag can be about all of them, and then has the type of a list.
+fn check_last_tag(c: &mut Checker, tag: Node, is_about: bool) -> void {
+  let name = c.tree.name(tag);
+  let written = c.tree.type_expression(tag);
+  if is_about || !c.tree.is(name, SyntaxKind::Identifier) || !written.exists() || !c.tree.type_node(written).exists() {
+    return;
+  }
+  let t = type_from_node(c, c.tree.type_node(written));
+  if !is_array_type(c, t) {
+    error1(c, name, Message::JSDoc_param_tag_has_name_0_but_there_is_no_parameter_with_that_name_It_would_match_arguments_if_it_had_an_array_type, text_of(c, c.tree.text(name)));
+  }
+}
+
+/// Whether the function itself uses `arguments`.
+fn uses_arguments(c: &mut Checker, function: Node) -> bool {
+  let body = c.tree.body(function);
+  return body.exists() && has_arguments_in(c, body);
+}
+
+fn has_arguments_in(c: &mut Checker, node: Node) -> bool {
+  let kind = c.tree.kind(node);
+  if kind == SyntaxKind::Identifier {
+    return c.tree.text(node).is(NAME_ARGUMENTS) && symbol_of_identifier(c, node) == c.arguments_symbol;
+  }
+  if is_access(kind) {
+    return has_arguments_in(c, c.tree.expression(node));
+  }
+  if kind == SyntaxKind::PropertyAssignment {
+    return has_arguments_in(c, c.tree.initializer(node));
+  }
+  if is_function_like(kind) || kind == SyntaxKind::ModuleDeclaration || is_part_of_type(&c.tree, node) {
+    let has_name = (is_method_or_accessor(kind)) && c.tree.is(c.tree.name(node), SyntaxKind::ComputedPropertyName);
+    return has_name && has_arguments_in(c, c.tree.name(node));
+  }
+  for child in child_nodes(&c.tree, node).iter() {
+    if has_arguments_in(c, *child) {
+      return true;
+    }
+  }
+  return false;
+}
