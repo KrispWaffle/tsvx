@@ -1,0 +1,870 @@
+// The syntax tree of a source file.
+//
+// All the nodes are records in one table, and a node is known by its number there. So a node costs
+// nothing to copy, the tree can grow while a part of the compiler holds nodes of it, and what later
+// parts find out about a node goes in tables of their own, by the same number.
+//
+// What a node holds is in `slots`: `fields.vx` says how many there are for each kind, and what each
+// one is for. A slot holds the number of a node, or a negative number for a list of nodes, or 0.
+// Node 0 and list 0 stand for "none". To ask them for anything gives "none" again, so that
+// `tree.name(tree.parent(node))` needs no checks on the way.
+import core::cmp;
+import core::convert;
+import core::iter;
+import core::marker;
+import core::option;
+import std::vec;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::node_flags;
+import tsvx::text::names;
+
+/// A node of the syntax tree, or none.
+pub struct Node {
+  number: i32,
+}
+
+impl Copy for Node {}
+
+impl PartialEq for Node {
+  fn eq(self: &Node, other: &Node) -> bool {
+    return self.number == other.number;
+  }
+}
+
+impl Node {
+  pub fn none() -> Node {
+    return Node { number: 0 };
+  }
+
+  pub fn at(number: i32) -> Node {
+    return Node { number: number };
+  }
+
+  /// The place of the node in the tables of the tree, from 1 on.
+  pub fn index(self: Node) -> i32 {
+    return self.number;
+  }
+
+  pub fn exists(self: Node) -> bool {
+    return self.number != 0;
+  }
+}
+
+/// A list of nodes in the syntax tree, or none. A list can exist and be empty, as in `f()`.
+pub struct NodeList {
+  number: i32,
+}
+
+impl Copy for NodeList {}
+
+impl NodeList {
+  pub fn none() -> NodeList {
+    return NodeList { number: 0 };
+  }
+
+  pub fn exists(self: NodeList) -> bool {
+    return self.number != 0;
+  }
+}
+
+// What `details` says of a node that is not a literal. Each is one bit.
+
+/// The braces or brackets have a line break after the first one.
+pub const MULTI_LINE : i32 = 1;
+/// The import or export is for types only.
+pub const TYPE_ONLY : i32 = 2;
+/// `export =`, not `export default`.
+pub const EXPORT_EQUALS : i32 = 4;
+/// `typeof import(..)`
+pub const IMPORT_TYPEOF : i32 = 8;
+/// The text between two JSX tags is white space with a line break in it, which means nothing.
+pub const ONLY_WHITE_SPACE : i32 = 16;
+/// `@param [name]`
+pub const BRACKETED : i32 = 32;
+/// `@param name {type}`
+pub const NAME_FIRST : i32 = 64;
+/// `@typedef {Object[]} name`
+pub const ARRAY_TYPE : i32 = 128;
+
+struct NodeRecord {
+  kind: SyntaxKind,
+  flags: i32,
+  start: i32,
+  end: i32,
+  parent: Node,
+  // The first slot of the node.
+  slots: i32,
+  // The name of an identifier, or the text that a literal stands for.
+  text: Name,
+  // The operator of a unary expression, or the keyword that a node starts with.
+  token: SyntaxKind,
+  // The token flags of a literal, or bits such as `MULTI_LINE`.
+  details: i32,
+}
+
+impl Copy for NodeRecord {}
+
+struct ListRecord {
+  start: i32,
+  end: i32,
+  // Where the nodes are in `elements`.
+  first: i32,
+  count: i32,
+  // Whether the token that starts the list was not there.
+  is_missing: bool,
+}
+
+impl Copy for ListRecord {}
+
+/// How large the tree was, so that the parser can take back what it added since.
+pub struct TreeSize {
+  records: i32,
+  slots: i32,
+  lists: i32,
+  elements: i32,
+}
+
+impl Copy for TreeSize {}
+
+pub struct Tree {
+  records: Vec<NodeRecord>,
+  slots: Vec<i32>,
+  lists: Vec<ListRecord>,
+  elements: Vec<Node>,
+}
+
+/// How many slots a node of this kind has.
+fn slot_count(kind: SyntaxKind) -> i32 {
+  let row = kind.code() - FIRST_LAYOUT_KIND;
+  if row < 0 {
+    return 0;
+  }
+  return SLOT_COUNTS[row];
+}
+
+impl Tree {
+  pub fn new() -> Tree {
+    let mut tree = Tree {
+      records: Vec<NodeRecord>::new(),
+      slots: Vec<i32>::new(),
+      lists: Vec<ListRecord>::new(),
+      elements: Vec<Node>::new()
+    };
+    tree.add(SyntaxKind::Unknown);
+    tree.lists.push(ListRecord {
+      start: 0,
+      end: 0,
+      first: 0,
+      count: 0,
+      is_missing: false
+    });
+    return tree;
+  }
+
+  /// How many nodes there are, with node 0.
+  pub fn len(self: &Tree) -> i32 {
+    return self.records.len();
+  }
+
+  /// Adds a node that holds nothing yet.
+  pub fn add(self: &mut Tree, kind: SyntaxKind) -> Node {
+    let node = Node { number: self.records.len() };
+    self.records.push(NodeRecord {
+      kind: kind,
+      flags: NODE_NONE,
+      start: 0,
+      end: 0,
+      parent: Node::none(),
+      slots: self.slots.len(),
+      text: Name::empty(),
+      token: SyntaxKind::Unknown,
+      details: 0
+    });
+    for _i in 0..slot_count(kind) {
+      self.slots.push(0);
+    }
+    return node;
+  }
+
+  /// Adds a list of the nodes of `from`, from number `first` on.
+  pub fn add_list(self: &mut Tree, start: i32, end: i32, from: &Vec<Node>, first: i32) -> NodeList {
+    let list = NodeList { number: self.lists.len() };
+    self.lists.push(ListRecord {
+      start: start,
+      end: end,
+      first: self.elements.len(),
+      count: from.len() - first,
+      is_missing: false
+    });
+    for i in first..from.len() {
+      self.elements.push(from[i]);
+    }
+    return list;
+  }
+
+  /// Adds an empty list at a place where a list had to start and did not.
+  pub fn add_missing_list(self: &mut Tree, at: i32) -> NodeList {
+    let list = NodeList { number: self.lists.len() };
+    self.lists.push(ListRecord {
+      start: at,
+      end: at,
+      first: self.elements.len(),
+      count: 0,
+      is_missing: true
+    });
+    return list;
+  }
+
+  pub fn size(self: &Tree) -> TreeSize {
+    return TreeSize {
+      records: self.records.len(),
+      slots: self.slots.len(),
+      lists: self.lists.len(),
+      elements: self.elements.len()
+    };
+  }
+
+  /// Takes back what was added since the tree had this size.
+  pub fn shrink(self: &mut Tree, size: TreeSize) -> void {
+    self.records.truncate(size.records);
+    self.slots.truncate(size.slots);
+    self.lists.truncate(size.lists);
+    self.elements.truncate(size.elements);
+  }
+
+  pub fn kind(self: &Tree, node: Node) -> SyntaxKind {
+    return self.records[node.number].kind;
+  }
+
+  pub fn is(self: &Tree, node: Node, kind: SyntaxKind) -> bool {
+    return self.records[node.number].kind == kind;
+  }
+
+  pub fn flags(self: &Tree, node: Node) -> i32 {
+    return self.records[node.number].flags;
+  }
+
+  pub fn has_flag(self: &Tree, node: Node, flag: i32) -> bool {
+    return self.records[node.number].flags & flag != 0;
+  }
+
+  /// Where the node starts, with the white space and comments before it.
+  pub fn start(self: &Tree, node: Node) -> i32 {
+    return self.records[node.number].start;
+  }
+
+  pub fn end(self: &Tree, node: Node) -> i32 {
+    return self.records[node.number].end;
+  }
+
+  pub fn parent(self: &Tree, node: Node) -> Node {
+    return self.records[node.number].parent;
+  }
+
+  /// The name of an identifier, or the text that a literal stands for.
+  pub fn text(self: &Tree, node: Node) -> Name {
+    return self.records[node.number].text;
+  }
+
+  /// The operator of a unary expression, or the keyword that a node starts with.
+  pub fn token(self: &Tree, node: Node) -> SyntaxKind {
+    return self.records[node.number].token;
+  }
+
+  /// The token flags of a literal, or bits such as `MULTI_LINE`.
+  pub fn details(self: &Tree, node: Node) -> i32 {
+    return self.records[node.number].details;
+  }
+
+  pub fn has_detail(self: &Tree, node: Node, detail: i32) -> bool {
+    return self.records[node.number].details & detail != 0;
+  }
+
+  /// Whether there is no node, or one that the parser made up for a part that is not in the text.
+  pub fn is_missing(self: &Tree, node: Node) -> bool {
+    let record = self.records.get_ref(node.number);
+    return record.start == record.end && record.start >= 0 && record.kind != SyntaxKind::EndOfFile;
+  }
+
+  pub fn set_range(self: &mut Tree, node: Node, start: i32, end: i32) -> void {
+    self.records[node.number].start = start;
+    self.records[node.number].end = end;
+  }
+
+  pub fn add_flags(self: &mut Tree, node: Node, flags: i32) -> void {
+    self.records[node.number].flags |= flags;
+  }
+
+  pub fn set_flags(self: &mut Tree, node: Node, flags: i32) -> void {
+    self.records[node.number].flags = flags;
+  }
+
+  pub fn set_parent(self: &mut Tree, node: Node, parent: Node) -> void {
+    self.records[node.number].parent = parent;
+  }
+
+  pub fn set_text(self: &mut Tree, node: Node, text: Name) -> void {
+    self.records[node.number].text = text;
+  }
+
+  pub fn set_token(self: &mut Tree, node: Node, token: SyntaxKind) -> void {
+    self.records[node.number].token = token;
+  }
+
+  pub fn set_details(self: &mut Tree, node: Node, details: i32) -> void {
+    self.records[node.number].details = details;
+  }
+
+  /// The slot of a field, or -1 when nodes of this kind do not have it.
+  fn slot(self: &Tree, node: Node, field: Field) -> i32 {
+    let record = self.records.get_ref(node.number);
+    let row = record.kind.code() - FIRST_LAYOUT_KIND;
+    if row < 0 {
+      return -1;
+    }
+    let place = i32::from(FIELD_SLOTS[row * FIELD_COUNT + field.code()]);
+    if place < 0 {
+      return -1;
+    }
+    return record.slots + place;
+  }
+
+  /// Makes `child` a part of `node`, and `node` its parent. The child can be none.
+  pub fn set(self: &mut Tree, node: Node, field: Field, child: Node) -> void {
+    let slot = self.slot(node, field);
+    self.slots[slot] = child.number;
+    if child.exists() {
+      self.records[child.number].parent = node;
+    }
+  }
+
+  /// Makes the nodes of `list` parts of `node`, and `node` their parent. The list can be none.
+  pub fn set_list(self: &mut Tree, node: Node, field: Field, list: NodeList) -> void {
+    let slot = self.slot(node, field);
+    self.slots[slot] = -list.number;
+    let record = self.lists[list.number];
+    for i in record.first..record.first + record.count {
+      self.records[self.elements[i].number].parent = node;
+    }
+  }
+
+  /// The node that is this part of `node`, or none.
+  pub fn child(self: &Tree, node: Node, field: Field) -> Node {
+    let slot = self.slot(node, field);
+    if slot < 0 {
+      return Node::none();
+    }
+    return Node { number: self.slots[slot] };
+  }
+
+  /// The list that is this part of `node`, or none.
+  pub fn list_at(self: &Tree, node: Node, field: Field) -> NodeList {
+    let slot = self.slot(node, field);
+    if slot < 0 {
+      return NodeList::none();
+    }
+    return NodeList { number: -self.slots[slot] };
+  }
+
+  /// How many nodes the list has.
+  pub fn count(self: &Tree, list: NodeList) -> i32 {
+    return self.lists[list.number].count;
+  }
+
+  pub fn item(self: &Tree, list: NodeList, index: i32) -> Node {
+    return self.elements[self.lists[list.number].first + index];
+  }
+
+  /// The last node of the list, or none when it is empty.
+  pub fn last(self: &Tree, list: NodeList) -> Node {
+    let record = self.lists[list.number];
+    if record.count == 0 {
+      return Node::none();
+    }
+    return self.elements[record.first + record.count - 1];
+  }
+
+  /// Where the list starts, with the white space and comments before the first node.
+  pub fn list_start(self: &Tree, list: NodeList) -> i32 {
+    return self.lists[list.number].start;
+  }
+
+  pub fn list_end(self: &Tree, list: NodeList) -> i32 {
+    return self.lists[list.number].end;
+  }
+
+  /// Whether the parser made the list up, because the token that starts it is not in the text.
+  pub fn is_missing_list(self: &Tree, list: NodeList) -> bool {
+    return self.lists[list.number].is_missing;
+  }
+
+  /// The nodes of a list, for a `for` loop.
+  pub fn items(self: &Tree, list: NodeList) -> Items {
+    let record = self.lists[list.number];
+    return Items {
+      tree: self,
+      at: record.first,
+      end: record.first + record.count
+    };
+  }
+
+  /// The nodes that `node` holds, in the order of their fields.
+  pub fn children(self: &Tree, node: Node) -> Children {
+    let record = self.records[node.number];
+    return Children {
+      tree: self,
+      slot: record.slots,
+      last_slot: record.slots + slot_count(record.kind),
+      item: 0,
+      last_item: 0
+    };
+  }
+
+  pub fn left(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::Left);
+  }
+
+  pub fn right(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::Right);
+  }
+
+  pub fn expression(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::Expression);
+  }
+
+  pub fn then_statement(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::ThenStatement);
+  }
+
+  pub fn else_statement(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::ElseStatement);
+  }
+
+  pub fn statement(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::Statement);
+  }
+
+  pub fn initializer(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::Initializer);
+  }
+
+  pub fn condition(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::Condition);
+  }
+
+  pub fn incrementor(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::Incrementor);
+  }
+
+  pub fn await_modifier(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::AwaitModifier);
+  }
+
+  pub fn label(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::Label);
+  }
+
+  pub fn case_block(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::CaseBlock);
+  }
+
+  pub fn clauses(self: &Tree, node: Node) -> NodeList {
+    return self.list_at(node, Field::Clauses);
+  }
+
+  pub fn statements(self: &Tree, node: Node) -> NodeList {
+    return self.list_at(node, Field::Statements);
+  }
+
+  pub fn try_block(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::TryBlock);
+  }
+
+  pub fn catch_clause(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::CatchClause);
+  }
+
+  pub fn finally_block(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::FinallyBlock);
+  }
+
+  pub fn variable_declaration(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::VariableDeclaration);
+  }
+
+  pub fn block(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::Block);
+  }
+
+  pub fn modifiers(self: &Tree, node: Node) -> NodeList {
+    return self.list_at(node, Field::Modifiers);
+  }
+
+  pub fn declaration_list(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::DeclarationList);
+  }
+
+  pub fn name(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::Name);
+  }
+
+  pub fn exclamation_token(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::ExclamationToken);
+  }
+
+  pub fn type_node(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::Type);
+  }
+
+  pub fn declarations(self: &Tree, node: Node) -> NodeList {
+    return self.list_at(node, Field::Declarations);
+  }
+
+  pub fn elements(self: &Tree, node: Node) -> NodeList {
+    return self.list_at(node, Field::Elements);
+  }
+
+  pub fn dot_dot_dot_token(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::DotDotDotToken);
+  }
+
+  pub fn question_token(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::QuestionToken);
+  }
+
+  pub fn property_name(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::PropertyName);
+  }
+
+  pub fn asterisk_token(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::AsteriskToken);
+  }
+
+  pub fn type_parameters(self: &Tree, node: Node) -> NodeList {
+    return self.list_at(node, Field::TypeParameters);
+  }
+
+  pub fn parameters(self: &Tree, node: Node) -> NodeList {
+    return self.list_at(node, Field::Parameters);
+  }
+
+  pub fn full_signature(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::FullSignature);
+  }
+
+  pub fn body(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::Body);
+  }
+
+  pub fn heritage_clauses(self: &Tree, node: Node) -> NodeList {
+    return self.list_at(node, Field::HeritageClauses);
+  }
+
+  pub fn members(self: &Tree, node: Node) -> NodeList {
+    return self.list_at(node, Field::Members);
+  }
+
+  pub fn types(self: &Tree, node: Node) -> NodeList {
+    return self.list_at(node, Field::Types);
+  }
+
+  pub fn import_clause(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::ImportClause);
+  }
+
+  pub fn module_specifier(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::ModuleSpecifier);
+  }
+
+  pub fn attributes(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::Attributes);
+  }
+
+  pub fn postfix_token(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::PostfixToken);
+  }
+
+  pub fn operator_token(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::OperatorToken);
+  }
+
+  pub fn operand(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::Operand);
+  }
+
+  pub fn equals_greater_than_token(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::EqualsGreaterThanToken);
+  }
+
+  pub fn when_true(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::WhenTrue);
+  }
+
+  pub fn colon_token(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::ColonToken);
+  }
+
+  pub fn when_false(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::WhenFalse);
+  }
+
+  pub fn question_dot_token(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::QuestionDotToken);
+  }
+
+  pub fn argument_expression(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::ArgumentExpression);
+  }
+
+  pub fn type_arguments(self: &Tree, node: Node) -> NodeList {
+    return self.list_at(node, Field::TypeArguments);
+  }
+
+  pub fn arguments(self: &Tree, node: Node) -> NodeList {
+    return self.list_at(node, Field::Arguments);
+  }
+
+  pub fn head(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::Head);
+  }
+
+  pub fn template_spans(self: &Tree, node: Node) -> NodeList {
+    return self.list_at(node, Field::TemplateSpans);
+  }
+
+  pub fn literal(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::Literal);
+  }
+
+  pub fn tag(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::Tag);
+  }
+
+  pub fn template(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::Template);
+  }
+
+  pub fn properties(self: &Tree, node: Node) -> NodeList {
+    return self.list_at(node, Field::Properties);
+  }
+
+  pub fn equals_token(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::EqualsToken);
+  }
+
+  pub fn object_assignment_initializer(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::ObjectAssignmentInitializer);
+  }
+
+  pub fn check_type(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::CheckType);
+  }
+
+  pub fn extends_type(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::ExtendsType);
+  }
+
+  pub fn true_type(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::TrueType);
+  }
+
+  pub fn false_type(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::FalseType);
+  }
+
+  pub fn type_parameter(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::TypeParameter);
+  }
+
+  pub fn element_type(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::ElementType);
+  }
+
+  pub fn object_type(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::ObjectType);
+  }
+
+  pub fn index_type(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::IndexType);
+  }
+
+  pub fn type_name(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::TypeName);
+  }
+
+  pub fn asserts_modifier(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::AssertsModifier);
+  }
+
+  pub fn parameter_name(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::ParameterName);
+  }
+
+  pub fn value(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::Value);
+  }
+
+  pub fn attribute_list(self: &Tree, node: Node) -> NodeList {
+    return self.list_at(node, Field::AttributeList);
+  }
+
+  pub fn expr_name(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::ExprName);
+  }
+
+  pub fn readonly_token(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::ReadonlyToken);
+  }
+
+  pub fn name_type(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::NameType);
+  }
+
+  pub fn tuple_name_source(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::TupleNameSource);
+  }
+
+  pub fn opening_element(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::OpeningElement);
+  }
+
+  pub fn jsx_children(self: &Tree, node: Node) -> NodeList {
+    return self.list_at(node, Field::Children);
+  }
+
+  pub fn closing_element(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::ClosingElement);
+  }
+
+  pub fn namespace(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::Namespace);
+  }
+
+  pub fn tag_name(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::TagName);
+  }
+
+  pub fn opening_fragment(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::OpeningFragment);
+  }
+
+  pub fn closing_fragment(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::ClosingFragment);
+  }
+
+  pub fn comment(self: &Tree, node: Node) -> NodeList {
+    return self.list_at(node, Field::Comment);
+  }
+
+  pub fn tags(self: &Tree, node: Node) -> NodeList {
+    return self.list_at(node, Field::Tags);
+  }
+
+  pub fn type_expression(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::TypeExpression);
+  }
+
+  pub fn constraint(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::Constraint);
+  }
+
+  pub fn name_expression(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::NameExpression);
+  }
+
+  pub fn class_name(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::ClassName);
+  }
+
+  pub fn module_reference(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::ModuleReference);
+  }
+
+  pub fn export_clause(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::ExportClause);
+  }
+
+  pub fn argument(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::Argument);
+  }
+
+  pub fn qualifier(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::Qualifier);
+  }
+
+  pub fn named_bindings(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::NamedBindings);
+  }
+
+  pub fn default_type(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::DefaultType);
+  }
+
+  pub fn this_arg(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::ThisArg);
+  }
+
+  pub fn jsdoc_property_tags(self: &Tree, node: Node) -> NodeList {
+    return self.list_at(node, Field::JSDocPropertyTags);
+  }
+
+  pub fn end_of_file_token(self: &Tree, node: Node) -> Node {
+    return self.child(node, Field::EndOfFileToken);
+  }
+}
+
+/// The nodes of a list, one after the other.
+pub struct Items {
+  tree: &Tree,
+  // Places in `elements`.
+  at: i32,
+  end: i32,
+}
+
+impl Iterator for Items {
+  type Item = Node;
+
+  fn next(self: &mut Items) -> Option<Node> {
+    if self.at >= self.end {
+      return Option<Node>::None();
+    }
+    self.at += 1;
+    return Option<Node>::Some(self.tree.elements[self.at - 1]);
+  }
+}
+
+/// The nodes that a node holds, one after the other.
+pub struct Children {
+  tree: &Tree,
+  slot: i32,
+  last_slot: i32,
+  // Places in `elements`, while a list is not finished.
+  item: i32,
+  last_item: i32,
+}
+
+impl Iterator for Children {
+  type Item = Node;
+
+  fn next(self: &mut Children) -> Option<Node> {
+    while true {
+      if self.item < self.last_item {
+        self.item += 1;
+        return Option<Node>::Some(self.tree.elements[self.item - 1]);
+      }
+      if self.slot >= self.last_slot {
+        return Option<Node>::None();
+      }
+      let value = self.tree.slots[self.slot];
+      self.slot += 1;
+      if value > 0 {
+        return Option<Node>::Some(Node { number: value });
+      }
+      let list = self.tree.lists[-value];
+      self.item = list.first;
+      self.last_item = list.first + list.count;
+    }
+    return Option<Node>::None();
+  }
+}

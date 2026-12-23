@@ -1,0 +1,478 @@
+// JSX: elements such as `<a b="c">text</a>` in an expression.
+//
+// Between the tags, the scanner reads text and not tokens. So after each `>` the parser must tell
+// it which of the two comes next, which depends on whether the element is inside another one.
+import core::marker;
+import std::vec;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::list_kind;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::parse_expressions;
+import tsvx::syntax::parse_lists;
+import tsvx::syntax::parse_types;
+import tsvx::syntax::parser;
+import tsvx::syntax::token_flags;
+import tsvx::syntax::tree;
+
+/// Where an element stands.
+pub enum JsxPlace {
+  // Between the tags of another element.
+  Child,
+  Expression,
+  // In an expression that can have only one element, such as the value of an attribute.
+  SingleExpression,
+}
+
+impl Copy for JsxPlace {}
+
+impl JsxPlace {
+  fn is_child(self: JsxPlace) -> bool {
+    return match self {
+      JsxPlace::Child => {
+        true
+      },
+      _ => {
+        false
+      }
+    };
+  }
+
+  /// Whether to look for more elements that follow without anything around them.
+  fn allows_siblings(self: JsxPlace) -> bool {
+    return match self {
+      JsxPlace::Expression => {
+        true
+      },
+      _ => {
+        false
+      }
+    };
+  }
+}
+
+/// What an element has between its tags.
+struct Content {
+  children : NodeList,
+  // The closing tag, if a child has read it as its own.
+  closing : Node,
+}
+
+impl Copy for Content {}
+
+/// Reads an element or a fragment. `outer` is the opening tag of the element around it, if there is
+/// one.
+pkg fn parse_jsx(p: &mut Parser, place: JsxPlace, outer: Node) -> Node {
+  let start = p.start();
+  let mut node = parse_element(p, place, outer);
+  if !place.allows_siblings() {
+    return node;
+  }
+  // `<a/><b/>` needs an element around it. Read the elements as if there was a `,` between them, so
+  // that the error can be about all of them. The last pair is made first.
+  let first = p.pending.len();
+  p.pending.push(node);
+  while p.at(SyntaxKind::LessThanToken) {
+    node = parse_element(p, place, Node::none());
+    p.pending.push(node);
+  }
+  let error_start = p.first_token_of(p.pending[first]);
+  let mut i = p.pending.len() - 2;
+  while i >= first {
+    let left = p.pending[i];
+    let comma = p.tree.add(SyntaxKind::CommaToken);
+    let middle = p.tree.start(node);
+    p.tree.set_range(comma, middle, middle);
+    p.error_at(
+      Message::JSX_expressions_must_have_one_parent_element,
+      error_start,
+      p.tree.end(node)
+    );
+    let left_start = p.tree.start(left);
+    node = add_binary(p, Start::at(left_start), left, comma, node);
+    i -= 1;
+  }
+  p.pending.truncate(first);
+  return node;
+}
+
+fn parse_element(p: &mut Parser, place: JsxPlace, outer: Node) -> Node {
+  let start = p.start();
+  let opening = parse_opening(p, place);
+  if p.tree.is(opening, SyntaxKind::JsxSelfClosingElement) {
+    return opening;
+  }
+  if p.tree.is(opening, SyntaxKind::JsxOpeningFragment) {
+    let content = parse_children(p, opening);
+    let closing = parse_closing_fragment(p, place);
+    let node = p.tree.add(SyntaxKind::JsxFragment);
+    p.tree.set(node, Field::OpeningFragment, opening);
+    p.tree.set_list(node, Field::Children, content.children);
+    p.tree.set(node, Field::ClosingFragment, closing);
+    return p.finish(node, start);
+  }
+  let content = parse_children(p, opening);
+  let closing = if content.closing.exists() {
+    content.closing
+  } else {
+    parse_closing(p, place, opening, outer)
+  };
+  let node = p.tree.add(SyntaxKind::JsxElement);
+  p.tree.set(node, Field::OpeningElement, opening);
+  p.tree.set_list(node, Field::Children, content.children);
+  p.tree.set(node, Field::ClosingElement, closing);
+  return p.finish(node, start);
+}
+
+/// Whether two tags have the same name.
+fn have_same_name(p: &Parser, first: Node, second: Node) -> bool {
+  return is_same_name(p, p.tree.tag_name(first), p.tree.tag_name(second));
+}
+
+fn is_same_name(p: &Parser, first: Node, second: Node) -> bool {
+  if !p.tree.is(second, p.tree.kind(first)) {
+    return false;
+  }
+  return match p.tree.kind(first) {
+    SyntaxKind::Identifier => {
+      p.tree.text(first) == p.tree.text(second)
+    },
+    SyntaxKind::JsxNamespacedName => {
+      is_same_name(p, p.tree.namespace(first), p.tree.namespace(second)) && is_same_name(p, p.tree.name(first), p.tree.name(second))
+    },
+    SyntaxKind::PropertyAccessExpression => {
+      is_same_name(p, p.tree.name(first), p.tree.name(second)) && is_same_name(p, p.tree.expression(first), p.tree.expression(second))
+    },
+    _ => {
+      true
+    }
+  };
+}
+
+// What is between the tags.
+
+fn parse_children(p: &mut Parser, opening: Node) -> Content {
+  let start = p.position();
+  let first = p.pending.len();
+  let mut closing = Node::none();
+  p.open_lists.push(ListKind::JsxChildren);
+  while !closing.exists() {
+    let kind = p.scanner.rescan_jsx();
+    let child = parse_child(p, kind, opening);
+    if !child.exists() {
+      break;
+    }
+    p.pending.push(child);
+    if has_taken_closing(p, child, opening) {
+      closing = give_back_closing(p, child);
+    }
+  }
+  p.open_lists.pop();
+  let children = if closing.exists() {
+    let end = p.tree.end(p.pending[p.pending.len() - 1]);
+    let list = p.tree.add_list(start, end, &p.pending, first);
+    p.pending.truncate(first);
+    list
+  } else {
+    p.finish_list(start, first)
+  };
+  return Content { children: children, closing: closing };
+}
+
+/// Whether an element ends with the closing tag of the element around it, as the `b` does in
+/// `<a><b></a>`.
+fn has_taken_closing(p: &Parser, child: Node, opening: Node) -> bool {
+  if !p.tree.is(child, SyntaxKind::JsxElement) || !p.tree.is(opening, SyntaxKind::JsxOpeningElement) {
+    return false;
+  }
+  let closing = p.tree.closing_element(child);
+  return !have_same_name(p, p.tree.opening_element(child), closing) && have_same_name(p, opening, closing);
+}
+
+/// Ends the element before the closing tag that is not its own, and gives that tag.
+fn give_back_closing(p: &mut Parser, child: Node) -> Node {
+  let closing = p.tree.closing_element(child);
+  let start = p.tree.start(child);
+  let end = p.tree.list_end(p.tree.jsx_children(child));
+  let name = p.missing_identifier_at(end);
+  let own_closing = p.tree.add(SyntaxKind::JsxClosingElement);
+  p.tree.set(own_closing, Field::TagName, name);
+  p.finish_at(own_closing, end, end);
+  p.tree.set(child, Field::ClosingElement, own_closing);
+  p.tree.set_range(child, start, end);
+  p.tree.set_flags(child, p.context);
+  return closing;
+}
+
+/// Reads a child, or gives no node at the end of the element. `kind` is what the scanner found.
+fn parse_child(p: &mut Parser, kind: SyntaxKind, opening: Node) -> Node {
+  return match kind {
+    SyntaxKind::JsxText => {
+      parse_text(p)
+    },
+    SyntaxKind::JsxTextAllWhiteSpaces => {
+      parse_text(p)
+    },
+    SyntaxKind::OpenBraceToken => {
+      parse_braces(p, JsxPlace::Child)
+    },
+    SyntaxKind::LessThanToken => {
+      parse_jsx(p, JsxPlace::Child, opening)
+    },
+    SyntaxKind::EndOfFile => {
+      report_open_element(p, opening);
+      Node::none()
+    },
+    _ => {
+      Node::none()
+    }
+  };
+}
+
+/// Reports an element that has no end, at its opening tag.
+fn report_open_element(p: &mut Parser, opening: Node) -> void {
+  if p.tree.is(opening, SyntaxKind::JsxOpeningFragment) {
+    p.error_with_trivia(Message::JSX_fragment_has_no_corresponding_closing_tag, opening);
+    return;
+  }
+  let name = p.tree.tag_name(opening);
+  let end = p.tree.end(name);
+  let start = p.first_token_of(name);
+  p.error_about_at(
+    Message::JSX_element_0_has_no_corresponding_closing_tag,
+    p.text_of(name),
+    if start < end { start } else { end },
+    end
+  );
+}
+
+fn parse_text(p: &mut Parser) -> Node {
+  let start = p.start();
+  let node = p.tree.add(SyntaxKind::JsxText);
+  p.tree.set_text(node, p.scanner.value());
+  if p.at(SyntaxKind::JsxTextAllWhiteSpaces) {
+    p.tree.set_details(node, ONLY_WHITE_SPACE);
+  }
+  p.next_in_jsx();
+  return p.finish(node, start);
+}
+
+/// Reads an expression between braces, as a child or as the value of an attribute.
+fn parse_braces(p: &mut Parser, place: JsxPlace) -> Node {
+  let start = p.start();
+  if !p.expect(SyntaxKind::OpenBraceToken) {
+    return Node::none();
+  }
+  let mut dots = Node::none();
+  let mut expression = Node::none();
+  if !p.at(SyntaxKind::CloseBraceToken) {
+    if place.is_child() {
+      dots = p.take_node(SyntaxKind::DotDotDotToken);
+    }
+    // There can be no `,` in it, which the checker reports.
+    expression = parse_expression(p);
+  }
+  if !place.is_child() {
+    p.expect(SyntaxKind::CloseBraceToken);
+  } else if p.expect_here(SyntaxKind::CloseBraceToken) {
+    p.next_in_jsx();
+  }
+  let node = p.tree.add(SyntaxKind::JsxExpression);
+  p.tree.set(node, Field::DotDotDotToken, dots);
+  p.tree.set(node, Field::Expression, expression);
+  return p.finish(node, start);
+}
+
+// Tags.
+
+/// Goes on from the last `>` of an element, to the text or to the code after it.
+fn next_after_element(p: &mut Parser, place: JsxPlace) -> void {
+  if place.is_child() {
+    p.next_in_jsx();
+  } else {
+    p.next();
+  }
+}
+
+fn parse_opening(p: &mut Parser, place: JsxPlace) -> Node {
+  let start = p.start();
+  p.expect(SyntaxKind::LessThanToken);
+  if p.at(SyntaxKind::GreaterThanToken) {
+    p.next_in_jsx();
+    let node = p.tree.add(SyntaxKind::JsxOpeningFragment);
+    return p.finish(node, start);
+  }
+  let name = parse_tag_name(p);
+  let type_arguments = if p.in_context(NODE_JAVASCRIPT_FILE) {
+    NodeList::none()
+  } else {
+    parse_type_arguments(p)
+  };
+  let attributes = parse_attributes(p);
+  let kind = if p.at(SyntaxKind::GreaterThanToken) {
+    p.next_in_jsx();
+    SyntaxKind::JsxOpeningElement
+  } else {
+    p.expect(SyntaxKind::SlashToken);
+    if p.expect_here(SyntaxKind::GreaterThanToken) {
+      next_after_element(p, place);
+    }
+    SyntaxKind::JsxSelfClosingElement
+  };
+  let node = p.tree.add(kind);
+  p.tree.set(node, Field::TagName, name);
+  p.tree.set_list(node, Field::TypeArguments, type_arguments);
+  p.tree.set(node, Field::Attributes, attributes);
+  return p.finish(node, start);
+}
+
+fn parse_closing(p: &mut Parser, place: JsxPlace, opening: Node, outer: Node) -> Node {
+  let start = p.start();
+  p.expect(SyntaxKind::LessThanSlashToken);
+  let name = parse_tag_name(p);
+  let is_same = is_same_name(p, p.tree.tag_name(opening), name);
+  if p.expect_here(SyntaxKind::GreaterThanToken) {
+    if is_same {
+      next_after_element(p, place);
+    } else {
+      p.next();
+    }
+  }
+  let node = p.tree.add(SyntaxKind::JsxClosingElement);
+  p.tree.set(node, Field::TagName, name);
+  p.finish(node, start);
+  if !is_same {
+    report_other_closing(p, opening, node, outer);
+  }
+  return node;
+}
+
+/// Reports that the two tags of an element have different names. If the closing tag is that of the
+/// element around it, the error is about the opening tag.
+fn report_other_closing(p: &mut Parser, opening: Node, closing: Node, outer: Node) -> void {
+  let name = p.tree.tag_name(opening);
+  let is_of_outer = outer.exists() && p.tree.is(outer, SyntaxKind::JsxOpeningElement) && have_same_name(p, closing, outer);
+  let place = if is_of_outer { name } else { p.tree.tag_name(closing) };
+  let message = if is_of_outer {
+    Message::JSX_element_0_has_no_corresponding_closing_tag
+  } else {
+    Message::Expected_corresponding_JSX_closing_tag_for_0
+  };
+  p.error_about_at(message, p.text_of(name), p.tree.start(place), p.tree.end(place));
+}
+
+fn parse_closing_fragment(p: &mut Parser, place: JsxPlace) -> Node {
+  let start = p.start();
+  p.expect(SyntaxKind::LessThanSlashToken);
+  if p.at(SyntaxKind::GreaterThanToken) {
+    next_after_element(p, place);
+  } else {
+    p.error(Message::Expected_corresponding_closing_tag_for_JSX_fragment);
+  }
+  let node = p.tree.add(SyntaxKind::JsxClosingFragment);
+  return p.finish(node, start);
+}
+
+/// Reads the name of an element, such as `a`, `a:b`, `a.b` or `this`.
+fn parse_tag_name(p: &mut Parser) -> Node {
+  let start = p.start();
+  p.extend_jsx_name();
+  let is_this = p.at(SyntaxKind::ThisKeyword);
+  let mut node = parse_name(p);
+  if p.at(SyntaxKind::ColonToken) {
+    return parse_namespaced_name(p, start, node);
+  }
+  if is_this {
+    node = p.tree.add(SyntaxKind::ThisKeyword);
+    p.finish(node, start);
+  }
+  while p.take(SyntaxKind::DotToken) {
+    if !is_name_missing_after_dot(p) && !p.at(SyntaxKind::PrivateIdentifier) {
+      report_escape(p);
+    }
+    let name = parse_name_after_dot(p, false);
+    let access = p.add_with_expression(SyntaxKind::PropertyAccessExpression, node);
+    p.tree.set(access, Field::Name, name);
+    node = p.finish(access, start);
+  }
+  return node;
+}
+
+/// Reads a part of a name. A `-` can be in it.
+fn parse_name(p: &mut Parser) -> Node {
+  if p.at(SyntaxKind::PrivateIdentifier) {
+    p.error(Message::Identifier_expected);
+    p.next();
+    return p.missing_identifier();
+  }
+  report_escape(p);
+  return p.word();
+}
+
+fn report_escape(p: &mut Parser) -> void {
+  if p.scanner.has_flag(UNICODE_ESCAPE | EXTENDED_UNICODE_ESCAPE) {
+    p.error(Message::Unicode_escape_sequence_cannot_appear_here);
+  }
+}
+
+/// Reads the `:b` of `a:b`.
+fn parse_namespaced_name(p: &mut Parser, start: Start, namespace: Node) -> Node {
+  p.next();
+  p.extend_jsx_name();
+  let name = parse_name(p);
+  let node = p.tree.add(SyntaxKind::JsxNamespacedName);
+  p.tree.set(node, Field::Namespace, namespace);
+  p.tree.set(node, Field::Name, name);
+  return p.finish(node, start);
+}
+
+// Attributes.
+
+fn parse_attributes(p: &mut Parser) -> Node {
+  let start = p.start();
+  let attributes = parse_list(p, ListKind::JsxAttributes);
+  let node = p.tree.add(SyntaxKind::JsxAttributes);
+  p.tree.set_list(node, Field::Properties, attributes);
+  return p.finish(node, start);
+}
+
+/// Reads `a="b"`, `a={b}`, `a` or `{...a}`.
+pkg fn parse_jsx_attribute(p: &mut Parser) -> Node {
+  let start = p.start();
+  if p.take(SyntaxKind::OpenBraceToken) {
+    p.expect(SyntaxKind::DotDotDotToken);
+    let expression = parse_expression(p);
+    p.expect(SyntaxKind::CloseBraceToken);
+    let node = p.add_with_expression(SyntaxKind::JsxSpreadAttribute, expression);
+    return p.finish(node, start);
+  }
+  p.extend_jsx_name();
+  let mut name = parse_name(p);
+  if p.at(SyntaxKind::ColonToken) {
+    name = parse_namespaced_name(p, start, name);
+  }
+  let value = parse_attribute_value(p);
+  let node = p.tree.add(SyntaxKind::JsxAttribute);
+  p.tree.set(node, Field::Name, name);
+  p.tree.set(node, Field::Initializer, value);
+  return p.finish(node, start);
+}
+
+fn parse_attribute_value(p: &mut Parser) -> Node {
+  if !p.at(SyntaxKind::EqualsToken) {
+    return Node::none();
+  }
+  p.next_as_jsx_value();
+  if p.at(SyntaxKind::StringLiteral) {
+    return p.literal();
+  }
+  if p.at(SyntaxKind::OpenBraceToken) {
+    return parse_braces(p, JsxPlace::SingleExpression);
+  }
+  if p.at(SyntaxKind::LessThanToken) {
+    return parse_jsx(p, JsxPlace::SingleExpression, Node::none());
+  }
+  p.error(Message::X_or_JSX_element_expected);
+  return Node::none();
+}

@@ -1,0 +1,95 @@
+// What makes a source file a module.
+import std::string;
+import std::vec;
+import tsvx::syntax::kind;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::parser;
+import tsvx::syntax::source_file;
+import tsvx::syntax::tree;
+import tsvx::text::names;
+
+/// The node that makes the file a module, or none if the file is a script.
+pkg fn find_module_mark(p: &mut Parser, root: Node, options: ParseOptions) -> Node {
+  let statements = p.tree.statements(root);
+  for statement in p.tree.items(statements) {
+    if is_module_statement(&p.tree, statement) {
+      return statement;
+    }
+  }
+  if p.tree.has_flag(root, NODE_POSSIBLY_CONTAINS_IMPORT_META) {
+    let meta = p.scanner.intern_word(String::from_literal("meta"));
+    let found = find_import_meta(&p.tree, root, meta);
+    if found.exists() {
+      return found;
+    }
+  }
+  if options.is_declaration {
+    return Node::none();
+  }
+  if options.is_module_with_jsx {
+    let found = find_jsx(&p.tree, root);
+    if found.exists() {
+      return found;
+    }
+  }
+  return if options.is_always_module { root } else { Node::none() };
+}
+
+/// Whether a statement imports or exports something.
+fn is_module_statement(tree: &Tree, node: Node) -> bool {
+  return match tree.kind(node) {
+    SyntaxKind::ImportDeclaration => {
+      true
+    },
+    SyntaxKind::ExportDeclaration => {
+      true
+    },
+    SyntaxKind::ExportAssignment => {
+      true
+    },
+    SyntaxKind::ImportEqualsDeclaration => {
+      tree.is(tree.module_reference(node), SyntaxKind::ExternalModuleReference) || is_exported(tree, node)
+    },
+    _ => {
+      is_exported(tree, node)
+    }
+  };
+}
+
+fn is_exported(tree: &Tree, node: Node) -> bool {
+  for modifier in tree.items(tree.modifiers(node)) {
+    if tree.is(modifier, SyntaxKind::ExportKeyword) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// The first `import.meta` in a node.
+fn find_import_meta(tree: &Tree, node: Node, meta: Name) -> Node {
+  if tree.is(node, SyntaxKind::MetaProperty) && tree.token(node) == SyntaxKind::ImportKeyword && tree.text(tree.name(node)) == meta {
+    return node;
+  }
+  for child in tree.children(node) {
+    let found = find_import_meta(tree, child, meta);
+    if found.exists() {
+      return found;
+    }
+  }
+  return Node::none();
+}
+
+/// The first JSX element or fragment in a node.
+fn find_jsx(tree: &Tree, node: Node) -> Node {
+  let kind = tree.kind(node);
+  if kind == SyntaxKind::JsxOpeningElement || kind == SyntaxKind::JsxSelfClosingElement || kind == SyntaxKind::JsxFragment {
+    return node;
+  }
+  for child in tree.children(node) {
+    let found = find_jsx(tree, child);
+    if found.exists() {
+      return found;
+    }
+  }
+  return Node::none();
+}

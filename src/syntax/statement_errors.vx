@@ -1,0 +1,175 @@
+// What to say when a statement does not end where it could.
+import core::option;
+import std::string;
+import std::vec;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::keywords;
+import tsvx::syntax::kind;
+import tsvx::syntax::parser;
+import tsvx::syntax::tree;
+import tsvx::text::characters;
+import tsvx::text::names;
+import tsvx::text::spelling;
+
+/// Reports that there must be a `;` after an expression. If the expression is a single word, it may
+/// be a keyword that is misspelled or in a wrong place.
+pkg fn report_missing_semicolon(p: &mut Parser, node: Node) -> void {
+  if p.tree.is(node, SyntaxKind::TaggedTemplateExpression) {
+    // This was meant to be the string in `module "name" {`.
+    let template = p.tree.template(node);
+    p.error_about_node(
+      Message::Module_declaration_names_may_only_use_or_quoted_strings,
+      template
+    );
+    return;
+  }
+  if !p.tree.is(node, SyntaxKind::Identifier) || p.tree.text(node) == Name::empty() {
+    p.error_expected(SyntaxKind::SemicolonToken);
+    return;
+  }
+  match kind_of_name(p.tree.text(node)) {
+    SyntaxKind::ConstKeyword => {
+      p.error_about_node(Message::Variable_declaration_not_allowed_at_this_location, node);
+    },
+    SyntaxKind::LetKeyword => {
+      p.error_about_node(Message::Variable_declaration_not_allowed_at_this_location, node);
+    },
+    SyntaxKind::VarKeyword => {
+      p.error_about_node(Message::Variable_declaration_not_allowed_at_this_location, node);
+    },
+    // What comes after `declare` has reported an error of its own.
+    SyntaxKind::DeclareKeyword => {},
+    SyntaxKind::InterfaceKeyword => {
+      report_wrong_name(
+        p,
+        SyntaxKind::OpenBraceToken,
+        Message::Interface_must_be_given_a_name,
+        Message::Interface_name_cannot_be_0
+      );
+    },
+    SyntaxKind::IsKeyword => {
+      let start = p.first_token_of(node);
+      let end = p.scanner.start();
+      p.error_at(
+        Message::A_type_predicate_is_only_allowed_in_return_type_position_for_functions_and_methods,
+        start,
+        end
+      );
+    },
+    SyntaxKind::ModuleKeyword => {
+      report_wrong_namespace(p);
+    },
+    SyntaxKind::NamespaceKeyword => {
+      report_wrong_namespace(p);
+    },
+    SyntaxKind::TypeKeyword => {
+      report_wrong_name(
+        p,
+        SyntaxKind::EqualsToken,
+        Message::Type_alias_must_be_given_a_name,
+        Message::Type_alias_name_cannot_be_0
+      );
+    },
+    _ => {
+      report_unknown_word(p, node);
+    }
+  }
+}
+
+/// Reports that a declaration has no name, if what follows the name is already there, or a name that
+/// it cannot have.
+fn report_wrong_name(
+  p: &mut Parser,
+  after_name: SyntaxKind,
+  no_name: Message,
+  wrong_name: Message
+) -> void {
+  if p.at(after_name) {
+    p.error(no_name);
+  } else {
+    let name = p.text_of_name(p.scanner.value());
+    p.error_about(wrong_name, name);
+  }
+}
+
+fn report_wrong_namespace(p: &mut Parser) -> void {
+  report_wrong_name(
+    p,
+    SyntaxKind::OpenBraceToken,
+    Message::Namespace_must_be_given_a_name,
+    Message::Namespace_name_cannot_be_0
+  );
+}
+
+fn report_unknown_word(p: &mut Parser, node: Node) -> void {
+  let word = p.text_of_name(p.tree.text(node));
+  let start = p.first_token_of(node);
+  let end = p.tree.end(node);
+  match keyword_like(&word) {
+    Option<Vec<u8>>::Some(suggestion) => {
+      p.error_about_at(
+        Message::Unknown_keyword_or_identifier_Did_you_mean_0,
+        suggestion,
+        start,
+        end
+      );
+    },
+    Option<Vec<u8>>::None => {
+      // The scanner has reported a character that it does not know.
+      if !p.at(SyntaxKind::Unknown) {
+        p.error_at(Message::Unexpected_keyword_or_identifier, start, end);
+      }
+    }
+  }
+}
+
+/// Whether `a` comes before `b` in a dictionary.
+fn comes_before(a: &String, b: &String) -> bool {
+  let mut i = 0;
+  while i < a.len() && i < b.len() {
+    if a.byte(i) != b.byte(i) {
+      return a.byte(i) < b.byte(i);
+    }
+    i += 1;
+  }
+  return a.len() < b.len();
+}
+
+/// The keyword that a word was meant to be, or the keyword and the name that it was meant to be with
+/// a space between them, as in `constx`. Shorter keywords than three letters are too common.
+fn keyword_like(word: &Vec<u8>) -> Option<Vec<u8>> {
+  let mut speller = Speller::new(word);
+  let mut best = -1;
+  let mut start_of_word = -1;
+  for number in 0..KEYWORD_COUNT {
+    let keyword = keyword_at(number).text();
+    if keyword.len() < 3 {
+      continue;
+    }
+    match speller.try_word(&keyword.to_bytes()) {
+      Fit::Better => {
+        best = number;
+      },
+      Fit::Same => {
+        if comes_before(&keyword, &keyword_at(best).text()) {
+          best = number;
+        }
+      },
+      Fit::Worse => {}
+    }
+    if start_of_word < 0 && word.len() > keyword.len() + 2 && starts_with(word, 0, &keyword) {
+      start_of_word = number;
+    }
+  }
+  if best >= 0 {
+    return Option<Vec<u8>>::Some(keyword_at(best).text().to_bytes());
+  }
+  if start_of_word >= 0 {
+    let keyword = keyword_at(start_of_word).text();
+    let mut both = keyword.to_bytes();
+    both.push(SPACE as u8);
+    push_range(&mut both, word, keyword.len(), word.len());
+    return Option<Vec<u8>>::Some(both);
+  }
+  return Option<Vec<u8>>::None();
+}

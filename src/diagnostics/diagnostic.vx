@@ -11,6 +11,49 @@ pub struct Diagnostic {
   // What stands for `{0}`, `{1}` and so on in the text of the message. These are bytes, because
   // they can hold a part of a source file, which need not be UTF-8.
   pub get arguments : Vec<Vec<u8>>,
+  // More places that have to do with the message, each with a message of its own.
+  pub get related : Vec<Diagnostic>,
+}
+
+impl Diagnostic {
+  /// A message about `length` bytes from `start` on, whose text has no `{0}`.
+  pub fn new(message: Message, start: i32, length: i32) -> Diagnostic {
+    return Diagnostic {
+      message : message,
+      start : start,
+      length : length,
+      arguments : Vec<Vec<u8>>::new(),
+      related : Vec<Diagnostic>::new()
+    };
+  }
+
+  /// A message whose text has a `{0}`, which `argument` stands for.
+  pub fn about(message: Message, start: i32, length: i32, argument: Vec<u8>) -> Diagnostic {
+    let mut diagnostic = Diagnostic::new(message, start, length);
+    diagnostic.arguments.push(argument);
+    return diagnostic;
+  }
+
+  /// Adds another place, with a message about it.
+  pub fn relate(self: &mut Diagnostic, other: Diagnostic) -> void {
+    self.related.push(other);
+  }
+
+  pub fn copy(self: &Diagnostic) -> Diagnostic {
+    let mut result = Diagnostic::new(self.message, self.start, self.length);
+    for i in 0..self.arguments.len() {
+      let argument = self.arguments.get_ref(i);
+      let mut text = Vec<u8>::with_capacity(argument.len());
+      for j in 0..argument.len() {
+        text.push(argument[j]);
+      }
+      result.arguments.push(text);
+    }
+    for i in 0..self.related.len() {
+      result.related.push(self.related.get_ref(i).copy());
+    }
+    return result;
+  }
 }
 
 /// The syntax errors of a file, in the order in which the parser found them.
@@ -21,13 +64,16 @@ pub struct SyntaxErrors {
   list : Vec<Diagnostic>,
   // Whether an error was found, or left out, since the parser last asked.
   failed : bool,
+  // The errors before this one are those of an earlier try to read the file.
+  first : i32,
 }
 
 impl SyntaxErrors {
   pub fn new() -> SyntaxErrors {
     return SyntaxErrors {
       list : Vec<Diagnostic>::new(),
-      failed : false
+      failed : false,
+      first : 0
     };
   }
 
@@ -37,6 +83,26 @@ impl SyntaxErrors {
 
   pub fn get(self: &SyntaxErrors, index: i32) -> &Diagnostic {
     return self.list.get_ref(index);
+  }
+
+  /// Adds an error, even if it starts where the last one does.
+  pub fn add(self: &mut SyntaxErrors, error: Diagnostic) -> void {
+    self.list.push(error);
+  }
+
+  /// Starts a new list. The errors of the old one stay in their places before it until `end_restart`.
+  pub fn restart(self: &mut SyntaxErrors) -> void {
+    self.first = self.list.len();
+  }
+
+  /// Removes the errors of the old list.
+  pub fn end_restart(self: &mut SyntaxErrors) -> void {
+    let count = self.list.len() - self.first;
+    for i in 0..count {
+      self.list.swap(i, self.first + i);
+    }
+    self.list.truncate(count);
+    self.first = 0;
   }
 
   /// Forgets the errors from number `count` on, when the parser goes back to try something else.
@@ -53,9 +119,10 @@ impl SyntaxErrors {
     self.failed = failed;
   }
 
-  /// Adds an error about `length` bytes from `start` on, whose text has no `{0}`.
-  pub fn report(self: &mut SyntaxErrors, message: Message, start: i32, length: i32) -> void {
-    self.report_with(message, start, length, Vec<Vec<u8>>::new());
+  /// Adds an error about `length` bytes from `start` on, whose text has no `{0}`. Says whether it was
+  /// added.
+  pub fn report(self: &mut SyntaxErrors, message: Message, start: i32, length: i32) -> bool {
+    return self.report_with(message, start, length, Vec<Vec<u8>>::new());
   }
 
   /// Adds an error whose text has a `{0}`, which `argument` stands for.
@@ -65,10 +132,10 @@ impl SyntaxErrors {
     start: i32,
     length: i32,
     argument: Vec<u8>
-  ) -> void {
+  ) -> bool {
     let mut arguments = Vec<Vec<u8>>::new();
     arguments.push(argument);
-    self.report_with(message, start, length, arguments);
+    return self.report_with(message, start, length, arguments);
   }
 
   /// Adds an error with any number of arguments.
@@ -78,17 +145,43 @@ impl SyntaxErrors {
     start: i32,
     length: i32,
     arguments: Vec<Vec<u8>>
-  ) -> void {
+  ) -> bool {
     self.failed = true;
     let count = self.list.len();
-    if count > 0 && self.list.get_ref(count - 1).start == start {
-      return;
+    if count > self.first && self.list.get_ref(count - 1).start == start {
+      return false;
     }
     self.list.push(Diagnostic {
       message : message,
       start : start,
       length : length,
-      arguments : arguments
+      arguments : arguments,
+      related : Vec<Diagnostic>::new()
+    });
+    return true;
+  }
+
+  /// The code of the last error, or 0 when there is none.
+  pub fn last_code(self: &SyntaxErrors) -> i32 {
+    let count = self.list.len();
+    return if count == 0 { 0 } else { self.list.get_ref(count - 1).message.code() };
+  }
+
+  /// Adds another place, with a message about it, to the last error.
+  pub fn relate(
+    self: &mut SyntaxErrors,
+    message: Message,
+    start: i32,
+    length: i32,
+    arguments: Vec<Vec<u8>>
+  ) -> void {
+    let last = self.list.len() - 1;
+    self.list[last].related.push(Diagnostic {
+      message : message,
+      start : start,
+      length : length,
+      arguments : arguments,
+      related : Vec<Diagnostic>::new()
     });
   }
 }

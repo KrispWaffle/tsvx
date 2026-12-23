@@ -1,0 +1,216 @@
+// The smallest expressions: names, literals, arrays, objects, functions and classes.
+import core::option;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::list_kind;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::parse_classes;
+import tsvx::syntax::parse_expressions;
+import tsvx::syntax::parse_functions;
+import tsvx::syntax::parse_lists;
+import tsvx::syntax::parse_members;
+import tsvx::syntax::parse_modifiers;
+import tsvx::syntax::parse_templates;
+import tsvx::syntax::parser;
+import tsvx::syntax::scanner;
+import tsvx::syntax::token_flags;
+import tsvx::syntax::tree;
+
+/// Reads an expression that has no other one before it.
+pkg fn parse_primary(p: &mut Parser) -> Node {
+  let kind = p.token;
+  if kind == SyntaxKind::ThisKeyword || kind == SyntaxKind::SuperKeyword || kind == SyntaxKind::NullKeyword || kind == SyntaxKind::TrueKeyword || kind == SyntaxKind::FalseKeyword {
+    return p.take_as_node();
+  }
+  if kind == SyntaxKind::NumericLiteral || kind == SyntaxKind::BigIntLiteral || kind == SyntaxKind::StringLiteral {
+    return p.literal();
+  }
+  match kind {
+    SyntaxKind::NoSubstitutionTemplateLiteral => {
+      if p.scanner.has_flag(INVALID_TOKEN) {
+        // Read it again, to report the wrong escapes.
+        p.read_template(false);
+      }
+      return p.literal();
+    },
+    SyntaxKind::TemplateHead => {
+      return parse_template(p, false);
+    },
+    SyntaxKind::OpenParenToken => {
+      return parse_parentheses(p);
+    },
+    SyntaxKind::OpenBracketToken => {
+      return parse_array(p);
+    },
+    SyntaxKind::OpenBraceToken => {
+      return parse_object(p);
+    },
+    SyntaxKind::AsyncKeyword => {
+      if is_next_on_line(p, SyntaxKind::FunctionKeyword) {
+        return parse_function_expression(p);
+      }
+    },
+    SyntaxKind::FunctionKeyword => {
+      return parse_function_expression(p);
+    },
+    SyntaxKind::AtToken => {
+      return parse_decorated_class(p);
+    },
+    SyntaxKind::ClassKeyword => {
+      let start = p.start();
+      return parse_class(p, start, NodeList::none(), SyntaxKind::ClassExpression);
+    },
+    SyntaxKind::NewKeyword => {
+      return parse_new(p);
+    },
+    SyntaxKind::PrivateIdentifier => {
+      return p.private_name();
+    },
+    SyntaxKind::SlashToken => {
+      if p.read_regular_expression() {
+        return p.literal();
+      }
+    },
+    SyntaxKind::SlashEqualsToken => {
+      if p.read_regular_expression() {
+        return p.literal();
+      }
+    },
+    _ => {}
+  }
+  return p.identifier_or(Message::Expression_expected);
+}
+
+/// Reads `(a)`.
+fn parse_parentheses(p: &mut Parser) -> Node {
+  let start = p.start();
+  p.next();
+  let expression = parse_expression_with_in(p);
+  p.expect(SyntaxKind::CloseParenToken);
+  let node = p.add_with_expression(SyntaxKind::ParenthesizedExpression, expression);
+  return p.finish_with_jsdoc(node, start);
+}
+
+/// Reads `[a, b]`.
+pkg fn parse_array(p: &mut Parser) -> Node {
+  return parse_elements(
+    p,
+    SyntaxKind::ArrayLiteralExpression,
+    SyntaxKind::OpenBracketToken,
+    SyntaxKind::CloseBracketToken
+  );
+}
+
+/// Reads `{ a: b }`.
+pkg fn parse_object(p: &mut Parser) -> Node {
+  return parse_elements(
+    p,
+    SyntaxKind::ObjectLiteralExpression,
+    SyntaxKind::OpenBraceToken,
+    SyntaxKind::CloseBraceToken
+  );
+}
+
+/// Reads an array or an object, from its first bracket to its last one.
+fn parse_elements(p: &mut Parser, kind: SyntaxKind, open: SyntaxKind, close: SyntaxKind) -> Node {
+  let start = p.start();
+  let position = p.scanner.start();
+  let has_open = p.expect(open);
+  let is_multi_line = p.is_after_line_break();
+  let is_array = kind == SyntaxKind::ArrayLiteralExpression;
+  let elements = if is_array {
+    parse_delimited_list(p, ListKind::ArrayElements)
+  } else {
+    parse_delimited_list(p, ListKind::ObjectMembers)
+  };
+  p.expect_closing(open, close, has_open, position);
+  let node = p.tree.add(kind);
+  if is_multi_line {
+    p.tree.set_details(node, MULTI_LINE);
+  }
+  if is_array {
+    p.tree.set_list(node, Field::Elements, elements);
+  } else {
+    p.tree.set_list(node, Field::Properties, elements);
+  }
+  return p.finish(node, start);
+}
+
+/// Reads an element of an array: an expression, `...a`, or nothing between two commas.
+pkg fn parse_array_element(p: &mut Parser) -> Node {
+  let start = p.start();
+  if p.take(SyntaxKind::DotDotDotToken) {
+    let expression = parse_assignment(p);
+    let node = p.add_with_expression(SyntaxKind::SpreadElement, expression);
+    return p.finish(node, start);
+  }
+  if p.at(SyntaxKind::CommaToken) {
+    let node = p.tree.add(SyntaxKind::OmittedExpression);
+    return p.finish(node, start);
+  }
+  return parse_assignment(p);
+}
+
+/// Reads a member of an object. The marks `?` and `!` after its name are for the checker to report.
+pkg fn parse_object_member(p: &mut Parser) -> Node {
+  let start = p.start();
+  if p.take(SyntaxKind::DotDotDotToken) {
+    let expression = parse_assignment(p);
+    let node = p.add_with_expression(SyntaxKind::SpreadAssignment, expression);
+    return p.finish_with_jsdoc(node, start);
+  }
+  let modifiers = parse_modifiers(p, ModifierRules::with_decorators());
+  if take_modifier(p, SyntaxKind::GetKeyword) {
+    return parse_accessor(p, start, modifiers, SyntaxKind::GetAccessor, false);
+  }
+  if take_modifier(p, SyntaxKind::SetKeyword) {
+    return parse_accessor(p, start, modifiers, SyntaxKind::SetAccessor, false);
+  }
+  let asterisk = p.take_node(SyntaxKind::AsteriskToken);
+  let can_be_short = p.at_identifier();
+  let name = parse_property_name(p);
+  let mark = if p.at(SyntaxKind::QuestionToken) || p.at(SyntaxKind::ExclamationToken) {
+    p.take_as_node()
+  } else {
+    Node::none()
+  };
+  if asterisk.exists() || p.at(SyntaxKind::OpenParenToken) || p.at(SyntaxKind::LessThanToken) {
+    return parse_method(p, start, modifiers, asterisk, name, mark, Option<Message>::None());
+  }
+  let node = if can_be_short && !p.at(SyntaxKind::ColonToken) {
+    parse_short_property(p)
+  } else {
+    p.expect(SyntaxKind::ColonToken);
+    let value = parse_assignment_with_in(p);
+    let node = p.tree.add(SyntaxKind::PropertyAssignment);
+    p.tree.set(node, Field::Initializer, value);
+    node
+  };
+  p.tree.set_list(node, Field::Modifiers, modifiers);
+  p.tree.set(node, Field::Name, name);
+  p.tree.set(node, Field::PostfixToken, mark);
+  return p.finish_with_jsdoc(node, start);
+}
+
+/// Reads what follows the name in `{ a }` or `{ a = b }`. The second one is only for a pattern on
+/// the left side of `=`.
+fn parse_short_property(p: &mut Parser) -> Node {
+  let equals = p.take_node(SyntaxKind::EqualsToken);
+  let initializer = if equals.exists() { parse_assignment_with_in(p) } else { Node::none() };
+  let node = p.tree.add(SyntaxKind::ShorthandPropertyAssignment);
+  p.tree.set(node, Field::EqualsToken, equals);
+  p.tree.set(node, Field::ObjectAssignmentInitializer, initializer);
+  return node;
+}
+
+/// Reads a class expression with decorators.
+fn parse_decorated_class(p: &mut Parser) -> Node {
+  let start = p.start();
+  let modifiers = parse_modifiers(p, ModifierRules::with_decorators());
+  if p.at(SyntaxKind::ClassKeyword) {
+    return parse_class(p, start, modifiers, SyntaxKind::ClassExpression);
+  }
+  p.error_before(Message::Expression_expected);
+  return p.missing_identifier();
+}

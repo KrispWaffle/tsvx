@@ -1,0 +1,223 @@
+// Variables, and the patterns that take values apart.
+import core::option;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::check_javascript;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::list_kind;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::parse_expressions;
+import tsvx::syntax::parse_functions;
+import tsvx::syntax::parse_lists;
+import tsvx::syntax::parse_types;
+import tsvx::syntax::parser;
+import tsvx::syntax::tree;
+
+/// Whether `let` starts variables here. It can also be a name.
+pkg fn is_let_declaration(p: &mut Parser) -> bool {
+  let state = p.mark();
+  p.next();
+  let found = p.at_binding_name() || p.at(SyntaxKind::OpenBraceToken) || p.at(SyntaxKind::OpenBracketToken);
+  p.rewind(state);
+  return found;
+}
+
+/// Whether `using` starts variables here. `using [x]` does not, because it reads an element.
+pkg fn is_using_declaration(p: &mut Parser) -> bool {
+  let state = p.mark();
+  let found = is_variable_after_using(p, false);
+  p.rewind(state);
+  return found;
+}
+
+pkg fn is_await_using_declaration(p: &mut Parser) -> bool {
+  let state = p.mark();
+  let found = p.next() == SyntaxKind::UsingKeyword && is_variable_after_using(p, false);
+  p.rewind(state);
+  return found;
+}
+
+/// Goes on from `using`, and says whether a variable follows. In the head of a `for`, `using of x`
+/// goes through the elements of `x`, unless `of` is surely the name of the variable.
+fn is_variable_after_using(p: &mut Parser, in_loop: bool) -> bool {
+  p.next();
+  if in_loop && p.at(SyntaxKind::OfKeyword) {
+    p.next();
+    return p.at(SyntaxKind::EqualsToken) || p.at(SyntaxKind::SemicolonToken) || p.at(SyntaxKind::ColonToken);
+  }
+  return (p.at_binding_name() || p.at(SyntaxKind::OpenBraceToken)) && !p.is_after_line_break();
+}
+
+/// Whether the head of a `for` starts with variables.
+pkg fn is_loop_variable(p: &mut Parser) -> bool {
+  if p.at(SyntaxKind::UsingKeyword) {
+    let state = p.mark();
+    let found = is_variable_after_using(p, true);
+    p.rewind(state);
+    return found;
+  }
+  if p.at(SyntaxKind::AwaitKeyword) {
+    return is_await_using_declaration(p);
+  }
+  return p.at(SyntaxKind::VarKeyword) || p.at(SyntaxKind::LetKeyword) || p.at(SyntaxKind::ConstKeyword);
+}
+
+pkg fn parse_variable_statement(p: &mut Parser, start: Start, modifiers: NodeList) -> Node {
+  let list = parse_variable_list(p, false);
+  p.expect_semicolon();
+  let node = p.tree.add(SyntaxKind::VariableStatement);
+  p.tree.set_list(node, Field::Modifiers, modifiers);
+  p.tree.set(node, Field::DeclarationList, list);
+  p.finish_with_jsdoc(node, start);
+  check_javascript(p, node);
+  return node;
+}
+
+/// Reads `var`, `let`, `const`, `using` or `await using`, and the variables.
+pkg fn parse_variable_list(p: &mut Parser, in_loop: bool) -> Node {
+  let start = p.start();
+  let mut flags = NODE_NONE;
+  if p.at(SyntaxKind::LetKeyword) {
+    flags = NODE_LET;
+  } else if p.at(SyntaxKind::ConstKeyword) {
+    flags = NODE_CONST;
+  } else if p.at(SyntaxKind::UsingKeyword) {
+    flags = NODE_USING;
+  } else if p.at(SyntaxKind::AwaitKeyword) {
+    flags = NODE_AWAIT_USING;
+    p.next();
+  }
+  p.next();
+  let variables = if p.at(SyntaxKind::OfKeyword) && is_name_and_end_of_head(p) {
+    // `for (let of x)` has no variable, and is not a variable with the name `of`.
+    p.missing_list()
+  } else {
+    let context = p.context;
+    p.set_context(NODE_DISALLOW_IN_CONTEXT, in_loop);
+    let kind = if in_loop { ListKind::LoopVariables } else { ListKind::Variables };
+    let list = parse_delimited_list(p, kind);
+    p.context = context;
+    list
+  };
+  let node = p.tree.add(SyntaxKind::VariableDeclarationList);
+  p.tree.add_flags(node, flags);
+  p.tree.set_list(node, Field::Declarations, variables);
+  return p.finish(node, start);
+}
+
+fn is_name_and_end_of_head(p: &mut Parser) -> bool {
+  let state = p.mark();
+  p.next();
+  let found = p.at_identifier() && p.next() == SyntaxKind::CloseParenToken;
+  p.rewind(state);
+  return found;
+}
+
+/// Reads one variable. `allows_exclamation` tells whether it can be `name!: type`.
+pkg fn parse_variable(p: &mut Parser, allows_exclamation: bool) -> Node {
+  let start = p.start();
+  let name = parse_binding_name(
+    p,
+    Option<Message>::Some(Message::Private_identifiers_are_not_allowed_in_variable_declarations)
+  );
+  let exclamation = if allows_exclamation && p.tree.is(name, SyntaxKind::Identifier) && !p.is_after_line_break() {
+    p.take_node(SyntaxKind::ExclamationToken)
+  } else {
+    Node::none()
+  };
+  let type_node = parse_type_annotation(p);
+  let initializer = if p.at(SyntaxKind::InKeyword) || p.at(SyntaxKind::OfKeyword) {
+    Node::none()
+  } else {
+    parse_initializer(p)
+  };
+  let node = p.tree.add(SyntaxKind::VariableDeclaration);
+  p.tree.set(node, Field::Name, name);
+  p.tree.set(node, Field::ExclamationToken, exclamation);
+  p.tree.set(node, Field::Type, type_node);
+  p.tree.set(node, Field::Initializer, initializer);
+  p.finish_with_jsdoc(node, start);
+  check_javascript(p, node);
+  return node;
+}
+
+/// Reads the name of a variable, or a pattern. `private_message` is the error for a `#name`.
+pkg fn parse_binding_name(p: &mut Parser, private_message: Option<Message>) -> Node {
+  if p.at(SyntaxKind::OpenBracketToken) {
+    return parse_pattern(
+      p,
+      SyntaxKind::ArrayBindingPattern,
+      ListKind::ArrayBindings,
+      SyntaxKind::CloseBracketToken
+    );
+  }
+  if p.at(SyntaxKind::OpenBraceToken) {
+    return parse_pattern(
+      p,
+      SyntaxKind::ObjectBindingPattern,
+      ListKind::ObjectBindings,
+      SyntaxKind::CloseBraceToken
+    );
+  }
+  return p.binding_name(private_message);
+}
+
+fn parse_pattern(p: &mut Parser, kind: SyntaxKind, elements: ListKind, close: SyntaxKind) -> Node {
+  let start = p.start();
+  p.next();
+  let context = p.context;
+  p.set_context(NODE_DISALLOW_IN_CONTEXT, false);
+  let list = parse_delimited_list(p, elements);
+  p.context = context;
+  p.expect(close);
+  let node = p.tree.add(kind);
+  p.tree.set_list(node, Field::Elements, list);
+  return p.finish(node, start);
+}
+
+pkg fn parse_array_binding(p: &mut Parser) -> Node {
+  let start = p.start();
+  if p.at(SyntaxKind::CommaToken) {
+    // An element that is left out, as in `[, x]`.
+    let node = p.tree.add(SyntaxKind::BindingElement);
+    return p.finish(node, start);
+  }
+  let dots = p.take_node(SyntaxKind::DotDotDotToken);
+  let name = parse_binding_name(p, Option<Message>::None());
+  let initializer = parse_initializer(p);
+  let node = p.tree.add(SyntaxKind::BindingElement);
+  p.tree.set(node, Field::DotDotDotToken, dots);
+  p.tree.set(node, Field::Name, name);
+  p.tree.set(node, Field::Initializer, initializer);
+  return p.finish(node, start);
+}
+
+pkg fn parse_object_binding(p: &mut Parser) -> Node {
+  let start = p.start();
+  let dots = p.take_node(SyntaxKind::DotDotDotToken);
+  let can_be_name = p.at_binding_name();
+  let mut property = parse_property_name(p);
+  let name = if can_be_name && !p.at(SyntaxKind::ColonToken) {
+    let name = property;
+    property = Node::none();
+    name
+  } else {
+    p.expect(SyntaxKind::ColonToken);
+    parse_binding_name(p, Option<Message>::None())
+  };
+  let initializer = parse_initializer(p);
+  let node = p.tree.add(SyntaxKind::BindingElement);
+  p.tree.set(node, Field::DotDotDotToken, dots);
+  p.tree.set(node, Field::PropertyName, property);
+  p.tree.set(node, Field::Name, name);
+  p.tree.set(node, Field::Initializer, initializer);
+  return p.finish(node, start);
+}
+
+/// Reads `= x` if it is there.
+pkg fn parse_initializer(p: &mut Parser) -> Node {
+  if p.take(SyntaxKind::EqualsToken) {
+    return parse_assignment(p);
+  }
+  return Node::none();
+}

@@ -1,0 +1,302 @@
+// Prints the syntax trees of source files, for tools/check/compare.py, which compares them with the
+// trees that TypeScript's own parser makes.
+//
+// Use: trees <file with paths> [show]
+//
+// For each file it prints a number that depends on the whole tree and on all errors. With `show` it
+// prints the tree and the errors too.
+import core::convert;
+import core::option;
+import core::result;
+import std::io;
+import std::root;
+import std::string;
+import std::vec;
+import tsvx::diagnostics::diagnostic;
+import tsvx::diagnostics::messages;
+import tsvx::files::kinds;
+import tsvx::files::read;
+import tsvx::syntax::file_comments;
+import tsvx::syntax::kind;
+import tsvx::syntax::source_file;
+import tsvx::syntax::tree;
+import tsvx::text::characters;
+import tsvx::text::names;
+import tsvx::text::number;
+
+fn push_field(out: &mut Vec<u8>, value: i32) -> void {
+  push_decimal(out, value as u64, 1);
+  out.push(SPACE as u8);
+}
+
+fn push_word(out: &mut Vec<u8>, word: String) -> void {
+  push_text(out, &word);
+}
+
+fn push_value(out: &mut Vec<u8>, names: &Names, name: Name) -> void {
+  let text = names.text(name);
+  for i in 0..text.len() {
+    if text[i] < 32 {
+      push_word(out, String::from_literal("\\"));
+      push_hex(out, i32::from(text[i]), 2);
+    } else {
+      out.push(text[i]);
+    }
+  }
+}
+
+// The bits of `details` that TypeScript keeps for a literal of this kind.
+fn kept_details(kind: SyntaxKind) -> i32 {
+  if kind == SyntaxKind::StringLiteral {
+    return 72716;
+  }
+  if kind == SyntaxKind::NumericLiteral || kind == SyntaxKind::BigIntLiteral {
+    return 25584;
+  }
+  if kind == SyntaxKind::RegularExpressionLiteral {
+    return 4;
+  }
+  if kind == SyntaxKind::NoSubstitutionTemplateLiteral || kind == SyntaxKind::TemplateHead || kind == SyntaxKind::TemplateMiddle || kind == SyntaxKind::TemplateTail {
+    return 7180;
+  }
+  return 255;
+}
+
+// A number that depends on where the lists of a node are.
+fn list_sum(tree: &Tree, node: Node) -> i32 {
+  let mut lists = Vec<NodeList>::new();
+  lists.push(tree.arguments(node));
+  lists.push(tree.attribute_list(node));
+  lists.push(tree.clauses(node));
+  lists.push(tree.declarations(node));
+  lists.push(tree.elements(node));
+  lists.push(tree.heritage_clauses(node));
+  lists.push(tree.jsx_children(node));
+  lists.push(tree.members(node));
+  lists.push(tree.modifiers(node));
+  lists.push(tree.parameters(node));
+  lists.push(tree.properties(node));
+  lists.push(tree.statements(node));
+  lists.push(tree.template_spans(node));
+  lists.push(tree.type_arguments(node));
+  lists.push(tree.type_parameters(node));
+  lists.push(tree.types(node));
+  let mut sum = 0;
+  for i in 0..lists.len() {
+    let list = lists[i];
+    if list.exists() {
+      sum += tree.list_start(list) + tree.list_end(list) * 3 + 1;
+    }
+  }
+  return sum;
+}
+
+fn push_node(out: &mut Vec<u8>, file: &SourceFile, node: Node, depth: i32) -> void {
+  let tree = &file.tree;
+  for _i in 0..depth {
+    out.push(SPACE as u8);
+  }
+  let kind = tree.kind(node);
+  push_field(out, kind.code());
+  push_field(out, tree.start(node));
+  push_field(out, tree.end(node));
+  push_field(out, tree.flags(node));
+  push_field(out, tree.token(node).code());
+  push_field(out, tree.details(node) & kept_details(kind));
+  push_field(out, list_sum(tree, node));
+  let mut has_parents = 1;
+  for child in tree.children(node) {
+    if tree.parent(child) != node {
+      has_parents = 0;
+    }
+  }
+  push_field(out, has_parents);
+  push_value(out, &file.names, tree.text(node));
+  out.push(LINE_FEED as u8);
+  for child in tree.children(node) {
+    push_node(out, file, child, depth + 1);
+  }
+}
+
+fn push_diagnostic(out: &mut Vec<u8>, error: &Diagnostic) -> void {
+  push_field(out, error.message.code());
+  push_field(out, error.start);
+  push_decimal(out, error.length as u64, 1);
+  for i in 0..error.arguments.len() {
+    let argument = error.arguments.get_ref(i);
+    out.push(SPACE as u8);
+    push_range(out, argument, 0, argument.len());
+  }
+  out.push(LINE_FEED as u8);
+  for i in 0..error.related.len() {
+    push_word(out, String::from_literal("+"));
+    push_diagnostic(out, error.related.get_ref(i));
+  }
+}
+
+fn push_references(out: &mut Vec<u8>, comments: &FileComments) -> void {
+  for turn in 0..3 {
+    for i in 0..comments.references.len() {
+      let reference = comments.references[i];
+      let place = match reference.kind {
+        ReferenceKind::File => {
+          0
+        },
+        ReferenceKind::Types => {
+          1
+        },
+        ReferenceKind::Library => {
+          2
+        }
+      };
+      if place != turn {
+        continue;
+      }
+      push_word(
+        out,
+        if turn == 0 {
+          String::from_literal("path ")
+        } else if turn == 1 {
+          String::from_literal("types ")
+        } else {
+          String::from_literal("lib ")
+        }
+      );
+      push_field(out, reference.start);
+      push_field(out, reference.end);
+      // The numbers that TypeScript gives to CommonJS and to ES modules.
+      push_field(
+        out,
+        match reference.mode {
+          ResolutionMode::Default => {
+            0
+          },
+          ResolutionMode::Import => {
+            99
+          },
+          ResolutionMode::Require => {
+            1
+          }
+        }
+      );
+      push_decimal(
+        out,
+        if reference.is_kept { 1u64 } else { 0u64 },
+        1
+      );
+      out.push(LINE_FEED as u8);
+    }
+  }
+}
+
+fn push_comments(out: &mut Vec<u8>, comments: &FileComments) -> void {
+  push_references(out, comments);
+  match comments.check {
+    Option<CheckComment>::Some(check) => {
+      push_word(out, String::from_literal("check "));
+      push_field(
+        out,
+        if check.is_on { 1 } else { 0 }
+      );
+      push_decimal(out, check.start as u64, 1);
+      out.push(LINE_FEED as u8);
+    },
+    Option<CheckComment>::None => {}
+  }
+  for i in 0..comments.jsx.len() {
+    let comment = comments.jsx[i];
+    push_word(
+      out,
+      match comment.setting {
+        JsxSetting::Factory => {
+          String::from_literal("jsx ")
+        },
+        JsxSetting::FragmentFactory => {
+          String::from_literal("jsxfrag ")
+        },
+        JsxSetting::ImportSource => {
+          String::from_literal("jsximportsource ")
+        },
+        JsxSetting::Runtime => {
+          String::from_literal("jsxruntime ")
+        }
+      }
+    );
+    push_field(out, comment.start);
+    push_decimal(out, comment.end as u64, 1);
+    out.push(LINE_FEED as u8);
+  }
+}
+
+fn dump(file: &SourceFile) -> Vec<u8> {
+  let mut out = Vec<u8>::new();
+  push_node(&mut out, file, file.root, 0);
+  for i in 0..file.errors.len() {
+    push_diagnostic(&mut out, file.errors.get(i));
+  }
+  for i in 0..file.javascript_errors.len() {
+    push_word(&mut out, String::from_literal("js "));
+    push_diagnostic(&mut out, file.javascript_errors.get_ref(i));
+  }
+  if file.module_mark.exists() {
+    push_word(&mut out, String::from_literal("module "));
+    push_field(&mut out, file.tree.kind(file.module_mark).code());
+    push_decimal(&mut out, file.tree.start(file.module_mark) as u64, 1);
+    out.push(LINE_FEED as u8);
+  }
+  push_comments(&mut out, &file.comments);
+  push_word(&mut out, String::from_literal("directives "));
+  push_decimal(&mut out, file.directives.len() as u64, 1);
+  out.push(LINE_FEED as u8);
+  return out;
+}
+
+fn hash_of(bytes: &Vec<u8>) -> u32 {
+  let mut hash : u32 = 2166136261;
+  for i in 0..bytes.len() {
+    hash = (hash ^ u32::from(bytes[i])) * 16777619u32;
+  }
+  return hash;
+}
+
+fn options_for(path: &Vec<u8>) -> ParseOptions {
+  return ParseOptions {
+    script: script_kind_of(path),
+    is_declaration: is_declaration_file(path),
+    is_always_module: false,
+    is_module_with_jsx: false
+  };
+}
+
+fn main(root: Root, args: Vec<String>) -> i32 {
+  if args.len() < 2 {
+    eprintln!("Use: trees <file with paths> [show]");
+    return 2;
+  }
+  let shows = args.len() > 2;
+  let list = read_file(&root.files, args.get_ref(1)).expect("cannot read the list of files");
+  let mut output = root.stdout;
+  let mut start = 0;
+  for i in 0..list.len() {
+    if i32::from(list[i]) != LINE_FEED {
+      continue;
+    }
+    let mut path = Vec<u8>::new();
+    push_range(&mut path, &list, start, i);
+    start = i + 1;
+    let path_text = String::from_utf8(&path).expect("a path is not UTF-8");
+    let text = read_file(&root.files, &path_text).expect("cannot read a file");
+    let file = parse_source_file(&text, options_for(&path));
+    let tree = dump(&file);
+    let mut out = Vec<u8>::new();
+    push_decimal(&mut out, u64::from(hash_of(&tree)), 1);
+    out.push(SPACE as u8);
+    push_range(&mut out, &path, 0, path.len());
+    out.push(LINE_FEED as u8);
+    if shows {
+      push_range(&mut out, &tree, 0, tree.len());
+    }
+    output.write_all(&out).expect("cannot write the output");
+  }
+  return 0;
+}

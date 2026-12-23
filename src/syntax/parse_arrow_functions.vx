@@ -1,0 +1,289 @@
+// Arrow functions.
+//
+// `(a, b)` can be the parameters of an arrow function or an expression in parentheses. The first
+// tokens often tell which. If they do not, the parser reads an arrow function, and goes back if
+// something in it cannot be part of one.
+import core::marker;
+import core::option;
+import tsvx::syntax::check_javascript;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::kind_groups;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::parse_expressions;
+import tsvx::syntax::parse_functions;
+import tsvx::syntax::parse_statements;
+import tsvx::syntax::parse_types;
+import tsvx::syntax::parser;
+import tsvx::syntax::tree;
+
+/// Whether an arrow function starts at a token.
+enum Answer {
+  No,
+  Maybe,
+  Yes,
+}
+
+impl Copy for Answer {}
+
+fn yes_or_no(is_yes: bool) -> Answer {
+  return if is_yes { Answer::Yes } else { Answer::No };
+}
+
+/// Reads an arrow function if one starts here, except for `a => b`. For `allows_return_type` see
+/// `parse_assignment_or_arrow`.
+pkg fn parse_arrow_function(p: &mut Parser, allows_return_type: bool) -> Node {
+  match find_arrow_function(p) {
+    Answer::Yes => {
+      return parse_with_parentheses(p, true, true);
+    },
+    Answer::Maybe => {
+      let at = p.scanner.start();
+      if !p.not_arrow_functions.contains(&at) {
+        let state = p.mark();
+        let node = parse_with_parentheses(p, false, allows_return_type);
+        if node.exists() {
+          return node;
+        }
+        p.not_arrow_functions.insert(at);
+        p.rewind(state);
+      }
+    },
+    Answer::No => {}
+  }
+  if p.at(SyntaxKind::AsyncKeyword) && is_async_name_next(p) {
+    let start = p.start();
+    let modifiers = parse_async(p);
+    let parameter = parse_binary(p, LOWEST_PRECEDENCE);
+    return parse_arrow_function_of(p, start, modifiers, parameter, allows_return_type);
+  }
+  return Node::none();
+}
+
+/// Whether `a =>` comes after `async`, on the same line.
+fn is_async_name_next(p: &mut Parser) -> bool {
+  let state = p.mark();
+  p.next();
+  let mut found = false;
+  if !p.is_after_line_break() && p.at_identifier() {
+    p.next_after_name();
+    found = !p.is_after_line_break() && p.at(SyntaxKind::EqualsGreaterThanToken);
+  }
+  p.rewind(state);
+  return found;
+}
+
+fn find_arrow_function(p: &mut Parser) -> Answer {
+  if p.at(SyntaxKind::EqualsGreaterThanToken) {
+    // The parameters are missing. This is still the best guess of what was meant.
+    return Answer::Yes;
+  }
+  if !p.at(SyntaxKind::OpenParenToken) && !p.at(SyntaxKind::LessThanToken) && !p.at(SyntaxKind::AsyncKeyword) {
+    return Answer::No;
+  }
+  let state = p.mark();
+  let answer = look_for_arrow_function(p);
+  p.rewind(state);
+  return answer;
+}
+
+/// Goes on from `(`, `<` or `async`, as far as it takes to find an answer.
+fn look_for_arrow_function(p: &mut Parser) -> Answer {
+  if p.take(SyntaxKind::AsyncKeyword) {
+    if p.is_after_line_break() || !p.at(SyntaxKind::OpenParenToken) && !p.at(SyntaxKind::LessThanToken) {
+      return Answer::No;
+    }
+  }
+  if p.take(SyntaxKind::OpenParenToken) {
+    return look_after_paren(p);
+  }
+  p.next();
+  if !p.at_identifier() && !p.at(SyntaxKind::ConstKeyword) {
+    return Answer::No;
+  }
+  if p.script.has_jsx() {
+    return yes_or_no(is_type_parameter_in_jsx(p));
+  }
+  return Answer::Maybe;
+}
+
+fn look_after_paren(p: &mut Parser) -> Answer {
+  if p.take(SyntaxKind::CloseParenToken) {
+    // `() {` is an arrow function too, with its `=>` forgotten.
+    return yes_or_no(p.at(SyntaxKind::EqualsGreaterThanToken) || p.at(SyntaxKind::ColonToken) || p.at(SyntaxKind::OpenBraceToken));
+  }
+  if p.at(SyntaxKind::OpenBracketToken) || p.at(SyntaxKind::OpenBraceToken) {
+    return Answer::Maybe;
+  }
+  if p.at(SyntaxKind::DotDotDotToken) {
+    return Answer::Yes;
+  }
+  if is_modifier(p.token) && !p.at(SyntaxKind::AsyncKeyword) && is_identifier_next(p) {
+    // A parameter with a modifier, which is an error with a message of its own. In `(readonly as T)`
+    // the word is a name.
+    return yes_or_no(p.next() != SyntaxKind::AsKeyword);
+  }
+  if !p.at_identifier() && !p.at(SyntaxKind::ThisKeyword) {
+    return Answer::No;
+  }
+  p.next();
+  if p.at(SyntaxKind::ColonToken) {
+    return Answer::Yes;
+  }
+  if p.take(SyntaxKind::QuestionToken) {
+    return yes_or_no(p.at(SyntaxKind::ColonToken) || p.at(SyntaxKind::CommaToken) || p.at(SyntaxKind::EqualsToken) || p.at(SyntaxKind::CloseParenToken));
+  }
+  if p.at(SyntaxKind::CommaToken) || p.at(SyntaxKind::EqualsToken) || p.at(SyntaxKind::CloseParenToken) {
+    return Answer::Maybe;
+  }
+  return Answer::No;
+}
+
+fn is_identifier_next(p: &mut Parser) -> bool {
+  let state = p.mark();
+  p.next();
+  let found = p.at_identifier();
+  p.rewind(state);
+  return found;
+}
+
+/// Whether the name after `<` is a type parameter and not an element. In JSX, a type parameter needs
+/// `extends`, `=` or `,` after it, and `<a extends />` is an element.
+fn is_type_parameter_in_jsx(p: &mut Parser) -> bool {
+  p.take(SyntaxKind::ConstKeyword);
+  p.next();
+  if p.take(SyntaxKind::ExtendsKeyword) {
+    return !p.at(SyntaxKind::EqualsToken) && !p.at(SyntaxKind::GreaterThanToken) && !p.at(SyntaxKind::SlashToken);
+  }
+  return p.at(SyntaxKind::CommaToken) || p.at(SyntaxKind::EqualsToken);
+}
+
+/// Reads `async` as a list of modifiers, if it is there.
+fn parse_async(p: &mut Parser) -> NodeList {
+  if !p.at(SyntaxKind::AsyncKeyword) {
+    return NodeList::none();
+  }
+  let modifier = p.take_as_node();
+  return p.list_of(modifier);
+}
+
+/// Reads an arrow function with its parameters in parentheses. If this is not surely one, it gives
+/// no node when it finds something else.
+fn parse_with_parentheses(p: &mut Parser, is_sure: bool, allows_return_type: bool) -> Node {
+  let start = p.start();
+  let modifiers = parse_async(p);
+  let kind = FunctionKind::new(false, modifiers.exists());
+  let type_parameters = parse_type_parameters(p);
+  let mut parameters = NodeList::none();
+  if p.expect(SyntaxKind::OpenParenToken) {
+    parameters = parse_parameter_list(p, kind, false, is_sure);
+    if !parameters.exists() {
+      return Node::none();
+    }
+    if !p.expect(SyntaxKind::CloseParenToken) && !is_sure {
+      return Node::none();
+    }
+  } else if is_sure {
+    parameters = p.missing_list();
+  } else {
+    return Node::none();
+  }
+  let has_colon = p.at(SyntaxKind::ColonToken);
+  let return_type = parse_return_type(p, false);
+  let has_body = p.at(SyntaxKind::EqualsGreaterThanToken) || p.at(SyntaxKind::OpenBraceToken);
+  if !is_sure && (!has_body || is_broken_type(p, return_type)) {
+    return Node::none();
+  }
+  let arrow = p.expect_node(SyntaxKind::EqualsGreaterThanToken);
+  let body = if has_body { parse_arrow_body(p, kind, allows_return_type) } else { p.identifier() };
+  // In `a ? (b) : c => d : e`, the first `:` belongs to the arrow function, because there is another
+  // one for the conditional expression. In `a ? (b) : c => d` it does not.
+  if !allows_return_type && has_colon && !p.at(SyntaxKind::ColonToken) {
+    return Node::none();
+  }
+  let node = p.tree.add(SyntaxKind::ArrowFunction);
+  p.tree.set_list(node, Field::Modifiers, modifiers);
+  set_signature(p, node, type_parameters, parameters, return_type);
+  p.tree.set(node, Field::EqualsGreaterThanToken, arrow);
+  p.tree.set(node, Field::Body, body);
+  p.finish_with_jsdoc(node, start);
+  check_javascript(p, node);
+  return node;
+}
+
+/// Whether a type has a part missing, which tells that it is not a type.
+fn is_broken_type(p: &Parser, node: Node) -> bool {
+  if !node.exists() {
+    return false;
+  }
+  return match p.tree.kind(node) {
+    SyntaxKind::TypeReference => {
+      p.tree.is_missing(p.tree.type_name(node))
+    },
+    SyntaxKind::FunctionType => {
+      p.tree.is_missing_list(p.tree.parameters(node)) || is_broken_type(p, p.tree.type_node(node))
+    },
+    SyntaxKind::ConstructorType => {
+      p.tree.is_missing_list(p.tree.parameters(node)) || is_broken_type(p, p.tree.type_node(node))
+    },
+    SyntaxKind::ParenthesizedType => {
+      is_broken_type(p, p.tree.type_node(node))
+    },
+    _ => {
+      false
+    }
+  };
+}
+
+/// Reads an arrow function from its `=>` on. `name` is its only parameter.
+pkg fn parse_arrow_function_of(
+  p: &mut Parser,
+  start: Start,
+  modifiers: NodeList,
+  name: Node,
+  allows_return_type: bool
+) -> Node {
+  let parameter = p.tree.add(SyntaxKind::Parameter);
+  p.tree.set(parameter, Field::Name, name);
+  let name_start = p.tree.start(name);
+  p.finish(parameter, Start::at(name_start));
+  let parameters = p.list_of(parameter);
+  let arrow = p.expect_node(SyntaxKind::EqualsGreaterThanToken);
+  let kind = FunctionKind::new(false, modifiers.exists());
+  let body = parse_arrow_body(p, kind, allows_return_type);
+  let node = p.tree.add(SyntaxKind::ArrowFunction);
+  p.tree.set_list(node, Field::Modifiers, modifiers);
+  p.tree.set_list(node, Field::Parameters, parameters);
+  p.tree.set(node, Field::EqualsGreaterThanToken, arrow);
+  p.tree.set(node, Field::Body, body);
+  return p.finish_with_jsdoc(node, start);
+}
+
+/// Reads what comes after `=>`: a block or an expression.
+fn parse_arrow_body(p: &mut Parser, kind: FunctionKind, allows_return_type: bool) -> Node {
+  let has_brace = p.at(SyntaxKind::OpenBraceToken);
+  if has_brace || is_block_without_brace(p) {
+    return parse_body(p, kind, !has_brace, Option<Message>::None());
+  }
+  let context = p.context;
+  p.set_context(NODE_AWAIT_CONTEXT, kind.is_async);
+  p.set_context(NODE_YIELD_CONTEXT, false);
+  let node = parse_assignment_or_arrow(p, allows_return_type);
+  p.context = context;
+  return node;
+}
+
+/// Whether a statement starts here that cannot be an expression. Then the `{` before it was
+/// forgotten, as in
+///
+///     a =>
+///       let b = 0;
+///     }
+///
+/// and to read a block saves the `}` from ending something else.
+fn is_block_without_brace(p: &mut Parser) -> bool {
+  if p.at(SyntaxKind::SemicolonToken) || p.at(SyntaxKind::FunctionKeyword) || p.at(SyntaxKind::ClassKeyword) {
+    return false;
+  }
+  return is_statement_start(p) && (p.at(SyntaxKind::AtToken) || !is_expression_start(p));
+}

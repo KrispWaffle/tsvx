@@ -1,0 +1,423 @@
+// Expressions that name, call or make something: `a.b`, `a[b]`, `a(b)`, `new a(b)`, and tagged
+// templates.
+import core::option;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::check_javascript;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::list_kind;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::parse_expressions;
+import tsvx::syntax::parse_lists;
+import tsvx::syntax::parse_primary;
+import tsvx::syntax::parse_templates;
+import tsvx::syntax::parse_types;
+import tsvx::syntax::parser;
+import tsvx::syntax::token_flags;
+import tsvx::syntax::tree;
+
+/// Whether the token can start an expression that has no operator before it.
+pkg fn is_left_hand_side_start(p: &mut Parser) -> bool {
+  let kind = p.token;
+  if kind == SyntaxKind::ImportKeyword {
+    return is_import_expression(p);
+  }
+  let is_word = kind == SyntaxKind::ThisKeyword || kind == SyntaxKind::SuperKeyword || kind == SyntaxKind::NullKeyword || kind == SyntaxKind::TrueKeyword || kind == SyntaxKind::FalseKeyword || kind == SyntaxKind::FunctionKeyword || kind == SyntaxKind::ClassKeyword || kind == SyntaxKind::NewKeyword;
+  let is_literal = kind == SyntaxKind::NumericLiteral || kind == SyntaxKind::BigIntLiteral || kind == SyntaxKind::StringLiteral || p.at_template_start();
+  // A `/` here starts a regular expression.
+  let is_mark = kind == SyntaxKind::OpenParenToken || kind == SyntaxKind::OpenBracketToken || kind == SyntaxKind::OpenBraceToken || kind == SyntaxKind::SlashToken || kind == SyntaxKind::SlashEqualsToken;
+  return is_word || is_literal || is_mark || p.at_identifier();
+}
+
+/// Whether the `import` here is a part of an expression, as in `import("x")` and `import.meta`.
+pkg fn is_import_expression(p: &mut Parser) -> bool {
+  let state = p.mark();
+  p.next();
+  let found = p.at(SyntaxKind::OpenParenToken) || p.at(SyntaxKind::LessThanToken) || p.at(SyntaxKind::DotToken);
+  p.rewind(state);
+  return found;
+}
+
+/// Reads an expression that can stand before `=`, or a call.
+pkg fn parse_left_hand_side(p: &mut Parser) -> Node {
+  let start = p.start();
+  let expression = if p.at(SyntaxKind::SuperKeyword) {
+    parse_super(p)
+  } else if p.at(SyntaxKind::ImportKeyword) && is_import_expression(p) {
+    parse_import_expression(p)
+  } else {
+    let primary = parse_primary(p);
+    parse_member_rest(p, start, primary, true)
+  };
+  return parse_call_rest(p, start, expression);
+}
+
+/// Reads `import` before `(`, or `import.meta`.
+fn parse_import_expression(p: &mut Parser) -> Node {
+  if !p.is_next(SyntaxKind::DotToken) {
+    p.file_flags |= NODE_POSSIBLY_CONTAINS_DYNAMIC_IMPORT;
+    return p.take_as_node();
+  }
+  let start = p.start();
+  p.next();
+  p.next();
+  let is_phase = p.at(SyntaxKind::DeferKeyword) || p.at(SyntaxKind::SourceKeyword);
+  if is_phase && p.scanner.has_flag(UNICODE_ESCAPE | EXTENDED_UNICODE_ESCAPE) {
+    p.error(Message::Keywords_cannot_contain_escape_characters);
+  }
+  let name = p.word();
+  if !is_phase {
+    p.file_flags |= NODE_POSSIBLY_CONTAINS_IMPORT_META;
+  } else if p.at(SyntaxKind::OpenParenToken) || p.at(SyntaxKind::LessThanToken) {
+    p.file_flags |= NODE_POSSIBLY_CONTAINS_DYNAMIC_IMPORT;
+  }
+  return add_meta_property(p, start, SyntaxKind::ImportKeyword, name);
+}
+
+/// Makes a node of `import.name` or `new.name`.
+fn add_meta_property(p: &mut Parser, start: Start, keyword: SyntaxKind, name: Node) -> Node {
+  let node = p.tree.add(SyntaxKind::MetaProperty);
+  p.tree.set_token(node, keyword);
+  p.tree.set(node, Field::Name, name);
+  return p.finish(node, start);
+}
+
+/// Reads `super`, which must have `(`, `.` or `[` after it.
+fn parse_super(p: &mut Parser) -> Node {
+  let start = p.start();
+  let mut expression = p.take_as_node();
+  let arguments_start = p.position();
+  let type_arguments = parse_type_arguments_here(p);
+  if type_arguments.exists() {
+    if p.at_template_start() {
+      // Read it as `super.<..>` with a name missing, so that the types and the template have a place
+      // in the tree.
+      p.error(Message::X_super_must_be_followed_by_an_argument_list_or_member_access);
+      let name = p.missing_identifier_at(arguments_start);
+      let access = add_property_access(p, expression, Node::none(), name);
+      p.finish_at(access, start.at, arguments_start);
+      return parse_tagged_template(p, start, access, Node::none(), type_arguments);
+    }
+    p.error_at(Message::X_super_may_not_use_type_arguments, arguments_start, p.position());
+    expression = add_with_type_arguments(p, start, expression, type_arguments);
+  }
+  if p.at(SyntaxKind::OpenParenToken) || p.at(SyntaxKind::DotToken) || p.at(SyntaxKind::OpenBracketToken) {
+    return expression;
+  }
+  p.error(Message::X_super_must_be_followed_by_an_argument_list_or_member_access);
+  let name = parse_name_after_dot(p, true);
+  let access = add_property_access(p, expression, Node::none(), name);
+  return p.finish(access, start);
+}
+
+/// Reads the members, indexes, templates and types after an expression. `allows_optional_chain` is
+/// false after `new`, where `?.` has no meaning.
+pkg fn parse_member_rest(
+  p: &mut Parser,
+  start: Start,
+  first: Node,
+  allows_optional_chain: bool
+) -> Node {
+  let mut node = first;
+  while true {
+    let mut question = Node::none();
+    let has_name = if allows_optional_chain && p.at(SyntaxKind::QuestionDotToken) && is_member_after_question(p) {
+      question = p.take_as_node();
+      p.at_word()
+    } else {
+      p.take(SyntaxKind::DotToken)
+    };
+    // After a decorator, `[` can start the name of the member that it stands before.
+    let allows_index = question.exists() || !p.in_context(NODE_DECORATOR_CONTEXT);
+    if has_name {
+      node = parse_property_access(p, start, node, question);
+    } else if allows_index && p.take(SyntaxKind::OpenBracketToken) {
+      node = parse_element_access(p, start, node, question);
+    } else if p.at_template_start() {
+      node = if !question.exists() && p.tree.is(node, SyntaxKind::ExpressionWithTypeArguments) {
+        let tag = p.tree.expression(node);
+        let type_arguments = p.tree.type_arguments(node);
+        parse_tagged_template(p, start, tag, question, type_arguments)
+      } else {
+        parse_tagged_template(p, start, node, question, NodeList::none())
+      };
+    } else if p.at(SyntaxKind::ExclamationToken) && !p.is_after_line_break() {
+      p.next();
+      node = p.add_with_expression(SyntaxKind::NonNullExpression, node);
+      p.finish(node, start);
+      check_javascript(p, node);
+    } else {
+      let type_arguments = parse_type_arguments_here(p);
+      if !type_arguments.exists() {
+        return node;
+      }
+      node = add_with_type_arguments(p, start, node, type_arguments);
+    }
+  }
+  return node;
+}
+
+/// Whether a name, `[` or a template comes after the `?.` here.
+fn is_member_after_question(p: &mut Parser) -> bool {
+  let state = p.mark();
+  p.next();
+  let found = p.at_word() || p.at(SyntaxKind::OpenBracketToken) || p.at_template_start();
+  p.rewind(state);
+  return found;
+}
+
+/// Reads the calls after an expression, and the members of what they give.
+pkg fn parse_call_rest(p: &mut Parser, start: Start, first: Node) -> Node {
+  let mut node = first;
+  while true {
+    node = parse_member_rest(p, start, node, true);
+    let question = p.take_node(SyntaxKind::QuestionDotToken);
+    let mut type_arguments = NodeList::none();
+    if question.exists() {
+      type_arguments = parse_type_arguments_here(p);
+      if p.at_template_start() {
+        node = parse_tagged_template(p, start, node, question, type_arguments);
+        continue;
+      }
+    }
+    if type_arguments.exists() || p.at(SyntaxKind::OpenParenToken) {
+      node = parse_call(p, start, node, question, type_arguments);
+      continue;
+    }
+    if question.exists() {
+      p.error(Message::Identifier_expected);
+      let name = p.missing_identifier();
+      let access = add_property_access(p, node, question, name);
+      p.tree.add_flags(access, NODE_OPTIONAL_CHAIN);
+      node = p.finish(access, start);
+    }
+    return node;
+  }
+  return node;
+}
+
+fn parse_call(
+  p: &mut Parser,
+  start: Start,
+  callee: Node,
+  question: Node,
+  given_types: NodeList
+) -> Node {
+  let mut expression = callee;
+  let mut type_arguments = given_types;
+  if !question.exists() && p.tree.is(callee, SyntaxKind::ExpressionWithTypeArguments) {
+    // The types belong to the call.
+    type_arguments = p.tree.type_arguments(callee);
+    expression = p.tree.expression(callee);
+  }
+  let arguments = parse_arguments(p);
+  let in_chain = question.exists() || continues_chain(p, expression);
+  let node = p.add_with_expression(SyntaxKind::CallExpression, expression);
+  p.tree.set(node, Field::QuestionDotToken, question);
+  p.tree.set_list(node, Field::TypeArguments, type_arguments);
+  p.tree.set_list(node, Field::Arguments, arguments);
+  if in_chain {
+    p.tree.add_flags(node, NODE_OPTIONAL_CHAIN);
+  }
+  p.finish(node, start);
+  check_javascript(p, node);
+  return node;
+}
+
+/// Whether an expression is part of an optional chain, such as `a?.b`, so that what follows it is
+/// left out too when `a` has no value. In `a?.b!.c` the `!` does not end the chain.
+fn continues_chain(p: &mut Parser, node: Node) -> bool {
+  let mut inner = node;
+  while p.tree.is(inner, SyntaxKind::NonNullExpression) && !p.tree.has_flag(inner, NODE_OPTIONAL_CHAIN) {
+    inner = p.tree.expression(inner);
+  }
+  if !p.tree.has_flag(inner, NODE_OPTIONAL_CHAIN) {
+    return false;
+  }
+  let mut assertion = node;
+  while assertion != inner {
+    p.tree.add_flags(assertion, NODE_OPTIONAL_CHAIN);
+    assertion = p.tree.expression(assertion);
+  }
+  return true;
+}
+
+/// Reads the name after `.`, or after `?.` if there is a `question`.
+fn parse_property_access(p: &mut Parser, start: Start, expression: Node, question: Node) -> Node {
+  let name = parse_name_after_dot(p, true);
+  let in_chain = question.exists() || continues_chain(p, expression);
+  let node = add_property_access(p, expression, question, name);
+  if in_chain {
+    p.tree.add_flags(node, NODE_OPTIONAL_CHAIN);
+    if p.tree.is(name, SyntaxKind::PrivateIdentifier) {
+      p.error_about_node(Message::An_optional_chain_cannot_contain_private_identifiers, name);
+    }
+  }
+  if p.tree.is(expression, SyntaxKind::ExpressionWithTypeArguments) {
+    let types = p.tree.type_arguments(expression);
+    let types_start = p.tree.list_start(types) - 1;
+    let types_end = p.tree.end(expression);
+    p.error_at(
+      Message::An_instantiation_expression_cannot_be_followed_by_a_property_access,
+      types_start,
+      types_end
+    );
+  }
+  return p.finish(node, start);
+}
+
+fn add_property_access(p: &mut Parser, expression: Node, question: Node, name: Node) -> Node {
+  let node = p.add_with_expression(SyntaxKind::PropertyAccessExpression, expression);
+  p.tree.set(node, Field::QuestionDotToken, question);
+  p.tree.set(node, Field::Name, name);
+  return node;
+}
+
+/// Reads what comes after `[`.
+fn parse_element_access(p: &mut Parser, start: Start, expression: Node, question: Node) -> Node {
+  p.forget_error();
+  let argument = if p.at(SyntaxKind::CloseBracketToken) {
+    let argument = p.missing_identifier();
+    p.error_before(Message::An_element_access_expression_should_take_an_argument);
+    argument
+  } else {
+    parse_expression_with_in(p)
+  };
+  p.expect(SyntaxKind::CloseBracketToken);
+  let in_chain = question.exists() || continues_chain(p, expression);
+  let node = p.add_with_expression(SyntaxKind::ElementAccessExpression, expression);
+  p.tree.set(node, Field::QuestionDotToken, question);
+  p.tree.set(node, Field::ArgumentExpression, argument);
+  if in_chain {
+    p.tree.add_flags(node, NODE_OPTIONAL_CHAIN);
+  }
+  return p.finish(node, start);
+}
+
+/// Reads the template after the function that gets its parts.
+fn parse_tagged_template(
+  p: &mut Parser,
+  start: Start,
+  tag: Node,
+  question: Node,
+  type_arguments: NodeList
+) -> Node {
+  let template = if p.at(SyntaxKind::NoSubstitutionTemplateLiteral) {
+    p.read_template(true);
+    p.literal()
+  } else {
+    parse_template(p, true)
+  };
+  let in_chain = question.exists() || p.tree.has_flag(tag, NODE_OPTIONAL_CHAIN);
+  let node = p.tree.add(SyntaxKind::TaggedTemplateExpression);
+  p.tree.set(node, Field::Tag, tag);
+  p.tree.set(node, Field::QuestionDotToken, question);
+  p.tree.set_list(node, Field::TypeArguments, type_arguments);
+  p.tree.set(node, Field::Template, template);
+  if in_chain {
+    p.tree.add_flags(node, NODE_OPTIONAL_CHAIN);
+  }
+  p.finish(node, start);
+  check_javascript(p, node);
+  return node;
+}
+
+// Types after an expression.
+
+fn add_with_type_arguments(
+  p: &mut Parser,
+  start: Start,
+  expression: Node,
+  type_arguments: NodeList
+) -> Node {
+  let node = p.add_with_expression(SyntaxKind::ExpressionWithTypeArguments, expression);
+  p.tree.set_list(node, Field::TypeArguments, type_arguments);
+  return p.finish(node, start);
+}
+
+/// Reads `<a, b>` after an expression, if that is what the `<` starts, and not a comparison. In
+/// JavaScript it is always a comparison.
+fn parse_type_arguments_here(p: &mut Parser) -> NodeList {
+  if !p.at(SyntaxKind::LessThanToken) && !p.at(SyntaxKind::LessThanLessThanToken) || p.in_context(NODE_JAVASCRIPT_FILE) {
+    return NodeList::none();
+  }
+  let state = p.mark();
+  if p.split_less() == SyntaxKind::LessThanToken {
+    p.next();
+    let type_arguments = parse_delimited_list(p, ListKind::TypeArguments);
+    if p.join_greater() == SyntaxKind::GreaterThanToken {
+      p.next();
+      if can_follow_type_arguments(p) {
+        return type_arguments;
+      }
+    }
+  }
+  p.rewind(state);
+  return NodeList::none();
+}
+
+/// Whether the token tells that what is before it were types, and not two comparisons.
+fn can_follow_type_arguments(p: &mut Parser) -> bool {
+  if p.at(SyntaxKind::OpenParenToken) || p.at_template_start() {
+    return true;
+  }
+  if p.at(SyntaxKind::LessThanToken) || p.at(SyntaxKind::GreaterThanToken) || p.at(SyntaxKind::PlusToken) || p.at(SyntaxKind::MinusToken) {
+    return false;
+  }
+  return p.is_after_line_break() || at_operator(p) || !is_expression_start(p);
+}
+
+// Arguments.
+
+/// Reads the arguments between `(` and `)`.
+fn parse_arguments(p: &mut Parser) -> NodeList {
+  p.expect(SyntaxKind::OpenParenToken);
+  let arguments = parse_delimited_list(p, ListKind::Arguments);
+  p.expect(SyntaxKind::CloseParenToken);
+  return arguments;
+}
+
+pkg fn parse_argument(p: &mut Parser) -> Node {
+  let context = p.context;
+  p.set_context(NODE_DISALLOW_IN_CONTEXT | NODE_DECORATOR_CONTEXT, false);
+  let node = parse_array_element(p);
+  p.context = context;
+  return node;
+}
+
+/// Reads `new a(b)` or `new.target`.
+pkg fn parse_new(p: &mut Parser) -> Node {
+  let start = p.start();
+  p.next();
+  if p.take(SyntaxKind::DotToken) {
+    let name = p.word();
+    return add_meta_property(p, start, SyntaxKind::NewKeyword, name);
+  }
+  let expression_start = p.start();
+  let primary = parse_primary(p);
+  let mut expression = parse_member_rest(p, expression_start, primary, false);
+  let mut type_arguments = NodeList::none();
+  if p.tree.is(expression, SyntaxKind::ExpressionWithTypeArguments) {
+    // The types belong to the `new`.
+    type_arguments = p.tree.type_arguments(expression);
+    expression = p.tree.expression(expression);
+  }
+  if p.at(SyntaxKind::QuestionDotToken) {
+    let text = p.text_of(expression);
+    p.error_about(
+      Message::Invalid_optional_chain_from_new_expression_Did_you_mean_to_call_0,
+      text
+    );
+  }
+  let arguments = if p.at(SyntaxKind::OpenParenToken) {
+    parse_arguments(p)
+  } else {
+    NodeList::none()
+  };
+  let node = p.add_with_expression(SyntaxKind::NewExpression, expression);
+  p.tree.set_list(node, Field::TypeArguments, type_arguments);
+  p.tree.set_list(node, Field::Arguments, arguments);
+  p.finish(node, start);
+  check_javascript(p, node);
+  return node;
+}

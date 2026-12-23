@@ -6,8 +6,9 @@ TypeScript 7.1.2. Work in progress: it does not compile a program yet.
 | Part | State |
 | --- | --- |
 | Scanner | Done. It gives the same tokens and errors as TypeScript on every test file |
-| Parser | Next |
-| Binder, checker, JavaScript output, declaration files | Not started |
+| Parser | Done for TypeScript, TSX and JSON, with the same trees and errors as TypeScript. JavaScript files still need the types in their JSDoc comments |
+| Binder and JavaScript output | Next |
+| Modules, options, declaration files, checker | Not started |
 
 ## Folders
 
@@ -28,3 +29,9 @@ Go source to Vx, and the runtime for it. This branch uses it only to compare res
 You need `vxc` from the Vx repository.
 
     vxc -O2 --action emit-exe --package tsvx=src -o tokens tests/tokens.vx
+
+Each program of `tests/` has a partner in `tools/check/oracle/`, which prints the same things as
+Microsoft's code finds them. To build one, copy it to a folder of its own under `tsc/cmd/` in
+TypeScript's repository. Then compare the two over a list of files:
+
+    python3 tools/check/compare.py files.txt ./trees ./trees-of-typescript

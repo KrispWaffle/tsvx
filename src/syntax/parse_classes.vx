@@ -1,0 +1,369 @@
+// Classes, and what classes and interfaces extend.
+import core::option;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::check_javascript;
+import tsvx::syntax::fields;
+import tsvx::syntax::keywords;
+import tsvx::syntax::kind;
+import tsvx::syntax::kind_groups;
+import tsvx::syntax::list_kind;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::parse_expressions;
+import tsvx::syntax::parse_functions;
+import tsvx::syntax::parse_lists;
+import tsvx::syntax::parse_modifiers;
+import tsvx::syntax::parse_statements;
+import tsvx::syntax::parse_types;
+import tsvx::syntax::parse_variables;
+import tsvx::syntax::parser;
+import tsvx::syntax::statement_errors;
+import tsvx::syntax::tree;
+
+/// Reads `class` and what follows, as a declaration or an expression.
+pkg fn parse_class(p: &mut Parser, start: Start, modifiers: NodeList, kind: SyntaxKind) -> Node {
+  let context = p.context;
+  let had_await_name = p.has_await_name;
+  p.expect(SyntaxKind::ClassKeyword);
+  // `class implements` has no name when a word follows, and is a class of that name when not.
+  let name = if p.at_binding_name() && !(p.at(SyntaxKind::ImplementsKeyword) && is_word_next(p)) {
+    p.binding_name(Option<Message>::None())
+  } else {
+    Node::none()
+  };
+  let type_parameters = parse_type_parameters(p);
+  if p.has_modifier(modifiers, SyntaxKind::ExportKeyword) && !is_in_block(p) {
+    p.set_context(NODE_AWAIT_CONTEXT, true);
+  }
+  let heritage = parse_heritage(p, ListKind::ClassHeritage);
+  let members = if p.expect(SyntaxKind::OpenBraceToken) {
+    let members = parse_list(p, ListKind::ClassMembers);
+    p.expect(SyntaxKind::CloseBraceToken);
+    members
+  } else {
+    p.missing_list()
+  };
+  p.context = context;
+  if p.has_modifier(modifiers, SyntaxKind::DeclareKeyword) {
+    p.has_await_name = had_await_name;
+  }
+  let node = p.tree.add(kind);
+  p.tree.set_list(node, Field::Modifiers, modifiers);
+  p.tree.set(node, Field::Name, name);
+  p.tree.set_list(node, Field::TypeParameters, type_parameters);
+  p.tree.set_list(node, Field::HeritageClauses, heritage);
+  p.tree.set_list(node, Field::Members, members);
+  p.finish_with_jsdoc(node, start);
+  check_javascript(p, node);
+  check_javascript_heritage(p, heritage);
+  return node;
+}
+
+/// Whether the next token is a word.
+pkg fn is_word_next(p: &mut Parser) -> bool {
+  let state = p.mark();
+  p.next();
+  let found = p.at_word();
+  p.rewind(state);
+  return found;
+}
+
+pkg fn at_heritage_clause(p: &Parser) -> bool {
+  return p.at(SyntaxKind::ExtendsKeyword) || p.at(SyntaxKind::ImplementsKeyword);
+}
+
+/// Reads the `extends` and `implements` clauses, if there are any.
+pkg fn parse_heritage(p: &mut Parser, kind: ListKind) -> NodeList {
+  if !at_heritage_clause(p) {
+    return NodeList::none();
+  }
+  return parse_list(p, kind);
+}
+
+pkg fn parse_heritage_clause(p: &mut Parser, of_interface: bool) -> Node {
+  let start = p.start();
+  let keyword = p.token;
+  p.next();
+  let has_types = of_interface == (keyword == SyntaxKind::ExtendsKeyword);
+  let kind = if has_types { ListKind::HeritageTypes } else { ListKind::HeritageExpressions };
+  let types = parse_delimited_list(p, kind);
+  let node = p.tree.add(SyntaxKind::HeritageClause);
+  p.tree.set_token(node, keyword);
+  p.tree.set_list(node, Field::Types, types);
+  p.finish(node, start);
+  check_javascript(p, node);
+  return node;
+}
+
+/// Whether the token can start something that a class extends. A `{` starts an object only when the
+/// body of the class follows it.
+pkg fn is_heritage_element(p: &mut Parser, in_recovery: bool) -> bool {
+  if p.at(SyntaxKind::OpenBraceToken) {
+    return is_object_in_heritage(p);
+  }
+  let can_start = if in_recovery { p.at_identifier() } else { is_left_hand_side_start(p) };
+  return can_start && !(at_heritage_clause(p) && is_expression_next(p));
+}
+
+fn is_object_in_heritage(p: &mut Parser) -> bool {
+  let state = p.mark();
+  let mut found = true;
+  if p.next() == SyntaxKind::CloseBraceToken {
+    p.next();
+    found = p.at(SyntaxKind::CommaToken) || p.at(SyntaxKind::OpenBraceToken) || at_heritage_clause(p);
+  }
+  p.rewind(state);
+  return found;
+}
+
+fn is_expression_next(p: &mut Parser) -> bool {
+  let state = p.mark();
+  p.next();
+  let found = is_expression_start(p);
+  p.rewind(state);
+  return found;
+}
+
+/// Reads what a class extends: an expression, and types for it.
+pkg fn parse_heritage_expression(p: &mut Parser) -> Node {
+  let start = p.start();
+  let expression = parse_left_hand_side(p);
+  if p.tree.is(expression, SyntaxKind::ExpressionWithTypeArguments) {
+    return expression;
+  }
+  let type_arguments = parse_type_arguments(p);
+  let node = p.add_with_expression(SyntaxKind::ExpressionWithTypeArguments, expression);
+  p.tree.set_list(node, Field::TypeArguments, type_arguments);
+  return p.finish(node, start);
+}
+
+/// Reads what a class implements: a type. It is read as an expression, for better errors, and made
+/// into a type if it is only names with `.` between them.
+pkg fn parse_heritage_type(p: &mut Parser) -> Node {
+  let start = p.start();
+  let node = parse_heritage_expression(p);
+  let expression = p.tree.expression(node);
+  if !is_dotted_name(&p.tree, expression) {
+    return node;
+  }
+  let type_arguments = p.tree.type_arguments(node);
+  let name = make_entity_name(p, expression);
+  let reference = p.tree.add(SyntaxKind::TypeReference);
+  p.tree.set(reference, Field::TypeName, name);
+  p.tree.set_list(reference, Field::TypeArguments, type_arguments);
+  return p.finish(reference, start);
+}
+
+fn is_dotted_name(tree: &Tree, node: Node) -> bool {
+  if tree.is(node, SyntaxKind::Identifier) {
+    return !tree.is_missing(node);
+  }
+  return tree.is(node, SyntaxKind::PropertyAccessExpression) && !tree.has_flag(node, NODE_OPTIONAL_CHAIN) && !tree.is_missing(tree.name(node)) && is_dotted_name(tree, tree.expression(node));
+}
+
+/// Makes the name of a type, as in `a.b`, of an expression that looks the same.
+fn make_entity_name(p: &mut Parser, node: Node) -> Node {
+  if p.tree.is(node, SyntaxKind::Identifier) {
+    return node;
+  }
+  let left_expression = p.tree.expression(node);
+  let left = make_entity_name(p, left_expression);
+  let right = p.tree.name(node);
+  let start = p.tree.start(node);
+  let end = p.tree.end(node);
+  let name = p.tree.add(SyntaxKind::QualifiedName);
+  p.tree.set(name, Field::Left, left);
+  p.tree.set(name, Field::Right, right);
+  return p.finish_at(name, start, end);
+}
+
+/// Whether the token starts a member of a class.
+pkg fn is_class_member_start(p: &mut Parser) -> bool {
+  let state = p.mark();
+  let found = skip_to_class_member(p);
+  p.rewind(state);
+  return found;
+}
+
+fn skip_to_class_member(p: &mut Parser) -> bool {
+  if p.at(SyntaxKind::AtToken) {
+    return true;
+  }
+  // Skip the modifiers. The last one can be the name of the member.
+  let mut name = SyntaxKind::Unknown;
+  while is_modifier(p.token) {
+    name = p.token;
+    if is_member_modifier(name) {
+      return true;
+    }
+    p.next();
+  }
+  if p.at(SyntaxKind::AsteriskToken) {
+    return true;
+  }
+  if p.at_literal_name() {
+    name = p.token;
+    p.next();
+  }
+  if p.at(SyntaxKind::OpenBracketToken) {
+    return true;
+  }
+  if name == SyntaxKind::Unknown {
+    return false;
+  }
+  if !is_keyword(name) || name == SyntaxKind::SetKeyword || name == SyntaxKind::GetKeyword {
+    return true;
+  }
+  // A keyword is the name of a member only if what follows can follow one.
+  return p.at(SyntaxKind::OpenParenToken) || p.at(SyntaxKind::LessThanToken) || p.at(SyntaxKind::ExclamationToken) || p.at(SyntaxKind::ColonToken) || p.at(SyntaxKind::EqualsToken) || p.at(SyntaxKind::QuestionToken) || p.can_end_statement();
+}
+
+/// Whether the keyword is a modifier that only members of a class have.
+fn is_member_modifier(kind: SyntaxKind) -> bool {
+  return kind == SyntaxKind::PublicKeyword || kind == SyntaxKind::PrivateKeyword || kind == SyntaxKind::ProtectedKeyword || kind == SyntaxKind::ReadonlyKeyword || kind == SyntaxKind::OverrideKeyword || kind == SyntaxKind::StaticKeyword || kind == SyntaxKind::AccessorKeyword;
+}
+
+pkg fn parse_class_member(p: &mut Parser) -> Node {
+  let start = p.start();
+  if p.take(SyntaxKind::SemicolonToken) {
+    let node = p.tree.add(SyntaxKind::SemicolonClassElement);
+    return p.finish_with_jsdoc(node, start);
+  }
+  let modifiers = parse_modifiers(p, ModifierRules::of_member());
+  if p.at(SyntaxKind::StaticKeyword) && p.is_next(SyntaxKind::OpenBraceToken) {
+    return parse_static_block(p, start, modifiers);
+  }
+  if take_modifier(p, SyntaxKind::GetKeyword) {
+    return parse_accessor(p, start, modifiers, SyntaxKind::GetAccessor, false);
+  }
+  if take_modifier(p, SyntaxKind::SetKeyword) {
+    return parse_accessor(p, start, modifiers, SyntaxKind::SetAccessor, false);
+  }
+  if at_constructor(p) {
+    return parse_constructor(p, start, modifiers);
+  }
+  if is_index_signature(p) {
+    let node = parse_index_signature(p, start, modifiers);
+    check_javascript(p, node);
+    return node;
+  }
+  if p.at_literal_name() || p.at(SyntaxKind::AsteriskToken) || p.at(SyntaxKind::OpenBracketToken) {
+    if !p.has_modifier(modifiers, SyntaxKind::DeclareKeyword) {
+      return parse_property_or_method(p, start, modifiers);
+    }
+    let context = p.enter_ambient(modifiers);
+    let node = parse_property_or_method(p, start, modifiers);
+    p.context = context;
+    return node;
+  }
+  // Modifiers with nothing after them. Read them as a property without a name.
+  p.error_before(Message::Declaration_expected);
+  let name = p.missing_identifier();
+  return parse_property(p, start, modifiers, name, Node::none());
+}
+
+fn parse_static_block(p: &mut Parser, start: Start, modifiers: NodeList) -> Node {
+  p.next();
+  p.forget_error();
+  let context = p.context;
+  p.set_context(NODE_YIELD_CONTEXT, false);
+  p.set_context(NODE_AWAIT_CONTEXT, true);
+  let body = parse_block(p, false, Option<Message>::None());
+  p.context = context;
+  let node = p.tree.add(SyntaxKind::ClassStaticBlockDeclaration);
+  p.tree.set_list(node, Field::Modifiers, modifiers);
+  p.tree.set(node, Field::Body, body);
+  return p.finish_with_jsdoc(node, start);
+}
+
+/// Whether a constructor starts here. Its name can be a string.
+fn at_constructor(p: &mut Parser) -> bool {
+  if p.at(SyntaxKind::StringLiteral) && kind_of_name(p.scanner.value()) == SyntaxKind::ConstructorKeyword {
+    return p.is_next(SyntaxKind::OpenParenToken);
+  }
+  return p.at(SyntaxKind::ConstructorKeyword);
+}
+
+fn parse_constructor(p: &mut Parser, start: Start, modifiers: NodeList) -> Node {
+  p.next();
+  let type_parameters = parse_type_parameters(p);
+  let parameters = parse_parameters(p, FunctionKind::plain(), false);
+  let return_type = parse_return_type(p, false);
+  let body = parse_optional_body(
+    p,
+    FunctionKind::plain(),
+    Option<Message>::Some(Message::X_or_expected)
+  );
+  let node = p.tree.add(SyntaxKind::Constructor);
+  p.tree.set_list(node, Field::Modifiers, modifiers);
+  set_signature(p, node, type_parameters, parameters, return_type);
+  p.tree.set(node, Field::Body, body);
+  p.finish_with_jsdoc(node, start);
+  check_javascript(p, node);
+  return node;
+}
+
+fn parse_property_or_method(p: &mut Parser, start: Start, modifiers: NodeList) -> Node {
+  let asterisk = p.take_node(SyntaxKind::AsteriskToken);
+  let name = parse_property_name(p);
+  // A method with `?` is a mistake in a class, which the checker reports.
+  let question = p.take_node(SyntaxKind::QuestionToken);
+  if asterisk.exists() || p.at(SyntaxKind::OpenParenToken) || p.at(SyntaxKind::LessThanToken) {
+    return parse_method(
+      p,
+      start,
+      modifiers,
+      asterisk,
+      name,
+      question,
+      Option<Message>::Some(Message::X_or_expected)
+    );
+  }
+  return parse_property(p, start, modifiers, name, question);
+}
+
+fn parse_property(
+  p: &mut Parser,
+  start: Start,
+  modifiers: NodeList,
+  name: Node,
+  question: Node
+) -> Node {
+  let mark = if question.exists() || p.is_after_line_break() {
+    question
+  } else {
+    p.take_node(SyntaxKind::ExclamationToken)
+  };
+  let type_node = parse_type_annotation(p);
+  let context = p.context;
+  p.set_context(NODE_YIELD_CONTEXT | NODE_AWAIT_CONTEXT | NODE_DISALLOW_IN_CONTEXT, false);
+  let initializer = parse_initializer(p);
+  p.context = context;
+  end_property(p, name, type_node, initializer);
+  let node = p.tree.add(SyntaxKind::PropertyDeclaration);
+  p.tree.set_list(node, Field::Modifiers, modifiers);
+  p.tree.set(node, Field::Name, name);
+  p.tree.set(node, Field::PostfixToken, mark);
+  p.tree.set(node, Field::Type, type_node);
+  p.tree.set(node, Field::Initializer, initializer);
+  p.finish_with_jsdoc(node, start);
+  check_javascript(p, node);
+  return node;
+}
+
+/// Reads the `;` after a property. If it is not there, reports what was probably meant.
+fn end_property(p: &mut Parser, name: Node, type_node: Node, initializer: Node) -> void {
+  if p.at(SyntaxKind::AtToken) && !p.is_after_line_break() {
+    p.error(Message::Decorators_must_precede_the_name_and_all_keywords_of_property_declarations);
+  } else if p.at(SyntaxKind::OpenParenToken) {
+    p.error(Message::Cannot_start_a_function_call_in_a_type_annotation);
+    p.next();
+  } else if !p.take_semicolon() {
+    if initializer.exists() {
+      p.error_expected(SyntaxKind::SemicolonToken);
+    } else if type_node.exists() {
+      p.error(Message::Expected_for_property_initializer);
+    } else {
+      report_missing_semicolon(p, name);
+    }
+  }
+}

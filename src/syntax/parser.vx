@@ -1,0 +1,711 @@
+// What the parts of the parser share: the token that the parser is at, the errors, and the making of
+// nodes.
+//
+// The grammar is in the `parse_*.vx` files, as functions that take the parser. Each of them starts
+// at the first token of what it reads, and leaves the parser at the first token after it. Source
+// files with mistakes are read too: a part that is not there becomes a node without text, and the
+// parser reports it.
+import core::marker;
+import core::option;
+import std::hash_set;
+import std::string;
+import std::vec;
+import tsvx::diagnostics::diagnostic;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::fields;
+import tsvx::syntax::keywords;
+import tsvx::syntax::kind;
+import tsvx::syntax::kind_groups;
+import tsvx::syntax::list_kind;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::scanner;
+import tsvx::syntax::script;
+import tsvx::syntax::token_flags;
+import tsvx::syntax::tree;
+import tsvx::syntax::trivia;
+import tsvx::text::characters;
+import tsvx::text::names;
+
+/// Where a node starts.
+pub struct Start {
+  pub get at: i32,
+  // What the scanner says about the JSDoc comment before the first token.
+  pub get jsdoc: i32,
+}
+
+impl Copy for Start {}
+
+impl Start {
+  /// A place where a JSDoc comment would mean nothing.
+  pub fn at(at: i32) -> Start {
+    return Start { at: at, jsdoc: NO_TOKEN_FLAGS };
+  }
+}
+
+/// Everything that changes while the parser reads, so that it can go back and try something else.
+pub struct ParserState {
+  scanner: ScannerState,
+  token: SyntaxKind,
+  context: i32,
+  error_count: i32,
+  failed: bool,
+  javascript_error_count: i32,
+  has_await_name: bool,
+  tree: TreeSize,
+}
+
+impl Copy for ParserState {}
+
+pub struct Parser {
+  pkg scanner: Scanner,
+  pkg tree: Tree,
+  pkg script: ScriptKind,
+  // The token that the parser is at. It is the scanner's, except in JSX text, which the scanner reads
+  // again while the parser stays at the token before it.
+  pkg token: SyntaxKind,
+  // The `NODE_..` flags that each new node gets, which say where in the program the parser is.
+  pkg context: i32,
+  // The `NODE_..` flags that the file as a whole gets.
+  pkg file_flags: i32,
+  // The lists that the parser is in, the innermost last.
+  pkg open_lists: Vec<ListKind>,
+  // The nodes of the lists that are not finished, the innermost list last.
+  pkg pending: Vec<Node>,
+  // Whether the statement uses `await` as a name. It must be read again if the file turns out to be
+  // a module, where `await` is an operator.
+  pkg has_await_name: bool,
+  // The statements of the file that must be read again then, each with its place in the list.
+  pkg await_statements: Vec<i32>,
+  // Where `(` was found not to start an arrow function, to find it only once. Without this the time
+  // doubles with each `(` inside the one before it.
+  pkg not_arrow_functions: HashSet<i32>,
+  // The errors about parts of TypeScript in a JavaScript file.
+  pkg javascript_errors: Vec<Diagnostic>,
+}
+
+impl Parser {
+  /// A parser at the first token of `text`.
+  pub fn new(text: &Vec<u8>, script: ScriptKind) -> Parser {
+    let context = if script.is_javascript() {
+      NODE_JAVASCRIPT_FILE
+    } else if script.is_json() {
+      NODE_JAVASCRIPT_FILE | NODE_JSON_FILE
+    } else {
+      NODE_NONE
+    };
+    let mut parser = Parser {
+      scanner: Scanner::new(text, script.has_jsx()),
+      tree: Tree::new(),
+      script: script,
+      token: SyntaxKind::Unknown,
+      context: context,
+      file_flags: NODE_NONE,
+      open_lists: Vec<ListKind>::new(),
+      pending: Vec<Node>::new(),
+      has_await_name: false,
+      await_statements: Vec<i32>::new(),
+      not_arrow_functions: HashSet<i32>::new(),
+      javascript_errors: Vec<Diagnostic>::new()
+    };
+    parser.next();
+    return parser;
+  }
+
+  // Tokens.
+
+  /// Goes to the next token.
+  pkg fn next(self: &mut Parser) -> SyntaxKind {
+    if is_keyword(self.token) && self.scanner.has_flag(UNICODE_ESCAPE | EXTENDED_UNICODE_ESCAPE) {
+      self.error(Message::Keywords_cannot_contain_escape_characters);
+    }
+    return self.next_after_name();
+  }
+
+  /// Goes to the next token from one that is used as a name, so that it can be a keyword with an
+  /// escape in it.
+  pkg fn next_after_name(self: &mut Parser) -> SyntaxKind {
+    self.token = self.scanner.scan();
+    return self.token;
+  }
+
+  /// Joins the `>` that the parser is at with the `>` and `=` after it.
+  pkg fn join_greater(self: &mut Parser) -> SyntaxKind {
+    self.token = self.scanner.rescan_greater();
+    return self.token;
+  }
+
+  /// Takes only the first `<` of `<<`.
+  pkg fn split_less(self: &mut Parser) -> SyntaxKind {
+    self.token = self.scanner.rescan_less();
+    return self.token;
+  }
+
+  /// Reads the part of a template from the token on. In a tagged template, any escape is allowed.
+  pkg fn read_template(self: &mut Parser, is_tagged: bool) -> void {
+    self.token = self.scanner.rescan_template(is_tagged);
+  }
+
+  /// Reads the `/` that the parser is at as the start of a regular expression, and says whether it
+  /// is one.
+  pkg fn read_regular_expression(self: &mut Parser) -> bool {
+    self.token = self.scanner.rescan_slash();
+    return self.token == SyntaxKind::RegularExpressionLiteral;
+  }
+
+  /// Goes on between the tags of JSX elements, where there is text.
+  pkg fn next_in_jsx(self: &mut Parser) -> void {
+    self.token = self.scanner.scan_jsx();
+  }
+
+  /// Makes a word the name of a JSX tag or attribute, which can hold `-`.
+  pkg fn extend_jsx_name(self: &mut Parser) -> void {
+    self.token = self.scanner.extend_jsx_identifier();
+  }
+
+  /// Goes on from the `=` of a JSX attribute. A string there has no escapes.
+  pkg fn next_as_jsx_value(self: &mut Parser) -> void {
+    self.token = self.scanner.scan_jsx_attribute();
+  }
+
+  pkg fn at(self: &Parser, kind: SyntaxKind) -> bool {
+    return self.token == kind;
+  }
+
+  /// Whether the next token is of this kind.
+  pkg fn is_next(self: &mut Parser, kind: SyntaxKind) -> bool {
+    let state = self.mark();
+    let found = self.next() == kind;
+    self.rewind(state);
+    return found;
+  }
+
+  /// Whether the token starts on another line than where the one before it ends.
+  pkg fn is_after_line_break(self: &Parser) -> bool {
+    return self.scanner.has_flag(PRECEDING_LINE_BREAK);
+  }
+
+  /// Whether the token is a word, which can name a property.
+  pkg fn at_word(self: &Parser) -> bool {
+    return is_word(self.token);
+  }
+
+  /// Whether the token is a word that can name a variable where the parser is.
+  pkg fn at_identifier(self: &Parser) -> bool {
+    if self.token == SyntaxKind::YieldKeyword {
+      return !self.in_context(NODE_YIELD_CONTEXT);
+    }
+    if self.token == SyntaxKind::AwaitKeyword {
+      return !self.in_context(NODE_AWAIT_CONTEXT);
+    }
+    return self.at_binding_name();
+  }
+
+  /// Whether the token can name a new variable. That includes `await` and `yield` where they are
+  /// operators, for which later parts have a better error.
+  pkg fn at_binding_name(self: &Parser) -> bool {
+    return self.token == SyntaxKind::Identifier || self.token.code() > LAST_RESERVED_WORD;
+  }
+
+  /// Whether the token can name a property without `[` and `]`.
+  pkg fn at_literal_name(self: &Parser) -> bool {
+    return self.at_word() || self.token == SyntaxKind::StringLiteral || self.token == SyntaxKind::NumericLiteral || self.token == SyntaxKind::BigIntLiteral;
+  }
+
+  pkg fn at_template_start(self: &Parser) -> bool {
+    return self.token == SyntaxKind::NoSubstitutionTemplateLiteral || self.token == SyntaxKind::TemplateHead;
+  }
+
+  /// Goes on if the token is of this kind, and says whether it was.
+  pkg fn take(self: &mut Parser, kind: SyntaxKind) -> bool {
+    if self.token == kind {
+      self.next();
+      return true;
+    }
+    return false;
+  }
+
+  /// Goes on if the token is of this kind, and reports an error if it is not.
+  pkg fn expect(self: &mut Parser, kind: SyntaxKind) -> bool {
+    if self.take(kind) {
+      return true;
+    }
+    self.error_expected(kind);
+    return false;
+  }
+
+  /// Reports an error if the token is not of this kind, without going on.
+  pkg fn expect_here(self: &mut Parser, kind: SyntaxKind) -> bool {
+    if self.token == kind {
+      return true;
+    }
+    self.error_expected(kind);
+    return false;
+  }
+
+  /// Like `expect`, with another message if there is one.
+  pkg fn expect_or(self: &mut Parser, kind: SyntaxKind, message: Option<Message>) -> bool {
+    if message.is_none() {
+      return self.expect(kind);
+    }
+    if self.take(kind) {
+      return true;
+    }
+    self.error(message.expect("there is a message"));
+    return false;
+  }
+
+  /// Like `expect`, for the bracket that ends what `open` started at `position`. The error points
+  /// there too, if the first bracket was in the text.
+  pkg fn expect_closing(
+    self: &mut Parser,
+    open: SyntaxKind,
+    close: SyntaxKind,
+    has_open: bool,
+    position: i32
+  ) -> void {
+    if self.take(close) {
+      return;
+    }
+    if self.error_expected(close) && has_open {
+      self.relate_brackets(open, close, position);
+    }
+  }
+
+  /// Whether a statement can end here, with or without `;`.
+  pkg fn can_end_statement(self: &Parser) -> bool {
+    return self.token == SyntaxKind::SemicolonToken || self.token == SyntaxKind::CloseBraceToken || self.token == SyntaxKind::EndOfFile || self.is_after_line_break();
+  }
+
+  /// Ends the statement if it can end here, and says whether it did.
+  pkg fn take_semicolon(self: &mut Parser) -> bool {
+    if !self.can_end_statement() {
+      return false;
+    }
+    self.take(SyntaxKind::SemicolonToken);
+    return true;
+  }
+
+  pkg fn expect_semicolon(self: &mut Parser) -> void {
+    if !self.take_semicolon() {
+      self.error_expected(SyntaxKind::SemicolonToken);
+    }
+  }
+
+  // Going back.
+
+  pkg fn mark(self: &Parser) -> ParserState {
+    return ParserState {
+      scanner: self.scanner.mark(),
+      token: self.token,
+      context: self.context,
+      error_count: self.scanner.errors().len(),
+      failed: self.scanner.errors().failed(),
+      javascript_error_count: self.javascript_errors.len(),
+      has_await_name: self.has_await_name,
+      tree: self.tree.size()
+    };
+  }
+
+  /// Goes back to where the parser was. The nodes made since are gone.
+  pkg fn rewind(self: &mut Parser, state: ParserState) -> void {
+    self.scanner.rewind(state.scanner);
+    self.token = self.scanner.kind();
+    self.context = state.context;
+    self.scanner.errors_mut().truncate(state.error_count);
+    self.scanner.errors_mut().set_failed(state.failed);
+    self.javascript_errors.truncate(state.javascript_error_count);
+    self.has_await_name = state.has_await_name;
+    self.tree.shrink(state.tree);
+  }
+
+  // Where the parser is.
+
+  pkg fn in_context(self: &Parser, flags: i32) -> bool {
+    return self.context & flags != 0;
+  }
+
+  /// Sets or clears flags for the nodes from here on. The caller keeps the flags from before, and
+  /// puts them back.
+  pkg fn set_context(self: &mut Parser, flags: i32, is_on: bool) -> void {
+    if is_on {
+      self.context |= flags;
+    } else {
+      self.context &= flags ^ -1;
+    }
+  }
+
+  /// Marks the modifiers, and the nodes from here on, as a part of a `declare` declaration. Gives the
+  /// flags from before.
+  pkg fn enter_ambient(self: &mut Parser, modifiers: NodeList) -> i32 {
+    for i in 0..self.tree.count(modifiers) {
+      let modifier = self.tree.item(modifiers, i);
+      self.tree.add_flags(modifier, NODE_AMBIENT);
+    }
+    let context = self.context;
+    self.context |= NODE_AMBIENT;
+    return context;
+  }
+
+  // Errors.
+
+  /// Reports an error about the token. Says whether it was added: it is not when it starts where the
+  /// error before it does.
+  pkg fn error(self: &mut Parser, message: Message) -> bool {
+    return self.error_at(message, self.scanner.start(), self.scanner.end());
+  }
+
+  /// Reports an error about the token, whose text has a `{0}` for `argument`.
+  pkg fn error_about(self: &mut Parser, message: Message, argument: Vec<u8>) -> bool {
+    return self.error_about_at(message, argument, self.scanner.start(), self.scanner.end());
+  }
+
+  /// Reports that another token had to be here.
+  pkg fn error_expected(self: &mut Parser, kind: SyntaxKind) -> bool {
+    return self.error_about(Message::X_0_expected, kind.text().to_bytes());
+  }
+
+  pkg fn error_at(self: &mut Parser, message: Message, start: i32, end: i32) -> bool {
+    return self.scanner.errors_mut().report(message, start, end - start);
+  }
+
+  pkg fn error_about_at(
+    self: &mut Parser,
+    message: Message,
+    argument: Vec<u8>,
+    start: i32,
+    end: i32
+  ) -> bool {
+    return self.scanner.errors_mut().report_about(message, start, end - start, argument);
+  }
+
+  /// Reports an error at the place where the token before this one ends.
+  pkg fn error_before(self: &mut Parser, message: Message) -> bool {
+    let at = self.scanner.full_start();
+    return self.error_at(message, at, at);
+  }
+
+  /// Reports an error about a node, with the white space before it.
+  pkg fn error_with_trivia(self: &mut Parser, message: Message, node: Node) -> bool {
+    return self.error_at(message, self.tree.start(node), self.tree.end(node));
+  }
+
+  /// Reports an error about a node.
+  pkg fn error_about_node(self: &mut Parser, message: Message, node: Node) -> bool {
+    return self.error_at(message, self.first_token_of(node), self.tree.end(node));
+  }
+
+  /// Adds to the last error where the bracket is that has no partner.
+  pkg fn relate_brackets(
+    self: &mut Parser,
+    open: SyntaxKind,
+    close: SyntaxKind,
+    position: i32
+  ) -> void {
+    let mut arguments = Vec<Vec<u8>>::new();
+    arguments.push(open.text().to_bytes());
+    arguments.push(close.text().to_bytes());
+    self.scanner.errors_mut().relate(
+      Message::The_parser_expected_to_find_a_1_to_match_the_0_token_here,
+      position,
+      0,
+      arguments
+    );
+  }
+
+  /// Where the first token of the node starts.
+  pkg fn first_token_of(self: &Parser, node: Node) -> i32 {
+    return self.first_token_from(self.tree.start(node));
+  }
+
+  /// The first byte from `at` on that is not white space or a comment.
+  pkg fn first_token_from(self: &Parser, at: i32) -> i32 {
+    return skip_trivia(self.scanner.text(), at);
+  }
+
+  /// The text of a node, without the white space before it, for a message.
+  pkg fn text_of(self: &Parser, node: Node) -> Vec<u8> {
+    let mut text = Vec<u8>::new();
+    if !self.tree.is_missing(node) {
+      push_range(&mut text, self.scanner.text(), self.first_token_of(node), self.tree.end(node));
+    }
+    return text;
+  }
+
+  /// The text of a name, for a message.
+  pkg fn text_of_name(self: &Parser, name: Name) -> Vec<u8> {
+    let bytes = self.scanner.names().text(name);
+    let mut text = Vec<u8>::with_capacity(bytes.len());
+    for i in 0..bytes.len() {
+      text.push(bytes[i]);
+    }
+    return text;
+  }
+
+  /// The text of the token, for a message.
+  pkg fn token_text(self: &Parser) -> Vec<u8> {
+    let mut text = Vec<u8>::new();
+    push_range(&mut text, self.scanner.text(), self.scanner.start(), self.scanner.end());
+    return text;
+  }
+
+  // Nodes.
+
+  /// Where a node starts that has the token as its first one.
+  pkg fn start(self: &Parser) -> Start {
+    return Start {
+      at: self.scanner.full_start(),
+      jsdoc: self.scanner.flags() & (PRECEDING_JSDOC | PRECEDING_JSDOC_DEPRECATED | PRECEDING_JSDOC_LINK)
+    };
+  }
+
+  /// The end of the token before this one.
+  pkg fn position(self: &Parser) -> i32 {
+    return self.scanner.full_start();
+  }
+
+  /// Gives a node its place in the text, from `start` to the end of the token before this one.
+  pkg fn finish(self: &mut Parser, node: Node, start: Start) -> Node {
+    return self.finish_at(node, start.at, self.scanner.full_start());
+  }
+
+  /// Leaves the errors so far out of the node that is finished next. TypeScript does this in a few
+  /// places, and which nodes have an error changes what the checker reports.
+  pkg fn forget_error(self: &mut Parser) -> void {
+    self.scanner.errors_mut().set_failed(false);
+  }
+
+  pkg fn finish_at(self: &mut Parser, node: Node, start: i32, end: i32) -> Node {
+    self.tree.set_range(node, start, end);
+    let mut flags = self.context;
+    if self.scanner.errors().failed() {
+      flags |= NODE_THIS_NODE_HAS_ERROR;
+      self.forget_error();
+    }
+    self.tree.add_flags(node, flags);
+    return node;
+  }
+
+  /// Like `finish`, for a node that a JSDoc comment before it can be about.
+  pkg fn finish_with_jsdoc(self: &mut Parser, node: Node, start: Start) -> Node {
+    self.finish(node, start);
+    self.note_jsdoc(node, start);
+    return node;
+  }
+
+  /// Notes that a JSDoc comment before the node is about it.
+  pkg fn note_jsdoc(self: &mut Parser, node: Node, start: Start) -> void {
+    if start.jsdoc & PRECEDING_JSDOC != 0 {
+      self.tree.add_flags(node, NODE_HAS_JSDOC);
+      if start.jsdoc & PRECEDING_JSDOC_DEPRECATED != 0 {
+        self.tree.add_flags(node, NODE_POSSIBLY_CONTAINS_DEPRECATED_TAG);
+      }
+    }
+  }
+
+  /// Makes a node of a token that holds nothing else, and goes on.
+  pkg fn take_as_node(self: &mut Parser) -> Node {
+    let start = self.start();
+    let node = self.tree.add(self.token);
+    self.next();
+    return self.finish(node, start);
+  }
+
+  /// Makes a node of the token if it is of this kind.
+  pkg fn take_node(self: &mut Parser, kind: SyntaxKind) -> Node {
+    return if self.token == kind { self.take_as_node() } else { Node::none() };
+  }
+
+  /// Makes a node of the token, or an empty one and an error if it is of another kind.
+  pkg fn expect_node(self: &mut Parser, kind: SyntaxKind) -> Node {
+    if self.token == kind {
+      return self.take_as_node();
+    }
+    self.error_expected(kind);
+    let node = self.tree.add(kind);
+    return self.finish(node, self.start());
+  }
+
+  /// Makes a node of an operator with one operand.
+  pkg fn add_unary(
+    self: &mut Parser,
+    kind: SyntaxKind,
+    operator: SyntaxKind,
+    operand: Node
+  ) -> Node {
+    let node = self.tree.add(kind);
+    self.tree.set_token(node, operator);
+    self.tree.set(node, Field::Operand, operand);
+    return node;
+  }
+
+  /// Makes a node whose only part is an expression.
+  pkg fn add_with_expression(self: &mut Parser, kind: SyntaxKind, expression: Node) -> Node {
+    let node = self.tree.add(kind);
+    self.tree.set(node, Field::Expression, expression);
+    return node;
+  }
+
+  /// Whether a list of modifiers has this one.
+  pkg fn has_modifier(self: &Parser, modifiers: NodeList, kind: SyntaxKind) -> bool {
+    for modifier in self.tree.items(modifiers) {
+      if self.tree.is(modifier, kind) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// Makes a list of the nodes that are pending from number `first` on.
+  pkg fn finish_list(self: &mut Parser, start: i32, first: i32) -> NodeList {
+    let list = self.tree.add_list(start, self.scanner.full_start(), &self.pending, first);
+    self.pending.truncate(first);
+    return list;
+  }
+
+  /// Makes a list of one node.
+  pkg fn list_of(self: &mut Parser, node: Node) -> NodeList {
+    let first = self.pending.len();
+    self.pending.push(node);
+    let list = self.tree.add_list(self.tree.start(node), self.tree.end(node), &self.pending, first);
+    self.pending.truncate(first);
+    return list;
+  }
+
+  pkg fn missing_list(self: &mut Parser) -> NodeList {
+    return self.tree.add_missing_list(self.scanner.full_start());
+  }
+
+  // Names.
+
+  pkg fn add_identifier(self: &mut Parser, name: Name) -> Node {
+    let node = self.tree.add(SyntaxKind::Identifier);
+    self.tree.set_text(node, name);
+    if kind_of_name(name) == SyntaxKind::AwaitKeyword {
+      self.has_await_name = true;
+    }
+    return node;
+  }
+
+  /// Makes an identifier without text, for a name that had to be here.
+  pkg fn missing_identifier(self: &mut Parser) -> Node {
+    return self.missing_identifier_at(self.scanner.full_start());
+  }
+
+  pkg fn missing_identifier_at(self: &mut Parser, at: i32) -> Node {
+    let node = self.add_identifier(Name::empty());
+    return self.finish_at(node, at, at);
+  }
+
+  /// Reads the token as an identifier.
+  pkg fn take_identifier(self: &mut Parser) -> Node {
+    let start = if self.scanner.has_flag(PRECEDING_JSDOC_ASTERISKS) {
+      self.scanner.start()
+    } else {
+      self.scanner.full_start()
+    };
+    let name = self.scanner.value();
+    self.next_after_name();
+    let node = self.add_identifier(name);
+    return self.finish(node, Start::at(start));
+  }
+
+  /// Reports that a name had to be here, and makes one without text. A `#name` is read as a name.
+  /// `message` is for any token but a `#name`, and `private_message` for a `#name`.
+  pkg fn recover_identifier(
+    self: &mut Parser,
+    message: Option<Message>,
+    private_message: Option<Message>
+  ) -> Node {
+    if self.token == SyntaxKind::PrivateIdentifier {
+      self.error(private_message.unwrap_or(Message::Private_identifiers_are_not_allowed_outside_class_bodies));
+      return self.take_identifier();
+    }
+    // At the end of the file, the error is where the text ends, not where the white space does.
+    let start = if self.token == SyntaxKind::EndOfFile {
+      self.scanner.full_start()
+    } else {
+      self.scanner.start()
+    };
+    let end = if self.token == SyntaxKind::EndOfFile { start } else { self.scanner.end() };
+    if message.is_some() {
+      self.error_at(message.expect("there is a message"), start, end);
+    } else if is_reserved_word(self.token) {
+      self.error_about_at(
+        Message::Identifier_expected_0_is_a_reserved_word_that_cannot_be_used_here,
+        self.token_text(),
+        start,
+        end
+      );
+    } else {
+      self.error_at(Message::Identifier_expected, start, end);
+    }
+    return self.missing_identifier();
+  }
+
+  /// Reads the name of a variable that is used here.
+  pkg fn identifier(self: &mut Parser) -> Node {
+    return if self.at_identifier() {
+      self.take_identifier()
+    } else {
+      self.recover_identifier(Option<Message>::None(), Option<Message>::None())
+    };
+  }
+
+  /// Like `identifier`, with another message.
+  pkg fn identifier_or(self: &mut Parser, message: Message) -> Node {
+    return if self.at_identifier() {
+      self.take_identifier()
+    } else {
+      self.recover_identifier(Option<Message>::Some(message), Option<Message>::None())
+    };
+  }
+
+  /// Reads a name that can be a keyword, such as the name of a property.
+  pkg fn word(self: &mut Parser) -> Node {
+    return if self.at_word() {
+      self.take_identifier()
+    } else {
+      self.recover_identifier(Option<Message>::None(), Option<Message>::None())
+    };
+  }
+
+  /// Like `word`, with another message.
+  pkg fn word_or(self: &mut Parser, message: Message) -> Node {
+    return if self.at_word() {
+      self.take_identifier()
+    } else {
+      self.recover_identifier(Option<Message>::Some(message), Option<Message>::None())
+    };
+  }
+
+  /// Reads the name of a new variable. `private_message` is the error for a `#name`.
+  pkg fn binding_name(self: &mut Parser, private_message: Option<Message>) -> Node {
+    let had_await_name = self.has_await_name;
+    let node = if self.at_binding_name() {
+      self.take_identifier()
+    } else {
+      self.recover_identifier(Option<Message>::None(), private_message)
+    };
+    self.has_await_name = had_await_name;
+    return node;
+  }
+
+  /// Reads `#name`.
+  pkg fn private_name(self: &mut Parser) -> Node {
+    let start = self.start();
+    let node = self.tree.add(SyntaxKind::PrivateIdentifier);
+    self.tree.set_text(node, self.scanner.value());
+    self.next();
+    return self.finish(node, start);
+  }
+
+  /// Reads a string, a number, a regular expression, or a template without `${`.
+  pkg fn literal(self: &mut Parser) -> Node {
+    let start = self.start();
+    let node = self.tree.add(self.token);
+    self.tree.set_text(node, self.scanner.value());
+    self.tree.set_details(node, self.scanner.flags());
+    self.next();
+    return self.finish(node, start);
+  }
+}

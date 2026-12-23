@@ -1,0 +1,1058 @@
+// Types.
+import core::option;
+import std::vec;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::check_javascript;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::kind_groups;
+import tsvx::syntax::list_kind;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::parse_expressions;
+import tsvx::syntax::parse_functions;
+import tsvx::syntax::parse_lists;
+import tsvx::syntax::parse_modifiers;
+import tsvx::syntax::parse_modules;
+import tsvx::syntax::parse_statements;
+import tsvx::syntax::parse_templates;
+import tsvx::syntax::parse_variables;
+import tsvx::syntax::parser;
+import tsvx::syntax::tree;
+
+/// Whether the token can start a type. `in_parameter` is true where a parameter can start too, and
+/// leaves out what is clear only from the tokens after it.
+pkg fn is_type_start(p: &mut Parser, in_parameter: bool) -> bool {
+  if p.at_identifier() || starts_only_types(p.token) {
+    return true;
+  }
+  if in_parameter {
+    return false;
+  }
+  if p.at(SyntaxKind::MinusToken) {
+    return is_number_next(p);
+  }
+  if p.at(SyntaxKind::OpenParenToken) {
+    let state = p.mark();
+    p.next();
+    let found = p.at(SyntaxKind::CloseParenToken) || is_parameter_start(p) || is_type_start(p, false);
+    p.rewind(state);
+    return found;
+  }
+  return p.at(SyntaxKind::FunctionKeyword);
+}
+
+/// Whether a type starts with this token, whatever comes after it.
+fn starts_only_types(kind: SyntaxKind) -> bool {
+  let is_keyword_type = is_keyword_type(kind) || kind == SyntaxKind::VoidKeyword || kind == SyntaxKind::NullKeyword || kind == SyntaxKind::ThisKeyword;
+  let is_operator = kind == SyntaxKind::ReadonlyKeyword || kind == SyntaxKind::UniqueKeyword || kind == SyntaxKind::TypeOfKeyword || kind == SyntaxKind::InferKeyword || kind == SyntaxKind::ImportKeyword || kind == SyntaxKind::AssertsKeyword || kind == SyntaxKind::NewKeyword;
+  let is_literal = kind == SyntaxKind::StringLiteral || kind == SyntaxKind::NumericLiteral || kind == SyntaxKind::BigIntLiteral || kind == SyntaxKind::TrueKeyword || kind == SyntaxKind::FalseKeyword || kind == SyntaxKind::NoSubstitutionTemplateLiteral || kind == SyntaxKind::TemplateHead;
+  let is_mark = kind == SyntaxKind::OpenBraceToken || kind == SyntaxKind::OpenBracketToken || kind == SyntaxKind::LessThanToken || kind == SyntaxKind::BarToken || kind == SyntaxKind::AmpersandToken || kind == SyntaxKind::AsteriskToken || kind == SyntaxKind::QuestionToken || kind == SyntaxKind::ExclamationToken || kind == SyntaxKind::DotDotDotToken;
+  return is_keyword_type || is_operator || is_literal || is_mark;
+}
+
+/// Whether the keyword is the name of a type that can also be a name of something else.
+fn is_keyword_type(kind: SyntaxKind) -> bool {
+  return kind == SyntaxKind::AnyKeyword || kind == SyntaxKind::UnknownKeyword || kind == SyntaxKind::StringKeyword || kind == SyntaxKind::NumberKeyword || kind == SyntaxKind::BigIntKeyword || kind == SyntaxKind::SymbolKeyword || kind == SyntaxKind::BooleanKeyword || kind == SyntaxKind::UndefinedKeyword || kind == SyntaxKind::NeverKeyword || kind == SyntaxKind::ObjectKeyword;
+}
+
+fn is_number_next(p: &mut Parser) -> bool {
+  let state = p.mark();
+  p.next();
+  let found = p.at(SyntaxKind::NumericLiteral) || p.at(SyntaxKind::BigIntLiteral);
+  p.rewind(state);
+  return found;
+}
+
+pkg fn is_parameter_start(p: &mut Parser) -> bool {
+  return p.at(SyntaxKind::DotDotDotToken) || p.at(SyntaxKind::AtToken) || at_binding(p) || is_modifier(p.token) || is_type_start(p, true);
+}
+
+/// Reads any type.
+pkg fn parse_type(p: &mut Parser) -> Node {
+  let context = p.context;
+  p.set_context(NODE_TYPE_EXCLUDES_FLAGS, false);
+  let node = if is_function_type_start(p) {
+    parse_function_type(p)
+  } else {
+    let start = p.start();
+    let check_type = parse_union_type(p);
+    if !p.in_context(NODE_DISALLOW_CONDITIONAL_TYPES_CONTEXT) && !p.is_after_line_break() && p.take(SyntaxKind::ExtendsKeyword) {
+      parse_conditional_type(p, start, check_type)
+    } else {
+      check_type
+    }
+  };
+  p.context = context;
+  return node;
+}
+
+/// Reads a type where a conditional type is allowed or not, whatever is around it.
+fn parse_type_in(p: &mut Parser, allows_conditional: bool) -> Node {
+  let context = p.context;
+  p.set_context(NODE_DISALLOW_CONDITIONAL_TYPES_CONTEXT, !allows_conditional);
+  let node = parse_type(p);
+  p.context = context;
+  return node;
+}
+
+/// Reads `a extends b ? c : d` from `b` on.
+fn parse_conditional_type(p: &mut Parser, start: Start, check_type: Node) -> Node {
+  let extends_type = parse_type_in(p, false);
+  p.expect(SyntaxKind::QuestionToken);
+  let true_type = parse_type_in(p, true);
+  p.expect(SyntaxKind::ColonToken);
+  let false_type = parse_type_in(p, true);
+  let node = p.tree.add(SyntaxKind::ConditionalType);
+  p.tree.set(node, Field::CheckType, check_type);
+  p.tree.set(node, Field::ExtendsType, extends_type);
+  p.tree.set(node, Field::TrueType, true_type);
+  p.tree.set(node, Field::FalseType, false_type);
+  return p.finish(node, start);
+}
+
+/// Reads `: type` if it is there.
+pkg fn parse_type_annotation(p: &mut Parser) -> Node {
+  if p.take(SyntaxKind::ColonToken) {
+    return parse_type(p);
+  }
+  return Node::none();
+}
+
+/// Reads types with `|` between them, or one that binds more strongly.
+fn parse_union_type(p: &mut Parser) -> Node {
+  return parse_type_list(p, SyntaxKind::BarToken);
+}
+
+/// Reads types with this operator between them. The operator can also stand before the first one.
+fn parse_type_list(p: &mut Parser, operator: SyntaxKind) -> Node {
+  let start = p.start();
+  let has_operator = p.take(operator);
+  let first_type = parse_constituent(p, operator, has_operator);
+  if !has_operator && !p.at(operator) {
+    return first_type;
+  }
+  let first = p.pending.len();
+  p.pending.push(first_type);
+  while p.take(operator) {
+    let constituent = parse_constituent(p, operator, true);
+    p.pending.push(constituent);
+  }
+  let list = p.finish_list(start.at, first);
+  let node = p.tree.add(
+    if operator == SyntaxKind::BarToken {
+      SyntaxKind::UnionType
+    } else {
+      SyntaxKind::IntersectionType
+    }
+  );
+  p.tree.set_list(node, Field::Types, list);
+  return p.finish(node, start);
+}
+
+/// Reads one of the types of a union or an intersection. A function type must be in parentheses
+/// there. After an operator it is read all the same, to report just that.
+fn parse_constituent(p: &mut Parser, operator: SyntaxKind, is_after_operator: bool) -> Node {
+  let in_union = operator == SyntaxKind::BarToken;
+  if is_after_operator && is_function_type_start(p) {
+    let node = parse_function_type(p);
+    let is_function = p.tree.is(node, SyntaxKind::FunctionType);
+    let message = if is_function && in_union {
+      Message::Function_type_notation_must_be_parenthesized_when_used_in_a_union_type
+    } else if is_function {
+      Message::Function_type_notation_must_be_parenthesized_when_used_in_an_intersection_type
+    } else if in_union {
+      Message::Constructor_type_notation_must_be_parenthesized_when_used_in_a_union_type
+    } else {
+      Message::Constructor_type_notation_must_be_parenthesized_when_used_in_an_intersection_type
+    };
+    p.error_with_trivia(message, node);
+    return node;
+  }
+  return if in_union {
+    parse_type_list(p, SyntaxKind::AmpersandToken)
+  } else {
+    parse_type_operator(p)
+  };
+}
+
+/// Reads `keyof x`, `unique symbol`, `readonly x[]` or `infer x`, or a type that binds more
+/// strongly.
+fn parse_type_operator(p: &mut Parser) -> Node {
+  let operator = p.token;
+  let is_infer = operator == SyntaxKind::InferKeyword;
+  let is_operator = operator == SyntaxKind::KeyOfKeyword || operator == SyntaxKind::UniqueKeyword || operator == SyntaxKind::ReadonlyKeyword;
+  // Before a dot, the word is the name of a namespace.
+  if (is_infer || is_operator) && !p.is_next(SyntaxKind::DotToken) {
+    let start = p.start();
+    p.next();
+    if is_infer {
+      let parameter = parse_inferred_parameter(p);
+      let node = p.tree.add(SyntaxKind::InferType);
+      p.tree.set(node, Field::TypeParameter, parameter);
+      return p.finish(node, start);
+    }
+    let operand = parse_type_operator(p);
+    let node = p.tree.add(SyntaxKind::TypeOperator);
+    p.tree.set_token(node, operator);
+    p.tree.set(node, Field::Type, operand);
+    return p.finish(node, start);
+  }
+  let context = p.context;
+  p.set_context(NODE_DISALLOW_CONDITIONAL_TYPES_CONTEXT, false);
+  let node = parse_postfix_type(p);
+  p.context = context;
+  return node;
+}
+
+/// Reads `x` or `x extends y` after `infer`.
+fn parse_inferred_parameter(p: &mut Parser) -> Node {
+  let start = p.start();
+  let name = p.identifier();
+  let state = p.mark();
+  let mut constraint = Node::none();
+  if p.take(SyntaxKind::ExtendsKeyword) {
+    constraint = parse_type_in(p, false);
+    if !p.in_context(NODE_DISALLOW_CONDITIONAL_TYPES_CONTEXT) && p.at(SyntaxKind::QuestionToken) {
+      // The `extends` belongs to a conditional type, not to the parameter.
+      p.rewind(state);
+      constraint = Node::none();
+    }
+  }
+  let node = p.tree.add(SyntaxKind::TypeParameter);
+  p.tree.set(node, Field::Name, name);
+  p.tree.set(node, Field::Constraint, constraint);
+  return p.finish(node, start);
+}
+
+/// Reads a type and what can follow it: `[]`, `[x]`, and the `!` and `?` of JSDoc.
+fn parse_postfix_type(p: &mut Parser) -> Node {
+  let start = p.start();
+  let mut node = parse_simple_type(p);
+  while !p.is_after_line_break() {
+    let inner = node;
+    if p.take(SyntaxKind::ExclamationToken) {
+      node = add_with_type(p, SyntaxKind::JSDocNonNullableType, inner);
+    } else if p.at(SyntaxKind::QuestionToken) {
+      if is_type_next(p) {
+        // This is the `?` of a conditional type.
+        return node;
+      }
+      p.next();
+      node = add_with_type(p, SyntaxKind::JSDocNullableType, inner);
+    } else if p.take(SyntaxKind::OpenBracketToken) {
+      if is_type_start(p, false) {
+        let index = parse_type(p);
+        p.expect(SyntaxKind::CloseBracketToken);
+        node = p.tree.add(SyntaxKind::IndexedAccessType);
+        p.tree.set(node, Field::ObjectType, inner);
+        p.tree.set(node, Field::IndexType, index);
+      } else {
+        p.expect(SyntaxKind::CloseBracketToken);
+        node = p.tree.add(SyntaxKind::ArrayType);
+        p.tree.set(node, Field::ElementType, inner);
+      }
+    } else {
+      return node;
+    }
+    p.finish(node, start);
+  }
+  return node;
+}
+
+fn is_type_next(p: &mut Parser) -> bool {
+  let state = p.mark();
+  p.next();
+  let found = is_type_start(p, false);
+  p.rewind(state);
+  return found;
+}
+
+/// Makes a node whose only part is a type.
+fn add_with_type(p: &mut Parser, kind: SyntaxKind, type_node: Node) -> Node {
+  let node = p.tree.add(kind);
+  p.tree.set(node, Field::Type, type_node);
+  return node;
+}
+
+/// Reads a type that has no operator before or after it.
+fn parse_simple_type(p: &mut Parser) -> Node {
+  let start = p.start();
+  match p.token {
+    SyntaxKind::VoidKeyword => {
+      return p.take_as_node();
+    },
+    SyntaxKind::AsteriskEqualsToken => {
+      // In a JSDoc comment, `*=` is the type `*` and the mark `=` of an optional parameter.
+      p.scanner.rescan_asterisk_equals();
+      return parse_all_type(p);
+    },
+    SyntaxKind::AsteriskToken => {
+      return parse_all_type(p);
+    },
+    SyntaxKind::QuestionQuestionToken => {
+      p.scanner.rescan_question();
+      return parse_prefix_type(p, SyntaxKind::JSDocNullableType);
+    },
+    SyntaxKind::QuestionToken => {
+      return parse_prefix_type(p, SyntaxKind::JSDocNullableType);
+    },
+    SyntaxKind::ExclamationToken => {
+      return parse_prefix_type(p, SyntaxKind::JSDocNonNullableType);
+    },
+    SyntaxKind::MinusToken => {
+      if is_number_next(p) {
+        return parse_literal_type(p);
+      }
+    },
+    SyntaxKind::ThisKeyword => {
+      let this_type = parse_this_type(p);
+      if p.at(SyntaxKind::IsKeyword) && !p.is_after_line_break() {
+        p.next();
+        return parse_predicate_type(p, start, Node::none(), this_type);
+      }
+      return this_type;
+    },
+    SyntaxKind::TypeOfKeyword => {
+      if p.is_next(SyntaxKind::ImportKeyword) {
+        return parse_import_type(p);
+      }
+      return parse_type_query(p);
+    },
+    SyntaxKind::OpenBraceToken => {
+      if is_mapped_type_start(p) {
+        return parse_mapped_type(p);
+      }
+      return parse_type_literal(p);
+    },
+    SyntaxKind::OpenBracketToken => {
+      let elements = parse_bracketed_list(
+        p,
+        ListKind::TupleElements,
+        SyntaxKind::OpenBracketToken,
+        SyntaxKind::CloseBracketToken
+      );
+      let node = p.tree.add(SyntaxKind::TupleType);
+      p.tree.set_list(node, Field::Elements, elements);
+      return p.finish(node, start);
+    },
+    SyntaxKind::OpenParenToken => {
+      p.next();
+      let inner = parse_type(p);
+      p.expect(SyntaxKind::CloseParenToken);
+      let node = add_with_type(p, SyntaxKind::ParenthesizedType, inner);
+      return p.finish(node, start);
+    },
+    SyntaxKind::ImportKeyword => {
+      return parse_import_type(p);
+    },
+    SyntaxKind::AssertsKeyword => {
+      if is_word_next_on_line(p) {
+        return parse_asserts_type(p);
+      }
+    },
+    SyntaxKind::TemplateHead => {
+      return parse_template_type(p);
+    },
+    _ => {
+      if is_keyword_type(p.token) {
+        let state = p.mark();
+        let node = p.take_as_node();
+        if !p.at(SyntaxKind::DotToken) {
+          return node;
+        }
+        // The word is the name of a namespace.
+        p.rewind(state);
+      } else if starts_literal_type(p.token) {
+        return parse_literal_type(p);
+      }
+    }
+  }
+  return parse_type_reference(p);
+}
+
+fn starts_literal_type(kind: SyntaxKind) -> bool {
+  return kind == SyntaxKind::StringLiteral || kind == SyntaxKind::NumericLiteral || kind == SyntaxKind::BigIntLiteral || kind == SyntaxKind::NoSubstitutionTemplateLiteral || kind == SyntaxKind::TrueKeyword || kind == SyntaxKind::FalseKeyword || kind == SyntaxKind::NullKeyword;
+}
+
+/// Reads `"text"`, `5`, `-5`, `true` or `null` as a type.
+fn parse_literal_type(p: &mut Parser) -> Node {
+  let start = p.start();
+  let is_negative = p.take(SyntaxKind::MinusToken);
+  let mut literal = if is_keyword(p.token) { p.take_as_node() } else { p.literal() };
+  if is_negative {
+    let operand = literal;
+    literal = p.add_unary(SyntaxKind::PrefixUnaryExpression, SyntaxKind::MinusToken, operand);
+    p.finish(literal, start);
+  }
+  let node = p.tree.add(SyntaxKind::LiteralType);
+  p.tree.set(node, Field::Literal, literal);
+  return p.finish(node, start);
+}
+
+/// Reads the `*` of JSDoc, which is any type.
+fn parse_all_type(p: &mut Parser) -> Node {
+  let start = p.start();
+  p.next();
+  let node = p.tree.add(SyntaxKind::JSDocAllType);
+  return p.finish(node, start);
+}
+
+/// Reads the `?x` or `!x` of JSDoc.
+fn parse_prefix_type(p: &mut Parser, kind: SyntaxKind) -> Node {
+  let start = p.start();
+  p.next();
+  let operand = parse_type_operator(p);
+  let node = add_with_type(p, kind, operand);
+  return p.finish(node, start);
+}
+
+fn parse_this_type(p: &mut Parser) -> Node {
+  let start = p.start();
+  p.next();
+  let node = p.tree.add(SyntaxKind::ThisType);
+  return p.finish(node, start);
+}
+
+/// Reads the type of `x is type`, after `is`.
+fn parse_predicate_type(p: &mut Parser, start: Start, asserts: Node, name: Node) -> Node {
+  let type_node = parse_type(p);
+  return finish_predicate(p, start, asserts, name, type_node);
+}
+
+fn finish_predicate(
+  p: &mut Parser,
+  start: Start,
+  asserts: Node,
+  name: Node,
+  type_node: Node
+) -> Node {
+  let node = p.tree.add(SyntaxKind::TypePredicate);
+  p.tree.set(node, Field::AssertsModifier, asserts);
+  p.tree.set(node, Field::ParameterName, name);
+  p.tree.set(node, Field::Type, type_node);
+  return p.finish(node, start);
+}
+
+/// Reads `asserts x` or `asserts x is type`.
+fn parse_asserts_type(p: &mut Parser) -> Node {
+  let start = p.start();
+  let asserts = p.take_as_node();
+  let name = if p.at(SyntaxKind::ThisKeyword) { parse_this_type(p) } else { p.identifier() };
+  if p.take(SyntaxKind::IsKeyword) {
+    return parse_predicate_type(p, start, asserts, name);
+  }
+  return finish_predicate(p, start, asserts, name, Node::none());
+}
+
+/// Reads what a function returns: a type, or `x is type`.
+pkg fn parse_returned_type(p: &mut Parser) -> Node {
+  let context = p.context;
+  p.set_context(NODE_DISALLOW_CONDITIONAL_TYPES_CONTEXT, false);
+  let node = parse_type_or_predicate(p);
+  p.context = context;
+  return node;
+}
+
+pkg fn parse_type_or_predicate(p: &mut Parser) -> Node {
+  if p.at_identifier() {
+    let state = p.mark();
+    let start = p.start();
+    let name = p.identifier();
+    if p.at(SyntaxKind::IsKeyword) && !p.is_after_line_break() {
+      p.next();
+      return parse_predicate_type(p, start, Node::none(), name);
+    }
+    p.rewind(state);
+  }
+  return parse_type(p);
+}
+
+// Names of types.
+
+/// Reads `a.b<c>`.
+fn parse_type_reference(p: &mut Parser) -> Node {
+  let start = p.start();
+  let name = parse_entity_name(p, true, false, Option<Message>::Some(Message::Type_expected));
+  let type_arguments = parse_type_arguments_on_line(p);
+  let node = p.tree.add(SyntaxKind::TypeReference);
+  p.tree.set(node, Field::TypeName, name);
+  p.tree.set_list(node, Field::TypeArguments, type_arguments);
+  return p.finish(node, start);
+}
+
+/// Reads names with `.` between them. `allows_keywords` tells whether the names can be reserved
+/// words, and `allows_private` whether they can be `#name`. `message` is the error for a first name
+/// that is not there.
+pkg fn parse_entity_name(
+  p: &mut Parser,
+  allows_keywords: bool,
+  allows_private: bool,
+  message: Option<Message>
+) -> Node {
+  let start = p.start();
+  let can_start = if allows_keywords { p.at_word() } else { p.at_identifier() };
+  let mut node = if can_start {
+    p.take_identifier()
+  } else {
+    p.recover_identifier(message, Option<Message>::None())
+  };
+  while p.take(SyntaxKind::DotToken) {
+    if p.at(SyntaxKind::LessThanToken) {
+      // `Array.<string>` is how JSDoc writes `Array<string>`. The checker reports the dot.
+      break;
+    }
+    let left = node;
+    let right = if allows_keywords {
+      parse_name_after_dot(p, allows_private)
+    } else {
+      parse_identifier_after_dot(p)
+    };
+    node = p.tree.add(SyntaxKind::QualifiedName);
+    p.tree.set(node, Field::Left, left);
+    p.tree.set(node, Field::Right, right);
+    p.finish(node, start);
+  }
+  return node;
+}
+
+/// Whether the name after a dot is missing, and the word on the next line starts a statement. In
+///
+///     x.
+///     let y = 1;
+///
+/// `let` is not the name of a property, because two words cannot follow each other.
+pkg fn is_name_missing_after_dot(p: &mut Parser) -> bool {
+  return p.is_after_line_break() && p.at_word() && is_word_next_on_line(p);
+}
+
+/// Reads any name after a dot.
+pkg fn parse_name_after_dot(p: &mut Parser, allows_private: bool) -> Node {
+  if is_name_missing_after_dot(p) {
+    p.error_before(Message::Identifier_expected);
+    return p.missing_identifier();
+  }
+  if p.at(SyntaxKind::PrivateIdentifier) {
+    let name = p.private_name();
+    if allows_private {
+      return name;
+    }
+    p.error_before(Message::Identifier_expected);
+    return p.missing_identifier();
+  }
+  return p.word();
+}
+
+/// Reads a name after a dot that cannot be a keyword.
+fn parse_identifier_after_dot(p: &mut Parser) -> Node {
+  if is_name_missing_after_dot(p) || p.at(SyntaxKind::PrivateIdentifier) {
+    return parse_name_after_dot(p, false);
+  }
+  let had_await_name = p.has_await_name;
+  let name = p.identifier();
+  p.has_await_name = had_await_name;
+  return name;
+}
+
+/// Reads `<a, b>` if it is there.
+pkg fn parse_type_arguments(p: &mut Parser) -> NodeList {
+  if !p.at(SyntaxKind::LessThanToken) {
+    return NodeList::none();
+  }
+  return parse_bracketed_list(
+    p,
+    ListKind::TypeArguments,
+    SyntaxKind::LessThanToken,
+    SyntaxKind::GreaterThanToken
+  );
+}
+
+/// Like `parse_type_arguments`, but only on the line of the name. The first type can start with
+/// `<` too, as in `a<<T>(x: T) => T>`.
+fn parse_type_arguments_on_line(p: &mut Parser) -> NodeList {
+  if p.is_after_line_break() {
+    return NodeList::none();
+  }
+  p.split_less();
+  return parse_type_arguments(p);
+}
+
+/// Reads `typeof a.b`.
+fn parse_type_query(p: &mut Parser) -> Node {
+  let start = p.start();
+  p.next();
+  let name = parse_entity_name(p, true, true, Option<Message>::None());
+  let type_arguments = if p.is_after_line_break() {
+    NodeList::none()
+  } else {
+    parse_type_arguments(p)
+  };
+  let node = p.tree.add(SyntaxKind::TypeQuery);
+  p.tree.set(node, Field::ExprName, name);
+  p.tree.set_list(node, Field::TypeArguments, type_arguments);
+  return p.finish(node, start);
+}
+
+/// Reads `import("x").a.b`, or that after `typeof`.
+fn parse_import_type(p: &mut Parser) -> Node {
+  p.file_flags |= NODE_POSSIBLY_CONTAINS_DYNAMIC_IMPORT;
+  let start = p.start();
+  let details = if p.take(SyntaxKind::TypeOfKeyword) { IMPORT_TYPEOF } else { 0 };
+  p.next();
+  p.expect(SyntaxKind::OpenParenToken);
+  let argument = parse_type(p);
+  let attributes = if p.take(SyntaxKind::CommaToken) {
+    parse_import_type_options(p)
+  } else {
+    Node::none()
+  };
+  p.expect(SyntaxKind::CloseParenToken);
+  let qualifier = if p.take(SyntaxKind::DotToken) {
+    parse_entity_name(p, true, false, Option<Message>::Some(Message::Type_expected))
+  } else {
+    Node::none()
+  };
+  let type_arguments = parse_type_arguments_on_line(p);
+  let node = p.tree.add(SyntaxKind::ImportType);
+  p.tree.set_details(node, details);
+  p.tree.set(node, Field::Argument, argument);
+  p.tree.set(node, Field::Attributes, attributes);
+  p.tree.set(node, Field::Qualifier, qualifier);
+  p.tree.set_list(node, Field::TypeArguments, type_arguments);
+  return p.finish(node, start);
+}
+
+/// Reads `{ with: { name: "value" } }`, and gives the attributes in it.
+fn parse_import_type_options(p: &mut Parser) -> Node {
+  let position = p.scanner.start();
+  p.expect(SyntaxKind::OpenBraceToken);
+  let keyword = p.token;
+  if keyword == SyntaxKind::AssertKeyword {
+    p.error(
+      Message::Import_assertions_have_been_replaced_by_import_attributes_Use_with_instead_of_assert
+    );
+  }
+  if keyword == SyntaxKind::WithKeyword || keyword == SyntaxKind::AssertKeyword {
+    p.next();
+  } else {
+    p.error_expected(SyntaxKind::WithKeyword);
+  }
+  p.expect(SyntaxKind::ColonToken);
+  let start = p.start();
+  let attributes = parse_attributes(p, start, keyword);
+  p.take(SyntaxKind::CommaToken);
+  end_attributes(p, position);
+  return attributes;
+}
+
+// Functions.
+
+/// Whether a function type starts here, and not a type in parentheses.
+fn is_function_type_start(p: &mut Parser) -> bool {
+  if p.at(SyntaxKind::OpenParenToken) {
+    let state = p.mark();
+    let found = is_function_type_after_paren(p);
+    p.rewind(state);
+    return found;
+  }
+  if p.at(SyntaxKind::AbstractKeyword) {
+    return p.is_next(SyntaxKind::NewKeyword);
+  }
+  return p.at(SyntaxKind::LessThanToken) || p.at(SyntaxKind::NewKeyword);
+}
+
+/// Goes on from `(`, and says whether what follows can only be a parameter.
+fn is_function_type_after_paren(p: &mut Parser) -> bool {
+  p.next();
+  if p.at(SyntaxKind::CloseParenToken) || p.at(SyntaxKind::DotDotDotToken) {
+    return true;
+  }
+  if !skip_parameter_name(p) {
+    return false;
+  }
+  if p.at(SyntaxKind::ColonToken) || p.at(SyntaxKind::CommaToken) || p.at(SyntaxKind::QuestionToken) || p.at(SyntaxKind::EqualsToken) {
+    return true;
+  }
+  return p.at(SyntaxKind::CloseParenToken) && p.next() == SyntaxKind::EqualsGreaterThanToken;
+}
+
+/// Skips the modifiers and the name of a parameter, and says whether there was a name or a pattern
+/// without mistakes.
+fn skip_parameter_name(p: &mut Parser) -> bool {
+  if is_modifier(p.token) {
+    parse_modifiers(p, ModifierRules::plain());
+  }
+  p.take(SyntaxKind::DotDotDotToken);
+  if p.at_identifier() || p.at(SyntaxKind::ThisKeyword) {
+    p.next();
+    return true;
+  }
+  if p.at(SyntaxKind::OpenBracketToken) || p.at(SyntaxKind::OpenBraceToken) {
+    let error_count = p.scanner.errors().len();
+    parse_binding_name(p, Option<Message>::None());
+    return p.scanner.errors().len() == error_count;
+  }
+  return false;
+}
+
+/// Reads `(x: a) => b` or `new (x: a) => b`.
+fn parse_function_type(p: &mut Parser) -> Node {
+  let start = p.start();
+  let modifiers = if p.at(SyntaxKind::AbstractKeyword) {
+    let modifier = p.take_as_node();
+    p.list_of(modifier)
+  } else {
+    NodeList::none()
+  };
+  let kind = if p.take(SyntaxKind::NewKeyword) {
+    SyntaxKind::ConstructorType
+  } else {
+    SyntaxKind::FunctionType
+  };
+  let type_parameters = parse_type_parameters(p);
+  let parameters = parse_parameters(p, FunctionKind::plain(), true);
+  p.expect(SyntaxKind::EqualsGreaterThanToken);
+  let return_type = parse_returned_type(p);
+  let node = p.tree.add(kind);
+  if modifiers.exists() {
+    p.tree.set_list(node, Field::Modifiers, modifiers);
+  }
+  set_signature(p, node, type_parameters, parameters, return_type);
+  return p.finish_with_jsdoc(node, start);
+}
+
+/// Reads `<T, U>` before the parameters of a function or after the name of a class, if it is there.
+pkg fn parse_type_parameters(p: &mut Parser) -> NodeList {
+  if !p.at(SyntaxKind::LessThanToken) {
+    return NodeList::none();
+  }
+  return parse_bracketed_list(
+    p,
+    ListKind::TypeParameters,
+    SyntaxKind::LessThanToken,
+    SyntaxKind::GreaterThanToken
+  );
+}
+
+pkg fn parse_type_parameter(p: &mut Parser) -> Node {
+  let start = p.start();
+  let modifiers = parse_modifiers(p, ModifierRules::with_const());
+  let name = p.identifier();
+  let mut constraint = Node::none();
+  let mut expression = Node::none();
+  if p.take(SyntaxKind::ExtendsKeyword) {
+    if is_type_start(p, false) || !is_expression_start(p) {
+      constraint = parse_type(p);
+    } else {
+      // Something that is not a type. Keep it, to report that. A `>` after it ends the list, and
+      // is not an operator.
+      expression = parse_unary(p);
+    }
+  }
+  let default_type = if p.take(SyntaxKind::EqualsToken) { parse_type(p) } else { Node::none() };
+  let node = p.tree.add(SyntaxKind::TypeParameter);
+  p.tree.set_list(node, Field::Modifiers, modifiers);
+  p.tree.set(node, Field::Name, name);
+  p.tree.set(node, Field::Constraint, constraint);
+  p.tree.set(node, Field::Expression, expression);
+  p.tree.set(node, Field::DefaultType, default_type);
+  return p.finish(node, start);
+}
+
+// Types with members.
+
+/// Whether `{` starts a mapped type, as in `{ [k in T]: x }`.
+fn is_mapped_type_start(p: &mut Parser) -> bool {
+  let state = p.mark();
+  p.next();
+  let found = if p.at(SyntaxKind::PlusToken) || p.at(SyntaxKind::MinusToken) {
+    p.next() == SyntaxKind::ReadonlyKeyword
+  } else {
+    p.take(SyntaxKind::ReadonlyKeyword);
+    p.take(SyntaxKind::OpenBracketToken) && p.at_identifier() && p.next() == SyntaxKind::InKeyword
+  };
+  p.rewind(state);
+  return found;
+}
+
+/// Reads this mark of a mapped type, if it is there. A `+` or `-` can stand before it, which is what
+/// the node is then.
+fn parse_mapped_mark(p: &mut Parser, mark: SyntaxKind) -> Node {
+  if p.at(mark) {
+    return p.take_as_node();
+  }
+  if p.at(SyntaxKind::PlusToken) || p.at(SyntaxKind::MinusToken) {
+    let sign = p.take_as_node();
+    p.expect(mark);
+    return sign;
+  }
+  return Node::none();
+}
+
+fn parse_mapped_type(p: &mut Parser) -> Node {
+  let start = p.start();
+  p.next();
+  let readonly = parse_mapped_mark(p, SyntaxKind::ReadonlyKeyword);
+  p.expect(SyntaxKind::OpenBracketToken);
+  let parameter_start = p.start();
+  let name = p.word();
+  p.expect(SyntaxKind::InKeyword);
+  let constraint = parse_type(p);
+  let parameter = p.tree.add(SyntaxKind::TypeParameter);
+  p.tree.set(parameter, Field::Name, name);
+  p.tree.set(parameter, Field::Constraint, constraint);
+  p.finish(parameter, parameter_start);
+  let name_type = if p.take(SyntaxKind::AsKeyword) { parse_type(p) } else { Node::none() };
+  p.expect(SyntaxKind::CloseBracketToken);
+  let question = parse_mapped_mark(p, SyntaxKind::QuestionToken);
+  let type_node = parse_type_annotation(p);
+  p.expect_semicolon();
+  // More members are a mistake, which the checker reports.
+  let members = parse_list(p, ListKind::TypeMembers);
+  p.expect(SyntaxKind::CloseBraceToken);
+  let node = p.tree.add(SyntaxKind::MappedType);
+  p.tree.set(node, Field::ReadonlyToken, readonly);
+  p.tree.set(node, Field::TypeParameter, parameter);
+  p.tree.set(node, Field::NameType, name_type);
+  p.tree.set(node, Field::QuestionToken, question);
+  p.tree.set(node, Field::Type, type_node);
+  p.tree.set_list(node, Field::Members, members);
+  return p.finish(node, start);
+}
+
+pkg fn parse_type_literal(p: &mut Parser) -> Node {
+  let start = p.start();
+  let members = parse_type_members(p);
+  let node = p.tree.add(SyntaxKind::TypeLiteral);
+  p.tree.set_list(node, Field::Members, members);
+  return p.finish(node, start);
+}
+
+/// Reads the members between `{` and `}`.
+pkg fn parse_type_members(p: &mut Parser) -> NodeList {
+  if !p.expect(SyntaxKind::OpenBraceToken) {
+    return p.missing_list();
+  }
+  let members = parse_list(p, ListKind::TypeMembers);
+  p.expect(SyntaxKind::CloseBraceToken);
+  return members;
+}
+
+/// Whether the token starts a member of an interface or an object type.
+pkg fn is_type_member_start(p: &mut Parser) -> bool {
+  if p.at(SyntaxKind::OpenParenToken) || p.at(SyntaxKind::LessThanToken) || p.at(SyntaxKind::GetKeyword) || p.at(SyntaxKind::SetKeyword) {
+    return true;
+  }
+  let state = p.mark();
+  let found = skip_to_type_member(p);
+  p.rewind(state);
+  return found;
+}
+
+fn skip_to_type_member(p: &mut Parser) -> bool {
+  // The last modifier can be the name of the member.
+  let mut has_name = false;
+  while is_modifier(p.token) {
+    has_name = true;
+    p.next();
+  }
+  if p.at(SyntaxKind::OpenBracketToken) {
+    return true;
+  }
+  if p.at_literal_name() {
+    has_name = true;
+    p.next();
+  }
+  if !has_name {
+    return false;
+  }
+  return p.at(SyntaxKind::OpenParenToken) || p.at(SyntaxKind::LessThanToken) || p.at(SyntaxKind::QuestionToken) || p.at(SyntaxKind::ColonToken) || p.at(SyntaxKind::CommaToken) || p.can_end_statement();
+}
+
+pkg fn parse_type_member(p: &mut Parser) -> Node {
+  if p.at(SyntaxKind::OpenParenToken) || p.at(SyntaxKind::LessThanToken) {
+    return parse_signature_member(p, SyntaxKind::CallSignature);
+  }
+  if p.at(SyntaxKind::NewKeyword) && is_signature_next(p) {
+    return parse_signature_member(p, SyntaxKind::ConstructSignature);
+  }
+  let start = p.start();
+  let modifiers = parse_modifiers(p, ModifierRules::plain());
+  if take_modifier(p, SyntaxKind::GetKeyword) {
+    return parse_accessor(p, start, modifiers, SyntaxKind::GetAccessor, true);
+  }
+  if take_modifier(p, SyntaxKind::SetKeyword) {
+    return parse_accessor(p, start, modifiers, SyntaxKind::SetAccessor, true);
+  }
+  if is_index_signature(p) {
+    return parse_index_signature(p, start, modifiers);
+  }
+  return parse_type_property(p, start, modifiers);
+}
+
+/// Whether `(` or `<` comes next.
+pkg fn is_signature_next(p: &mut Parser) -> bool {
+  let state = p.mark();
+  p.next();
+  let found = p.at(SyntaxKind::OpenParenToken) || p.at(SyntaxKind::LessThanToken);
+  p.rewind(state);
+  return found;
+}
+
+/// Reads `(x: a): b` or `new (x: a): b`.
+fn parse_signature_member(p: &mut Parser, kind: SyntaxKind) -> Node {
+  let start = p.start();
+  if kind == SyntaxKind::ConstructSignature {
+    p.next();
+  }
+  let type_parameters = parse_type_parameters(p);
+  let parameters = parse_parameters(p, FunctionKind::plain(), true);
+  let return_type = parse_return_type(p, true);
+  parse_type_member_end(p);
+  let node = p.tree.add(kind);
+  set_signature(p, node, type_parameters, parameters, return_type);
+  return p.finish_with_jsdoc(node, start);
+}
+
+/// Reads the `,` or `;` after a member of a type.
+pkg fn parse_type_member_end(p: &mut Parser) -> void {
+  if !p.take(SyntaxKind::CommaToken) {
+    p.expect_semicolon();
+  }
+}
+
+/// Reads a property or a method of a type.
+fn parse_type_property(p: &mut Parser, start: Start, modifiers: NodeList) -> Node {
+  let name = parse_property_name(p);
+  let question = p.take_node(SyntaxKind::QuestionToken);
+  let node = if p.at(SyntaxKind::OpenParenToken) || p.at(SyntaxKind::LessThanToken) {
+    let type_parameters = parse_type_parameters(p);
+    let parameters = parse_parameters(p, FunctionKind::plain(), true);
+    let return_type = parse_return_type(p, true);
+    let node = p.tree.add(SyntaxKind::MethodSignature);
+    set_signature(p, node, type_parameters, parameters, return_type);
+    node
+  } else {
+    let type_node = parse_type_annotation(p);
+    // A type cannot give a property a value. It is read for a better error.
+    let initializer = parse_initializer(p);
+    let node = p.tree.add(SyntaxKind::PropertySignature);
+    p.tree.set(node, Field::Type, type_node);
+    p.tree.set(node, Field::Initializer, initializer);
+    node
+  };
+  p.tree.set_list(node, Field::Modifiers, modifiers);
+  p.tree.set(node, Field::Name, name);
+  p.tree.set(node, Field::PostfixToken, question);
+  parse_type_member_end(p);
+  return p.finish_with_jsdoc(node, start);
+}
+
+/// Whether `[` starts an index signature, as in `[key: string]: x`, and not a computed name. Some
+/// wrong forms count too, because no expression looks like them.
+pkg fn is_index_signature(p: &mut Parser) -> bool {
+  if !p.at(SyntaxKind::OpenBracketToken) {
+    return false;
+  }
+  let state = p.mark();
+  let found = is_index_signature_after_bracket(p);
+  p.rewind(state);
+  return found;
+}
+
+fn is_index_signature_after_bracket(p: &mut Parser) -> bool {
+  p.next();
+  if p.at(SyntaxKind::DotDotDotToken) || p.at(SyntaxKind::CloseBracketToken) {
+    return true;
+  }
+  if is_modifier(p.token) {
+    p.next();
+    if p.at_identifier() {
+      return true;
+    }
+  } else if p.at_identifier() {
+    p.next();
+  } else {
+    return false;
+  }
+  if p.at(SyntaxKind::ColonToken) || p.at(SyntaxKind::CommaToken) {
+    return true;
+  }
+  if !p.take(SyntaxKind::QuestionToken) {
+    return false;
+  }
+  // After one of these, the `?` does not start a conditional expression.
+  return p.at(SyntaxKind::ColonToken) || p.at(SyntaxKind::CommaToken) || p.at(SyntaxKind::CloseBracketToken);
+}
+
+pkg fn parse_index_signature(p: &mut Parser, start: Start, modifiers: NodeList) -> Node {
+  let rules = ParameterRules::new(false, true, true);
+  let parameters = parse_bracketed_list(
+    p,
+    ListKind::Parameters(rules),
+    SyntaxKind::OpenBracketToken,
+    SyntaxKind::CloseBracketToken
+  );
+  let type_node = parse_type_annotation(p);
+  parse_type_member_end(p);
+  let node = p.tree.add(SyntaxKind::IndexSignature);
+  p.tree.set_list(node, Field::Modifiers, modifiers);
+  p.tree.set_list(node, Field::Parameters, parameters);
+  p.tree.set(node, Field::Type, type_node);
+  return p.finish_with_jsdoc(node, start);
+}
+
+// Tuples.
+
+/// Reads an element of a tuple, with or without a name.
+pkg fn parse_tuple_element(p: &mut Parser) -> Node {
+  if !is_named_element(p) {
+    return parse_unnamed_element(p);
+  }
+  let start = p.start();
+  let dots = p.take_node(SyntaxKind::DotDotDotToken);
+  let name = p.word();
+  let question = p.take_node(SyntaxKind::QuestionToken);
+  p.expect(SyntaxKind::ColonToken);
+  let type_node = parse_unnamed_element(p);
+  let node = p.tree.add(SyntaxKind::NamedTupleMember);
+  p.tree.set(node, Field::DotDotDotToken, dots);
+  p.tree.set(node, Field::Name, name);
+  p.tree.set(node, Field::QuestionToken, question);
+  p.tree.set(node, Field::Type, type_node);
+  return p.finish_with_jsdoc(node, start);
+}
+
+/// Whether `name:` or `name?:` starts here, or either of them after `...`.
+fn is_named_element(p: &mut Parser) -> bool {
+  let state = p.mark();
+  p.take(SyntaxKind::DotDotDotToken);
+  let mut found = false;
+  if p.at_word() {
+    p.next();
+    p.take(SyntaxKind::QuestionToken);
+    found = p.at(SyntaxKind::ColonToken);
+  }
+  p.rewind(state);
+  return found;
+}
+
+fn parse_unnamed_element(p: &mut Parser) -> Node {
+  let start = p.start();
+  if p.take(SyntaxKind::DotDotDotToken) {
+    let element = parse_type(p);
+    let node = add_with_type(p, SyntaxKind::RestType, element);
+    return p.finish(node, start);
+  }
+  let node = parse_type(p);
+  let inner = p.tree.type_node(node);
+  if p.tree.is(node, SyntaxKind::JSDocNullableType) && p.tree.start(node) == p.tree.start(inner) {
+    // In a tuple, `x?` is an element that can be left out, and not the `x?` of JSDoc.
+    let optional = add_with_type(p, SyntaxKind::OptionalType, inner);
+    let flags = p.tree.flags(node);
+    let end = p.tree.end(node);
+    p.tree.set_range(optional, start.at, end);
+    p.tree.set_flags(optional, flags);
+    return optional;
+  }
+  return node;
+}

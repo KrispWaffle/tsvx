@@ -1,0 +1,78 @@
+// Templates: text with expressions, or types, between `${` and `}`.
+import std::vec;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::parse_expressions;
+import tsvx::syntax::parse_types;
+import tsvx::syntax::parser;
+import tsvx::syntax::token_flags;
+import tsvx::syntax::tree;
+
+/// Reads a template with expressions in it. `is_tagged` tells whether a function gets its parts,
+/// which allows any escape in the text.
+pkg fn parse_template(p: &mut Parser, is_tagged: bool) -> Node {
+  let start = p.start();
+  let head = parse_template_head(p, is_tagged);
+  let spans = parse_spans(p, is_tagged, false);
+  let node = p.tree.add(SyntaxKind::TemplateExpression);
+  p.tree.set(node, Field::Head, head);
+  p.tree.set_list(node, Field::TemplateSpans, spans);
+  return p.finish(node, start);
+}
+
+/// Reads a template with types in it.
+pkg fn parse_template_type(p: &mut Parser) -> Node {
+  let start = p.start();
+  let head = parse_template_head(p, false);
+  let spans = parse_spans(p, false, true);
+  let node = p.tree.add(SyntaxKind::TemplateLiteralType);
+  p.tree.set(node, Field::Head, head);
+  p.tree.set_list(node, Field::TemplateSpans, spans);
+  return p.finish(node, start);
+}
+
+/// Reads the text up to the first `${`.
+fn parse_template_head(p: &mut Parser, is_tagged: bool) -> Node {
+  if !is_tagged && p.scanner.has_flag(INVALID_TOKEN) {
+    // Read it again, to report the wrong escapes.
+    p.read_template(false);
+  }
+  return p.literal();
+}
+
+/// Reads each expression or type with the text after it.
+fn parse_spans(p: &mut Parser, is_tagged: bool, of_types: bool) -> NodeList {
+  let list_start = p.position();
+  let first = p.pending.len();
+  while true {
+    let start = p.start();
+    let span = if of_types {
+      let type_node = parse_type(p);
+      let span = p.tree.add(SyntaxKind::TemplateLiteralTypeSpan);
+      p.tree.set(span, Field::Type, type_node);
+      span
+    } else {
+      let expression = parse_expression_with_in(p);
+      p.add_with_expression(SyntaxKind::TemplateSpan, expression)
+    };
+    let text = parse_text_after_span(p, is_tagged);
+    p.tree.set(span, Field::Literal, text);
+    p.finish(span, start);
+    p.pending.push(span);
+    if !p.tree.is(text, SyntaxKind::TemplateMiddle) {
+      break;
+    }
+  }
+  return p.finish_list(list_start, first);
+}
+
+/// Reads the text from the `}` to the next `${` or to the end.
+fn parse_text_after_span(p: &mut Parser, is_tagged: bool) -> Node {
+  if p.at(SyntaxKind::CloseBraceToken) {
+    p.read_template(is_tagged);
+    return p.literal();
+  }
+  p.error_expected(SyntaxKind::CloseBraceToken);
+  let node = p.tree.add(SyntaxKind::TemplateTail);
+  return p.finish(node, p.start());
+}

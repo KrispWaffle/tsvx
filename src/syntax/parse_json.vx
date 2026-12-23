@@ -1,0 +1,153 @@
+// JSON files, such as `tsconfig.json`.
+//
+// The parser reads them as JavaScript expressions, and then reports what JSON does not have.
+import std::vec;
+import tsvx::diagnostics::diagnostic;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::parse_expressions;
+import tsvx::syntax::parse_primary;
+import tsvx::syntax::parser;
+import tsvx::syntax::token_flags;
+import tsvx::syntax::tree;
+
+/// Reads a whole JSON file. Its value becomes the only statement of the file.
+pkg fn parse_json(p: &mut Parser) -> Node {
+  let start = p.start();
+  while !p.at(SyntaxKind::EndOfFile) {
+    let value = parse_json_value(p);
+    p.pending.push(value);
+    if p.pending.len() == 1 && !p.at(SyntaxKind::EndOfFile) {
+      p.error(Message::Unexpected_token);
+    }
+  }
+  let mut value = Node::none();
+  if p.pending.len() == 1 {
+    value = p.pending[0];
+    p.pending.clear();
+  } else if p.pending.len() > 1 {
+    // More values than one are read as an array.
+    let values = p.finish_list(start.at, 0);
+    value = p.tree.add(SyntaxKind::ArrayLiteralExpression);
+    p.tree.set_list(value, Field::Elements, values);
+    p.finish(value, start);
+  }
+  if value.exists() {
+    let statement = p.add_with_expression(SyntaxKind::ExpressionStatement, value);
+    p.finish(statement, start);
+    p.pending.push(statement);
+  }
+  let statements = p.finish_list(start.at, 0);
+  let end = p.take_as_node();
+  let root = p.tree.add(SyntaxKind::SourceFile);
+  p.tree.set_list(root, Field::Statements, statements);
+  p.tree.set(root, Field::EndOfFileToken, end);
+  p.finish(root, start);
+  if value.exists() {
+    check_value(p, value);
+  }
+  return root;
+}
+
+/// Reads one value. A string or a number before `:` belongs to an object whose `{` is missing.
+fn parse_json_value(p: &mut Parser) -> Node {
+  let kind = p.token;
+  if kind == SyntaxKind::OpenBracketToken {
+    return parse_array(p);
+  }
+  if kind == SyntaxKind::TrueKeyword || kind == SyntaxKind::FalseKeyword || kind == SyntaxKind::NullKeyword {
+    return p.take_as_node();
+  }
+  if (kind == SyntaxKind::NumericLiteral || kind == SyntaxKind::StringLiteral) && !p.is_next(SyntaxKind::ColonToken) {
+    return p.literal();
+  }
+  if kind == SyntaxKind::MinusToken && is_number_next(p) {
+    return parse_sign(p);
+  }
+  return parse_object(p);
+}
+
+/// Whether a number that is not the name of a property comes next.
+fn is_number_next(p: &mut Parser) -> bool {
+  let state = p.mark();
+  let found = p.next() == SyntaxKind::NumericLiteral && p.next() != SyntaxKind::ColonToken;
+  p.rewind(state);
+  return found;
+}
+
+fn report(p: &mut Parser, message: Message, node: Node) -> void {
+  let start = if p.tree.is_missing(node) { p.tree.start(node) } else { p.first_token_of(node) };
+  let length = p.tree.end(node) - start;
+  p.scanner.errors_mut().add(Diagnostic::new(message, start, length));
+}
+
+fn is_double_quoted(tree: &Tree, node: Node) -> bool {
+  return tree.is(node, SyntaxKind::StringLiteral) && !tree.has_detail(node, SINGLE_QUOTED);
+}
+
+/// Reports the parts of a value that JSON does not have.
+fn check_value(p: &mut Parser, value: Node) -> void {
+  let is_known = match p.tree.kind(value) {
+    SyntaxKind::TrueKeyword => {
+      true
+    },
+    SyntaxKind::FalseKeyword => {
+      true
+    },
+    SyntaxKind::NullKeyword => {
+      true
+    },
+    SyntaxKind::NumericLiteral => {
+      true
+    },
+    SyntaxKind::StringLiteral => {
+      if !is_double_quoted(&p.tree, value) {
+        report(p, Message::String_literal_with_double_quotes_expected, value);
+      }
+      true
+    },
+    SyntaxKind::PrefixUnaryExpression => {
+      p.tree.token(value) == SyntaxKind::MinusToken && p.tree.is(p.tree.operand(value), SyntaxKind::NumericLiteral)
+    },
+    SyntaxKind::ObjectLiteralExpression => {
+      check_members(p, value);
+      true
+    },
+    SyntaxKind::ArrayLiteralExpression => {
+      let elements = p.tree.elements(value);
+      for i in 0..p.tree.count(elements) {
+        let element = p.tree.item(elements, i);
+        check_value(p, element);
+      }
+      true
+    },
+    _ => {
+      false
+    }
+  };
+  if !is_known {
+    report(
+      p,
+      Message::Property_value_can_only_be_string_literal_numeric_literal_true_false_null_object_literal_or_array_literal,
+      value
+    );
+  }
+}
+
+fn check_members(p: &mut Parser, object: Node) -> void {
+  let members = p.tree.properties(object);
+  for i in 0..p.tree.count(members) {
+    let member = p.tree.item(members, i);
+    if !p.tree.is(member, SyntaxKind::PropertyAssignment) {
+      report(p, Message::Property_assignment_expected, member);
+      continue;
+    }
+    let name = p.tree.name(member);
+    if !is_double_quoted(&p.tree, name) {
+      report(p, Message::String_literal_with_double_quotes_expected, name);
+    }
+    let value = p.tree.initializer(member);
+    check_value(p, value);
+  }
+}

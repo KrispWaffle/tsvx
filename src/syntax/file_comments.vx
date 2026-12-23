@@ -1,0 +1,404 @@
+// The comments at the start of a file that tell the compiler something:
+//
+//     /// <reference path="other.ts" />
+//     // @ts-nocheck
+//     /* @jsx h */
+import core::convert;
+import core::marker;
+import core::option;
+import std::string;
+import std::vec;
+import tsvx::diagnostics::diagnostic;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::trivia;
+import tsvx::text::characters;
+
+/// What a `/// <reference .. />` names.
+pub enum ReferenceKind {
+  // `path`: another source file.
+  File,
+  // `types`: a package with declarations.
+  Types,
+  // `lib`: a part of the standard library.
+  Library,
+}
+
+impl Copy for ReferenceKind {}
+
+/// How to look for a package: as `import` does, or as `require` does.
+pub enum ResolutionMode {
+  // As the file that names it does.
+  Default,
+  Import,
+  Require,
+}
+
+impl Copy for ResolutionMode {}
+
+/// A `/// <reference .. />`.
+pub struct Reference {
+  pub get kind : ReferenceKind,
+  // Where the name is, without its quotes.
+  pub get start : i32,
+  pub get end : i32,
+  pub get mode : ResolutionMode,
+  // Whether the declaration file for this file needs the reference too.
+  pub get is_kept : bool,
+}
+
+impl Copy for Reference {}
+
+/// What a comment such as `@jsx h` sets.
+pub enum JsxSetting {
+  // `@jsx`: the function that makes an element.
+  Factory,
+  // `@jsxFrag`: the function that makes a fragment.
+  FragmentFactory,
+  // `@jsxImportSource`: the package that has these functions.
+  ImportSource,
+  // `@jsxRuntime`: which kind of code to write.
+  Runtime,
+}
+
+impl Copy for JsxSetting {}
+
+pub struct JsxComment {
+  pub get setting : JsxSetting,
+  // Where the value is.
+  pub get start : i32,
+  pub get end : i32,
+}
+
+impl Copy for JsxComment {}
+
+/// A `// @ts-check` or `// @ts-nocheck`.
+pub struct CheckComment {
+  pub get is_on : bool,
+  pub get start : i32,
+  pub get end : i32,
+}
+
+impl Copy for CheckComment {}
+
+/// Everything that these comments say.
+pub struct FileComments {
+  pub get references : Vec<Reference>,
+  pub get jsx : Vec<JsxComment>,
+  pub get check : Option<CheckComment>,
+  // What is wrong in the comments.
+  pub get errors : Vec<Diagnostic>,
+}
+
+impl FileComments {
+  pub fn new() -> FileComments {
+    return FileComments {
+      references: Vec<Reference>::new(),
+      jsx: Vec<JsxComment>::new(),
+      check: Option<CheckComment>::None(),
+      errors: Vec<Diagnostic>::new()
+    };
+  }
+}
+
+/// An attribute of a reference, such as `path="a.ts"`: the places of its name and its value.
+struct Attribute {
+  name_start : i32,
+  name_end : i32,
+  start : i32,
+  end : i32,
+}
+
+impl Copy for Attribute {}
+
+/// Reads the comments before the first token of the file.
+pub fn read_file_comments(text: &Vec<u8>) -> FileComments {
+  let mut comments = FileComments::new();
+  let mut at = 0;
+  if starts_with(text, 0, &String::from_literal("#!")) {
+    at = end_of_line(text, 0);
+  }
+  while true {
+    at = skip_white_space(text, at);
+    let end = end_of_comment(text, at);
+    if end == at {
+      break;
+    }
+    if i32::from(text[at + 1]) == SLASH {
+      read_line_comment(text, &mut comments, at, end);
+    } else {
+      read_block_comment(text, &mut comments, at, end);
+    }
+    at = end;
+  }
+  return comments;
+}
+
+/// The first byte from `at` on that is not white space.
+fn skip_white_space(text: &Vec<u8>, at: i32) -> i32 {
+  let mut next = at;
+  while next < text.len() {
+    let found = character_at(text, next);
+    if !is_white_space(found.code) {
+      break;
+    }
+    next += found.size;
+  }
+  return next;
+}
+
+/// The first byte between `at` and `end` that is not a space or a tab.
+fn skip_spaces(text: &Vec<u8>, at: i32, end: i32) -> i32 {
+  let mut next = at;
+  while next < end && (i32::from(text[next]) == SPACE || i32::from(text[next]) == TAB) {
+    next += 1;
+  }
+  return next;
+}
+
+/// The first byte between `at` and `end` that is white space.
+fn skip_word(text: &Vec<u8>, at: i32, end: i32) -> i32 {
+  let mut next = at;
+  while next < end {
+    let code = i32::from(text[next]);
+    if code == SPACE || code == TAB || code == CARRIAGE_RETURN || code == LINE_FEED {
+      break;
+    }
+    next += 1;
+  }
+  return next;
+}
+
+/// The end of a name of letters and `-`.
+fn skip_name(text: &Vec<u8>, at: i32, end: i32) -> i32 {
+  let mut next = at;
+  while next < end && (is_ascii_letter(i32::from(text[next])) || i32::from(text[next]) == MINUS) {
+    next += 1;
+  }
+  return next;
+}
+
+/// Whether bytes `start` to `end` are `word`, which has no upper case letters, in any case.
+fn is_text(text: &Vec<u8>, start: i32, end: i32, word: &String) -> bool {
+  if end - start != word.len() {
+    return false;
+  }
+  for i in 0..word.len() {
+    if to_lower(i32::from(text[start + i])) != i32::from(word.byte(i)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn read_line_comment(text: &Vec<u8>, comments: &mut FileComments, start: i32, end: i32) -> void {
+  let has_three = start + 2 < end && i32::from(text[start + 2]) == SLASH;
+  let at = skip_spaces(
+    text,
+    if has_three { start + 3 } else { start + 2 },
+    end
+  );
+  if at == end {
+    return;
+  }
+  let first = i32::from(text[at]);
+  let name_end = skip_name(text, at + 1, end);
+  if first == LESS_THAN && has_three {
+    if is_text(text, at + 1, name_end, &String::from_literal("reference")) {
+      let attributes = read_attributes(text, name_end, end);
+      add_reference(text, comments, &attributes, start, end);
+    }
+  } else if first == AT {
+    let is_on = is_text(text, at + 1, name_end, &String::from_literal("ts-check"));
+    if is_on || is_text(text, at + 1, name_end, &String::from_literal("ts-nocheck")) {
+      // The last comment of this kind counts.
+      comments.check = Option<CheckComment>::Some(CheckComment {
+        is_on: is_on,
+        start: start,
+        end: end
+      });
+    }
+  }
+}
+
+/// Reads attributes up to the first thing that is not one.
+fn read_attributes(text: &Vec<u8>, from: i32, end: i32) -> Vec<Attribute> {
+  let mut attributes = Vec<Attribute>::new();
+  let mut at = from;
+  while true {
+    let name_start = skip_spaces(text, at, end);
+    let name_end = skip_name(text, name_start, end);
+    at = skip_spaces(text, name_end, end);
+    if name_end == name_start || at == end || i32::from(text[at]) != EQUALS {
+      break;
+    }
+    at = skip_spaces(text, at + 1, end);
+    if at == end || i32::from(text[at]) != DOUBLE_QUOTE && i32::from(text[at]) != SINGLE_QUOTE {
+      break;
+    }
+    let quote = text[at];
+    let start = at + 1;
+    at = start;
+    while at < end && text[at] != quote {
+      at += 1;
+    }
+    if at == end {
+      break;
+    }
+    attributes.push(Attribute {
+      name_start: name_start,
+      name_end: name_end,
+      start: start,
+      end: at
+    });
+    at += 1;
+  }
+  return attributes;
+}
+
+/// The attribute with this name. If there are more, the last one counts.
+fn find_attribute(text: &Vec<u8>, attributes: &Vec<Attribute>, name: &String) -> Option<Attribute> {
+  let mut found = Option<Attribute>::None();
+  for i in 0..attributes.len() {
+    let attribute = attributes[i];
+    if is_text(text, attribute.name_start, attribute.name_end, name) {
+      found = Option<Attribute>::Some(attribute);
+    }
+  }
+  return found;
+}
+
+/// Whether an attribute is there with the value `true`.
+fn is_true(text: &Vec<u8>, attributes: &Vec<Attribute>, name: &String) -> bool {
+  return match find_attribute(text, attributes, name) {
+    Option<Attribute>::Some(found) => {
+      found.end - found.start == 4 && starts_with(text, found.start, &String::from_literal("true"))
+    },
+    Option<Attribute>::None => {
+      false
+    }
+  };
+}
+
+fn add_reference(
+  text: &Vec<u8>,
+  comments: &mut FileComments,
+  attributes: &Vec<Attribute>,
+  start: i32,
+  end: i32
+) -> void {
+  // This one had a meaning once, and is now left out.
+  if is_true(text, attributes, &String::from_literal("no-default-lib")) {
+    return;
+  }
+  let types = find_attribute(text, attributes, &String::from_literal("types"));
+  let library = find_attribute(text, attributes, &String::from_literal("lib"));
+  let path = find_attribute(text, attributes, &String::from_literal("path"));
+  let kind = if types.is_some() {
+    ReferenceKind::Types
+  } else if library.is_some() {
+    ReferenceKind::Library
+  } else {
+    ReferenceKind::File
+  };
+  match types.or(library).or(path) {
+    Option<Attribute>::Some(value) => {
+      let mut mode = ResolutionMode::Default;
+      if types.is_some() {
+        mode = resolution_mode(text, comments, attributes);
+      }
+      comments.references.push(Reference {
+        kind: kind,
+        start: value.start,
+        end: value.end,
+        mode: mode,
+        is_kept: is_true(text, attributes, &String::from_literal("preserve"))
+      });
+    },
+    Option<Attribute>::None => {
+      comments.errors.push(
+        Diagnostic::new(Message::Invalid_reference_directive_syntax, start, end - start)
+      );
+    }
+  }
+}
+
+fn resolution_mode(
+  text: &Vec<u8>,
+  comments: &mut FileComments,
+  attributes: &Vec<Attribute>
+) -> ResolutionMode {
+  match find_attribute(text, attributes, &String::from_literal("resolution-mode")) {
+    Option<Attribute>::Some(value) => {
+      let length = value.end - value.start;
+      if length == 6 && starts_with(text, value.start, &String::from_literal("import")) {
+        return ResolutionMode::Import;
+      }
+      if length == 7 && starts_with(text, value.start, &String::from_literal("require")) {
+        return ResolutionMode::Require;
+      }
+      comments.errors.push(
+        Diagnostic::new(
+          Message::X_resolution_mode_should_be_either_require_or_import,
+          value.start,
+          length
+        )
+      );
+    },
+    Option<Attribute>::None => {}
+  }
+  return ResolutionMode::Default;
+}
+
+/// Finds the settings for JSX in a `/* */` comment. Each must be the first word with `@` in its line.
+fn read_block_comment(
+  text: &Vec<u8>,
+  comments: &mut FileComments,
+  start: i32,
+  comment_end: i32
+) -> void {
+  let has_end = comment_end - start >= 4 && i32::from(text[comment_end - 2]) == ASTERISK && i32::from(text[comment_end - 1]) == SLASH;
+  let end = if has_end { comment_end - 2 } else { comment_end };
+  let mut at = start + 2;
+  while at < end {
+    if i32::from(text[at]) != AT {
+      at += 1;
+      continue;
+    }
+    let name_end = skip_word(text, at + 1, end);
+    if name_end == at + 1 {
+      at += 1;
+      continue;
+    }
+    match jsx_setting(text, at + 1, name_end) {
+      Option<JsxSetting>::Some(setting) => {
+        let value_start = skip_spaces(text, name_end, end);
+        let value_end = skip_word(text, value_start, end);
+        if value_end != value_start {
+          comments.jsx.push(JsxComment {
+            setting: setting,
+            start: value_start,
+            end: value_end
+          });
+        }
+      },
+      Option<JsxSetting>::None => {}
+    }
+    at = end_of_line(text, at);
+  }
+}
+
+fn jsx_setting(text: &Vec<u8>, start: i32, end: i32) -> Option<JsxSetting> {
+  if is_text(text, start, end, &String::from_literal("jsx")) {
+    return Option<JsxSetting>::Some(JsxSetting::Factory);
+  }
+  if is_text(text, start, end, &String::from_literal("jsxfrag")) {
+    return Option<JsxSetting>::Some(JsxSetting::FragmentFactory);
+  }
+  if is_text(text, start, end, &String::from_literal("jsximportsource")) {
+    return Option<JsxSetting>::Some(JsxSetting::ImportSource);
+  }
+  if is_text(text, start, end, &String::from_literal("jsxruntime")) {
+    return Option<JsxSetting>::Some(JsxSetting::Runtime);
+  }
+  return Option<JsxSetting>::None();
+}

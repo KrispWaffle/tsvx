@@ -1,0 +1,221 @@
+// A source file, and the reading of all of it.
+import core::marker;
+import std::vec;
+import tsvx::diagnostics::diagnostic;
+import tsvx::syntax::fields;
+import tsvx::syntax::file_comments;
+import tsvx::syntax::kind;
+import tsvx::syntax::list_kind;
+import tsvx::syntax::module_marks;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::parse_json;
+import tsvx::syntax::parse_lists;
+import tsvx::syntax::parse_statements;
+import tsvx::syntax::parser;
+import tsvx::syntax::scanner;
+import tsvx::syntax::script;
+import tsvx::syntax::tree;
+import tsvx::text::names;
+
+/// What the parser must know about a file besides its text.
+pub struct ParseOptions {
+  pub script : ScriptKind,
+  // Whether this is a `.d.ts` file, which only declares things.
+  pub is_declaration : bool,
+  // Whether the file is a module even without `import` and `export`.
+  pub is_always_module : bool,
+  // Whether JSX in the file makes it a module, because the compiler adds an `import` for it.
+  pub is_module_with_jsx : bool,
+}
+
+impl Copy for ParseOptions {}
+
+/// A source file after the parser has read it.
+pub struct SourceFile {
+  pub get options : ParseOptions,
+  pub get tree : Tree,
+  pub get names : Names,
+  // The node of kind `SourceFile`, which holds all others.
+  pub get root : Node,
+  // What makes the file a module: the first `import` or `export`, or the root when the options say
+  // so. There is none in a script, whose declarations all files can see.
+  pub get module_mark : Node,
+  pub get errors : SyntaxErrors,
+  // The parts of TypeScript in a JavaScript file.
+  pub get javascript_errors : Vec<Diagnostic>,
+  pub get comments : FileComments,
+  // The comments that turn off the errors of the line after them.
+  pub get directives : Vec<CommentDirective>,
+}
+
+/// Reads a whole file. Any text gives a tree, with errors about what is wrong in it.
+pub fn parse_source_file(text: &Vec<u8>, options: ParseOptions) -> SourceFile {
+  let mut p = Parser::new(text, options.script);
+  let mut root = Node::none();
+  let mut module_mark = Node::none();
+  let mut comments = FileComments::new();
+  if options.script.is_json() {
+    root = parse_json(&mut p);
+    p.tree.add_flags(root, p.file_flags);
+    comments = read_comments(&mut p);
+  } else {
+    if options.is_declaration {
+      p.set_context(NODE_AMBIENT, true);
+    }
+    root = parse_statements(&mut p);
+    p.tree.add_flags(root, p.file_flags);
+    comments = read_comments(&mut p);
+    module_mark = find_module_mark(&mut p, root, options);
+    if module_mark.exists() && p.await_statements.len() > 0 && !options.is_declaration {
+      read_awaits(&mut p, root);
+      p.tree.add_flags(root, p.file_flags);
+      comments = read_comments(&mut p);
+      module_mark = find_module_mark(&mut p, root, options);
+    }
+  }
+  let scanned = p.scanner.into_results();
+  return SourceFile {
+    options: options,
+    tree: p.tree,
+    names: scanned.names,
+    root: root,
+    module_mark: module_mark,
+    errors: scanned.errors,
+    javascript_errors: p.javascript_errors,
+    comments: comments,
+    directives: scanned.directives
+  };
+}
+
+/// Reads what the comments at the start of the file say, and reports what is wrong in them.
+fn read_comments(p: &mut Parser) -> FileComments {
+  let comments = read_file_comments(p.scanner.text());
+  for i in 0..comments.errors.len() {
+    let error = comments.errors.get_ref(i);
+    p.error_at(error.message, error.start, error.start + error.length);
+  }
+  return comments;
+}
+
+/// Reads all statements of the file.
+fn parse_statements(p: &mut Parser) -> Node {
+  let start = p.start();
+  let statements = parse_list(p, ListKind::FileStatements);
+  let end_start = p.start();
+  let end = p.take_as_node();
+  p.note_jsdoc(end, end_start);
+  let root = p.tree.add(SyntaxKind::SourceFile);
+  p.tree.set_list(root, Field::Statements, statements);
+  p.tree.set(root, Field::EndOfFileToken, end);
+  return p.finish(root, start);
+}
+
+/// Reads a statement that is not inside another one.
+pkg fn parse_file_statement(p: &mut Parser) -> Node {
+  p.has_await_name = false;
+  let place = p.pending.len();
+  let node = parse_statement(p);
+  if p.has_await_name && !p.tree.has_flag(node, NODE_AWAIT_CONTEXT) {
+    p.await_statements.push(place);
+  }
+  return node;
+}
+
+/// Reads the statements that use `await` as a name again, now that the file is known to be a module,
+/// where `await` is an operator. The other statements and their errors stay as they are.
+///
+/// A statement can end somewhere else the second time, because `await` was not a name after all. So
+/// this goes on until both readings end a statement at the same place.
+fn read_awaits(p: &mut Parser, root: Node) -> void {
+  let old = p.tree.statements(root);
+  let count = p.tree.count(old);
+  let old_errors = p.scanner.errors().len();
+  p.scanner.errors_mut().restart();
+  let context = p.context;
+  // The first old statement that is not in the new list.
+  let mut next = 0;
+  let mut mark = 0;
+  while mark < p.await_statements.len() {
+    let first = p.await_statements[mark];
+    let last = end_of_run(p, mark);
+    keep_statements(p, old, next, first, old_errors);
+    let state = p.scanner.mark();
+    p.set_context(NODE_AWAIT_CONTEXT, true);
+    let reset_at = p.tree.start(p.tree.item(old, first));
+    p.scanner.reset(reset_at);
+    p.next();
+    next = last + 1;
+    while !p.at(SyntaxKind::EndOfFile) {
+      let start = p.position();
+      let node = parse_statement(p);
+      p.pending.push(node);
+      if p.position() == start {
+        p.next();
+      }
+      if next < count {
+        let end = p.tree.end(node);
+        let old_end = p.tree.end(p.tree.item(old, next - 1));
+        if end == old_end {
+          break;
+        }
+        if end > old_end {
+          // The new statement took a part of the next old one.
+          mark = skip_run(p, mark);
+          next = if mark < p.await_statements.len() { end_of_run(p, mark) + 1 } else { count };
+        }
+      }
+    }
+    p.context = context;
+    p.scanner.rewind(state);
+    mark = skip_run(p, mark);
+  }
+  keep_statements(p, old, next, count, old_errors);
+  p.scanner.errors_mut().end_restart();
+  let start = p.tree.list_start(old);
+  let end = p.tree.list_end(old);
+  let statements = p.tree.add_list(start, end, &p.pending, 0);
+  p.pending.clear();
+  p.tree.set_list(root, Field::Statements, statements);
+  p.tree.set_flags(root, NODE_NONE);
+  let root_start = p.tree.start(root);
+  let root_end = p.tree.end(root);
+  p.finish_at(root, root_start, root_end);
+}
+
+/// The last statement of those that follow each other from entry `mark` of `await_statements` on.
+fn end_of_run(p: &Parser, mark: i32) -> i32 {
+  return p.await_statements[skip_run(p, mark) - 1];
+}
+
+/// The first entry of `await_statements` that does not follow those from `mark` on.
+fn skip_run(p: &Parser, mark: i32) -> i32 {
+  let mut i = mark + 1;
+  while i < p.await_statements.len() && p.await_statements[i] == p.await_statements[i - 1] + 1 {
+    i += 1;
+  }
+  return i;
+}
+
+/// Puts old statements into the new list, with the errors about them.
+fn keep_statements(p: &mut Parser, old: NodeList, from: i32, to: i32, old_errors: i32) -> void {
+  let count = p.tree.count(old);
+  if from >= count {
+    return;
+  }
+  for i in from..to {
+    p.pending.push(p.tree.item(old, i));
+  }
+  let start = p.tree.start(p.tree.item(old, from));
+  let mut i = 0;
+  while i < old_errors && p.scanner.errors().get(i).start < start {
+    i += 1;
+  }
+  while i < old_errors {
+    let error = p.scanner.errors().get(i).copy();
+    if to < count && error.start >= p.tree.start(p.tree.item(old, to)) {
+      break;
+    }
+    p.scanner.errors_mut().add(error);
+    i += 1;
+  }
+}

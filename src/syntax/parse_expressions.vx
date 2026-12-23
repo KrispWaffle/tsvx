@@ -1,0 +1,432 @@
+// Expressions with operators: from `a, b` down to `-a` and `a++`.
+import core::option;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::check_javascript;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::kind_groups;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::parse_arrow_functions;
+import tsvx::syntax::parse_jsx;
+import tsvx::syntax::parse_members;
+import tsvx::syntax::parse_types;
+import tsvx::syntax::parser;
+import tsvx::syntax::token_flags;
+import tsvx::syntax::tree;
+
+/// Whether the token can start an expression. An operator counts too: then the operand before it is
+/// missing, which is easier to report from inside the expression.
+pkg fn is_expression_start(p: &mut Parser) -> bool {
+  if is_left_hand_side_start(p) || at_operator(p) {
+    return true;
+  }
+  let kind = p.token;
+  return kind == SyntaxKind::PlusPlusToken || kind == SyntaxKind::MinusMinusToken || kind == SyntaxKind::TildeToken || kind == SyntaxKind::ExclamationToken || kind == SyntaxKind::DeleteKeyword || kind == SyntaxKind::TypeOfKeyword || kind == SyntaxKind::VoidKeyword || kind == SyntaxKind::AwaitKeyword || kind == SyntaxKind::YieldKeyword || kind == SyntaxKind::PrivateIdentifier || kind == SyntaxKind::AtToken;
+}
+
+/// Whether the token is an operator between two expressions.
+pkg fn at_operator(p: &Parser) -> bool {
+  if p.at(SyntaxKind::InKeyword) && p.in_context(NODE_DISALLOW_IN_CONTEXT) {
+    return false;
+  }
+  return binary_precedence(p.token) != NOT_AN_OPERATOR;
+}
+
+/// Reads any expression, with `,` between its parts.
+pkg fn parse_expression(p: &mut Parser) -> Node {
+  let context = p.context;
+  p.set_context(NODE_DECORATOR_CONTEXT, false);
+  let start = p.start();
+  let mut node = parse_assignment(p);
+  while p.at(SyntaxKind::CommaToken) {
+    let comma = p.take_as_node();
+    let right = parse_assignment(p);
+    node = add_binary(p, start, node, comma, right);
+  }
+  p.context = context;
+  return node;
+}
+
+/// Reads any expression where `in` is an operator, whatever is around it.
+pkg fn parse_expression_with_in(p: &mut Parser) -> Node {
+  let context = p.context;
+  p.set_context(NODE_DISALLOW_IN_CONTEXT, false);
+  let node = parse_expression(p);
+  p.context = context;
+  return node;
+}
+
+/// Reads an expression that has no `,` in it.
+pkg fn parse_assignment(p: &mut Parser) -> Node {
+  return parse_assignment_or_arrow(p, true);
+}
+
+/// Like `parse_assignment`, where `in` is an operator, whatever is around it.
+pkg fn parse_assignment_with_in(p: &mut Parser) -> Node {
+  let context = p.context;
+  p.set_context(NODE_DISALLOW_IN_CONTEXT, false);
+  let node = parse_assignment(p);
+  p.context = context;
+  return node;
+}
+
+/// Like `parse_assignment`. `allows_return_type` is false between the `?` and the `:` of a
+/// conditional expression, where a `:` after `(a)` need not be the return type of an arrow function.
+pkg fn parse_assignment_or_arrow(p: &mut Parser, allows_return_type: bool) -> Node {
+  if at_yield_operator(p) {
+    return parse_yield(p);
+  }
+  let arrow_function = parse_arrow_function(p, allows_return_type);
+  if arrow_function.exists() {
+    return arrow_function;
+  }
+  let start = p.start();
+  let left = parse_binary(p, LOWEST_PRECEDENCE);
+  if p.at(SyntaxKind::EqualsGreaterThanToken) && p.tree.is(left, SyntaxKind::Identifier) {
+    return parse_arrow_function_of(p, start, NodeList::none(), left, allows_return_type);
+  }
+  if is_left_hand_side(p.tree.kind(left)) && is_assignment_operator(p.join_greater()) {
+    let operator = p.take_as_node();
+    let right = parse_assignment_or_arrow(p, allows_return_type);
+    return add_binary(p, start, left, operator, right);
+  }
+  return parse_conditional_rest(p, start, left, allows_return_type);
+}
+
+/// Whether `yield` is an operator here. Outside a generator it can be a name, but no name can stand
+/// before another word.
+fn at_yield_operator(p: &mut Parser) -> bool {
+  return p.at(SyntaxKind::YieldKeyword) && (p.in_context(NODE_YIELD_CONTEXT) || is_operand_next(p));
+}
+
+/// Whether a word, a number or a string comes next, on the same line.
+fn is_operand_next(p: &mut Parser) -> bool {
+  let state = p.mark();
+  p.next();
+  let found = p.at_literal_name() && !p.is_after_line_break();
+  p.rewind(state);
+  return found;
+}
+
+fn parse_yield(p: &mut Parser) -> Node {
+  let start = p.start();
+  p.next();
+  let mut asterisk = Node::none();
+  let mut expression = Node::none();
+  if !p.is_after_line_break() && (p.at(SyntaxKind::AsteriskToken) || is_expression_start(p)) {
+    asterisk = p.take_node(SyntaxKind::AsteriskToken);
+    expression = parse_assignment(p);
+  }
+  let node = p.tree.add(SyntaxKind::YieldExpression);
+  p.tree.set(node, Field::AsteriskToken, asterisk);
+  p.tree.set(node, Field::Expression, expression);
+  return p.finish(node, start);
+}
+
+/// Reads `? a : b` if it is there.
+fn parse_conditional_rest(
+  p: &mut Parser,
+  start: Start,
+  condition: Node,
+  allows_return_type: bool
+) -> Node {
+  let question = p.take_node(SyntaxKind::QuestionToken);
+  if !question.exists() {
+    return condition;
+  }
+  let context = p.context;
+  p.set_context(NODE_DISALLOW_IN_CONTEXT, false);
+  let when_true = parse_assignment_or_arrow(p, false);
+  p.context = context;
+  let has_colon = p.at(SyntaxKind::ColonToken);
+  let colon = p.expect_node(SyntaxKind::ColonToken);
+  let when_false = if has_colon {
+    parse_assignment_or_arrow(p, allows_return_type)
+  } else {
+    p.missing_identifier()
+  };
+  let node = p.tree.add(SyntaxKind::ConditionalExpression);
+  p.tree.set(node, Field::Condition, condition);
+  p.tree.set(node, Field::QuestionToken, question);
+  p.tree.set(node, Field::WhenTrue, when_true);
+  p.tree.set(node, Field::ColonToken, colon);
+  p.tree.set(node, Field::WhenFalse, when_false);
+  return p.finish(node, start);
+}
+
+// Binary operators.
+
+pkg fn add_binary(p: &mut Parser, start: Start, left: Node, operator: Node, right: Node) -> Node {
+  let node = p.tree.add(SyntaxKind::BinaryExpression);
+  p.tree.set(node, Field::Left, left);
+  p.tree.set(node, Field::OperatorToken, operator);
+  p.tree.set(node, Field::Right, right);
+  return p.finish(node, start);
+}
+
+/// Reads operands and the operators between them that bind more strongly than `precedence`.
+pkg fn parse_binary(p: &mut Parser, precedence: i32) -> Node {
+  let start = p.start();
+  let left = parse_unary(p);
+  return parse_binary_rest(p, start, left, precedence);
+}
+
+/// Whether an operator takes the operand before it from an operator with `precedence`. At the same
+/// precedence only `**` does, which groups from the right.
+fn binds_first(operator: SyntaxKind, precedence: i32) -> bool {
+  let own = binary_precedence(operator);
+  return own > precedence || own == precedence && operator == SyntaxKind::AsteriskAsteriskToken;
+}
+
+/// Reads the operators and operands after `first`.
+fn parse_binary_rest(p: &mut Parser, start: Start, first: Node, precedence: i32) -> Node {
+  let mut node = first;
+  // The last part that is not an assertion.
+  let mut last = first;
+  while binds_first(p.join_greater(), precedence) {
+    let operator = p.token;
+    if p.is_after_line_break() && p.scanner.has_flag(UNICODE_ESCAPE | EXTENDED_UNICODE_ESCAPE) && !p.tree.is_missing(node) {
+      break;
+    }
+    if operator == SyntaxKind::InKeyword && p.in_context(NODE_DISALLOW_IN_CONTEXT) {
+      break;
+    }
+    if operator != SyntaxKind::AsKeyword && operator != SyntaxKind::SatisfiesKeyword {
+      let token = p.take_as_node();
+      let right = parse_binary(p, binary_precedence(operator));
+      node = add_binary(p, start, node, token, right);
+      last = node;
+      continue;
+    }
+    // On another line, the word is the name of something.
+    if p.is_after_line_break() {
+      break;
+    }
+    node = parse_assertion_rest(p, start, node, last);
+    if binds_first(p.join_greater(), precedence_of(p, last)) {
+      break;
+    }
+  }
+  return node;
+}
+
+/// Reads `as type` or `satisfies type` after an expression. `last` is the part of the expression
+/// that is not an assertion.
+fn parse_assertion_rest(p: &mut Parser, start: Start, expression: Node, last: Node) -> Node {
+  let kind = if p.at(SyntaxKind::AsKeyword) {
+    SyntaxKind::AsExpression
+  } else {
+    SyntaxKind::SatisfiesExpression
+  };
+  p.next();
+  let type_node = parse_type(p);
+  let node = p.add_with_expression(kind, expression);
+  p.tree.set(node, Field::Type, type_node);
+  p.finish(node, start);
+  check_javascript(p, node);
+  if p.join_greater() == SyntaxKind::AsteriskAsteriskToken {
+    let operator = unary_operator_of(p, last);
+    if operator != SyntaxKind::Unknown {
+      report_unary_before_power(p, last, operator);
+    }
+  }
+  return node;
+}
+
+/// How strongly the operator of an expression binds. An assertion after `a + b` is about all of it,
+/// so an operator after the assertion that would take the `b` alone cannot go on from there.
+fn precedence_of(p: &Parser, node: Node) -> i32 {
+  if p.tree.is(node, SyntaxKind::BinaryExpression) {
+    return binary_precedence(p.tree.kind(p.tree.operator_token(node)));
+  }
+  return HIGHEST_PRECEDENCE;
+}
+
+/// The operator of an expression that cannot stand before `**`, or `Unknown` for any other.
+fn unary_operator_of(p: &Parser, node: Node) -> SyntaxKind {
+  return match p.tree.kind(node) {
+    SyntaxKind::PrefixUnaryExpression => {
+      let operator = p.tree.token(node);
+      if operator == SyntaxKind::PlusPlusToken || operator == SyntaxKind::MinusMinusToken {
+        SyntaxKind::Unknown
+      } else {
+        operator
+      }
+    },
+    SyntaxKind::DeleteExpression => {
+      SyntaxKind::DeleteKeyword
+    },
+    SyntaxKind::TypeOfExpression => {
+      SyntaxKind::TypeOfKeyword
+    },
+    SyntaxKind::VoidExpression => {
+      SyntaxKind::VoidKeyword
+    },
+    SyntaxKind::AwaitExpression => {
+      SyntaxKind::AwaitKeyword
+    },
+    SyntaxKind::TypeAssertionExpression => {
+      SyntaxKind::LessThanToken
+    },
+    _ => {
+      SyntaxKind::Unknown
+    }
+  };
+}
+
+/// Reports `-a ** b`, which JavaScript leaves out because it is not clear what it means.
+fn report_unary_before_power(p: &mut Parser, node: Node, operator: SyntaxKind) -> void {
+  let start = p.first_token_of(node);
+  let end = p.tree.end(node);
+  if p.tree.is(node, SyntaxKind::TypeAssertionExpression) {
+    p.error_at(
+      Message::A_type_assertion_expression_is_not_allowed_in_the_left_hand_side_of_an_exponentiation_expression_Consider_enclosing_the_expression_in_parentheses,
+      start,
+      end
+    );
+  } else {
+    p.error_about_at(
+      Message::An_unary_expression_with_the_0_operator_is_not_allowed_in_the_left_hand_side_of_an_exponentiation_expression_Consider_enclosing_the_expression_in_parentheses,
+      operator.text().to_bytes(),
+      start,
+      end
+    );
+  }
+}
+
+// Operators with one operand.
+
+/// Reads an operand with the operators before and after it. After a name, a call or `a++` it also
+/// reads `**` and its right operand, because `-a ** b` is not allowed.
+pkg fn parse_unary(p: &mut Parser) -> Node {
+  let operator = p.token;
+  let start = p.start();
+  if !starts_with_unary_operator(p) {
+    let node = parse_update(p);
+    if p.at(SyntaxKind::AsteriskAsteriskToken) {
+      return parse_binary_rest(p, start, node, binary_precedence(p.token));
+    }
+    return node;
+  }
+  let node = parse_simple_unary(p);
+  if p.at(SyntaxKind::AsteriskAsteriskToken) {
+    report_unary_before_power(p, node, operator);
+  }
+  return node;
+}
+
+/// Whether the token is an operator that cannot stand before `**`. In JSX, `<` starts an element.
+fn starts_with_unary_operator(p: &Parser) -> bool {
+  let kind = p.token;
+  if kind == SyntaxKind::LessThanToken {
+    return !p.script.has_jsx();
+  }
+  return is_sign(kind) || kind == SyntaxKind::DeleteKeyword || kind == SyntaxKind::TypeOfKeyword || kind == SyntaxKind::VoidKeyword || kind == SyntaxKind::AwaitKeyword;
+}
+
+/// Whether the token is one of the operators `+`, `-`, `~` and `!`, before an operand.
+fn is_sign(kind: SyntaxKind) -> bool {
+  return kind == SyntaxKind::PlusToken || kind == SyntaxKind::MinusToken || kind == SyntaxKind::TildeToken || kind == SyntaxKind::ExclamationToken;
+}
+
+/// Reads an operand with the operators before and after it, without `**`.
+pkg fn parse_simple_unary(p: &mut Parser) -> Node {
+  if is_sign(p.token) {
+    return parse_sign(p);
+  }
+  return match p.token {
+    SyntaxKind::DeleteKeyword => {
+      parse_word_operator(p, SyntaxKind::DeleteExpression)
+    },
+    SyntaxKind::TypeOfKeyword => {
+      parse_word_operator(p, SyntaxKind::TypeOfExpression)
+    },
+    SyntaxKind::VoidKeyword => {
+      parse_word_operator(p, SyntaxKind::VoidExpression)
+    },
+    SyntaxKind::AwaitKeyword => {
+      if p.in_context(NODE_AWAIT_CONTEXT) || is_operand_next(p) {
+        parse_word_operator(p, SyntaxKind::AwaitExpression)
+      } else {
+        parse_update(p)
+      }
+    },
+    SyntaxKind::LessThanToken => {
+      if p.script.has_jsx() {
+        parse_jsx(p, JsxPlace::SingleExpression, Node::none())
+      } else {
+        parse_type_assertion(p)
+      }
+    },
+    _ => {
+      parse_update(p)
+    }
+  };
+}
+
+/// Reads `+a`, `-a`, `~a` or `!a`.
+pkg fn parse_sign(p: &mut Parser) -> Node {
+  let start = p.start();
+  let operator = p.token;
+  p.next();
+  let operand = parse_simple_unary(p);
+  let node = p.add_unary(SyntaxKind::PrefixUnaryExpression, operator, operand);
+  return p.finish(node, start);
+}
+
+/// Reads an operator that is a word, and its operand.
+fn parse_word_operator(p: &mut Parser, kind: SyntaxKind) -> Node {
+  let start = p.start();
+  p.next();
+  let operand = parse_simple_unary(p);
+  let node = p.add_with_expression(kind, operand);
+  return p.finish(node, start);
+}
+
+/// Reads `<type>a`.
+fn parse_type_assertion(p: &mut Parser) -> Node {
+  let start = p.start();
+  p.next();
+  let type_node = parse_type(p);
+  p.expect(SyntaxKind::GreaterThanToken);
+  let expression = parse_simple_unary(p);
+  let node = p.add_with_expression(SyntaxKind::TypeAssertionExpression, expression);
+  p.tree.set(node, Field::Type, type_node);
+  return p.finish(node, start);
+}
+
+/// Reads `++a`, `a++` or `a`.
+fn parse_update(p: &mut Parser) -> Node {
+  let start = p.start();
+  let operator = p.token;
+  if at_update_operator(p) {
+    p.next();
+    let operand = parse_left_hand_side(p);
+    let node = p.add_unary(SyntaxKind::PrefixUnaryExpression, operator, operand);
+    return p.finish(node, start);
+  }
+  if operator == SyntaxKind::LessThanToken && p.script.has_jsx() && is_jsx_next(p) {
+    return parse_jsx(p, JsxPlace::Expression, Node::none());
+  }
+  let operand = parse_left_hand_side(p);
+  if at_update_operator(p) && !p.is_after_line_break() {
+    let operator = p.token;
+    p.next();
+    let node = p.add_unary(SyntaxKind::PostfixUnaryExpression, operator, operand);
+    return p.finish(node, start);
+  }
+  return operand;
+}
+
+fn at_update_operator(p: &Parser) -> bool {
+  return p.at(SyntaxKind::PlusPlusToken) || p.at(SyntaxKind::MinusMinusToken);
+}
+
+/// Whether a name or `>` comes next, so that the `<` here starts a JSX element.
+fn is_jsx_next(p: &mut Parser) -> bool {
+  let state = p.mark();
+  p.next();
+  let found = p.at_word() || p.at(SyntaxKind::GreaterThanToken);
+  p.rewind(state);
+  return found;
+}

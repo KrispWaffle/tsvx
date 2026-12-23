@@ -59,6 +59,48 @@ lines += ['', f'pub const KEYWORD_COUNT : i32 = {last - first + 1};', '', '/// T
          [f'    {i - first} => {{ SyntaxKind::{kinds[i]} }},' for i in range(first, last + 1)] + ['    _ => { SyntaxKind::Unknown }', '  };', '}']
 write('syntax/kind.vx', lines)
 
+# Fields: what each kind of node holds, in the order in which TypeScript visits it.
+nodes = read('ast/ast_generated.go')
+kinds_of = {'ForInOrOfStatement': ['ForInStatement', 'ForOfStatement'], 'BindingPattern': ['ObjectBindingPattern', 'ArrayBindingPattern'],
+            'JSDocParameterOrPropertyTag': ['JSDocParameterTag', 'JSDocPropertyTag']}
+for m in re.finditer(r'^func \(f \*NodeFactory\) New(\w+)\(.*?\) \*Node \{\n(.*?)^\}', nodes, re.M | re.S):
+    if k := re.search(r'newNode\(Kind(\w+)', m[2]):
+        kinds_of[m[1]] = [k[1]]
+visits = {m[1]: m[2] for m in re.finditer(r'^func \(node \*(\w+)\) ForEachChild\(v Visitor\) bool \{\n(.*?)^\}', nodes, re.M | re.S)}
+visits['JSDocParameterOrPropertyTag'] = 'visit(v, node.TagName) visit(v, node.TypeExpression) visit(v, node.name) visitNodeList(v, node.Comment)'
+visits['SourceFile'] = 'visitNodeList(v, node.Statements) visit(v, node.EndOfFileToken)'
+kinds_of['SourceFile'] = ['SourceFile']
+layout, fields = {}, {}
+for node, body in visits.items():
+    found = [(f[0].upper() + f[1:], bool(l)) for l, f in re.findall(r'visit(NodeList|Nodes|Modifiers)?\(v, node\.(\w+)\)', body)]
+    # `ImportAttributes` has a list by the name that other nodes give to a node.
+    found = [('AttributeList' if (f, l) == ('Attributes', True) else f, l) for f, l in found]
+    for f, is_list in found:
+        assert fields.setdefault(f, is_list) == is_list, f
+    for k in kinds_of[node]:
+        layout[k] = [f for f, _ in found]
+order = {f: i for i, f in enumerate(fields)}
+first = index['QualifiedName']
+assert min(index[k] for k in layout) == first
+lines = [NOTE + '//', '// What each kind of node holds.', 'import core::marker;', '',
+         '/// A part of a node: another node, or a list of nodes.', 'pub enum Field {'] + [f'  {f},' for f in fields] + ['}', '',
+         'impl Copy for Field {}', '', 'impl Field {', '  /// The number of the field, which is its column in `FIELD_SLOTS`.', '  pub fn code(self: Field) -> i32 {', '    return match self {'] + \
+        [f'      Field::{f} => {{ {i} }},' for f, i in order.items()] + ['    };', '  }', '}', '',
+         '/// The kind of the first row of the tables. Kinds before it hold no other nodes.', f'pub const FIRST_LAYOUT_KIND : i32 = {first};',
+         f'pub const FIELD_COUNT : i32 = {len(fields)};', '', '/// How many fields each kind has.',
+         f'pub const SLOT_COUNTS : Tensor<i32, [{len(kinds) - first}]> = [']
+counts = [str(len(layout.get(k, []))) for k in kinds[first:]]
+lines += ['  ' + ', '.join(counts[i:i + 24]) + ',' for i in range(0, len(counts), 24)]
+lines[-1] = lines[-1].rstrip(',')
+lines += ['];', '', '/// Where each kind keeps each field, one row for each kind: its place among the fields of the node, or', '/// -1 when the kind does not have the field.',
+          f'pub const FIELD_SLOTS : Tensor<i8, [{(len(kinds) - first) * len(fields)}]> = [']
+for k in kinds[first:]:
+    row = [str(layout[k].index(f)) if f in layout.get(k, []) else '-1' for f in fields]
+    lines.append('  ' + ', '.join(row) + ',')
+lines[-1] = lines[-1].rstrip(',')
+lines += ['];']
+write('syntax/fields.vx', lines)
+
 # Messages.
 found = re.findall(r'^var (\w+) = &Message\{code: (\d+), category: Category(\w+), key: "([^\n]*?)", text: ("(?:[^"\\]|\\.)*")(.*)\}$',
                    read('diagnostics/diagnostics_generated.go'), re.M)

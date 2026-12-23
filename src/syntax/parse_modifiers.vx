@@ -1,0 +1,233 @@
+// Modifiers, such as `export` and `static`, and decorators.
+import core::marker;
+import core::option;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::kind_groups;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::parse_expressions;
+import tsvx::syntax::parser;
+import tsvx::syntax::tree;
+
+/// Which modifiers can be where the parser is.
+pub struct ModifierRules {
+  decorators : bool,
+  // Whether `const` is a modifier, as before a type parameter.
+  allows_const : bool,
+  // Whether `static {` starts a block and not a member with a modifier.
+  stops_at_static_block : bool,
+}
+
+impl Copy for ModifierRules {}
+
+impl ModifierRules {
+  /// Only keywords.
+  pub fn plain() -> ModifierRules {
+    return ModifierRules {
+      decorators: false,
+      allows_const: false,
+      stops_at_static_block: false
+    };
+  }
+
+  pub fn with_decorators() -> ModifierRules {
+    return ModifierRules {
+      decorators: true,
+      allows_const: false,
+      stops_at_static_block: false
+    };
+  }
+
+  /// For a type parameter.
+  pub fn with_const() -> ModifierRules {
+    return ModifierRules {
+      decorators: false,
+      allows_const: true,
+      stops_at_static_block: false
+    };
+  }
+
+  /// For a member of a class.
+  pub fn of_member() -> ModifierRules {
+    return ModifierRules {
+      decorators: true,
+      allows_const: true,
+      stops_at_static_block: true
+    };
+  }
+}
+
+/// Reads all modifiers, or gives no list if there are none.
+///
+/// Decorators stand before the modifiers, or after `export` and `default`. Another order is read
+/// too, as far as it is clear, and the checker reports it.
+pkg fn parse_modifiers(p: &mut Parser, rules: ModifierRules) -> NodeList {
+  let start = p.position();
+  let first = p.pending.len();
+  let mut has_static = false;
+  let mut has_modifier = false;
+  let mut has_late_decorator = false;
+  let mut has_late_modifier = false;
+  while true {
+    if rules.decorators && p.at(SyntaxKind::AtToken) && !has_late_modifier {
+      let decorator = parse_decorator(p);
+      p.pending.push(decorator);
+      has_late_decorator = has_late_decorator || has_modifier;
+    } else {
+      let modifier = parse_modifier(p, rules, has_static);
+      if !modifier.exists() {
+        break;
+      }
+      has_static = has_static || p.tree.is(modifier, SyntaxKind::StaticKeyword);
+      p.pending.push(modifier);
+      if has_late_decorator {
+        has_late_modifier = true;
+      } else {
+        has_modifier = true;
+      }
+    }
+  }
+  if p.pending.len() == first {
+    return NodeList::none();
+  }
+  return p.finish_list(start, first);
+}
+
+fn parse_decorator(p: &mut Parser) -> Node {
+  let start = p.start();
+  p.next();
+  let context = p.context;
+  p.set_context(NODE_DECORATOR_CONTEXT, true);
+  let expression = if p.in_context(NODE_AWAIT_CONTEXT) && p.at(SyntaxKind::AwaitKeyword) {
+    // `@await` is not allowed where `await` is an operator. Leave the word out, or the rest of the
+    // class would be read as its operand.
+    let name_start = p.start();
+    let name = p.identifier_or(Message::Expression_expected);
+    p.next();
+    let member = parse_member_rest(p, name_start, name, true);
+    parse_call_rest(p, name_start, member)
+  } else {
+    parse_left_hand_side(p)
+  };
+  p.context = context;
+  let node = p.add_with_expression(SyntaxKind::Decorator, expression);
+  return p.finish(node, start);
+}
+
+/// Reads one modifier, or gives no node if the token is not one.
+fn parse_modifier(p: &mut Parser, rules: ModifierRules, has_static: bool) -> Node {
+  let start = p.start();
+  let kind = p.token;
+  if kind == SyntaxKind::ConstKeyword && rules.allows_const {
+    let state = p.mark();
+    p.next();
+    // `const` on a line of its own is a mistake that is easier to report from the next line on.
+    if p.is_after_line_break() || !can_follow_modifier(p) {
+      p.rewind(state);
+      return Node::none();
+    }
+  } else if kind == SyntaxKind::StaticKeyword && rules.stops_at_static_block && p.is_next(SyntaxKind::OpenBraceToken) {
+    return Node::none();
+  } else if kind == SyntaxKind::StaticKeyword && has_static {
+    return Node::none();
+  } else if !is_modifier(kind) || !take_modifier(p, kind) {
+    return Node::none();
+  }
+  let node = p.tree.add(kind);
+  return p.finish(node, start);
+}
+
+/// Goes on if the token is this keyword and what follows shows that it is a modifier, not a name.
+pkg fn take_modifier(p: &mut Parser, kind: SyntaxKind) -> bool {
+  if !p.at(kind) {
+    return false;
+  }
+  let state = p.mark();
+  if is_modifier_here(p) {
+    return true;
+  }
+  p.rewind(state);
+  return false;
+}
+
+/// Goes to the next token, and says whether the one before is a modifier.
+fn is_modifier_here(p: &mut Parser) -> bool {
+  let kind = p.token;
+  p.next();
+  return match kind {
+    // `const` is a modifier only of an enum.
+    SyntaxKind::ConstKeyword => {
+      p.at(SyntaxKind::EnumKeyword)
+    },
+    SyntaxKind::ExportKeyword => {
+      is_modifier_export(p)
+    },
+    SyntaxKind::DefaultKeyword => {
+      can_follow_default(p)
+    },
+    SyntaxKind::StaticKeyword => {
+      can_follow_modifier(p)
+    },
+    SyntaxKind::GetKeyword => {
+      p.at(SyntaxKind::OpenBracketToken) || p.at_literal_name()
+    },
+    SyntaxKind::SetKeyword => {
+      p.at(SyntaxKind::OpenBracketToken) || p.at_literal_name()
+    },
+    _ => {
+      !p.is_after_line_break() && can_follow_modifier(p)
+    }
+  };
+}
+
+/// Whether the token after `export` shows that a declaration follows, and not `export {`,
+/// `export *` or `export as`.
+fn is_modifier_export(p: &mut Parser) -> bool {
+  if p.at(SyntaxKind::DefaultKeyword) {
+    let state = p.mark();
+    p.next();
+    let found = can_follow_default(p);
+    p.rewind(state);
+    return found;
+  }
+  if p.at(SyntaxKind::TypeKeyword) {
+    let state = p.mark();
+    p.next();
+    let found = can_follow_export(p);
+    p.rewind(state);
+    return found;
+  }
+  return can_follow_export(p);
+}
+
+fn can_follow_export(p: &Parser) -> bool {
+  if p.at(SyntaxKind::AsteriskToken) || p.at(SyntaxKind::AsKeyword) || p.at(SyntaxKind::OpenBraceToken) {
+    return false;
+  }
+  return p.at(SyntaxKind::AtToken) || can_follow_modifier(p);
+}
+
+/// Whether the token after `default` starts a declaration, and not an expression.
+fn can_follow_default(p: &mut Parser) -> bool {
+  if p.at(SyntaxKind::AbstractKeyword) {
+    return is_next_on_line(p, SyntaxKind::ClassKeyword);
+  }
+  if p.at(SyntaxKind::AsyncKeyword) {
+    return is_next_on_line(p, SyntaxKind::FunctionKeyword);
+  }
+  return p.at(SyntaxKind::ClassKeyword) || p.at(SyntaxKind::FunctionKeyword) || p.at(SyntaxKind::InterfaceKeyword) || p.at(SyntaxKind::AtToken);
+}
+
+/// Whether the token can start what a modifier belongs to.
+fn can_follow_modifier(p: &Parser) -> bool {
+  return p.at(SyntaxKind::OpenBracketToken) || p.at(SyntaxKind::OpenBraceToken) || p.at(SyntaxKind::AsteriskToken) || p.at(SyntaxKind::DotDotDotToken) || p.at_literal_name();
+}
+
+/// Whether the next token is of this kind, and on the same line.
+pkg fn is_next_on_line(p: &mut Parser, kind: SyntaxKind) -> bool {
+  let state = p.mark();
+  let found = p.next() == kind && !p.is_after_line_break();
+  p.rewind(state);
+  return found;
+}

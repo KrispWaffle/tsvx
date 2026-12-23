@@ -1,0 +1,332 @@
+// Functions: their parameters, what they return, and their bodies.
+import core::marker;
+import core::option;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::check_javascript;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::kind_groups;
+import tsvx::syntax::list_kind;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::parse_expressions;
+import tsvx::syntax::parse_lists;
+import tsvx::syntax::parse_modifiers;
+import tsvx::syntax::parse_statements;
+import tsvx::syntax::parse_types;
+import tsvx::syntax::parse_variables;
+import tsvx::syntax::parser;
+import tsvx::syntax::tree;
+
+/// Which of `yield` and `await` are operators in a function.
+pub struct FunctionKind {
+  pub get is_generator : bool,
+  pub get is_async : bool,
+}
+
+impl Copy for FunctionKind {}
+
+impl FunctionKind {
+  pub fn plain() -> FunctionKind {
+    return FunctionKind { is_generator: false, is_async: false };
+  }
+
+  pub fn new(is_generator: bool, is_async: bool) -> FunctionKind {
+    return FunctionKind {
+      is_generator: is_generator,
+      is_async: is_async
+    };
+  }
+}
+
+pkg fn parse_function_declaration(p: &mut Parser, start: Start, modifiers: NodeList) -> Node {
+  p.next();
+  let asterisk = p.take_node(SyntaxKind::AsteriskToken);
+  // Only the function of `export default` needs no name.
+  let has_name = !p.has_modifier(modifiers, SyntaxKind::DefaultKeyword) || p.at_binding_name();
+  let name = if has_name { p.binding_name(Option<Message>::None()) } else { Node::none() };
+  let kind = FunctionKind::new(
+    asterisk.exists(),
+    p.has_modifier(modifiers, SyntaxKind::AsyncKeyword)
+  );
+  let type_parameters = parse_type_parameters(p);
+  let context = p.context;
+  if p.has_modifier(modifiers, SyntaxKind::ExportKeyword) {
+    p.set_context(NODE_AWAIT_CONTEXT, true);
+  }
+  let parameters = parse_parameters(p, kind, false);
+  let return_type = parse_return_type(p, false);
+  let body = parse_optional_body(p, kind, Option<Message>::Some(Message::X_or_expected));
+  p.context = context;
+  let node = p.tree.add(SyntaxKind::FunctionDeclaration);
+  p.tree.set_list(node, Field::Modifiers, modifiers);
+  p.tree.set(node, Field::AsteriskToken, asterisk);
+  p.tree.set(node, Field::Name, name);
+  set_signature(p, node, type_parameters, parameters, return_type);
+  p.tree.set(node, Field::Body, body);
+  p.finish_with_jsdoc(node, start);
+  check_javascript(p, node);
+  return node;
+}
+
+/// Gives a function or a function type its parameters and what it returns.
+pkg fn set_signature(
+  p: &mut Parser,
+  node: Node,
+  type_parameters: NodeList,
+  parameters: NodeList,
+  return_type: Node
+) -> void {
+  p.tree.set_list(node, Field::TypeParameters, type_parameters);
+  p.tree.set_list(node, Field::Parameters, parameters);
+  p.tree.set(node, Field::Type, return_type);
+}
+
+/// Reads the parameters between `(` and `)`.
+pkg fn parse_parameters(p: &mut Parser, kind: FunctionKind, in_type: bool) -> NodeList {
+  if !p.expect(SyntaxKind::OpenParenToken) {
+    return p.missing_list();
+  }
+  let parameters = parse_parameter_list(p, kind, in_type, true);
+  p.expect(SyntaxKind::CloseParenToken);
+  return parameters;
+}
+
+/// Reads the parameters after `(`. Without `allows_errors`, it gives no list when something is not
+/// a parameter.
+pkg fn parse_parameter_list(
+  p: &mut Parser,
+  kind: FunctionKind,
+  in_type: bool,
+  allows_errors: bool
+) -> NodeList {
+  let context = p.context;
+  let rules = ParameterRules::new(p.in_context(NODE_AWAIT_CONTEXT), allows_errors, in_type);
+  p.set_context(NODE_YIELD_CONTEXT, kind.is_generator);
+  p.set_context(NODE_AWAIT_CONTEXT, kind.is_async);
+  let parameters = parse_delimited_list(p, ListKind::Parameters(rules));
+  p.context = context;
+  return parameters;
+}
+
+pkg fn parse_parameter(p: &mut Parser, rules: ParameterRules) -> Node {
+  let start = p.start();
+  let context = p.context;
+  p.set_context(NODE_AWAIT_CONTEXT, rules.awaits_outside);
+  let modifiers = parse_modifiers(p, ModifierRules::with_decorators());
+  p.context = context;
+  let node = if p.at(SyntaxKind::ThisKeyword) {
+    parse_this_parameter(p, start, modifiers)
+  } else {
+    let dots = p.take_node(SyntaxKind::DotDotDotToken);
+    let has_name = p.at_binding_name() || p.at(SyntaxKind::OpenBracketToken) || p.at(SyntaxKind::OpenBraceToken);
+    if !rules.allows_errors && !has_name {
+      return Node::none();
+    }
+    let name = parse_parameter_name(p, modifiers);
+    let question = p.take_node(SyntaxKind::QuestionToken);
+    let type_node = parse_type_annotation(p);
+    let initializer = parse_initializer(p);
+    let node = p.tree.add(SyntaxKind::Parameter);
+    p.tree.set_list(node, Field::Modifiers, modifiers);
+    p.tree.set(node, Field::DotDotDotToken, dots);
+    p.tree.set(node, Field::Name, name);
+    p.tree.set(node, Field::QuestionToken, question);
+    p.tree.set(node, Field::Type, type_node);
+    p.tree.set(node, Field::Initializer, initializer);
+    p.finish_with_jsdoc(node, start)
+  };
+  if !rules.in_type {
+    check_javascript(p, node);
+  }
+  return node;
+}
+
+/// Reads `this: type`, which tells what `this` is in the function.
+fn parse_this_parameter(p: &mut Parser, start: Start, modifiers: NodeList) -> Node {
+  let name = p.take_identifier();
+  let type_node = parse_type_annotation(p);
+  let node = p.tree.add(SyntaxKind::Parameter);
+  p.tree.set_list(node, Field::Modifiers, modifiers);
+  p.tree.set(node, Field::Name, name);
+  p.tree.set(node, Field::Type, type_node);
+  if modifiers.exists() {
+    let first = p.tree.item(modifiers, 0);
+    p.error_with_trivia(
+      Message::Neither_decorators_nor_modifiers_may_be_applied_to_this_parameters,
+      first
+    );
+  }
+  return p.finish_with_jsdoc(node, start);
+}
+
+fn parse_parameter_name(p: &mut Parser, modifiers: NodeList) -> Node {
+  let name = parse_binding_name(
+    p,
+    Option<Message>::Some(Message::Private_identifiers_cannot_be_used_as_parameters)
+  );
+  if p.tree.start(name) == p.tree.end(name) && !modifiers.exists() && is_modifier(p.token) {
+    // The token looks like a modifier of a parameter, and it is not one, as in `f(static)`. Leave it
+    // out, or the parser would find the same parameter again and again.
+    p.next();
+  }
+  return name;
+}
+
+/// Reads `: type` after the parameters. `in_type` tells whether the function is in a type, where
+/// people write `=>` instead of `:`.
+pkg fn parse_return_type(p: &mut Parser, in_type: bool) -> Node {
+  if !p.take(SyntaxKind::ColonToken) {
+    if !in_type || !p.at(SyntaxKind::EqualsGreaterThanToken) {
+      return Node::none();
+    }
+    p.error_expected(SyntaxKind::ColonToken);
+    p.next();
+  }
+  return parse_returned_type(p);
+}
+
+/// Reads the body, or `;` when there is none, as in an overload.
+pkg fn parse_optional_body(p: &mut Parser, kind: FunctionKind, message: Option<Message>) -> Node {
+  if !p.at(SyntaxKind::OpenBraceToken) && p.can_end_statement() {
+    p.expect_semicolon();
+    return Node::none();
+  }
+  return parse_body(p, kind, false, message);
+}
+
+/// Reads the body of a function. See `parse_block` for `goes_on` and `message`.
+pkg fn parse_body(
+  p: &mut Parser,
+  kind: FunctionKind,
+  goes_on: bool,
+  message: Option<Message>
+) -> Node {
+  let context = p.context;
+  let had_await_name = p.has_await_name;
+  p.set_context(NODE_YIELD_CONTEXT, kind.is_generator);
+  p.set_context(NODE_AWAIT_CONTEXT, kind.is_async);
+  p.set_context(NODE_DECORATOR_CONTEXT, false);
+  let block = parse_block(p, goes_on, message);
+  p.context = context;
+  p.has_await_name = had_await_name;
+  return block;
+}
+
+/// Reads the name of a property: a word, a string, a number, a `#name`, or an expression between
+/// `[` and `]`.
+pkg fn parse_property_name(p: &mut Parser) -> Node {
+  let had_await_name = p.has_await_name;
+  let name = if p.at(SyntaxKind::StringLiteral) || p.at(SyntaxKind::NumericLiteral) || p.at(SyntaxKind::BigIntLiteral) {
+    p.literal()
+  } else if p.at(SyntaxKind::OpenBracketToken) {
+    let start = p.start();
+    p.next();
+    let expression = parse_expression_with_in(p);
+    p.expect(SyntaxKind::CloseBracketToken);
+    let node = p.add_with_expression(SyntaxKind::ComputedPropertyName, expression);
+    p.finish(node, start)
+  } else if p.at(SyntaxKind::PrivateIdentifier) {
+    p.private_name()
+  } else {
+    p.word()
+  };
+  p.has_await_name = had_await_name;
+  return name;
+}
+
+/// Reads a function after its `get` or `set`. In a type it has no body.
+pkg fn parse_accessor(
+  p: &mut Parser,
+  start: Start,
+  modifiers: NodeList,
+  kind: SyntaxKind,
+  in_type: bool
+) -> Node {
+  let name = parse_property_name(p);
+  let type_parameters = parse_type_parameters(p);
+  let parameters = parse_parameters(p, FunctionKind::plain(), false);
+  let return_type = parse_return_type(p, false);
+  let body = if in_type && !p.at(SyntaxKind::OpenBraceToken) {
+    parse_type_member_end(p);
+    Node::none()
+  } else {
+    parse_optional_body(p, FunctionKind::plain(), Option<Message>::None())
+  };
+  let node = p.tree.add(kind);
+  p.tree.set_list(node, Field::Modifiers, modifiers);
+  p.tree.set(node, Field::Name, name);
+  set_signature(p, node, type_parameters, parameters, return_type);
+  p.tree.set(node, Field::Body, body);
+  p.finish_with_jsdoc(node, start);
+  if !in_type {
+    check_javascript(p, node);
+  }
+  return node;
+}
+
+/// Reads a method from its parameters on. `mark` is the `?` or `!` after its name.
+pkg fn parse_method(
+  p: &mut Parser,
+  start: Start,
+  modifiers: NodeList,
+  asterisk: Node,
+  name: Node,
+  mark: Node,
+  message: Option<Message>
+) -> Node {
+  let kind = FunctionKind::new(
+    asterisk.exists(),
+    p.has_modifier(modifiers, SyntaxKind::AsyncKeyword)
+  );
+  let type_parameters = parse_type_parameters(p);
+  let parameters = parse_parameters(p, kind, false);
+  let return_type = parse_return_type(p, false);
+  let body = parse_optional_body(p, kind, message);
+  let node = p.tree.add(SyntaxKind::MethodDeclaration);
+  p.tree.set_list(node, Field::Modifiers, modifiers);
+  p.tree.set(node, Field::AsteriskToken, asterisk);
+  p.tree.set(node, Field::Name, name);
+  p.tree.set(node, Field::PostfixToken, mark);
+  set_signature(p, node, type_parameters, parameters, return_type);
+  p.tree.set(node, Field::Body, body);
+  p.finish_with_jsdoc(node, start);
+  check_javascript(p, node);
+  return node;
+}
+
+/// Reads `function` and what follows, as an expression.
+pkg fn parse_function_expression(p: &mut Parser) -> Node {
+  let context = p.context;
+  p.set_context(NODE_DECORATOR_CONTEXT, false);
+  let start = p.start();
+  let modifiers = parse_modifiers(p, ModifierRules::plain());
+  p.expect(SyntaxKind::FunctionKeyword);
+  let asterisk = p.take_node(SyntaxKind::AsteriskToken);
+  let kind = FunctionKind::new(
+    asterisk.exists(),
+    p.has_modifier(modifiers, SyntaxKind::AsyncKeyword)
+  );
+  let outside = p.context;
+  p.set_context(NODE_YIELD_CONTEXT, kind.is_generator || p.in_context(NODE_YIELD_CONTEXT));
+  p.set_context(NODE_AWAIT_CONTEXT, kind.is_async || p.in_context(NODE_AWAIT_CONTEXT));
+  let name = if p.at_binding_name() {
+    p.binding_name(Option<Message>::None())
+  } else {
+    Node::none()
+  };
+  p.context = outside;
+  let type_parameters = parse_type_parameters(p);
+  let parameters = parse_parameters(p, kind, false);
+  let return_type = parse_return_type(p, false);
+  let body = parse_body(p, kind, false, Option<Message>::None());
+  p.context = context;
+  let node = p.tree.add(SyntaxKind::FunctionExpression);
+  p.tree.set_list(node, Field::Modifiers, modifiers);
+  p.tree.set(node, Field::AsteriskToken, asterisk);
+  p.tree.set(node, Field::Name, name);
+  set_signature(p, node, type_parameters, parameters, return_type);
+  p.tree.set(node, Field::Body, body);
+  p.finish_with_jsdoc(node, start);
+  check_javascript(p, node);
+  return node;
+}

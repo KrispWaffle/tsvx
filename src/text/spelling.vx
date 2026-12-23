@@ -1,0 +1,146 @@
+// Finding the word that was meant when a word has a typing mistake in it.
+import core::cmp;
+import core::convert;
+import core::marker;
+import core::slice;
+import std::vec;
+import tsvx::text::characters;
+
+/// How a word compares with the best one so far.
+pub enum Fit {
+  // It is further from the text, or too far to be what was meant.
+  Worse,
+  // It is as close. The caller has to choose one in a way that does not depend on the order.
+  Same,
+  Better,
+}
+
+impl Copy for Fit {}
+
+/// Looks for the word that is closest to a text.
+///
+/// The distance is the number of characters to add, remove or change. To change a character costs 2,
+/// but only 0.1 when the two are the same letter in lower and upper case.
+pub struct Speller {
+  text : Vec<i32>,
+  // The largest distance that is still good enough: at first a part of the length of the text, then
+  // that of the best word.
+  limit : f64,
+  has_best : bool,
+  // How many characters shorter or longer than the text a word can be.
+  max_difference : i32,
+  // The distances of the text up to a character from each start of the word. The first row is for
+  // the character before the one that the second row is for.
+  previous : Vec<f64>,
+  current : Vec<f64>,
+}
+
+/// The characters of a text.
+fn codes_of(text: &Vec<u8>) -> Vec<i32> {
+  let mut codes = Vec<i32>::with_capacity(text.len());
+  let mut at = 0;
+  while at < text.len() {
+    let found = character_at(text, at);
+    codes.push(found.code);
+    at += found.size;
+  }
+  return codes;
+}
+
+fn smaller(a: f64, b: f64) -> f64 {
+  return if a < b { a } else { b };
+}
+
+fn is_equal_without_case(a: &Vec<i32>, b: &Vec<i32>) -> bool {
+  if a.len() != b.len() {
+    return false;
+  }
+  for i in 0..a.len() {
+    if to_lower(a[i]) != to_lower(b[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+impl Speller {
+  pub fn new(text: &Vec<u8>) -> Speller {
+    let codes = codes_of(text);
+    let count = codes.len();
+    // 0.4 and 0.34 of the length.
+    let limit = (count * 2 / 5) as f64 + 0.9;
+    let part = count * 34 / 100;
+    return Speller {
+      text: codes,
+      limit: limit,
+      has_best: false,
+      max_difference: if part > 2 { part } else { 2 },
+      previous: Vec<f64>::new(),
+      current: Vec<f64>::new()
+    };
+  }
+
+  /// Compares a word with the text, and keeps it as the best one if it is.
+  pub fn try_word(self: &mut Speller, word: &Vec<u8>) -> Fit {
+    let difference = word.len() - self.text.len();
+    if word.len() == 0 || difference > self.max_difference || -difference > self.max_difference {
+      return Fit::Worse;
+    }
+    let codes = codes_of(word);
+    if codes == self.text || word.len() < 3 && !is_equal_without_case(&codes, &self.text) {
+      return Fit::Worse;
+    }
+    let distance = self.distance_to(&codes);
+    if distance > self.limit {
+      return Fit::Worse;
+    }
+    if self.has_best && distance == self.limit {
+      return Fit::Same;
+    }
+    self.has_best = true;
+    self.limit = distance;
+    return Fit::Better;
+  }
+
+  /// The distance of the text from a word, or a larger number than the limit if it is more than that.
+  fn distance_to(self: &mut Speller, word: &Vec<i32>) -> f64 {
+    let too_far = self.limit + 0.01;
+    let reach = self.limit as i32;
+    self.previous.clear();
+    self.current.clear();
+    for i in 0..word.len() + 1 {
+      self.previous.push(i as f64);
+      self.current.push(0.0);
+    }
+    for i in 1..self.text.len() + 1 {
+      let code = self.text[i - 1];
+      let mut closest = i as f64;
+      self.current.set(0, closest);
+      for j in 1..word.len() + 1 {
+        // Further from the diagonal than the limit, the distance is too large in any case.
+        let mut distance = too_far;
+        if j >= i - reach && j <= i + reach {
+          distance = self.next_distance(j, code, word[j - 1]);
+          closest = smaller(closest, distance);
+        }
+        self.current.set(j, distance);
+      }
+      if closest > self.limit {
+        return too_far;
+      }
+      for j in 0..word.len() + 1 {
+        self.previous.set(j, self.current[j]);
+      }
+    }
+    return self.previous[word.len()];
+  }
+
+  fn next_distance(self: &Speller, j: i32, code: i32, word_code: i32) -> f64 {
+    let changed = self.previous[j - 1];
+    if code == word_code {
+      return changed;
+    }
+    let cost : f64 = if to_lower(code) == to_lower(word_code) { 0.1 } else { 2.0 };
+    return smaller(self.previous[j] + 1.0, smaller(self.current[j - 1] + 1.0, changed + cost));
+  }
+}

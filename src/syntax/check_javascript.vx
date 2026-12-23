@@ -1,0 +1,321 @@
+// Reports the parts of TypeScript that a JavaScript file cannot have.
+//
+// The parser reads both languages in the same way, and calls `check_javascript` for the nodes that
+// can hold something that only TypeScript has.
+import std::string;
+import std::vec;
+import tsvx::diagnostics::diagnostic;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::kind;
+import tsvx::syntax::kind_groups;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::parser;
+import tsvx::syntax::tree;
+
+/// Checks a node that is finished. Does nothing if the file is not a JavaScript file.
+pkg fn check_javascript(p: &mut Parser, node: Node) -> void {
+  if !p.script.is_javascript() || p.tree.has_flag(node, NODE_JSDOC) {
+    return;
+  }
+  let kind = p.tree.kind(node);
+  match kind {
+    SyntaxKind::Parameter => {
+      let question = p.tree.question_token(node);
+      check_question_mark(p, question);
+      check_type(p, node);
+    },
+    SyntaxKind::PropertyDeclaration => {
+      let mark = p.tree.postfix_token(node);
+      check_question_mark(p, mark);
+      check_type(p, node);
+    },
+    SyntaxKind::MethodDeclaration => {
+      let mark = p.tree.postfix_token(node);
+      check_question_mark(p, mark);
+      check_function(p, node);
+    },
+    SyntaxKind::VariableDeclaration => {
+      check_type(p, node);
+    },
+    SyntaxKind::ImportDeclaration => {
+      if p.tree.has_detail(p.tree.import_clause(node), TYPE_ONLY) {
+        report_declaration(p, node, String::from_literal("import type"));
+      }
+    },
+    SyntaxKind::ExportDeclaration => {
+      if p.tree.has_detail(node, TYPE_ONLY) {
+        report_declaration(p, node, String::from_literal("export type"));
+      }
+    },
+    SyntaxKind::ImportSpecifier => {
+      if p.tree.has_detail(node, TYPE_ONLY) {
+        report_declaration(p, node, String::from_literal("import...type"));
+      }
+    },
+    SyntaxKind::ExportSpecifier => {
+      if p.tree.has_detail(node, TYPE_ONLY) {
+        report_declaration(p, node, String::from_literal("export...type"));
+      }
+    },
+    SyntaxKind::ImportEqualsDeclaration => {
+      report(p, node, Message::X_import_can_only_be_used_in_TypeScript_files);
+    },
+    SyntaxKind::ExportAssignment => {
+      if p.tree.has_detail(node, EXPORT_EQUALS) {
+        report(p, node, Message::X_export_can_only_be_used_in_TypeScript_files);
+      }
+    },
+    SyntaxKind::HeritageClause => {
+      if p.tree.token(node) == SyntaxKind::ImplementsKeyword {
+        report(p, node, Message::X_implements_clauses_can_only_be_used_in_TypeScript_files);
+      }
+    },
+    SyntaxKind::InterfaceDeclaration => {
+      let name = p.tree.name(node);
+      report_declaration(p, name, String::from_literal("interface"));
+    },
+    SyntaxKind::ModuleDeclaration => {
+      let name = p.tree.name(node);
+      let keyword = p.tree.token(node).text();
+      report_declaration(p, name, keyword);
+    },
+    SyntaxKind::TypeAliasDeclaration => {
+      let name = p.tree.name(node);
+      report(p, name, Message::Type_aliases_can_only_be_used_in_TypeScript_files);
+    },
+    SyntaxKind::EnumDeclaration => {
+      let name = p.tree.name(node);
+      report_declaration(p, name, String::from_literal("enum"));
+    },
+    SyntaxKind::NonNullExpression => {
+      report(p, node, Message::Non_null_assertions_can_only_be_used_in_TypeScript_files);
+    },
+    SyntaxKind::AsExpression => {
+      let type_node = p.tree.type_node(node);
+      report(
+        p,
+        type_node,
+        Message::Type_assertion_expressions_can_only_be_used_in_TypeScript_files
+      );
+    },
+    SyntaxKind::SatisfiesExpression => {
+      let type_node = p.tree.type_node(node);
+      report(
+        p,
+        type_node,
+        Message::Type_satisfaction_expressions_can_only_be_used_in_TypeScript_files
+      );
+    },
+    _ => {
+      if is_function(kind) {
+        check_function(p, node);
+      }
+    }
+  }
+  check_decorators(p, node);
+  if has_types_for_parameters(kind) {
+    let list = p.tree.type_parameters(node);
+    report_list(
+      p,
+      list,
+      Message::Type_parameter_declarations_can_only_be_used_in_TypeScript_files
+    );
+    check_modifiers(p, node);
+  } else if kind == SyntaxKind::VariableStatement || kind == SyntaxKind::PropertyDeclaration {
+    check_modifiers(p, node);
+  } else if kind == SyntaxKind::Parameter {
+    check_parameter_modifiers(p, node);
+  } else if has_type_arguments(kind) {
+    let list = p.tree.type_arguments(node);
+    report_list(p, list, Message::Type_arguments_can_only_be_used_in_TypeScript_files);
+  }
+}
+
+/// Checks the types that a class or an interface extends.
+pkg fn check_javascript_heritage(p: &mut Parser, heritage: NodeList) -> void {
+  for i in 0..p.tree.count(heritage) {
+    let clause = p.tree.item(heritage, i);
+    if p.tree.token(clause) != SyntaxKind::ExtendsKeyword {
+      continue;
+    }
+    let types = p.tree.types(clause);
+    for j in 0..p.tree.count(types) {
+      let type_node = p.tree.item(types, j);
+      check_javascript(p, type_node);
+    }
+  }
+}
+
+/// Whether the node is a function. A method is checked with its `?` before.
+fn is_function(kind: SyntaxKind) -> bool {
+  return kind == SyntaxKind::MethodSignature || kind == SyntaxKind::Constructor || kind == SyntaxKind::GetAccessor || kind == SyntaxKind::SetAccessor || kind == SyntaxKind::FunctionExpression || kind == SyntaxKind::FunctionDeclaration || kind == SyntaxKind::ArrowFunction || kind == SyntaxKind::IndexSignature;
+}
+
+fn has_types_for_parameters(kind: SyntaxKind) -> bool {
+  return kind == SyntaxKind::ClassDeclaration || kind == SyntaxKind::ClassExpression || kind == SyntaxKind::MethodDeclaration || kind == SyntaxKind::Constructor || kind == SyntaxKind::GetAccessor || kind == SyntaxKind::SetAccessor || kind == SyntaxKind::FunctionExpression || kind == SyntaxKind::FunctionDeclaration || kind == SyntaxKind::ArrowFunction;
+}
+
+fn has_type_arguments(kind: SyntaxKind) -> bool {
+  return kind == SyntaxKind::CallExpression || kind == SyntaxKind::NewExpression || kind == SyntaxKind::ExpressionWithTypeArguments || kind == SyntaxKind::TaggedTemplateExpression;
+}
+
+// Errors.
+
+/// Adds an error about the text from `start` to `end`, without the white space before it.
+fn report_range(p: &mut Parser, message: Message, start: i32, end: i32) -> void {
+  let first = p.first_token_from(start);
+  p.javascript_errors.push(Diagnostic::new(message, first, end - first));
+}
+
+fn report(p: &mut Parser, node: Node, message: Message) -> void {
+  let start = p.tree.start(node);
+  let end = p.tree.end(node);
+  report_range(p, message, start, end);
+}
+
+fn report_about(p: &mut Parser, node: Node, message: Message, argument: String) -> void {
+  let first = p.first_token_of(node);
+  let length = p.tree.end(node) - first;
+  p.javascript_errors.push(Diagnostic::about(message, first, length, argument.to_bytes()));
+}
+
+fn report_declaration(p: &mut Parser, node: Node, keyword: String) -> void {
+  report_about(
+    p,
+    node,
+    Message::X_0_declarations_can_only_be_used_in_TypeScript_files,
+    keyword
+  );
+}
+
+/// Reports a list if there is something in it.
+fn report_list(p: &mut Parser, list: NodeList, message: Message) -> void {
+  if p.tree.count(list) > 0 {
+    let start = p.tree.list_start(list);
+    let end = p.tree.list_end(list);
+    report_range(p, message, start, end);
+  }
+}
+
+// Parts of a declaration.
+
+fn check_question_mark(p: &mut Parser, mark: Node) -> void {
+  if p.tree.is(mark, SyntaxKind::QuestionToken) {
+    report_about(
+      p,
+      mark,
+      Message::The_0_modifier_can_only_be_used_in_TypeScript_files,
+      String::from_literal("?")
+    );
+  }
+}
+
+fn check_type(p: &mut Parser, node: Node) -> void {
+  let type_node = p.tree.type_node(node);
+  if type_node.exists() {
+    report(p, type_node, Message::Type_annotations_can_only_be_used_in_TypeScript_files);
+  }
+}
+
+fn check_function(p: &mut Parser, node: Node) -> void {
+  if p.tree.body(node).exists() {
+    check_type(p, node);
+  } else {
+    report(p, node, Message::Signature_declarations_can_only_be_used_in_TypeScript_files);
+  }
+}
+
+/// The modifiers that JavaScript has too.
+const JAVASCRIPT_MODIFIERS : i32 = MODIFIER_EXPORT + MODIFIER_STATIC + MODIFIER_ACCESSOR + MODIFIER_ASYNC + MODIFIER_DEFAULT;
+
+fn check_modifiers(p: &mut Parser, node: Node) -> void {
+  let modifiers = p.tree.modifiers(node);
+  for i in 0..p.tree.count(modifiers) {
+    let modifier = p.tree.item(modifiers, i);
+    let kind = p.tree.kind(modifier);
+    if kind != SyntaxKind::Decorator && modifier_flag(kind) & JAVASCRIPT_MODIFIERS == 0 {
+      report_about(
+        p,
+        modifier,
+        Message::The_0_modifier_can_only_be_used_in_TypeScript_files,
+        kind.text()
+      );
+    }
+  }
+}
+
+fn check_parameter_modifiers(p: &mut Parser, node: Node) -> void {
+  let modifiers = p.tree.modifiers(node);
+  for i in 0..p.tree.count(modifiers) {
+    let modifier = p.tree.item(modifiers, i);
+    if !p.tree.is(modifier, SyntaxKind::Decorator) {
+      report_list(
+        p,
+        modifiers,
+        Message::Parameter_modifiers_can_only_be_used_in_TypeScript_files
+      );
+      return;
+    }
+  }
+}
+
+// Decorators.
+
+/// Whether decorators can be read before a node of this kind, but never mean something there.
+fn has_wrong_decorators(kind: SyntaxKind) -> bool {
+  return kind == SyntaxKind::FunctionDeclaration || kind == SyntaxKind::Constructor || kind == SyntaxKind::IndexSignature || kind == SyntaxKind::VariableStatement || kind == SyntaxKind::InterfaceDeclaration || kind == SyntaxKind::TypeAliasDeclaration || kind == SyntaxKind::EnumDeclaration || kind == SyntaxKind::ModuleDeclaration || kind == SyntaxKind::ImportEqualsDeclaration || kind == SyntaxKind::ImportDeclaration || kind == SyntaxKind::ExportDeclaration || kind == SyntaxKind::ExportAssignment;
+}
+
+/// The place of the first modifier of this kind, from place `from` on, or -1.
+fn find_modifier(p: &Parser, modifiers: NodeList, kind: SyntaxKind, from: i32) -> i32 {
+  for i in from..p.tree.count(modifiers) {
+    if p.tree.is(p.tree.item(modifiers, i), kind) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+fn check_decorators(p: &mut Parser, node: Node) -> void {
+  let kind = p.tree.kind(node);
+  let is_wrong = has_wrong_decorators(kind);
+  if !is_wrong && kind != SyntaxKind::ClassDeclaration {
+    return;
+  }
+  let modifiers = p.tree.modifiers(node);
+  let first = find_modifier(p, modifiers, SyntaxKind::Decorator, 0);
+  if first < 0 {
+    return;
+  }
+  let decorator = p.tree.item(modifiers, first);
+  if is_wrong {
+    report(p, decorator, Message::Decorators_are_not_valid_here);
+    return;
+  }
+  let export_at = find_modifier(p, modifiers, SyntaxKind::ExportKeyword, 0);
+  if export_at < 0 {
+    return;
+  }
+  if first > export_at {
+    // Between `export` and `default`.
+    if first < find_modifier(p, modifiers, SyntaxKind::DefaultKeyword, 0) {
+      report(p, decorator, Message::Decorators_are_not_valid_here);
+    }
+    return;
+  }
+  let second = find_modifier(p, modifiers, SyntaxKind::Decorator, export_at);
+  if second >= 0 {
+    report(
+      p,
+      p.tree.item(modifiers, second),
+      Message::Decorators_may_not_appear_after_export_or_export_default_if_they_also_appear_before_export
+    );
+    let start = p.first_token_of(decorator);
+    let length = p.tree.end(decorator) - start;
+    let last = p.javascript_errors.len() - 1;
+    p.javascript_errors[last].relate(
+      Diagnostic::new(Message::Decorator_used_before_export_here, start, length)
+    );
+  }
+}

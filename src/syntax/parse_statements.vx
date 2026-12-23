@@ -1,0 +1,719 @@
+// Statements.
+import core::option;
+import std::vec;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::check_javascript;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::kind_groups;
+import tsvx::syntax::list_kind;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::parse_classes;
+import tsvx::syntax::parse_expressions;
+import tsvx::syntax::parse_functions;
+import tsvx::syntax::parse_lists;
+import tsvx::syntax::parse_modifiers;
+import tsvx::syntax::parse_modules;
+import tsvx::syntax::parse_types;
+import tsvx::syntax::parse_variables;
+import tsvx::syntax::parser;
+import tsvx::syntax::statement_errors;
+import tsvx::syntax::tree;
+
+/// Reads any statement or declaration.
+pkg fn parse_statement(p: &mut Parser) -> Node {
+  let start = p.start();
+  match p.token {
+    SyntaxKind::SemicolonToken => {
+      return parse_empty_statement(p);
+    },
+    SyntaxKind::OpenBraceToken => {
+      return parse_block(p, false, Option<Message>::None());
+    },
+    SyntaxKind::VarKeyword => {
+      return parse_variable_statement(p, start, NodeList::none());
+    },
+    SyntaxKind::LetKeyword => {
+      if is_let_declaration(p) {
+        return parse_variable_statement(p, start, NodeList::none());
+      }
+    },
+    SyntaxKind::AwaitKeyword => {
+      if is_await_using_declaration(p) {
+        return parse_variable_statement(p, start, NodeList::none());
+      }
+    },
+    SyntaxKind::UsingKeyword => {
+      if is_using_declaration(p) {
+        return parse_variable_statement(p, start, NodeList::none());
+      }
+    },
+    SyntaxKind::FunctionKeyword => {
+      return parse_function_declaration(p, start, NodeList::none());
+    },
+    SyntaxKind::ClassKeyword => {
+      return parse_class(p, start, NodeList::none(), SyntaxKind::ClassDeclaration);
+    },
+    SyntaxKind::IfKeyword => {
+      return parse_if_statement(p);
+    },
+    SyntaxKind::DoKeyword => {
+      return parse_do_statement(p);
+    },
+    SyntaxKind::WhileKeyword => {
+      return parse_while_statement(p);
+    },
+    SyntaxKind::ForKeyword => {
+      return parse_for_statement(p);
+    },
+    SyntaxKind::ContinueKeyword => {
+      return parse_jump_statement(p, SyntaxKind::ContinueStatement);
+    },
+    SyntaxKind::BreakKeyword => {
+      return parse_jump_statement(p, SyntaxKind::BreakStatement);
+    },
+    SyntaxKind::ReturnKeyword => {
+      return parse_return_statement(p);
+    },
+    SyntaxKind::WithKeyword => {
+      return parse_with_statement(p);
+    },
+    SyntaxKind::SwitchKeyword => {
+      return parse_switch_statement(p);
+    },
+    SyntaxKind::ThrowKeyword => {
+      return parse_throw_statement(p);
+    },
+    // A `catch` or `finally` without its `try` is read as a `try` with that word missing.
+    SyntaxKind::TryKeyword => {
+      return parse_try_statement(p);
+    },
+    SyntaxKind::CatchKeyword => {
+      return parse_try_statement(p);
+    },
+    SyntaxKind::FinallyKeyword => {
+      return parse_try_statement(p);
+    },
+    SyntaxKind::DebuggerKeyword => {
+      return parse_debugger_statement(p);
+    },
+    SyntaxKind::AtToken => {
+      return parse_declaration(p);
+    },
+    _ => {
+      if can_start_declaration(p.token) && is_declaration_start(p) {
+        return parse_declaration(p);
+      }
+    }
+  }
+  return parse_expression_statement(p);
+}
+
+/// Whether a declaration can start with this keyword, which can also be a name.
+fn can_start_declaration(kind: SyntaxKind) -> bool {
+  let is_accessibility = kind == SyntaxKind::PrivateKeyword || kind == SyntaxKind::ProtectedKeyword || kind == SyntaxKind::PublicKeyword;
+  let is_other_modifier = kind == SyntaxKind::AsyncKeyword || kind == SyntaxKind::DeclareKeyword || kind == SyntaxKind::ConstKeyword || kind == SyntaxKind::AbstractKeyword || kind == SyntaxKind::AccessorKeyword || kind == SyntaxKind::StaticKeyword || kind == SyntaxKind::ReadonlyKeyword;
+  let is_module_word = kind == SyntaxKind::ModuleKeyword || kind == SyntaxKind::NamespaceKeyword || kind == SyntaxKind::ExportKeyword || kind == SyntaxKind::ImportKeyword || kind == SyntaxKind::GlobalKeyword;
+  let is_type_word = kind == SyntaxKind::InterfaceKeyword || kind == SyntaxKind::TypeKeyword || kind == SyntaxKind::EnumKeyword;
+  return is_accessibility || is_other_modifier || is_module_word || is_type_word;
+}
+
+/// Whether the token can start a statement. That counts `catch` and `finally`, to read them where
+/// they stand and report the missing `try`.
+pkg fn is_statement_start(p: &mut Parser) -> bool {
+  let kind = p.token;
+  return match kind {
+    SyntaxKind::ImportKeyword => {
+      is_declaration_start(p) || is_import_expression(p)
+    },
+    SyntaxKind::ConstKeyword => {
+      is_declaration_start(p)
+    },
+    SyntaxKind::ExportKeyword => {
+      is_declaration_start(p)
+    },
+    // Without a declaration after it, the modifier is a name in an expression, or it belongs to a
+    // member of a class that ended too early.
+    SyntaxKind::AccessorKeyword => {
+      is_declaration_start(p) || !is_word_next_on_line(p)
+    },
+    SyntaxKind::PublicKeyword => {
+      is_declaration_start(p) || !is_word_next_on_line(p)
+    },
+    SyntaxKind::PrivateKeyword => {
+      is_declaration_start(p) || !is_word_next_on_line(p)
+    },
+    SyntaxKind::ProtectedKeyword => {
+      is_declaration_start(p) || !is_word_next_on_line(p)
+    },
+    SyntaxKind::StaticKeyword => {
+      is_declaration_start(p) || !is_word_next_on_line(p)
+    },
+    SyntaxKind::ReadonlyKeyword => {
+      is_declaration_start(p) || !is_word_next_on_line(p)
+    },
+    _ => {
+      starts_only_statements(kind) || is_expression_start(p)
+    }
+  };
+}
+
+/// Whether a statement can start with the token, whatever comes after it, and an expression cannot.
+fn starts_only_statements(kind: SyntaxKind) -> bool {
+  let is_declaration = kind == SyntaxKind::AtToken || kind == SyntaxKind::VarKeyword || kind == SyntaxKind::LetKeyword || kind == SyntaxKind::UsingKeyword || kind == SyntaxKind::FunctionKeyword || kind == SyntaxKind::ClassKeyword || kind == SyntaxKind::EnumKeyword;
+  let is_block = kind == SyntaxKind::SemicolonToken || kind == SyntaxKind::OpenBraceToken || kind == SyntaxKind::IfKeyword || kind == SyntaxKind::DoKeyword || kind == SyntaxKind::WhileKeyword || kind == SyntaxKind::ForKeyword || kind == SyntaxKind::WithKeyword || kind == SyntaxKind::SwitchKeyword;
+  let is_jump = kind == SyntaxKind::ContinueKeyword || kind == SyntaxKind::BreakKeyword || kind == SyntaxKind::ReturnKeyword || kind == SyntaxKind::ThrowKeyword || kind == SyntaxKind::TryKeyword || kind == SyntaxKind::CatchKeyword || kind == SyntaxKind::FinallyKeyword || kind == SyntaxKind::DebuggerKeyword;
+  return is_declaration || is_block || is_jump;
+}
+
+/// Whether the next token is a word on the same line.
+pkg fn is_word_next_on_line(p: &mut Parser) -> bool {
+  let state = p.mark();
+  p.next();
+  let found = p.at_word() && !p.is_after_line_break();
+  p.rewind(state);
+  return found;
+}
+
+/// Whether a declaration starts here, after any modifiers.
+///
+/// Most of the words that start a declaration are names too. But two names cannot follow each other
+/// on one line. So `namespace n` is a declaration, and `namespace` with `n` on the next line is two
+/// statements.
+pkg fn is_declaration_start(p: &mut Parser) -> bool {
+  let state = p.mark();
+  let found = skip_to_declaration(p);
+  p.rewind(state);
+  return found;
+}
+
+fn skip_to_declaration(p: &mut Parser) -> bool {
+  while true {
+    let kind = p.token;
+    match kind {
+      SyntaxKind::VarKeyword => {
+        return true;
+      },
+      SyntaxKind::LetKeyword => {
+        return true;
+      },
+      SyntaxKind::ConstKeyword => {
+        return true;
+      },
+      SyntaxKind::FunctionKeyword => {
+        return true;
+      },
+      SyntaxKind::ClassKeyword => {
+        return true;
+      },
+      SyntaxKind::EnumKeyword => {
+        return true;
+      },
+      SyntaxKind::UsingKeyword => {
+        return is_using_declaration(p);
+      },
+      SyntaxKind::AwaitKeyword => {
+        return is_await_using_declaration(p);
+      },
+      SyntaxKind::ModuleKeyword => {
+        p.next();
+        return (p.at_identifier() || p.at(SyntaxKind::StringLiteral)) && !p.is_after_line_break();
+      },
+      SyntaxKind::NamespaceKeyword => {
+        p.next();
+        return (p.at_identifier() || p.at(SyntaxKind::StringLiteral)) && !p.is_after_line_break();
+      },
+      SyntaxKind::GlobalKeyword => {
+        p.next();
+        return p.at(SyntaxKind::OpenBraceToken) || p.at(SyntaxKind::Identifier) || p.at(SyntaxKind::ExportKeyword);
+      },
+      SyntaxKind::ImportKeyword => {
+        p.next();
+        return p.at(SyntaxKind::StringLiteral) || p.at(SyntaxKind::AsteriskToken) || p.at(SyntaxKind::OpenBraceToken) || p.at_word();
+      },
+      SyntaxKind::ExportKeyword => {
+        p.next();
+        if p.at(SyntaxKind::TypeKeyword) {
+          p.next();
+          return p.at(SyntaxKind::AsteriskToken) || p.at(SyntaxKind::OpenBraceToken) || p.at_identifier() && !p.is_after_line_break();
+        }
+        if p.at(SyntaxKind::EqualsToken) || p.at(SyntaxKind::AsteriskToken) || p.at(SyntaxKind::OpenBraceToken) || p.at(SyntaxKind::DefaultKeyword) || p.at(SyntaxKind::AsKeyword) || p.at(SyntaxKind::AtToken) {
+          return true;
+        }
+      },
+      SyntaxKind::StaticKeyword => {
+        p.next();
+      },
+      _ => {
+        if kind == SyntaxKind::InterfaceKeyword || kind == SyntaxKind::TypeKeyword || kind == SyntaxKind::DeferKeyword || kind == SyntaxKind::SourceKeyword {
+          p.next();
+          return p.at_identifier() && !p.is_after_line_break();
+        }
+        let is_modifier = kind == SyntaxKind::AbstractKeyword || kind == SyntaxKind::AccessorKeyword || kind == SyntaxKind::AsyncKeyword || kind == SyntaxKind::DeclareKeyword || kind == SyntaxKind::PrivateKeyword || kind == SyntaxKind::ProtectedKeyword || kind == SyntaxKind::PublicKeyword || kind == SyntaxKind::ReadonlyKeyword;
+        if !is_modifier {
+          return false;
+        }
+        p.next();
+        if p.is_after_line_break() {
+          return false;
+        }
+        if kind == SyntaxKind::DeclareKeyword && p.at(SyntaxKind::TypeKeyword) {
+          // The declaration of a type alias reports a line break after `type` itself.
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+/// Reads the modifiers and what they belong to.
+fn parse_declaration(p: &mut Parser) -> Node {
+  let start = p.start();
+  let modifiers = parse_modifiers(p, ModifierRules::with_decorators());
+  if !p.has_modifier(modifiers, SyntaxKind::DeclareKeyword) {
+    return parse_declaration_after(p, start, modifiers);
+  }
+  let context = p.enter_ambient(modifiers);
+  let node = parse_declaration_after(p, start, modifiers);
+  p.context = context;
+  return node;
+}
+
+fn parse_declaration_after(p: &mut Parser, start: Start, modifiers: NodeList) -> Node {
+  match p.token {
+    SyntaxKind::VarKeyword => {
+      return parse_variable_statement(p, start, modifiers);
+    },
+    SyntaxKind::LetKeyword => {
+      return parse_variable_statement(p, start, modifiers);
+    },
+    SyntaxKind::ConstKeyword => {
+      return parse_variable_statement(p, start, modifiers);
+    },
+    SyntaxKind::UsingKeyword => {
+      return parse_variable_statement(p, start, modifiers);
+    },
+    SyntaxKind::AwaitKeyword => {
+      if is_await_using_declaration(p) {
+        return parse_variable_statement(p, start, modifiers);
+      }
+    },
+    SyntaxKind::FunctionKeyword => {
+      return parse_function_declaration(p, start, modifiers);
+    },
+    SyntaxKind::ClassKeyword => {
+      return parse_class(p, start, modifiers, SyntaxKind::ClassDeclaration);
+    },
+    SyntaxKind::InterfaceKeyword => {
+      return parse_interface(p, start, modifiers);
+    },
+    SyntaxKind::TypeKeyword => {
+      return parse_type_alias(p, start, modifiers);
+    },
+    SyntaxKind::EnumKeyword => {
+      return parse_enum(p, start, modifiers);
+    },
+    SyntaxKind::GlobalKeyword => {
+      return parse_module(p, start, modifiers);
+    },
+    SyntaxKind::ModuleKeyword => {
+      return parse_module(p, start, modifiers);
+    },
+    SyntaxKind::NamespaceKeyword => {
+      return parse_module(p, start, modifiers);
+    },
+    SyntaxKind::ImportKeyword => {
+      return parse_import(p, start, modifiers);
+    },
+    SyntaxKind::ExportKeyword => {
+      return parse_export(p, start, modifiers);
+    },
+    _ => {}
+  }
+  p.error_before(Message::Declaration_expected);
+  let node = p.tree.add(SyntaxKind::MissingDeclaration);
+  p.tree.set_list(node, Field::Modifiers, modifiers);
+  return p.finish(node, start);
+}
+
+/// Reads `{`, statements and `}`. When the `{` is not there, `message` can say so better than
+/// "'{' expected", and `goes_on` tells whether to read the statements all the same.
+pkg fn parse_block(p: &mut Parser, goes_on: bool, message: Option<Message>) -> Node {
+  let start = p.start();
+  let position = p.scanner.start();
+  let has_open = p.expect_or(
+    SyntaxKind::OpenBraceToken,
+    message
+  );
+  let block = p.tree.add(SyntaxKind::Block);
+  if !has_open && !goes_on {
+    let statements = p.missing_list();
+    p.tree.set_list(block, Field::Statements, statements);
+    return p.finish_with_jsdoc(block, start);
+  }
+  if p.is_after_line_break() {
+    p.tree.set_details(block, MULTI_LINE);
+  }
+  let statements = parse_list(p, ListKind::BlockStatements);
+  p.expect_closing(SyntaxKind::OpenBraceToken, SyntaxKind::CloseBraceToken, has_open, position);
+  p.tree.set_list(block, Field::Statements, statements);
+  p.finish_with_jsdoc(block, start);
+  if p.at(SyntaxKind::EqualsToken) {
+    p.error(
+      Message::Declaration_or_statement_expected_This_follows_a_block_of_statements_so_if_you_intended_to_write_a_destructuring_assignment_you_might_need_to_wrap_the_whole_assignment_in_parentheses
+    );
+    p.next();
+  }
+  return block;
+}
+
+fn parse_empty_statement(p: &mut Parser) -> Node {
+  let start = p.start();
+  p.next();
+  let node = p.tree.add(SyntaxKind::EmptyStatement);
+  return p.finish_with_jsdoc(node, start);
+}
+
+/// Reads an expression between `(` and `)`, in the head of a statement.
+fn parse_condition(p: &mut Parser) -> Node {
+  let position = p.scanner.start();
+  let has_open = p.expect(SyntaxKind::OpenParenToken);
+  let expression = parse_expression_with_in(p);
+  p.expect_closing(SyntaxKind::OpenParenToken, SyntaxKind::CloseParenToken, has_open, position);
+  return expression;
+}
+
+fn parse_if_statement(p: &mut Parser) -> Node {
+  let start = p.start();
+  p.next();
+  let expression = parse_condition(p);
+  let then_statement = parse_statement(p);
+  let else_statement = if p.take(SyntaxKind::ElseKeyword) {
+    parse_statement(p)
+  } else {
+    Node::none()
+  };
+  let node = p.add_with_expression(SyntaxKind::IfStatement, expression);
+  p.tree.set(node, Field::ThenStatement, then_statement);
+  p.tree.set(node, Field::ElseStatement, else_statement);
+  return p.finish_with_jsdoc(node, start);
+}
+
+fn parse_do_statement(p: &mut Parser) -> Node {
+  let start = p.start();
+  p.next();
+  let statement = parse_statement(p);
+  p.expect(SyntaxKind::WhileKeyword);
+  let expression = parse_condition(p);
+  // The language says that a `;` or a line break must follow, but nothing holds to that.
+  p.take(SyntaxKind::SemicolonToken);
+  let node = p.add_with_expression(SyntaxKind::DoStatement, expression);
+  p.tree.set(node, Field::Statement, statement);
+  return p.finish_with_jsdoc(node, start);
+}
+
+fn parse_while_statement(p: &mut Parser) -> Node {
+  let start = p.start();
+  p.next();
+  let expression = parse_condition(p);
+  let statement = parse_statement(p);
+  let node = p.add_with_expression(SyntaxKind::WhileStatement, expression);
+  p.tree.set(node, Field::Statement, statement);
+  return p.finish_with_jsdoc(node, start);
+}
+
+fn parse_for_statement(p: &mut Parser) -> Node {
+  let start = p.start();
+  p.next();
+  let await_modifier = p.take_node(SyntaxKind::AwaitKeyword);
+  p.expect(SyntaxKind::OpenParenToken);
+  let mut initializer = Node::none();
+  if !p.at(SyntaxKind::SemicolonToken) {
+    initializer = if is_loop_variable(p) {
+      parse_variable_list(p, true)
+    } else {
+      let context = p.context;
+      p.set_context(NODE_DISALLOW_IN_CONTEXT, true);
+      let expression = parse_expression(p);
+      p.context = context;
+      expression
+    };
+  }
+  let is_for_of = if await_modifier.exists() {
+    p.expect(SyntaxKind::OfKeyword)
+  } else {
+    p.take(SyntaxKind::OfKeyword)
+  };
+  let node = if is_for_of {
+    let expression = parse_assignment_with_in(p);
+    p.expect(SyntaxKind::CloseParenToken);
+    let statement = parse_statement(p);
+    let node = p.add_with_expression(SyntaxKind::ForOfStatement, expression);
+    p.tree.set(node, Field::AwaitModifier, await_modifier);
+    p.tree.set(node, Field::Statement, statement);
+    node
+  } else if p.take(SyntaxKind::InKeyword) {
+    let expression = parse_expression_with_in(p);
+    p.expect(SyntaxKind::CloseParenToken);
+    let statement = parse_statement(p);
+    let node = p.add_with_expression(SyntaxKind::ForInStatement, expression);
+    p.tree.set(node, Field::Statement, statement);
+    node
+  } else {
+    p.expect(SyntaxKind::SemicolonToken);
+    let condition = if p.at(SyntaxKind::SemicolonToken) || p.at(SyntaxKind::CloseParenToken) {
+      Node::none()
+    } else {
+      parse_expression_with_in(p)
+    };
+    p.expect(SyntaxKind::SemicolonToken);
+    let incrementor = if p.at(SyntaxKind::CloseParenToken) {
+      Node::none()
+    } else {
+      parse_expression_with_in(p)
+    };
+    p.expect(SyntaxKind::CloseParenToken);
+    let statement = parse_statement(p);
+    let node = p.tree.add(SyntaxKind::ForStatement);
+    p.tree.set(node, Field::Condition, condition);
+    p.tree.set(node, Field::Incrementor, incrementor);
+    p.tree.set(node, Field::Statement, statement);
+    node
+  };
+  p.tree.set(node, Field::Initializer, initializer);
+  return p.finish_with_jsdoc(node, start);
+}
+
+/// Reads `break` or `continue`, with or without a label.
+fn parse_jump_statement(p: &mut Parser, kind: SyntaxKind) -> Node {
+  let start = p.start();
+  p.next();
+  let label = if p.can_end_statement() { Node::none() } else { p.identifier() };
+  p.expect_semicolon();
+  let node = p.tree.add(kind);
+  p.tree.set(node, Field::Label, label);
+  return p.finish_with_jsdoc(node, start);
+}
+
+fn parse_return_statement(p: &mut Parser) -> Node {
+  let start = p.start();
+  p.next();
+  let expression = if p.can_end_statement() { Node::none() } else { parse_expression_with_in(p) };
+  p.expect_semicolon();
+  let node = p.add_with_expression(SyntaxKind::ReturnStatement, expression);
+  return p.finish_with_jsdoc(node, start);
+}
+
+fn parse_with_statement(p: &mut Parser) -> Node {
+  let start = p.start();
+  p.next();
+  let expression = parse_condition(p);
+  let context = p.context;
+  p.set_context(NODE_IN_WITH_STATEMENT, true);
+  let statement = parse_statement(p);
+  p.context = context;
+  let node = p.add_with_expression(SyntaxKind::WithStatement, expression);
+  p.tree.set(node, Field::Statement, statement);
+  return p.finish_with_jsdoc(node, start);
+}
+
+fn parse_switch_statement(p: &mut Parser) -> Node {
+  let start = p.start();
+  p.next();
+  p.expect(SyntaxKind::OpenParenToken);
+  let expression = parse_expression_with_in(p);
+  p.expect(SyntaxKind::CloseParenToken);
+  let block_start = p.start();
+  p.expect(SyntaxKind::OpenBraceToken);
+  let clauses = parse_list(p, ListKind::SwitchClauses);
+  p.expect(SyntaxKind::CloseBraceToken);
+  let block = p.tree.add(SyntaxKind::CaseBlock);
+  p.tree.set_list(block, Field::Clauses, clauses);
+  p.finish_with_jsdoc(block, block_start);
+  let node = p.add_with_expression(SyntaxKind::SwitchStatement, expression);
+  p.tree.set(node, Field::CaseBlock, block);
+  return p.finish_with_jsdoc(node, start);
+}
+
+/// Reads `case x:` or `default:`, and the statements after it.
+pkg fn parse_switch_clause(p: &mut Parser) -> Node {
+  let start = p.start();
+  let is_case = p.take(SyntaxKind::CaseKeyword);
+  let node = if is_case {
+    let expression = parse_expression_with_in(p);
+    p.add_with_expression(SyntaxKind::CaseClause, expression)
+  } else {
+    p.expect(SyntaxKind::DefaultKeyword);
+    p.tree.add(SyntaxKind::DefaultClause)
+  };
+  p.expect(SyntaxKind::ColonToken);
+  let statements = parse_list(p, ListKind::CaseStatements);
+  p.tree.set_list(node, Field::Statements, statements);
+  return p.finish_with_jsdoc(node, start);
+}
+
+fn parse_throw_statement(p: &mut Parser) -> Node {
+  let start = p.start();
+  p.next();
+  // A line break would end the statement here, which is an error that the checker reports.
+  let expression = if p.is_after_line_break() {
+    p.missing_identifier()
+  } else {
+    parse_expression_with_in(p)
+  };
+  if !p.take_semicolon() {
+    report_missing_semicolon(p, expression);
+  }
+  let node = p.add_with_expression(SyntaxKind::ThrowStatement, expression);
+  return p.finish_with_jsdoc(node, start);
+}
+
+fn parse_try_statement(p: &mut Parser) -> Node {
+  let start = p.start();
+  p.expect(SyntaxKind::TryKeyword);
+  let block = parse_block(p, false, Option<Message>::None());
+  let catch_clause = if p.at(SyntaxKind::CatchKeyword) {
+    parse_catch_clause(p)
+  } else {
+    Node::none()
+  };
+  let mut finally_block = Node::none();
+  if !catch_clause.exists() || p.at(SyntaxKind::FinallyKeyword) {
+    p.expect_or(
+      SyntaxKind::FinallyKeyword,
+      Option<Message>::Some(Message::X_catch_or_finally_expected)
+    );
+    finally_block = parse_block(p, false, Option<Message>::None());
+  }
+  let node = p.tree.add(SyntaxKind::TryStatement);
+  p.tree.set(node, Field::TryBlock, block);
+  p.tree.set(node, Field::CatchClause, catch_clause);
+  p.tree.set(node, Field::FinallyBlock, finally_block);
+  return p.finish_with_jsdoc(node, start);
+}
+
+fn parse_catch_clause(p: &mut Parser) -> Node {
+  let start = p.start();
+  p.next();
+  let mut variable = Node::none();
+  if p.take(SyntaxKind::OpenParenToken) {
+    variable = parse_variable(p, false);
+    p.expect(SyntaxKind::CloseParenToken);
+  }
+  let block = parse_block(p, false, Option<Message>::None());
+  let node = p.tree.add(SyntaxKind::CatchClause);
+  p.tree.set(node, Field::VariableDeclaration, variable);
+  p.tree.set(node, Field::Block, block);
+  return p.finish(node, start);
+}
+
+fn parse_debugger_statement(p: &mut Parser) -> Node {
+  let start = p.start();
+  p.next();
+  p.expect_semicolon();
+  let node = p.tree.add(SyntaxKind::DebuggerStatement);
+  return p.finish_with_jsdoc(node, start);
+}
+
+/// Reads an expression with `;` after it, or a statement with a label before it.
+fn parse_expression_statement(p: &mut Parser) -> Node {
+  let start = p.start();
+  let has_paren = p.at(SyntaxKind::OpenParenToken);
+  let expression = parse_expression(p);
+  if p.tree.is(expression, SyntaxKind::Identifier) && p.take(SyntaxKind::ColonToken) {
+    let statement = parse_statement(p);
+    let node = p.tree.add(SyntaxKind::LabeledStatement);
+    p.tree.set(node, Field::Label, expression);
+    p.tree.set(node, Field::Statement, statement);
+    return p.finish_with_jsdoc(node, start);
+  }
+  if !p.take_semicolon() {
+    report_missing_semicolon(p, expression);
+  }
+  let node = p.add_with_expression(SyntaxKind::ExpressionStatement, expression);
+  if has_paren {
+    // The comment belongs to the expression in the parentheses.
+    return p.finish(node, start);
+  }
+  return p.finish_with_jsdoc(node, start);
+}
+
+fn parse_interface(p: &mut Parser, start: Start, modifiers: NodeList) -> Node {
+  p.next();
+  let name = p.identifier();
+  let type_parameters = parse_type_parameters(p);
+  let heritage = parse_heritage(p, ListKind::InterfaceHeritage);
+  let members = parse_type_members(p);
+  let node = p.tree.add(SyntaxKind::InterfaceDeclaration);
+  p.tree.set_list(node, Field::Modifiers, modifiers);
+  p.tree.set(node, Field::Name, name);
+  p.tree.set_list(node, Field::TypeParameters, type_parameters);
+  p.tree.set_list(node, Field::HeritageClauses, heritage);
+  p.tree.set_list(node, Field::Members, members);
+  p.finish_with_jsdoc(node, start);
+  check_javascript(p, node);
+  return node;
+}
+
+fn parse_type_alias(p: &mut Parser, start: Start, modifiers: NodeList) -> Node {
+  p.next();
+  if p.is_after_line_break() {
+    p.error(Message::Line_break_not_permitted_here);
+  }
+  let name = p.identifier();
+  let type_parameters = parse_type_parameters(p);
+  p.expect(SyntaxKind::EqualsToken);
+  // The library says `intrinsic` for the few types that the checker makes itself.
+  let type_node = if p.at(SyntaxKind::IntrinsicKeyword) && !p.is_next(SyntaxKind::DotToken) {
+    p.take_as_node()
+  } else {
+    parse_type(p)
+  };
+  p.expect_semicolon();
+  let node = p.tree.add(SyntaxKind::TypeAliasDeclaration);
+  p.tree.set_list(node, Field::Modifiers, modifiers);
+  p.tree.set(node, Field::Name, name);
+  p.tree.set_list(node, Field::TypeParameters, type_parameters);
+  p.tree.set(node, Field::Type, type_node);
+  p.finish_with_jsdoc(node, start);
+  check_javascript(p, node);
+  return node;
+}
+
+fn parse_enum(p: &mut Parser, start: Start, modifiers: NodeList) -> Node {
+  let had_await_name = p.has_await_name;
+  p.next();
+  let name = p.identifier();
+  let members = if p.expect(SyntaxKind::OpenBraceToken) {
+    let context = p.context;
+    p.set_context(NODE_YIELD_CONTEXT | NODE_AWAIT_CONTEXT, false);
+    let members = parse_delimited_list(p, ListKind::EnumMembers);
+    p.context = context;
+    p.expect(SyntaxKind::CloseBraceToken);
+    members
+  } else {
+    p.missing_list()
+  };
+  let node = p.tree.add(SyntaxKind::EnumDeclaration);
+  p.tree.set_list(node, Field::Modifiers, modifiers);
+  p.tree.set(node, Field::Name, name);
+  p.tree.set_list(node, Field::Members, members);
+  p.finish_with_jsdoc(node, start);
+  check_javascript(p, node);
+  p.has_await_name = had_await_name;
+  return node;
+}
+
+pkg fn parse_enum_member(p: &mut Parser) -> Node {
+  let start = p.start();
+  let name = parse_property_name(p);
+  let context = p.context;
+  p.set_context(NODE_DISALLOW_IN_CONTEXT, false);
+  let initializer = parse_initializer(p);
+  p.context = context;
+  let node = p.tree.add(SyntaxKind::EnumMember);
+  p.tree.set(node, Field::Name, name);
+  p.tree.set(node, Field::Initializer, initializer);
+  return p.finish_with_jsdoc(node, start);
+}

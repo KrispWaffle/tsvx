@@ -1,0 +1,559 @@
+// Namespaces and modules, imports and exports.
+import core::marker;
+import core::option;
+import std::vec;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::check_javascript;
+import tsvx::syntax::fields;
+import tsvx::syntax::keywords;
+import tsvx::syntax::kind;
+import tsvx::syntax::kind_groups;
+import tsvx::syntax::list_kind;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::parse_expressions;
+import tsvx::syntax::parse_lists;
+import tsvx::syntax::parse_types;
+import tsvx::syntax::parser;
+import tsvx::syntax::token_flags;
+import tsvx::syntax::tree;
+
+/// Reads `namespace a.b {}`, `declare module "name" {}` or `declare global {}`.
+pkg fn parse_module(p: &mut Parser, start: Start, modifiers: NodeList) -> Node {
+  if p.at(SyntaxKind::GlobalKeyword) {
+    return parse_ambient_module(p, start, modifiers, SyntaxKind::GlobalKeyword);
+  }
+  let keyword = p.token;
+  p.next();
+  if keyword == SyntaxKind::ModuleKeyword && p.at(SyntaxKind::StringLiteral) {
+    return parse_ambient_module(p, start, modifiers, keyword);
+  }
+  return parse_namespace(p, start, modifiers, keyword, false);
+}
+
+fn parse_ambient_module(
+  p: &mut Parser,
+  start: Start,
+  modifiers: NodeList,
+  keyword: SyntaxKind
+) -> Node {
+  let had_await_name = p.has_await_name;
+  let mut attributes = Node::none();
+  let name = if keyword == SyntaxKind::GlobalKeyword { p.identifier() } else { p.literal() };
+  if keyword == SyntaxKind::ModuleKeyword && p.take(SyntaxKind::WithKeyword) {
+    attributes = parse_type_literal(p);
+  }
+  let body = if p.at(SyntaxKind::OpenBraceToken) {
+    parse_module_block(p)
+  } else {
+    p.expect_semicolon();
+    Node::none()
+  };
+  let node = p.tree.add(SyntaxKind::ModuleDeclaration);
+  p.tree.set_token(node, keyword);
+  p.tree.set_list(node, Field::Modifiers, modifiers);
+  p.tree.set(node, Field::Name, name);
+  p.tree.set(node, Field::Attributes, attributes);
+  p.tree.set(node, Field::Body, body);
+  p.finish_with_jsdoc(node, start);
+  p.has_await_name = had_await_name;
+  return node;
+}
+
+fn parse_module_block(p: &mut Parser) -> Node {
+  let start = p.start();
+  let statements = if p.expect(SyntaxKind::OpenBraceToken) {
+    let statements = parse_list(p, ListKind::BlockStatements);
+    p.expect(SyntaxKind::CloseBraceToken);
+    statements
+  } else {
+    p.missing_list()
+  };
+  let node = p.tree.add(SyntaxKind::ModuleBlock);
+  p.tree.set_list(node, Field::Statements, statements);
+  return p.finish(node, start);
+}
+
+/// Reads a namespace from its name on. `namespace a.b {}` holds the exported namespace `b`, which
+/// is read with `is_nested`.
+fn parse_namespace(
+  p: &mut Parser,
+  start: Start,
+  modifiers: NodeList,
+  keyword: SyntaxKind,
+  is_nested: bool
+) -> Node {
+  let had_await_name = p.has_await_name;
+  let name = if is_nested { p.word() } else { p.identifier() };
+  let body = if p.take(SyntaxKind::DotToken) {
+    let at = p.position();
+    let export = p.tree.add(SyntaxKind::ExportKeyword);
+    p.tree.set_range(export, at, at);
+    p.tree.set_flags(export, NODE_REPARSED);
+    let nested_modifiers = p.list_of(export);
+    parse_namespace(p, Start::at(at), nested_modifiers, keyword, true)
+  } else {
+    parse_module_block(p)
+  };
+  let node = p.tree.add(SyntaxKind::ModuleDeclaration);
+  p.tree.set_token(node, keyword);
+  p.tree.set_list(node, Field::Modifiers, modifiers);
+  p.tree.set(node, Field::Name, name);
+  p.tree.set(node, Field::Body, body);
+  p.finish_with_jsdoc(node, start);
+  check_javascript(p, node);
+  p.has_await_name = had_await_name;
+  return node;
+}
+
+// Imports.
+
+/// The word after `import` if it can say when to load the module: `defer` or `source`.
+pkg fn import_phase(p: &Parser) -> SyntaxKind {
+  let word = kind_of_name(p.scanner.value());
+  let is_phase = word == SyntaxKind::DeferKeyword || word == SyntaxKind::SourceKeyword;
+  return if is_phase && p.token == word && !p.scanner.has_flag(UNICODE_ESCAPE | EXTENDED_UNICODE_ESCAPE) {
+    word
+  } else {
+    SyntaxKind::Unknown
+  };
+}
+
+/// Reads `import x from "y"`, `import "y"` or `import x = y`.
+pkg fn parse_import(p: &mut Parser, start: Start, modifiers: NodeList) -> Node {
+  p.next();
+  let clause_start = p.position();
+  let had_await_name = p.has_await_name;
+  let first_word = import_phase(p);
+  let mut name = if p.at_identifier() { p.identifier() } else { Node::none() };
+  let mut phase = SyntaxKind::Unknown;
+  if name.exists() {
+    if kind_of_name(p.tree.text(name)) == SyntaxKind::TypeKeyword && is_import_of_types(p) {
+      phase = SyntaxKind::TypeKeyword;
+    } else if first_word != SyntaxKind::Unknown && is_import_after_phase(p) {
+      phase = first_word;
+    }
+    if phase != SyntaxKind::Unknown {
+      name = if p.at_identifier() { p.identifier() } else { Node::none() };
+    }
+  }
+  let has_equals = !p.at(SyntaxKind::CommaToken) && !p.at(SyntaxKind::FromKeyword);
+  if name.exists() && has_equals && (phase == SyntaxKind::Unknown || phase == SyntaxKind::TypeKeyword) {
+    let node = parse_import_equals(p, start, modifiers, name, phase == SyntaxKind::TypeKeyword);
+    check_javascript(p, node);
+    p.has_await_name = had_await_name;
+    return node;
+  }
+  let clause = parse_import_clause(p, clause_start, name, phase);
+  p.has_await_name = had_await_name;
+  let specifier = parse_module_specifier(p);
+  let attributes = parse_optional_attributes(p);
+  p.expect_semicolon();
+  let node = p.tree.add(SyntaxKind::ImportDeclaration);
+  p.tree.set_list(node, Field::Modifiers, modifiers);
+  p.tree.set(node, Field::ImportClause, clause);
+  p.tree.set(node, Field::ModuleSpecifier, specifier);
+  p.tree.set(node, Field::Attributes, attributes);
+  p.finish_with_jsdoc(node, start);
+  check_javascript(p, node);
+  return node;
+}
+
+/// Whether the `type` that was just read says that the import is for types, and is not the name
+/// that is imported, as in `import type from "x"`.
+fn is_import_of_types(p: &mut Parser) -> bool {
+  if p.at(SyntaxKind::FromKeyword) {
+    let state = p.mark();
+    p.next();
+    let is_name = p.at(SyntaxKind::FromKeyword) || p.at(SyntaxKind::EqualsToken);
+    p.rewind(state);
+    if !is_name {
+      return false;
+    }
+  }
+  return p.at_identifier() || p.at(SyntaxKind::AsteriskToken) || p.at(SyntaxKind::OpenBraceToken);
+}
+
+/// Whether the `defer` or `source` that was just read is not the name that is imported.
+fn is_import_after_phase(p: &mut Parser) -> bool {
+  if p.at(SyntaxKind::CommaToken) || p.at(SyntaxKind::EqualsToken) {
+    return false;
+  }
+  return !(p.at(SyntaxKind::FromKeyword) && p.is_next(SyntaxKind::StringLiteral));
+}
+
+fn parse_import_equals(
+  p: &mut Parser,
+  start: Start,
+  modifiers: NodeList,
+  name: Node,
+  is_type_only: bool
+) -> Node {
+  p.expect(SyntaxKind::EqualsToken);
+  let reference = if p.at(SyntaxKind::RequireKeyword) && p.is_next(SyntaxKind::OpenParenToken) {
+    parse_require(p)
+  } else {
+    parse_entity_name(p, false, false, Option<Message>::None())
+  };
+  p.expect_semicolon();
+  let node = p.tree.add(SyntaxKind::ImportEqualsDeclaration);
+  if is_type_only {
+    p.tree.set_details(node, TYPE_ONLY);
+  }
+  p.tree.set_list(node, Field::Modifiers, modifiers);
+  p.tree.set(node, Field::Name, name);
+  p.tree.set(node, Field::ModuleReference, reference);
+  return p.finish_with_jsdoc(node, start);
+}
+
+/// Reads `require("name")`.
+fn parse_require(p: &mut Parser) -> Node {
+  let had_await_name = p.has_await_name;
+  let start = p.start();
+  p.next();
+  p.expect(SyntaxKind::OpenParenToken);
+  let expression = parse_module_specifier(p);
+  p.expect(SyntaxKind::CloseParenToken);
+  let node = p.add_with_expression(SyntaxKind::ExternalModuleReference, expression);
+  p.has_await_name = had_await_name;
+  return p.finish(node, start);
+}
+
+/// Reads the name of a module. It must be a string, which the checker sees to.
+pkg fn parse_module_specifier(p: &mut Parser) -> Node {
+  return if p.at(SyntaxKind::StringLiteral) { p.literal() } else { parse_expression(p) };
+}
+
+/// Reads what is imported, and `from`. Gives no node for `import "x"`. `name` is the default
+/// import, if it was there.
+pkg fn parse_import_clause(p: &mut Parser, start: i32, name: Node, phase: SyntaxKind) -> Node {
+  let has_bindings = p.at(SyntaxKind::AsteriskToken) || p.at(SyntaxKind::OpenBraceToken);
+  let needs_clause = phase == SyntaxKind::DeferKeyword || phase == SyntaxKind::SourceKeyword;
+  if !name.exists() && !has_bindings && !needs_clause {
+    return Node::none();
+  }
+  let clause = p.tree.add(SyntaxKind::ImportClause);
+  p.tree.set_token(clause, phase);
+  if !name.exists() && !has_bindings {
+    return p.finish(clause, Start::at(start));
+  }
+  let had_await_name = p.has_await_name;
+  let bindings = if name.exists() && !p.take(SyntaxKind::CommaToken) {
+    Node::none()
+  } else if p.at(SyntaxKind::AsteriskToken) {
+    parse_namespace_import(p)
+  } else {
+    parse_specifiers(p, SyntaxKind::NamedImports, ListKind::ImportSpecifiers)
+  };
+  p.tree.set(clause, Field::Name, name);
+  p.tree.set(clause, Field::NamedBindings, bindings);
+  p.finish(clause, Start::at(start));
+  p.has_await_name = had_await_name;
+  p.expect(SyntaxKind::FromKeyword);
+  return clause;
+}
+
+/// Reads `* as name`.
+fn parse_namespace_import(p: &mut Parser) -> Node {
+  let start = p.start();
+  p.next();
+  p.expect(SyntaxKind::AsKeyword);
+  let name = p.identifier();
+  let node = p.tree.add(SyntaxKind::NamespaceImport);
+  p.tree.set(node, Field::Name, name);
+  return p.finish(node, start);
+}
+
+/// Reads the names between `{` and `}`.
+fn parse_specifiers(p: &mut Parser, kind: SyntaxKind, specifiers: ListKind) -> Node {
+  let start = p.start();
+  let list = parse_bracketed_list(
+    p,
+    specifiers,
+    SyntaxKind::OpenBraceToken,
+    SyntaxKind::CloseBraceToken
+  );
+  let node = p.tree.add(kind);
+  p.tree.set_list(node, Field::Elements, list);
+  return p.finish(node, start);
+}
+
+/// Whether the token can start a name between `{` and `}`. In `import { from "x"` it cannot,
+/// because the `}` is missing.
+pkg fn is_specifier_start(p: &mut Parser) -> bool {
+  if p.at(SyntaxKind::FromKeyword) && p.is_next(SyntaxKind::StringLiteral) {
+    return false;
+  }
+  return at_export_name(p);
+}
+
+/// Whether the token can be the name of an export, which can be a string.
+fn at_export_name(p: &Parser) -> bool {
+  return p.at_word() || p.at(SyntaxKind::StringLiteral);
+}
+
+/// The parts of `type name as other`.
+struct Specifier {
+  is_type_only : bool,
+  // The name on the other side, when there is `as`.
+  property : Node,
+  name : Node,
+}
+
+impl Copy for Specifier {}
+
+/// Reads the name of an export.
+fn read_export_name(p: &mut Parser) -> Node {
+  return if p.at(SyntaxKind::StringLiteral) { p.literal() } else { p.word() };
+}
+
+/// Whether the token is a keyword that cannot name a variable.
+fn at_reserved_name(p: &Parser) -> bool {
+  return is_keyword(p.token) && !p.at_identifier();
+}
+
+/// Reads `name`, `name as other`, or either of them after `type`. Both `type` and `as` can be names
+/// too:
+///
+///     type          the name `type`
+///     type as       the type `as`
+///     type as as    the name `type`, as `as`
+///     type as as a  the type `as`, as `a`
+fn read_specifier(p: &mut Parser, of_import: bool) -> Specifier {
+  let mut is_type_only = false;
+  let mut property = Node::none();
+  let mut is_wrong = at_reserved_name(p);
+  let mut name = read_export_name(p);
+  let mut can_have_as = true;
+  let has_type = p.tree.is(name, SyntaxKind::Identifier) && kind_of_name(p.tree.text(name)) == SyntaxKind::TypeKeyword;
+  if has_type && p.at(SyntaxKind::AsKeyword) {
+    let first_as = p.word();
+    if p.at(SyntaxKind::AsKeyword) {
+      let second_as = p.word();
+      can_have_as = false;
+      if at_export_name(p) {
+        is_type_only = true;
+        property = first_as;
+        is_wrong = at_reserved_name(p);
+        name = read_export_name(p);
+      } else {
+        property = name;
+        name = second_as;
+      }
+    } else if at_export_name(p) {
+      can_have_as = false;
+      property = name;
+      is_wrong = at_reserved_name(p);
+      name = read_export_name(p);
+    } else {
+      is_type_only = true;
+      name = first_as;
+    }
+  } else if has_type && at_export_name(p) {
+    is_type_only = true;
+    is_wrong = at_reserved_name(p);
+    name = read_export_name(p);
+  }
+  if can_have_as && p.take(SyntaxKind::AsKeyword) {
+    property = name;
+    is_wrong = at_reserved_name(p);
+    name = read_export_name(p);
+  }
+  if of_import && is_wrong {
+    p.error_about_node(Message::Identifier_expected, name);
+  }
+  return Specifier {
+    is_type_only: is_type_only,
+    property: property,
+    name: name
+  };
+}
+
+fn finish_specifier(
+  p: &mut Parser,
+  start: Start,
+  kind: SyntaxKind,
+  parts: Specifier,
+  name: Node
+) -> Node {
+  let node = p.tree.add(kind);
+  if parts.is_type_only {
+    p.tree.set_details(node, TYPE_ONLY);
+  }
+  p.tree.set(node, Field::PropertyName, parts.property);
+  p.tree.set(node, Field::Name, name);
+  return p.finish(node, start);
+}
+
+pkg fn parse_import_specifier(p: &mut Parser) -> Node {
+  let start = p.start();
+  let parts = read_specifier(p, true);
+  let mut name = parts.name;
+  if !p.tree.is(name, SyntaxKind::Identifier) {
+    // A string can name an export, and not the variable that it becomes here.
+    p.error_about_node(Message::Identifier_expected, name);
+    let at = p.tree.start(name);
+    name = p.add_identifier(Name::empty());
+    p.finish(name, Start::at(at));
+  }
+  let node = finish_specifier(p, start, SyntaxKind::ImportSpecifier, parts, name);
+  check_javascript(p, node);
+  return node;
+}
+
+pkg fn parse_export_specifier(p: &mut Parser) -> Node {
+  let start = p.start();
+  let parts = read_specifier(p, false);
+  let node = finish_specifier(p, start, SyntaxKind::ExportSpecifier, parts, parts.name);
+  p.note_jsdoc(node, start);
+  check_javascript(p, node);
+  return node;
+}
+
+/// Reads `with { name: "value" }`, if it is there.
+pkg fn parse_optional_attributes(p: &mut Parser) -> Node {
+  let has_assert = p.at(SyntaxKind::AssertKeyword) && !p.is_after_line_break();
+  if !p.at(SyntaxKind::WithKeyword) && !has_assert {
+    return Node::none();
+  }
+  if has_assert {
+    p.error(
+      Message::Import_assertions_have_been_replaced_by_import_attributes_Use_with_instead_of_assert
+    );
+  }
+  let start = p.start();
+  let keyword = p.token;
+  p.next();
+  return parse_attributes(p, start, keyword);
+}
+
+/// Reads the attributes from the `{` on.
+pkg fn parse_attributes(p: &mut Parser, start: Start, keyword: SyntaxKind) -> Node {
+  let node = p.tree.add(SyntaxKind::ImportAttributes);
+  p.tree.set_token(node, keyword);
+  let position = p.scanner.start();
+  let list = if p.expect(SyntaxKind::OpenBraceToken) {
+    if p.is_after_line_break() {
+      p.tree.set_details(node, MULTI_LINE);
+    }
+    let list = parse_delimited_list(p, ListKind::ImportAttributes);
+    end_attributes(p, position);
+    list
+  } else {
+    let first = p.pending.len();
+    p.finish_list(p.position(), first)
+  };
+  p.tree.set_list(node, Field::AttributeList, list);
+  return p.finish(node, start);
+}
+
+/// Reads the `}` for the `{` at `position`.
+pkg fn end_attributes(p: &mut Parser, position: i32) -> void {
+  if !p.expect(SyntaxKind::CloseBraceToken) && p.scanner.errors().last_code() == Message::X_0_expected.code() {
+    p.relate_brackets(SyntaxKind::OpenBraceToken, SyntaxKind::CloseBraceToken, position);
+  }
+}
+
+pkg fn parse_import_attribute(p: &mut Parser) -> Node {
+  let start = p.start();
+  let name = if p.at(SyntaxKind::StringLiteral) { p.literal() } else { p.word() };
+  p.expect(SyntaxKind::ColonToken);
+  let value = parse_assignment(p);
+  let node = p.tree.add(SyntaxKind::ImportAttribute);
+  p.tree.set(node, Field::Name, name);
+  p.tree.set(node, Field::Value, value);
+  return p.finish(node, start);
+}
+
+// Exports.
+
+/// Reads any `export` that does not stand before a declaration.
+pkg fn parse_export(p: &mut Parser, start: Start, modifiers: NodeList) -> Node {
+  p.next();
+  if p.at(SyntaxKind::DefaultKeyword) || p.at(SyntaxKind::EqualsToken) {
+    return parse_export_assignment(p, start, modifiers);
+  }
+  if p.at(SyntaxKind::AsKeyword) {
+    return parse_global_export(p, start, modifiers);
+  }
+  return parse_export_declaration(p, start, modifiers);
+}
+
+/// Reads `export default x` or `export = x`.
+fn parse_export_assignment(p: &mut Parser, start: Start, modifiers: NodeList) -> Node {
+  let context = p.context;
+  let had_await_name = p.has_await_name;
+  p.set_context(NODE_AWAIT_CONTEXT, true);
+  let details = if p.at(SyntaxKind::EqualsToken) { EXPORT_EQUALS } else { 0 };
+  p.next();
+  let expression = parse_assignment(p);
+  p.expect_semicolon();
+  p.context = context;
+  p.has_await_name = had_await_name;
+  let node = p.add_with_expression(SyntaxKind::ExportAssignment, expression);
+  p.tree.set_details(node, details);
+  p.tree.set_list(node, Field::Modifiers, modifiers);
+  p.finish_with_jsdoc(node, start);
+  check_javascript(p, node);
+  return node;
+}
+
+/// Reads `export as namespace x`, which names the global variable of a library.
+fn parse_global_export(p: &mut Parser, start: Start, modifiers: NodeList) -> Node {
+  p.next();
+  p.expect(SyntaxKind::NamespaceKeyword);
+  let had_await_name = p.has_await_name;
+  let name = p.identifier();
+  p.has_await_name = had_await_name;
+  p.expect_semicolon();
+  let node = p.tree.add(SyntaxKind::NamespaceExportDeclaration);
+  p.tree.set_list(node, Field::Modifiers, modifiers);
+  p.tree.set(node, Field::Name, name);
+  return p.finish_with_jsdoc(node, start);
+}
+
+/// Reads `export {}`, `export {} from "x"` or `export * from "x"`.
+fn parse_export_declaration(p: &mut Parser, start: Start, modifiers: NodeList) -> Node {
+  let context = p.context;
+  let had_await_name = p.has_await_name;
+  p.set_context(NODE_AWAIT_CONTEXT, true);
+  let is_type_only = p.take(SyntaxKind::TypeKeyword);
+  let mut clause = Node::none();
+  let mut specifier = Node::none();
+  let clause_start = p.start();
+  if p.take(SyntaxKind::AsteriskToken) {
+    if p.take(SyntaxKind::AsKeyword) {
+      let name = if p.at(SyntaxKind::StringLiteral) { p.literal() } else { p.word() };
+      let all = p.tree.add(SyntaxKind::NamespaceExport);
+      p.tree.set(all, Field::Name, name);
+      clause = p.finish(all, clause_start);
+    }
+    p.expect(SyntaxKind::FromKeyword);
+    specifier = parse_module_specifier(p);
+  } else {
+    clause = parse_specifiers(p, SyntaxKind::NamedExports, ListKind::ExportSpecifiers);
+    // A string on the same line cannot be another statement. The `from` is missing.
+    if p.at(SyntaxKind::FromKeyword) || p.at(SyntaxKind::StringLiteral) && !p.is_after_line_break() {
+      p.expect(SyntaxKind::FromKeyword);
+      specifier = parse_module_specifier(p);
+    }
+  }
+  let attributes = if specifier.exists() && !p.is_after_line_break() {
+    parse_optional_attributes(p)
+  } else {
+    Node::none()
+  };
+  p.expect_semicolon();
+  p.context = context;
+  p.has_await_name = had_await_name;
+  let node = p.tree.add(SyntaxKind::ExportDeclaration);
+  if is_type_only {
+    p.tree.set_details(node, TYPE_ONLY);
+  }
+  p.tree.set_list(node, Field::Modifiers, modifiers);
+  p.tree.set(node, Field::ExportClause, clause);
+  p.tree.set(node, Field::ModuleSpecifier, specifier);
+  p.tree.set(node, Field::Attributes, attributes);
+  p.finish_with_jsdoc(node, start);
+  check_javascript(p, node);
+  return node;
+}

@@ -1,0 +1,537 @@
+// Lists, and how to go on after something in a list that cannot be there.
+import core::convert;
+import std::string;
+import std::vec;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::kind;
+import tsvx::syntax::kind_groups;
+import tsvx::syntax::list_kind;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::parse_classes;
+import tsvx::syntax::parse_expressions;
+import tsvx::syntax::parse_functions;
+import tsvx::syntax::parse_jsx;
+import tsvx::syntax::parse_modules;
+import tsvx::syntax::parse_statements;
+import tsvx::syntax::parse_types;
+import tsvx::syntax::parser;
+import tsvx::syntax::source_file;
+import tsvx::syntax::tree;
+
+/// Reads a list without separators, up to the token that ends it.
+pkg fn parse_list(p: &mut Parser, kind: ListKind) -> NodeList {
+  let start = p.position();
+  let first = p.pending.len();
+  p.open_lists.push(kind);
+  while !is_list_end(p, kind) {
+    if is_element(p, kind, false) {
+      let element = parse_element(p, kind);
+      p.pending.push(element);
+    } else if must_end_list(p, kind) {
+      break;
+    }
+  }
+  p.open_lists.pop();
+  return p.finish_list(start, first);
+}
+
+/// Reads a list with `,` between its elements, up to the token that ends it. Gives no list if an
+/// element could not be read, which happens only to parameters that need not be parameters.
+pkg fn parse_delimited_list(p: &mut Parser, kind: ListKind) -> NodeList {
+  let start = p.position();
+  let first = p.pending.len();
+  p.open_lists.push(kind);
+  while true {
+    if is_element(p, kind, false) {
+      let element_start = p.position();
+      let element = parse_element(p, kind);
+      if !element.exists() {
+        p.open_lists.pop();
+        p.pending.truncate(first);
+        return NodeList::none();
+      }
+      p.pending.push(element);
+      if p.take(SyntaxKind::CommaToken) {
+        continue;
+      }
+      if is_list_end(p, kind) {
+        break;
+      }
+      expect_comma(p, kind);
+      if p.position() == element_start {
+        // Nothing was read, not even a comma. Leave out a token, or this would never end.
+        p.next();
+      }
+    } else if is_list_end(p, kind) || must_end_list(p, kind) {
+      break;
+    }
+  }
+  p.open_lists.pop();
+  return p.finish_list(start, first);
+}
+
+/// Reports the missing `,` between two elements. In the lists where people write `;` instead, that
+/// counts as the comma.
+fn expect_comma(p: &mut Parser, kind: ListKind) -> void {
+  match kind {
+    ListKind::EnumMembers => {
+      p.expect_or(
+        SyntaxKind::CommaToken,
+        Option<Message>::Some(Message::An_enum_member_name_must_be_followed_by_a_or)
+      );
+      return;
+    },
+    _ => {
+      p.expect(SyntaxKind::CommaToken);
+    }
+  }
+  let allows_semicolon = match kind {
+    ListKind::ObjectMembers => {
+      true
+    },
+    ListKind::ImportAttributes => {
+      true
+    },
+    _ => {
+      false
+    }
+  };
+  if allows_semicolon && p.at(SyntaxKind::SemicolonToken) && !p.is_after_line_break() {
+    p.next();
+  }
+}
+
+/// Reads a list between two brackets, with `,` between its elements.
+pkg fn parse_bracketed_list(
+  p: &mut Parser,
+  kind: ListKind,
+  open: SyntaxKind,
+  close: SyntaxKind
+) -> NodeList {
+  if !p.expect(open) {
+    return p.missing_list();
+  }
+  let list = parse_delimited_list(p, kind);
+  p.expect(close);
+  return list;
+}
+
+/// Reports a token that can neither start an element nor end the list. Says whether it belongs to
+/// a list around this one, so that this one must end. If not, the parser goes on after it.
+fn must_end_list(p: &mut Parser, kind: ListKind) -> bool {
+  report_wrong_element(p, kind);
+  let mut i = p.open_lists.len() - 1;
+  while i >= 0 {
+    let outer = p.open_lists[i];
+    if is_element(p, outer, true) || is_list_end(p, outer) {
+      return true;
+    }
+    i -= 1;
+  }
+  p.next();
+  return false;
+}
+
+/// Whether the parser is in a block of a function or of a statement, not only in the file.
+pkg fn is_in_block(p: &Parser) -> bool {
+  for i in 0..p.open_lists.len() {
+    let is_block = match p.open_lists[i] {
+      ListKind::BlockStatements => {
+        true
+      },
+      ListKind::CaseStatements => {
+        true
+      },
+      _ => {
+        false
+      }
+    };
+    if is_block {
+      return true;
+    }
+  }
+  return false;
+}
+
+fn parse_element(p: &mut Parser, kind: ListKind) -> Node {
+  return match kind {
+    ListKind::FileStatements => {
+      parse_file_statement(p)
+    },
+    ListKind::BlockStatements => {
+      parse_statement(p)
+    },
+    ListKind::SwitchClauses => {
+      parse_switch_clause(p)
+    },
+    ListKind::CaseStatements => {
+      parse_statement(p)
+    },
+    ListKind::TypeMembers => {
+      parse_type_member(p)
+    },
+    ListKind::ClassMembers => {
+      parse_class_member(p)
+    },
+    ListKind::EnumMembers => {
+      parse_enum_member(p)
+    },
+    ListKind::HeritageExpressions => {
+      parse_heritage_expression(p)
+    },
+    ListKind::HeritageTypes => {
+      parse_heritage_type(p)
+    },
+    ListKind::Variables => {
+      parse_variable(p, true)
+    },
+    ListKind::LoopVariables => {
+      parse_variable(p, false)
+    },
+    ListKind::ObjectBindings => {
+      parse_object_binding(p)
+    },
+    ListKind::ArrayBindings => {
+      parse_array_binding(p)
+    },
+    ListKind::Arguments => {
+      parse_argument(p)
+    },
+    ListKind::ObjectMembers => {
+      parse_object_member(p)
+    },
+    ListKind::JsxAttributes => {
+      parse_jsx_attribute(p)
+    },
+    ListKind::ArrayElements => {
+      parse_array_element(p)
+    },
+    ListKind::Parameters(rules) => {
+      parse_parameter(p, rules)
+    },
+    ListKind::TypeParameters => {
+      parse_type_parameter(p)
+    },
+    ListKind::TypeArguments => {
+      parse_type(p)
+    },
+    ListKind::TupleElements => {
+      parse_tuple_element(p)
+    },
+    ListKind::ClassHeritage => {
+      parse_heritage_clause(p, false)
+    },
+    ListKind::InterfaceHeritage => {
+      parse_heritage_clause(p, true)
+    },
+    ListKind::ImportSpecifiers => {
+      parse_import_specifier(p)
+    },
+    ListKind::ExportSpecifiers => {
+      parse_export_specifier(p)
+    },
+    ListKind::ImportAttributes => {
+      parse_import_attribute(p)
+    },
+    // These two have loops of their own.
+    ListKind::JsxChildren => {
+      Node::none()
+    },
+    ListKind::JsdocComment => {
+      Node::none()
+    }
+  };
+}
+
+/// Whether the token can start an element of the list. `in_recovery` is true when the parser looks
+/// for a way out of a mistake. Then it does not count tokens that can stand in many places.
+fn is_element(p: &mut Parser, kind: ListKind, in_recovery: bool) -> bool {
+  return match kind {
+    ListKind::FileStatements => {
+      is_statement_element(p, in_recovery)
+    },
+    ListKind::BlockStatements => {
+      is_statement_element(p, in_recovery)
+    },
+    ListKind::CaseStatements => {
+      is_statement_element(p, in_recovery)
+    },
+    ListKind::SwitchClauses => {
+      p.at(SyntaxKind::CaseKeyword) || p.at(SyntaxKind::DefaultKeyword)
+    },
+    ListKind::TypeMembers => {
+      is_type_member_start(p)
+    },
+    ListKind::ClassMembers => {
+      is_class_member_start(p) || p.at(SyntaxKind::SemicolonToken) && !in_recovery
+    },
+    ListKind::EnumMembers => {
+      p.at(SyntaxKind::OpenBracketToken) || p.at_literal_name()
+    },
+    ListKind::HeritageExpressions => {
+      is_heritage_element(p, in_recovery)
+    },
+    ListKind::HeritageTypes => {
+      is_heritage_element(p, in_recovery)
+    },
+    ListKind::Variables => {
+      at_binding(p)
+    },
+    ListKind::LoopVariables => {
+      at_binding(p)
+    },
+    ListKind::ObjectBindings => {
+      p.at(SyntaxKind::OpenBracketToken) || p.at(SyntaxKind::DotDotDotToken) || p.at_literal_name()
+    },
+    ListKind::ArrayBindings => {
+      p.at(SyntaxKind::CommaToken) || p.at(SyntaxKind::DotDotDotToken) || at_binding(p)
+    },
+    ListKind::Arguments => {
+      p.at(SyntaxKind::DotDotDotToken) || is_expression_start(p)
+    },
+    // A `.` cannot be there, but it is not the end of the object or array either.
+    ListKind::ObjectMembers => {
+      p.at(SyntaxKind::OpenBracketToken) || p.at(SyntaxKind::AsteriskToken) || p.at(SyntaxKind::DotDotDotToken) || p.at(SyntaxKind::DotToken) || p.at_literal_name()
+    },
+    ListKind::ArrayElements => {
+      p.at(SyntaxKind::CommaToken) || p.at(SyntaxKind::DotToken) || p.at(SyntaxKind::DotDotDotToken) || is_expression_start(p)
+    },
+    ListKind::JsxAttributes => {
+      p.at_word() || p.at(SyntaxKind::OpenBraceToken)
+    },
+    ListKind::JsxChildren => {
+      true
+    },
+    ListKind::Parameters(_rules) => {
+      is_parameter_start(p)
+    },
+    ListKind::TypeParameters => {
+      p.at(SyntaxKind::InKeyword) || p.at(SyntaxKind::ConstKeyword) || p.at_identifier()
+    },
+    ListKind::TypeArguments => {
+      p.at(SyntaxKind::CommaToken) || is_type_start(p, false)
+    },
+    ListKind::TupleElements => {
+      p.at(SyntaxKind::CommaToken) || is_type_start(p, false)
+    },
+    ListKind::ClassHeritage => {
+      at_heritage_clause(p)
+    },
+    ListKind::InterfaceHeritage => {
+      at_heritage_clause(p)
+    },
+    ListKind::ImportSpecifiers => {
+      is_specifier_start(p)
+    },
+    ListKind::ExportSpecifiers => {
+      is_specifier_start(p)
+    },
+    ListKind::ImportAttributes => {
+      p.at_word() || p.at(SyntaxKind::StringLiteral)
+    },
+    ListKind::JsdocComment => {
+      true
+    }
+  };
+}
+
+fn is_statement_element(p: &mut Parser, in_recovery: bool) -> bool {
+  return !(in_recovery && p.at(SyntaxKind::SemicolonToken)) && is_statement_start(p);
+}
+
+/// Whether the token can start the name of a variable, or a pattern.
+pkg fn at_binding(p: &Parser) -> bool {
+  return p.at(SyntaxKind::OpenBraceToken) || p.at(SyntaxKind::OpenBracketToken) || p.at(SyntaxKind::PrivateIdentifier) || p.at_binding_name();
+}
+
+/// Whether the token ends the list. Some lists also end at tokens that cannot follow them, but
+/// that surely belong to what comes after.
+fn is_list_end(p: &mut Parser, kind: ListKind) -> bool {
+  if p.at(SyntaxKind::EndOfFile) {
+    return true;
+  }
+  return match kind {
+    ListKind::FileStatements => {
+      false
+    },
+    ListKind::CaseStatements => {
+      p.at(SyntaxKind::CloseBraceToken) || p.at(SyntaxKind::CaseKeyword) || p.at(SyntaxKind::DefaultKeyword)
+    },
+    ListKind::HeritageExpressions => {
+      p.at(SyntaxKind::OpenBraceToken) || at_heritage_clause(p)
+    },
+    ListKind::HeritageTypes => {
+      p.at(SyntaxKind::OpenBraceToken) || at_heritage_clause(p)
+    },
+    ListKind::Variables => {
+      is_variables_end(p)
+    },
+    ListKind::LoopVariables => {
+      is_variables_end(p)
+    },
+    ListKind::ArrayBindings => {
+      p.at(SyntaxKind::CloseBracketToken)
+    },
+    ListKind::ArrayElements => {
+      p.at(SyntaxKind::CloseBracketToken)
+    },
+    ListKind::TupleElements => {
+      p.at(SyntaxKind::CloseBracketToken)
+    },
+    ListKind::Arguments => {
+      p.at(SyntaxKind::CloseParenToken) || p.at(SyntaxKind::SemicolonToken)
+    },
+    ListKind::Parameters(_rules) => {
+      p.at(SyntaxKind::CloseParenToken) || p.at(SyntaxKind::CloseBracketToken)
+    },
+    ListKind::TypeParameters => {
+      p.at(SyntaxKind::GreaterThanToken) || p.at(SyntaxKind::OpenParenToken) || p.at(SyntaxKind::OpenBraceToken) || at_heritage_clause(p)
+    },
+    ListKind::TypeArguments => {
+      !p.at(SyntaxKind::CommaToken)
+    },
+    ListKind::ClassHeritage => {
+      p.at(SyntaxKind::OpenBraceToken) || p.at(SyntaxKind::CloseBraceToken)
+    },
+    ListKind::InterfaceHeritage => {
+      p.at(SyntaxKind::OpenBraceToken) || p.at(SyntaxKind::CloseBraceToken)
+    },
+    ListKind::JsxAttributes => {
+      p.at(SyntaxKind::GreaterThanToken) || p.at(SyntaxKind::SlashToken)
+    },
+    ListKind::JsxChildren => {
+      p.at(SyntaxKind::LessThanToken) && p.is_next(SyntaxKind::SlashToken)
+    },
+    ListKind::JsdocComment => {
+      false
+    },
+    // The other lists are between braces.
+    _ => {
+      p.at(SyntaxKind::CloseBraceToken)
+    }
+  };
+}
+
+/// Variables end with the statement, or in the head of a `for` with `in` or `of`. After `=>` there
+/// is an arrow function that went wrong, and no more variables.
+fn is_variables_end(p: &Parser) -> bool {
+  return p.can_end_statement() || p.at(SyntaxKind::InKeyword) || p.at(SyntaxKind::OfKeyword) || p.at(SyntaxKind::EqualsGreaterThanToken);
+}
+
+/// Reports that the token cannot be in the list.
+fn report_wrong_element(p: &mut Parser, kind: ListKind) -> void {
+  let message = match kind {
+    ListKind::FileStatements => {
+      if p.at(SyntaxKind::DefaultKeyword) {
+        p.error_expected(SyntaxKind::ExportKeyword);
+        return;
+      }
+      Message::Declaration_or_statement_expected
+    },
+    ListKind::BlockStatements => {
+      Message::Declaration_or_statement_expected
+    },
+    ListKind::SwitchClauses => {
+      Message::X_case_or_default_expected
+    },
+    ListKind::CaseStatements => {
+      Message::Statement_expected
+    },
+    ListKind::TypeMembers => {
+      Message::Property_or_signature_expected
+    },
+    ListKind::ClassMembers => {
+      Message::Unexpected_token_A_constructor_method_accessor_or_property_was_expected
+    },
+    ListKind::EnumMembers => {
+      Message::Enum_member_expected
+    },
+    ListKind::HeritageExpressions => {
+      Message::Expression_expected
+    },
+    ListKind::HeritageTypes => {
+      Message::Expression_expected
+    },
+    ListKind::Variables => {
+      if is_keyword(p.token) {
+        p.error_about(
+          Message::X_0_is_not_allowed_as_a_variable_declaration_name,
+          p.token.text().to_bytes()
+        );
+        return;
+      }
+      Message::Variable_declaration_expected
+    },
+    ListKind::LoopVariables => {
+      if is_keyword(p.token) {
+        p.error_about(
+          Message::X_0_is_not_allowed_as_a_variable_declaration_name,
+          p.token.text().to_bytes()
+        );
+        return;
+      }
+      Message::Variable_declaration_expected
+    },
+    ListKind::ObjectBindings => {
+      Message::Property_destructuring_pattern_expected
+    },
+    ListKind::ArrayBindings => {
+      Message::Array_element_destructuring_pattern_expected
+    },
+    ListKind::Arguments => {
+      Message::Argument_expression_expected
+    },
+    ListKind::ObjectMembers => {
+      Message::Property_assignment_expected
+    },
+    ListKind::ArrayElements => {
+      Message::Expression_or_comma_expected
+    },
+    ListKind::Parameters(_rules) => {
+      if is_keyword(p.token) {
+        p.error_about(
+          Message::X_0_is_not_allowed_as_a_parameter_name,
+          p.token.text().to_bytes()
+        );
+        return;
+      }
+      Message::Parameter_declaration_expected
+    },
+    ListKind::TypeParameters => {
+      Message::Type_parameter_declaration_expected
+    },
+    ListKind::TypeArguments => {
+      Message::Type_argument_expected
+    },
+    ListKind::TupleElements => {
+      Message::Type_expected
+    },
+    ListKind::ClassHeritage => {
+      Message::Unexpected_token_expected
+    },
+    ListKind::InterfaceHeritage => {
+      Message::Unexpected_token_expected
+    },
+    ListKind::ImportSpecifiers => {
+      if p.at(SyntaxKind::FromKeyword) {
+        p.error_expected(SyntaxKind::CloseBraceToken);
+        return;
+      }
+      Message::Identifier_expected
+    },
+    ListKind::ExportSpecifiers => {
+      if p.at(SyntaxKind::FromKeyword) {
+        p.error_expected(SyntaxKind::CloseBraceToken);
+        return;
+      }
+      Message::Identifier_expected
+    },
+    ListKind::ImportAttributes => {
+      Message::Identifier_or_string_literal_expected
+    },
+    _ => {
+      Message::Identifier_expected
+    }
+  };
+  p.error(message);
+}
