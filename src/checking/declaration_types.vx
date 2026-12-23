@@ -1,0 +1,335 @@
+// The types of variables, parameters and properties: the written one, or else the one of the value or the
+// place where a function is used.
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::arrays;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::class_bases;
+import tsvx::checking::declared_types;
+import tsvx::checking::facts_of_types;
+import tsvx::checking::global_types;
+import tsvx::checking::identifiers;
+import tsvx::checking::implicit_any;
+import tsvx::checking::keys;
+import tsvx::checking::late_members;
+import tsvx::checking::later;
+import tsvx::checking::literals;
+import tsvx::checking::optional_types;
+import tsvx::checking::parameters;
+import tsvx::checking::pattern_types;
+import tsvx::checking::properties;
+import tsvx::checking::signatures;
+import tsvx::checking::symbol_types;
+import tsvx::checking::type_nodes;
+import tsvx::checking::unions;
+import tsvx::checking::widening;
+import tsvx::syntax::declarations;
+import tsvx::syntax::kind;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+import tsvx::types::type_facts;
+import tsvx::types::type_flags;
+
+/// The type of the declaration as others see it: `let a = 1` is a `number`.
+pub fn widened_type_of_declaration(c: &mut Checker, node: Node, reports_errors: bool) -> Type {
+  let t = type_of_variable_like(c, node, true, MODE_NORMAL);
+  return widened_for_declaration(c, t, node, reports_errors);
+}
+
+/// The type that a declaration gets when `found`, which can be none, was found for it.
+pub fn widened_for_declaration(
+  c: &mut Checker,
+  found: Type,
+  node: Node,
+  reports_errors: bool
+) -> Type {
+  if !found.exists() {
+    let is_rest = c.tree.is(node, SyntaxKind::Parameter) && c.tree.dot_dot_dot_token(node).exists();
+    let any = if is_rest { c.any_array_type } else { c.any_type };
+    if reports_errors && !is_in_private_ambient(&c.tree, node) {
+      report_implicit_any(c, node, any, AnySource::Declaration);
+    }
+    return any;
+  }
+  let mut t = found;
+  if c.types.is(t, TYPE_SYMBOL) && is_symbol_constructor(c, c.tree.parent(node)) {
+    t = unique_symbol_type(c, node);
+  }
+  if reports_errors {
+    report_widening(c, node, t, AnySource::Declaration);
+  }
+  if c.types.is(t, TYPE_UNIQUE_SYMBOL) {
+    let has_type = !c.tree.is(node, SyntaxKind::BindingElement) && c.tree.type_node(node).exists();
+    if !has_type && c.types.symbol(t) != symbol_of(c, node) {
+      t = c.symbol_type;
+    }
+  }
+  return widened_type(c, t);
+}
+
+/// Whether the declaration is part of a private member in a declaration file.
+pub fn is_in_private_ambient(tree: &Tree, node: Node) -> bool {
+  let root = root_declaration(tree, node);
+  let member = if tree.is(root, SyntaxKind::Parameter) { tree.parent(root) } else { root };
+  return is_private_in_ambient(tree, member);
+}
+
+/// Whether the node is the interface `SymbolConstructor` of the library.
+fn is_symbol_constructor(c: &mut Checker, node: Node) -> bool {
+  let symbol = symbol_of(c, node);
+  if !symbol.exists() {
+    return false;
+  }
+  let name = name_of(c, "SymbolConstructor");
+  return symbol == global_symbol(c, name, SYMBOL_TYPE, false);
+}
+
+/// The type of a declaration, or none if nothing says what it is. With `includes_optional`, the `undefined`
+/// of `a?: T` is part of it.
+pub fn type_of_variable_like(
+  c: &mut Checker,
+  node: Node,
+  includes_optional: bool,
+  mode: i32
+) -> Type {
+  if c.tree.is(node, SyntaxKind::VariableDeclaration) {
+    let loop_node = c.tree.parent(c.tree.parent(node));
+    if c.tree.is(loop_node, SyntaxKind::ForInStatement) {
+      return type_of_for_in_variable(c, loop_node, mode);
+    }
+    if c.tree.is(loop_node, SyntaxKind::ForOfStatement) {
+      return check_values_of_for_of(c, loop_node);
+    }
+  }
+  if c.tree.is(node, SyntaxKind::BindingElement) {
+    return type_of_binding_element(c, node);
+  }
+  let kind = c.tree.kind(node);
+  let is_field = kind == SyntaxKind::PropertyDeclaration && !is_accessor_field(&c.tree, node);
+  let is_property = is_field || kind == SyntaxKind::PropertySignature;
+  let is_optional = includes_optional && has_question(&c.tree, node);
+  let written = c.tree.type_node(node);
+  let declared = if written.exists() { type_from_node(c, written) } else { Type::none() };
+  if is_catch_variable(&c.tree, node) {
+    if declared.exists() {
+      return if c.types.is(declared, TYPE_ANY_OR_UNKNOWN) { declared } else { c.error_type };
+    }
+    return if c.use_unknown_in_catch_variables { c.unknown_type } else { c.any_type };
+  }
+  if declared.exists() {
+    return add_optionality(c, declared, is_property, is_optional);
+  }
+  let initializer = c.tree.initializer(node);
+  if c.no_implicit_any && kind == SyntaxKind::VariableDeclaration {
+    let growing = growing_type(c, node, initializer);
+    if growing.exists() {
+      return growing;
+    }
+  }
+  if kind == SyntaxKind::Parameter {
+    let given = type_of_untyped_parameter(c, node, is_optional);
+    if given.exists() || !c.nodes.symbol(node).exists() {
+      return given;
+    }
+  }
+  if initializer.exists() {
+    let value = check_initializer(c, node, mode, Type::none());
+    let t = widened_initializer(c, node, value);
+    return add_optionality(c, t, is_property, is_optional);
+  }
+  if c.no_implicit_any && kind == SyntaxKind::PropertyDeclaration {
+    let t = type_of_untyped_field(c, node);
+    return if t.exists() { add_optionality(c, t, true, is_optional) } else { t };
+  }
+  if kind == SyntaxKind::JsxAttribute {
+    return c.true_type;
+  }
+  if is_binding_pattern(c.tree.kind(c.tree.name(node))) {
+    return type_of_pattern(c, c.tree.name(node), false, true);
+  }
+  return Type::none();
+}
+
+/// `for (const key in object)`
+fn type_of_for_in_variable(c: &mut Checker, node: Node, mode: i32) -> Type {
+  let object = check_expression_with(c, c.tree.expression(node), mode);
+  let present = if has_facts(c, object, FACTS_IS_UNDEFINED_OR_NULL) {
+    without_null(c, object)
+  } else {
+    object
+  };
+  let keys = index_type(c, present);
+  if !c.types.is(keys, TYPE_TYPE_PARAMETER | TYPE_INDEX) {
+    return c.string_type;
+  }
+  // `Extract<keyof T, string>`
+  let extract = library_alias(c, "Extract", 2);
+  if !extract.exists() {
+    return c.string_type;
+  }
+  return alias_instance(c, extract, &both_types(keys, c.string_type), TypeAlias::none());
+}
+
+fn is_catch_variable(tree: &Tree, node: Node) -> bool {
+  let root = root_declaration(tree, node);
+  return tree.is(root, SyntaxKind::VariableDeclaration) && tree.is(tree.parent(root), SyntaxKind::CatchClause);
+}
+
+/// The type of a variable that gets its type from what code assigns to it later, or none.
+fn growing_type(c: &mut Checker, node: Node, initializer: Node) -> Type {
+  let is_pattern = is_binding_pattern(c.tree.kind(c.tree.name(node)));
+  let is_exported = all_modifiers_of(&c.tree, node) & MODIFIER_EXPORT != 0;
+  if is_pattern || is_exported || c.tree.has_flag(node, NODE_AMBIENT) {
+    return Type::none();
+  }
+  let is_constant = all_flags_of(&c.tree, node) & NODE_CONSTANT != 0;
+  if !is_constant && (!initializer.exists() || is_null_or_undefined(c, initializer)) {
+    return c.auto_type;
+  }
+  let is_empty_list = c.tree.is(initializer, SyntaxKind::ArrayLiteralExpression) && c.tree.count(c.tree.elements(initializer)) == 0;
+  return if is_empty_list { c.auto_array_type } else { Type::none() };
+}
+
+fn is_null_or_undefined(c: &mut Checker, node: Node) -> bool {
+  let inner = skip_parentheses(&c.tree, node);
+  if c.tree.is(inner, SyntaxKind::Identifier) {
+    return symbol_of_identifier(c, inner) == c.undefined_symbol;
+  }
+  return c.tree.is(inner, SyntaxKind::NullKeyword);
+}
+
+/// The type of a parameter without a written type, from the getter, a comment or the place where the function
+/// is used. None if they do not say anything.
+fn type_of_untyped_parameter(c: &mut Checker, node: Node, is_optional: bool) -> Type {
+  let symbol = c.nodes.symbol(node);
+  if !symbol.exists() {
+    return Type::none();
+  }
+  let function = c.tree.parent(node);
+  let place = c.tree.place(c.tree.parameters(function), node);
+  if c.tree.is(function, SyntaxKind::SetAccessor) && (!has_computed_name(&c.tree, function) || has_late_name(c, function)) {
+    let accessor = symbol_of(c, function);
+    let getter = declaration_of_kind(c, accessor, SyntaxKind::GetAccessor);
+    if getter.exists() {
+      let signature = signature_of_declaration(c, getter);
+      let has_this = c.tree.count(c.tree.parameters(function)) == 2 && is_this_parameter(&c.tree, c.tree.first(c.tree.parameters(function)));
+      if has_this && place == 0 {
+        return type_of_symbol(c, c.types.signature(signature).this_parameter);
+      }
+      return return_type_of(c, signature);
+    }
+  }
+  let commented = signature_in_comment(c, function);
+  if commented.exists() {
+    return if c.tree.dot_dot_dot_token(node).exists() {
+      rest_type_at(c, commented, place, false)
+    } else {
+      type_at(c, commented, place)
+    };
+  }
+  let t = if is_this_parameter(&c.tree, node) {
+    contextual_this_type(c, function)
+  } else {
+    contextual_parameter_type(c, node)
+  };
+  return if t.exists() { add_optionality(c, t, false, is_optional) } else { t };
+}
+
+/// The type of a property of a class without a type and a value: what the constructor assigns to it.
+fn type_of_untyped_field(c: &mut Checker, node: Node) -> Type {
+  let class = c.tree.parent(node);
+  let is_of_class = is_static(&c.tree, node);
+  let mut places = Vec<Node>::new();
+  for member in c.tree.items(c.tree.members(class)) {
+    let is_constructor = c.tree.is(member, SyntaxKind::Constructor) && c.tree.body(member).exists();
+    if is_of_class && c.tree.is(member, SyntaxKind::ClassStaticBlockDeclaration) || !is_of_class && is_constructor {
+      places.push(member);
+    }
+  }
+  let symbol = c.nodes.symbol(node);
+  if !places.is_empty() {
+    return flow_type_in_places(c, symbol, &places);
+  }
+  if has_modifier(&c.tree, node, MODIFIER_AMBIENT) {
+    return type_in_base_class(c, symbol);
+  }
+  return Type::none();
+}
+
+/// The type of the property with the same name in the class that the class of `property` extends, or none.
+pub fn type_in_base_class(c: &mut Checker, property: Symbol) -> Type {
+  let class = parent_symbol(c, property);
+  if !c.symbols.has_flag(class, SYMBOL_CLASS) {
+    return Type::none();
+  }
+  let t = declared_type_of_symbol(c, class);
+  let bases = base_types_of(c, t);
+  if c.lists.is_empty(bases) {
+    return Type::none();
+  }
+  return type_of_property(c, c.lists.at(bases, 0), c.symbols.name(property));
+}
+
+// Values.
+
+/// The type of the value that a declaration starts with. `context` is what is expected, or none.
+pub fn check_initializer(c: &mut Checker, node: Node, mode: i32, context: Type) -> Type {
+  let initializer = c.tree.initializer(node);
+  let quick = quick_type_of_expression(c, initializer);
+  let t = if quick.exists() {
+    quick
+  } else if context.exists() {
+    check_expression_in_context(c, initializer, context, mode)
+  } else {
+    check_expression_cached_with(c, initializer, mode)
+  };
+  let name = c.tree.name(node);
+  if !c.tree.is(root_declaration(&c.tree, node), SyntaxKind::Parameter) {
+    return t;
+  }
+  if c.tree.is(name, SyntaxKind::ObjectBindingPattern) && c.types.is_object(t, OBJECT_OBJECT_LITERAL) {
+    return filled_object(c, t, name);
+  }
+  if c.tree.is(name, SyntaxKind::ArrayBindingPattern) && is_tuple_type(c, t) {
+    return filled_tuple(c, t, name);
+  }
+  return t;
+}
+
+/// The type that a variable gets from its value: `const a = 1` stays `1`, `let a = 1` becomes `number`.
+pub fn widened_initializer(c: &mut Checker, node: Node, value: Type) -> Type {
+  let widened = widened_unless_constant(c, node, value);
+  if !c.tree.has_flag(node, NODE_JAVASCRIPT_FILE) {
+    return widened;
+  }
+  // In JavaScript, `null` and `[]` say nothing about the values that come later.
+  if is_empty_literal_type(c, widened) {
+    report_implicit_any(c, node, c.any_type, AnySource::Declaration);
+    return c.any_type;
+  }
+  if is_empty_array_literal_type(c, widened) {
+    report_implicit_any(c, node, c.any_array_type, AnySource::Declaration);
+    return c.any_array_type;
+  }
+  return widened;
+}
+
+pub fn widened_unless_constant(c: &mut Checker, node: Node, value: Type) -> Type {
+  let is_constant = all_flags_of(&c.tree, node) & NODE_CONSTANT != 0;
+  return if is_constant || is_readonly_declaration(&c.tree, node) {
+    value
+  } else {
+    widened_literal_type(c, value)
+  };
+}
+
+/// Whether the declaration has the word `readonly`.
+pub fn is_readonly_declaration(tree: &Tree, node: Node) -> bool {
+  return all_modifiers_of(tree, node) & MODIFIER_READONLY != 0 && !is_parameter_property(tree, node);
+}

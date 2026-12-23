@@ -1,0 +1,240 @@
+// Reports declarations that are `any` although nobody wrote that.
+import core::cmp;
+import core::marker;
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::arrays;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::empty_types;
+import tsvx::checking::find_name;
+import tsvx::checking::global_types;
+import tsvx::checking::later;
+import tsvx::checking::merge_symbols;
+import tsvx::checking::properties;
+import tsvx::checking::symbol_types;
+import tsvx::checking::type_references;
+import tsvx::checking::type_text;
+import tsvx::checking::widening;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::declarations;
+import tsvx::syntax::keywords;
+import tsvx::syntax::kind;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::text::bytes;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+
+/// Where a type that became `any` comes from.
+pub enum AnySource {
+  Declaration,
+  Result,
+  Yield,
+  Next,
+}
+
+impl AnySource {
+  fn code(self: &AnySource) -> i32 {
+    return match self {
+      AnySource::Declaration => {
+        0
+      },
+      AnySource::Result => {
+        1
+      },
+      AnySource::Yield => {
+        2
+      },
+      AnySource::Next => {
+        3
+      }
+    };
+  }
+}
+
+impl PartialEq for AnySource {
+  fn eq(self: &AnySource, other: &AnySource) -> bool {
+    return self.code() == other.code();
+  }
+}
+
+impl Copy for AnySource {}
+
+/// Reports the parts of a type that became `any` because they are `null`, `undefined` or `[]`.
+pub fn report_widening(c: &mut Checker, node: Node, t: Type, source: AnySource) -> void {
+  if !c.no_implicit_any || !c.types.is_object(t, OBJECT_CONTAINS_WIDENING_TYPE) {
+    return;
+  }
+  let is_of_function = is_function_declaration(c.tree.kind(node)) && must_report_for_context(c, node, source);
+  if (source == AnySource::Declaration || is_of_function) && !report_widened_parts(c, t) {
+    report_implicit_any(c, node, t, source);
+  }
+}
+
+/// Reports the properties in a type that became `any`. Says whether there were some.
+fn report_widened_parts(c: &mut Checker, t: Type) -> bool {
+  if !c.types.is_object(t, OBJECT_CONTAINS_WIDENING_TYPE) {
+    return false;
+  }
+  if c.types.is(t, TYPE_UNION) {
+    let types = c.lists.elements(c.types.types_of(t));
+    for i in 0..types.len() {
+      if is_empty_object_type(c, types[i]) {
+        return true;
+      }
+    }
+    return report_first_widened(c, &types);
+  }
+  if is_array_or_tuple_type(c, t) {
+    let arguments = type_arguments_of(c, t);
+    return report_first_widened(c, &c.lists.elements(arguments));
+  }
+  if !c.types.is_object(t, OBJECT_OBJECT_LITERAL) {
+    return false;
+  }
+  let mut is_reported = false;
+  let properties = properties_of_object(c, t);
+  for property in c.symbol_lists.elements(properties) {
+    let part = type_of_symbol(c, property);
+    if c.types.is_object(part, OBJECT_CONTAINS_WIDENING_TYPE) {
+      is_reported = report_widened_parts(c, part) || report_widened_property(c, property, part, t);
+    }
+  }
+  return is_reported;
+}
+
+fn report_first_widened(c: &mut Checker, types: &Vec<Type>) -> bool {
+  for i in 0..types.len() {
+    if report_widened_parts(c, types[i]) {
+      return true;
+    }
+  }
+  return false;
+}
+
+fn report_widened_property(c: &mut Checker, property: Symbol, part: Type, object: Type) -> bool {
+  let literal = c.symbols.value_declaration(c.types.symbol(object));
+  for node in c.symbols.all_declarations(property) {
+    let own = c.symbols.value_declaration(c.nodes.symbol(node));
+    if own.exists() && c.tree.parent(own) == literal {
+      let name = symbol_text(c, property);
+      let widened = widened_type(c, part);
+      let text = type_text(c, widened);
+      error2(c, node, Message::Object_literal_s_property_0_implicitly_has_an_1_type, name, text);
+      return true;
+    }
+  }
+  return false;
+}
+
+/// Reports a declaration that is `any`. Without `noImplicitAny`, this is only a suggestion.
+pub fn report_implicit_any(c: &mut Checker, node: Node, t: Type, source: AnySource) -> void {
+  if !c.no_implicit_any || c.tree.has_flag(node, NODE_JAVASCRIPT_FILE) && !is_checked_javascript(c, node) {
+    return;
+  }
+  let widened = widened_type(c, t);
+  let text = type_text(c, widened);
+  let name = declared_name(c, node);
+  match c.tree.kind(node) {
+    SyntaxKind::BinaryExpression => {
+      error2(c, node, Message::Member_0_implicitly_has_an_1_type, name, text);
+    },
+    SyntaxKind::PropertyDeclaration => {
+      error2(c, node, Message::Member_0_implicitly_has_an_1_type, name, text);
+    },
+    SyntaxKind::PropertySignature => {
+      error2(c, node, Message::Member_0_implicitly_has_an_1_type, name, text);
+    },
+    SyntaxKind::Parameter => {
+      report_untyped_parameter(c, node, name, text);
+    },
+    SyntaxKind::BindingElement => {
+      error2(c, node, Message::Binding_element_0_implicitly_has_an_1_type, name, text);
+    },
+    SyntaxKind::MappedType => {
+      error(c, node, Message::Mapped_object_type_implicitly_has_an_any_template_type);
+    },
+    _ => {
+      if is_function_declaration(c.tree.kind(node)) || c.tree.is(node, SyntaxKind::MethodSignature) {
+        report_untyped_function(c, node, name, text, source);
+      } else {
+        error2(c, node, Message::Variable_0_implicitly_has_an_1_type, name, text);
+      }
+    }
+  }
+}
+
+fn declared_name(c: &Checker, node: Node) -> Vec<u8> {
+  let name = name_of_declaration(&c.tree, node);
+  return if name.exists() { written_name(c, name) } else { Vec<u8>::new() };
+}
+
+fn report_untyped_parameter(c: &mut Checker, node: Node, name: Vec<u8>, text: Vec<u8>) -> void {
+  let parent = c.tree.parent(node);
+  let kind = c.tree.kind(parent);
+  let is_rest = c.tree.dot_dot_dot_token(node).exists();
+  let is_in_type = kind == SyntaxKind::CallSignature || kind == SyntaxKind::MethodSignature || kind == SyntaxKind::FunctionType;
+  if is_in_type && c.tree.is(c.tree.name(node), SyntaxKind::Identifier) && names_type(c, node) {
+    // `(string) => void` was meant to be `(arg0: string) => void`.
+    let place = c.tree.place(c.tree.parameters(parent), node);
+    let mut made = bytes_of("arg");
+    push_all(&mut made, &decimal_text(place));
+    let mut written = copy_bytes(&name);
+    if is_rest {
+      push_all(&mut written, &bytes_of("[]"));
+    }
+    error2(c, node, Message::Parameter_has_a_name_but_no_type_Did_you_mean_0_Colon_1, made, written);
+    return;
+  }
+  if is_rest {
+    error1(c, node, Message::Rest_parameter_0_implicitly_has_an_any_type, name);
+    return;
+  }
+  error2(c, node, Message::Parameter_0_implicitly_has_an_1_type, name, text);
+}
+
+/// Whether the name of the parameter is also the name of a type.
+fn names_type(c: &mut Checker, node: Node) -> bool {
+  let name = c.tree.text(c.tree.name(node));
+  if is_type(kind_of_name(name)) {
+    return true;
+  }
+  return find_name(c, node, name, SYMBOL_TYPE).exists();
+}
+
+fn report_untyped_function(
+  c: &mut Checker,
+  node: Node,
+  name: Vec<u8>,
+  text: Vec<u8>,
+  source: AnySource
+) -> void {
+  let is_yield = source == AnySource::Yield;
+  if !c.tree.name(node).exists() {
+    let message = if is_yield {
+      Message::Generator_implicitly_has_yield_type_0_Consider_supplying_a_return_type_annotation
+    } else {
+      Message::Function_expression_which_lacks_return_type_annotation_implicitly_has_an_0_return_type
+    };
+    error1(c, node, message, text);
+    return;
+  }
+  if c.tree.has_flag(node, NODE_REPARSED) && name.is_empty() {
+    error1(
+      c,
+      node,
+      Message::This_overload_implicitly_returns_the_type_0_because_it_lacks_a_return_type_annotation,
+      text
+    );
+    return;
+  }
+  let message = if is_yield && !c.tree.has_flag(node, NODE_REPARSED) {
+    Message::X_0_which_lacks_return_type_annotation_implicitly_has_an_1_yield_type
+  } else {
+    Message::X_0_which_lacks_return_type_annotation_implicitly_has_an_1_return_type
+  };
+  error2(c, node, message, name, text);
+}

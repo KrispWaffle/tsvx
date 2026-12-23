@@ -1,0 +1,86 @@
+// The types of literals in expressions: `"a"`, `1`, `-1`, `1n`, `true` and `null`.
+import std::vec;
+import tsvx::checking::checker;
+import tsvx::checking::literals;
+import tsvx::syntax::kind;
+import tsvx::syntax::tree;
+import tsvx::text::bytes;
+import tsvx::text::characters;
+import tsvx::text::names;
+import tsvx::text::number;
+import tsvx::types::numbers;
+
+/// The type of an expression that is only a literal. For all others, none.
+pub fn literal_expression_type(c: &mut Checker, node: Node) -> Type {
+  match c.tree.kind(node) {
+    SyntaxKind::NullKeyword => {
+      return c.null_widening_type;
+    },
+    SyntaxKind::TrueKeyword => {
+      return c.true_type;
+    },
+    SyntaxKind::FalseKeyword => {
+      return c.false_type;
+    },
+    SyntaxKind::StringLiteral => {
+      let t = string_literal_type(c, c.tree.text(node));
+      return fresh_type(c, t);
+    },
+    SyntaxKind::NoSubstitutionTemplateLiteral => {
+      let t = string_literal_type(c, c.tree.text(node));
+      return fresh_type(c, t);
+    },
+    SyntaxKind::NumericLiteral => {
+      let t = number_literal_type(c, value_of_number(c, node));
+      return fresh_type(c, t);
+    },
+    SyntaxKind::BigIntLiteral => {
+      let t = bigint_literal_type(c, digits_of_bigint(c, node, false));
+      return fresh_type(c, t);
+    },
+    SyntaxKind::PrefixUnaryExpression => {
+      return signed_literal_type(c, node);
+    },
+    _ => {
+      return Type::none();
+    }
+  }
+}
+
+fn value_of_number(c: &Checker, node: Node) -> f64 {
+  let text = c.names.bytes(c.tree.text(node));
+  return number_from_text(&text, 0, text.len());
+}
+
+/// The decimal digits of a literal such as `0x10n`.
+fn digits_of_bigint(c: &mut Checker, node: Node, is_negative: bool) -> Name {
+  let written = c.names.bytes(c.tree.text(node));
+  let mut digits = Vec<u8>::new();
+  if is_negative {
+    digits.push(MINUS as u8);
+  }
+  let end = if code_at(&written, written.len() - 1) == LOWER_N {
+    written.len() - 1
+  } else {
+    written.len()
+  };
+  push_bigint(&mut digits, &written, 0, end);
+  return c.names.intern_all(&digits);
+}
+
+/// `-1`, `+1` and `-1n`
+fn signed_literal_type(c: &mut Checker, node: Node) -> Type {
+  let operand = c.tree.operand(node);
+  let is_minus = c.tree.token(node) == SyntaxKind::MinusToken;
+  let is_number = c.tree.is(operand, SyntaxKind::NumericLiteral);
+  if is_number && (is_minus || c.tree.token(node) == SyntaxKind::PlusToken) {
+    let value = value_of_number(c, operand);
+    let t = number_literal_type(c, if is_minus { -value } else { value });
+    return fresh_type(c, t);
+  }
+  if is_minus && c.tree.is(operand, SyntaxKind::BigIntLiteral) {
+    let t = bigint_literal_type(c, digits_of_bigint(c, operand, true));
+    return fresh_type(c, t);
+  }
+  return Type::none();
+}

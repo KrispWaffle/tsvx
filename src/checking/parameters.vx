@@ -2,6 +2,7 @@
 //
 // The last parameter can be a rest parameter. If its type is a tuple, each element of the tuple counts
 // as one parameter.
+import std::vec;
 import tsvx::binding::symbols;
 import tsvx::checking::arrays;
 import tsvx::checking::checker;
@@ -258,4 +259,67 @@ fn label_of_pattern(c: &mut Checker, node: Node, index: i32, flags: i32) -> Name
   }
   let arg = name_of(c, "arg");
   return numbered_name(c, arg, index);
+}
+
+/// The types of all parameters from `place` on, as one tuple or array.
+pub fn rest_type_at(c: &mut Checker, signature: Signature, place: i32, is_readonly: bool) -> Type {
+  let count = parameter_count(c, signature);
+  let least = least_arguments(c, signature);
+  let rest = variable_rest_type(c, signature);
+  if rest.exists() && place >= count - 1 {
+    if place == count - 1 {
+      return rest;
+    }
+    let element = indexed_access_type(c, rest, c.number_type);
+    return array_type(c, element);
+  }
+  let mut types = Vec<Type>::new();
+  let mut elements = Vec<TupleElement>::new();
+  for i in place..count {
+    let is_rest = rest.exists() && i == count - 1;
+    types.push(if is_rest { rest } else { type_at(c, signature, i) });
+    let flags = if is_rest {
+      ELEMENT_VARIADIC
+    } else if i < least {
+      ELEMENT_REQUIRED
+    } else {
+      ELEMENT_OPTIONAL
+    };
+    elements.push(TupleElement {
+      flags: flags,
+      label: named_parameter_at(c, signature, i)
+    });
+  }
+  return tuple_type_with(c, &types, &elements, is_readonly);
+}
+
+/// The declaration that gives a parameter its name, or none.
+pub fn named_parameter_at(c: &mut Checker, signature: Signature, place: i32) -> Node {
+  let list = c.types.signature(signature).parameters;
+  let has_rest = has_rest_parameter(c, signature);
+  let count = c.symbol_lists.count(list) - if has_rest {
+    1
+  } else {
+    0
+  };
+  if place < count {
+    return label_from(c, c.symbol_lists.at(list, place));
+  }
+  if !has_rest {
+    return Node::none();
+  }
+  let last = c.symbol_lists.last(list);
+  let rest = type_of_symbol(c, last);
+  if is_tuple_type(c, rest) {
+    let elements = tuple_elements_of(c, rest);
+    let index = place - count;
+    return if index < elements.len() { elements[index].label } else { Node::none() };
+  }
+  return if place == count { label_from(c, last) } else { Node::none() };
+}
+
+fn label_from(c: &Checker, parameter: Symbol) -> Node {
+  let node = c.symbols.value_declaration(parameter);
+  let is_named = c.tree.is(node, SyntaxKind::NamedTupleMember) || c.tree.is(node, SyntaxKind::Parameter) && c.tree.is(c.tree.name(node), SyntaxKind::Identifier);
+  return if is_named { node } else { Node::none() };
 }
