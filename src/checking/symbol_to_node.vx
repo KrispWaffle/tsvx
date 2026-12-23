@@ -14,8 +14,10 @@ import tsvx::checking::module_formats;
 import tsvx::checking::module_specifiers;
 import tsvx::checking::properties;
 import tsvx::checking::resolve_alias;
+import tsvx::checking::reused_types;
 import tsvx::checking::type_writer;
 import tsvx::checking::writer_notes;
+import tsvx::files::path;
 import tsvx::modules::resolver;
 import tsvx::output::literal_text;
 import tsvx::output::make;
@@ -133,9 +135,9 @@ fn compare_containers(c: &mut Checker, w: &TypeWriter, a: Symbol, b: Symbol) -> 
   if is_named_module(c, a) && is_named_module(c, b) {
     let first = plain_specifier(c, w, a);
     let second = plain_specifier(c, w, b);
-    let is_relative = starts_with_code(&second, DOT);
-    if starts_with_code(&first, DOT) == is_relative {
-      return count_code(&first, SLASH) - count_code(&second, SLASH);
+    let is_relative = is_dotted(&second);
+    if is_dotted(&first) == is_relative {
+      return count_folders(&first) - count_folders(&second);
     }
     return if is_relative { -1 } else { 1 };
   }
@@ -152,14 +154,16 @@ fn starts_with_code(text: &Vec<u8>, code: i32) -> bool {
   return !text.is_empty() && i32::from(text[0]) == code;
 }
 
-fn count_code(text: &Vec<u8>, code: i32) -> i32 {
+/// How many folders a path goes through. `./` does not count.
+fn count_folders(path: &Vec<u8>) -> i32 {
   let mut count = 0;
-  for i in 0..text.len() {
-    if i32::from(text[i]) == code {
+  for i in 0..path.len() {
+    if i32::from(path[i]) == SLASH {
       count += 1;
     }
   }
-  return count;
+  let starts_here = code_at(path, 0) == DOT && code_at(path, 1) == SLASH;
+  return if starts_here { count - 1 } else { count };
 }
 
 /// The name of a module in `import("..")`: what `declare module` calls it, or the name of its file.
@@ -466,20 +470,21 @@ fn is_plain_export(c: &Checker, name: Name) -> bool {
 
 /// The dotted name of the program as a node of the draft.
 pub fn copied_name(c: &Checker, w: &mut TypeWriter, name: Node) -> Node {
-  if c.tree.is(name, SyntaxKind::Identifier) {
-    return new_name_of_text(&mut w.draft, &c.names.bytes(c.tree.text(name)));
-  }
-  if c.tree.is(name, SyntaxKind::QualifiedName) {
+  let kind = c.tree.kind(name);
+  let copy = if kind == SyntaxKind::Identifier {
+    new_name_of_text(&mut w.draft, &c.names.bytes(c.tree.text(name)))
+  } else if kind == SyntaxKind::QualifiedName {
     let left = copied_name(c, w, c.tree.left(name));
     let right = copied_name(c, w, c.tree.right(name));
-    return new_qualified_name(&mut w.draft, left, right);
-  }
-  if c.tree.is(name, SyntaxKind::PropertyAccessExpression) {
+    new_qualified_name(&mut w.draft, left, right)
+  } else if kind == SyntaxKind::PropertyAccessExpression {
     let object = copied_name(c, w, c.tree.expression(name));
     let member = copied_name(c, w, c.tree.name(name));
-    return new_access(&mut w.draft, object, member);
-  }
-  return new_name_of_text(&mut w.draft, &text_of_node(c, name));
+    new_access(&mut w.draft, object, member)
+  } else {
+    new_name_of_text(&mut w.draft, &text_of_node(c, name))
+  };
+  return at_place_of(c, w, copy, name);
 }
 
 /// `A.B` from the symbols that a symbol is in, whatever code can see.

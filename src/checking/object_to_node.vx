@@ -78,7 +78,7 @@ pub fn anonymous_to_node(c: &mut Checker, w: &mut TypeWriter, t: Type) -> Node {
         return node;
       }
     }
-    return visit_type(c, w, t);
+    return visit_members(c, w, t);
   }
   let meaning = if is_instance_side(c, t) { SYMBOL_TYPE } else { SYMBOL_VALUE };
   let value = symbol_of_value(c, w, symbol, t, meaning);
@@ -92,7 +92,7 @@ pub fn anonymous_to_node(c: &mut Checker, w: &mut TypeWriter, t: Type) -> Node {
     }
     return w.left_out();
   }
-  return visit_type(c, w, t);
+  return visit_members(c, w, t);
 }
 
 /// Whether the type is that of the instances of a class, and not that of the class itself.
@@ -144,12 +144,12 @@ fn shows_members(c: &mut Checker, w: &TypeWriter, class: Symbol, meaning: i32) -
   return kind != SyntaxKind::ClassDeclaration || !naming_of_symbol(c, class, w.place, meaning, false).is_possible;
 }
 
-fn is_static_method(c: &Checker, symbol: Symbol) -> bool {
+fn is_static_method(c: &mut Checker, symbol: Symbol) -> bool {
   if !c.symbols.has_flag(symbol, SYMBOL_METHOD) || !is_identifier_text(&c.names.bytes(c.symbols.name(symbol))) {
     return false;
   }
-  for node in c.symbols.declarations(symbol) {
-    if is_static(&c.tree, node) {
+  for node in c.symbols.all_declarations(symbol) {
+    if is_static(&c.tree, node) && !has_late_index_name(c, node) {
       return true;
     }
   }
@@ -315,7 +315,8 @@ fn members_to_nodes(c: &mut Checker, w: &mut TypeWriter, t: Type) -> Vec<Node> {
   }
   let infos = c.info_lists.elements(shape.infos);
   for i in 0..infos.len() {
-    let value = if c.types.has(t, OBJECT_REVERSE_MAPPED) { w.left_out() } else { Node::none() };
+    let is_left_out = c.types.has(t, OBJECT_REVERSE_MAPPED) && !w.has_flag(WRITE_DECLARATION);
+    let value = if is_left_out { w.left_out() } else { Node::none() };
     if !add_computed_members(c, w, infos[i], value, &mut members) {
       members.push(index_info_to_node(c, w, infos[i], value));
     }
@@ -606,9 +607,10 @@ fn add_accessor(
   members.push(member);
 }
 
-/// Whether the property of a reverse mapped type is inside of one like it, so that its type would never end.
+/// Whether the property of a reverse mapped type is inside of one like it, so that its type would never
+/// end. A declaration file has all of it, up to a limit.
 fn is_repeated_property(c: &Checker, w: &TypeWriter, property: Symbol) -> bool {
-  if made_flags(c, property) & MADE_REVERSE_MAPPED == 0 {
+  if w.has_flag(WRITE_DECLARATION) || made_flags(c, property) & MADE_REVERSE_MAPPED == 0 {
     return false;
   }
   let count = w.reverse_mapped.len();
@@ -643,7 +645,7 @@ fn is_repeated_property(c: &Checker, w: &TypeWriter, property: Symbol) -> bool {
 // The names of properties.
 
 /// How the name of a property is written.
-enum NameForm {
+pub enum NameForm {
   Identifier,
   Number,
   Text,
@@ -721,7 +723,7 @@ fn name_type_to_node(
   if c.types.is(t, TYPE_ENUM_LITERAL) && outer.exists() {
     let parent = c.symbols.parent(symbol);
     let whole = if parent.exists() { parent } else { symbol };
-    if is_value_accessible(c, whole, outer) {
+    if can_name_directly(c, whole, outer) {
       let old_place = w.place;
       w.place = outer;
       let member = symbol_to_expression(c, w, symbol, SYMBOL_VALUE);
@@ -749,7 +751,7 @@ fn name_type_to_node(
   return Node::none();
 }
 
-fn form_of_name(text: &Vec<u8>, is_string: bool, is_method: bool) -> NameForm {
+pub fn form_of_name(text: &Vec<u8>, is_string: bool, is_method: bool) -> NameForm {
   // `new(): T` would be a constructor.
   if is_method && is_text(text, "new") {
     return NameForm::Text;

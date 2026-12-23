@@ -36,7 +36,6 @@ import tsvx::syntax::fields;
 import tsvx::syntax::function_contents;
 import tsvx::syntax::kind;
 import tsvx::syntax::node_groups;
-import tsvx::syntax::token_flags;
 import tsvx::syntax::tree;
 import tsvx::types::checker_flags;
 import tsvx::types::numbers;
@@ -396,13 +395,40 @@ fn accessor_to_node(w: &mut TypeWriter, kind: SyntaxKind, name: Node, parameters
 
 /// The name of a member as a type can have it. A string that is a plain name loses its quotes.
 fn member_name_to_node(c: &mut Checker, w: &mut TypeWriter, name: Node, is_method: bool) -> Node {
-  let is_string = c.tree.is(name, SyntaxKind::StringLiteral) || c.tree.is(name, SyntaxKind::NoSubstitutionTemplateLiteral);
-  if is_string || c.tree.is(name, SyntaxKind::NumericLiteral) || c.tree.is(name, SyntaxKind::Identifier) {
-    let text = c.names.bytes(c.tree.text(name));
-    let is_single = is_string && c.tree.has_detail(name, SINGLE_QUOTED);
-    return plain_name_to_node(w, &text, is_string, is_single, is_method);
+  let copy = reused_node(c, w, name);
+  let source = if copy.exists() { literal_of_name(&c.tree, name) } else { Node::none() };
+  if !source.exists() {
+    return copy;
   }
-  return reused_node(c, w, name);
+  let text = c.names.bytes(c.tree.text(source));
+  let is_string = c.tree.is(name, SyntaxKind::StringLiteral);
+  let made = match form_of_name(&text, is_string, is_method) {
+    NameForm::Identifier => {
+      if c.tree.is(name, SyntaxKind::Identifier) {
+        return copy;
+      }
+      new_text_literal(&mut w.draft, SyntaxKind::Identifier, &text)
+    },
+    NameForm::Number => {
+      return copy;
+    },
+    NameForm::Text => {
+      if is_string {
+        return copy;
+      }
+      new_text_literal(&mut w.draft, SyntaxKind::StringLiteral, &text)
+    }
+  };
+  return at_place_of(c, w, made, name);
+}
+
+/// The part of a member's name that has its text, or none if the name has to be computed.
+fn literal_of_name(tree: &Tree, name: Node) -> Node {
+  let source = if tree.is(name, SyntaxKind::ComputedPropertyName) { tree.expression(name) } else { name };
+  let kind = tree.kind(source);
+  let is_literal = kind == SyntaxKind::StringLiteral || kind == SyntaxKind::NumericLiteral || kind == SyntaxKind::NoSubstitutionTemplateLiteral;
+  let is_word = source == name && (kind == SyntaxKind::Identifier || kind == SyntaxKind::PrivateIdentifier || kind == SyntaxKind::BigIntLiteral);
+  return if is_literal || is_word { source } else { Node::none() };
 }
 
 // Whether a sketch is what the checker knows.

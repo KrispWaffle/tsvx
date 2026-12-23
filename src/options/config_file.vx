@@ -1,5 +1,6 @@
 // Reads `tsconfig.json`, together with the files that it extends.
-import core::convert;
+import core::marker;
+import core::option;
 import core::result;
 import std::fs;
 import std::string;
@@ -11,7 +12,6 @@ import tsvx::files::disk;
 import tsvx::files::kinds;
 import tsvx::files::path;
 import tsvx::files::read;
-import tsvx::modules::found;
 import tsvx::modules::resolver;
 import tsvx::options::compiler_options;
 import tsvx::options::config_folder;
@@ -26,7 +26,6 @@ import tsvx::syntax::source_file;
 import tsvx::syntax::tree;
 import tsvx::syntax::trivia;
 import tsvx::text::bytes;
-import tsvx::text::characters;
 import tsvx::text::number;
 
 /// Another project that a project needs.
@@ -51,6 +50,8 @@ pub struct ConfigSource {
 struct ConfigContents {
   settings: Settings,
   patterns: ConfigPatterns,
+  // The property `compileOnSave`. Only editors use it.
+  compile_on_save: Choice,
 }
 
 /// `tsconfig.json` with what the program still needs of it when the files are known.
@@ -58,6 +59,7 @@ pub struct Project {
   pub source: ConfigSource,
   pub patterns: ConfigPatterns,
   pub references: Vec<ProjectReference>,
+  pub compiles_on_save: bool,
 }
 
 pub struct ConfigFile {
@@ -116,6 +118,14 @@ pub fn read_config_file(
   fill_in_folder(&mut settings, &reader.table, &open.folder);
   let references = reader.read_references(&open);
   let mut patterns = contents.patterns;
+  let compiles_on_save = match contents.compile_on_save {
+    Choice::On => {
+      true
+    },
+    _ => {
+      false
+    }
+  };
   let listed = reader.finish_patterns(files, &open, &settings, &mut patterns);
   for i in 0..reader.errors.len() {
     errors.push(reader.errors.get_ref(i).copy());
@@ -124,7 +134,8 @@ pub fn read_config_file(
     project: Project {
       source: open,
       patterns: patterns,
-      references: references
+      references: references,
+      compiles_on_save: compiles_on_save
     },
     settings: settings,
     files: listed
@@ -349,7 +360,8 @@ impl ConfigReader {
   ) -> ConfigContents {
     let mut config = ConfigContents {
       settings: first_settings(&open.path),
-      patterns: ConfigPatterns::new()
+      patterns: ConfigPatterns::new(),
+      compile_on_save: Choice::Unset
     };
     let mut extended = Vec<Vec<u8>>::new();
     let root = self.root_object(open);
@@ -366,7 +378,7 @@ impl ConfigReader {
     self.open.push(copy_bytes(&open.path));
     let mut settings = Settings::new();
     for i in 0..extended.len() {
-      self.extend(files, extended.get_ref(i), &open.folder, &mut settings, &mut config.patterns, sources);
+      self.extend(files, extended.get_ref(i), &open.folder, &mut settings, &mut config, sources);
     }
     let _path = self.open.pop();
     settings.take_from(&config.settings);
@@ -435,7 +447,9 @@ impl ConfigReader {
       } else if is_text(&key, "references") || is_text(&key, "contentMappers") {
         self.check_objects(open, value, key);
       } else if is_text(&key, "compileOnSave") {
-        if !is_null_value(json, value) && !has_kind(json, value, OptionKind::Flag) {
+        if has_kind(json, value, OptionKind::Flag) {
+          config.compile_on_save = if json.tree.is(value, SyntaxKind::TrueKeyword) { Choice::On } else { Choice::Off };
+        } else if !is_null_value(json, value) {
           self.report_type(open, value, key, bytes_of("boolean"));
         }
       } else if is_text(&key, "excludes") {
@@ -650,6 +664,11 @@ impl ConfigReader {
       }
       let text = json_text(json, element);
       match kind {
+        OptionKind::Objects => {
+          // Of a plugin for editors, only the name is of use here.
+          let name = json_field(json, element, "name");
+          texts.push(if is_json_text(json, name) { json_text(json, name) } else { Vec<u8>::new() });
+        },
         OptionKind::Libraries => {
           let file = find_library(&self.libraries, &trim(&text));
           if file.len() > 0 {
@@ -808,7 +827,7 @@ impl ConfigReader {
     path: &Vec<u8>,
     folder: &Vec<u8>,
     settings: &mut Settings,
-    patterns: &mut ConfigPatterns,
+    into: &mut ConfigContents,
     sources: &mut Sources
   ) -> void {
     let text = match read_source(files, path) {
@@ -831,7 +850,18 @@ impl ConfigReader {
     }
     let config = self.read(files, &open, sources);
     settings.take_from(&config.settings);
-    patterns.extend(&config.patterns, &open.folder, folder);
+    into.patterns.extend(&config.patterns, &open.folder, folder);
+    let is_open = match into.compile_on_save {
+      Choice::Unset => {
+        true
+      },
+      _ => {
+        false
+      }
+    };
+    if is_open {
+      into.compile_on_save = config.compile_on_save;
+    }
   }
 
   fn report_circle(self: &mut ConfigReader, path: &Vec<u8>) -> void {

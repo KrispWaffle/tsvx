@@ -1,0 +1,247 @@
+// Writes a new `tsconfig.json`: `tsvx --init`.
+import core::marker;
+import std::fs;
+import std::vec;
+import tsvx::command::help;
+import tsvx::command::look;
+import tsvx::command::screen;
+import tsvx::diagnostics::messages;
+import tsvx::files::disk;
+import tsvx::files::path;
+import tsvx::files::write;
+import tsvx::options::command_line;
+import tsvx::options::option_table;
+import tsvx::options::option_values;
+import tsvx::options::settings;
+import tsvx::output::map_text;
+import tsvx::text::bytes;
+import tsvx::text::characters;
+import tsvx::text::number;
+
+/// When an option in the new file is only a comment.
+enum Shown {
+  Always,
+  // Only when the user asks for the option.
+  WhenChosen,
+}
+
+impl Copy for Shown {}
+
+/// The new file, line for line.
+struct NewConfig {
+  text: Vec<u8>,
+  table: Vec<OptionInfo>,
+  settings: Settings,
+  // The options that the user asked for and that are not in the file yet.
+  rest: Vec<ChosenOption>,
+}
+
+/// The value that the user gives an option, as JSON. For a word or a library it is the first name with
+/// that value.
+fn chosen_as_json(settings: &Settings, chosen: &ChosenOption, kind: OptionKind) -> Vec<u8> {
+  let option = chosen.option;
+  if !settings.has(option) {
+    return bytes_of("null");
+  }
+  let mut out = Vec<u8>::new();
+  match kind {
+    OptionKind::Flag => {
+      push_all(&mut out, &(if settings.is_on(option) { bytes_of("true") } else { bytes_of("false") }));
+    },
+    OptionKind::Number => {
+      push_all(&mut out, &decimal_text(settings.number(option)));
+    },
+    OptionKind::Text => {
+      push_json_text(&mut out, &settings.text(option));
+    },
+    OptionKind::Path => {
+      push_json_text(&mut out, &chosen.written);
+    },
+    OptionKind::Choice => {
+      push_json_text(&mut out, &name_of_choice(option, settings.number(option)));
+    },
+    _ => {
+      push_all(&mut out, &bytes_of("["));
+      let texts = settings.texts(option);
+      for i in 0..texts.len() {
+        if i > 0 {
+          push_all(&mut out, &bytes_of(", "));
+        }
+        let text = texts.get_ref(i);
+        let is_library = match kind {
+          OptionKind::Libraries => {
+            true
+          },
+          _ => {
+            false
+          }
+        };
+        push_json_text(&mut out, &(if is_library { name_of_library(text) } else { copy_bytes(text) }));
+      }
+      push_all(&mut out, &bytes_of("]"));
+    }
+  }
+  return out;
+}
+
+impl NewConfig {
+  fn line(self: &mut NewConfig, text: *const i8) -> void {
+    push_all(&mut self.text, &bytes_of(text));
+    self.text.push(LINE_FEED as u8);
+  }
+
+  /// A comment that says what comes next.
+  fn title(self: &mut NewConfig, message: Message) -> void {
+    push_all(&mut self.text, &bytes_of("    // "));
+    push_words(&mut self.text, &Diagnostic::general(message, Vec<Vec<u8>>::new()));
+    self.text.push(LINE_FEED as u8);
+  }
+
+  /// The place of an option among the rest, or -1.
+  fn place_in_rest(self: &NewConfig, option: i32) -> i32 {
+    for i in 0..self.rest.len() {
+      if self.rest.get_ref(i).option == option {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  /// Takes an option out of the rest.
+  fn leave_out(self: &mut NewConfig, option: i32) -> void {
+    let place = self.place_in_rest(option);
+    if place >= 0 {
+      for i in place..self.rest.len() - 1 {
+        self.rest.swap(i, i + 1);
+      }
+      let _choice = self.rest.pop();
+    }
+  }
+
+  /// Writes an option with what the user chose, or else with the value `usual`.
+  fn option(self: &mut NewConfig, option: i32, usual: *const i8, shown: Shown) -> void {
+    let place = self.place_in_rest(option);
+    if place >= 0 {
+      self.next_choice(place);
+      return;
+    }
+    let is_comment = match shown {
+      Shown::Always => {
+        false
+      },
+      Shown::WhenChosen => {
+        true
+      }
+    };
+    self.setting(option, &bytes_of(usual), is_comment);
+  }
+
+  /// Takes an option from the rest and writes it.
+  fn next_choice(self: &mut NewConfig, place: i32) -> void {
+    let chosen = self.rest.get_ref(place);
+    let option = chosen.option;
+    let value = chosen_as_json(&self.settings, chosen, kind_of(&self.table, option));
+    self.leave_out(option);
+    self.setting(option, &value, false);
+  }
+
+  fn setting(self: &mut NewConfig, option: i32, value: &Vec<u8>, is_comment: bool) -> void {
+    push_all(&mut self.text, &(if is_comment { bytes_of("    // \"") } else { bytes_of("    \"") }));
+    push_all(&mut self.text, &self.table.get_ref(option).name);
+    push_all(&mut self.text, &bytes_of("\": "));
+    push_all(&mut self.text, value);
+    push_all(&mut self.text, &bytes_of(",\n"));
+  }
+}
+
+/// The text of a new `tsconfig.json` with the options in `chosen`.
+fn new_config(settings: Settings, chosen: Vec<ChosenOption>) -> Vec<u8> {
+  let mut c = NewConfig {
+    text: Vec<u8>::new(),
+    table: all_options(),
+    settings: settings,
+    rest: chosen
+  };
+  c.leave_out(OPTION_INIT);
+  c.leave_out(OPTION_HELP);
+  c.leave_out(OPTION_WATCH);
+  c.line("{");
+  push_all(&mut c.text, &bytes_of("  // "));
+  push_words(&mut c.text, &Diagnostic::general(Message::Visit_https_Colon_Slash_Slashaka_ms_Slashtsconfig_to_read_more_about_this_file, Vec<Vec<u8>>::new()));
+  c.line("");
+  c.line("  \"compilerOptions\": {");
+  c.title(Message::File_Layout);
+  c.option(OPTION_ROOT_DIR, "\"./src\"", Shown::WhenChosen);
+  c.option(OPTION_OUT_DIR, "\"./dist\"", Shown::WhenChosen);
+  c.line("");
+  c.title(Message::Environment_Settings);
+  c.title(Message::See_also_https_Colon_Slash_Slashaka_ms_Slashtsconfig_Slashmodule);
+  c.option(OPTION_MODULE, "\"nodenext\"", Shown::Always);
+  c.option(OPTION_TARGET, "\"esnext\"", Shown::Always);
+  c.option(OPTION_TYPES, "[]", Shown::Always);
+  if c.place_in_rest(OPTION_LIB) >= 0 {
+    c.option(OPTION_LIB, "[]", Shown::Always);
+  }
+  c.title(Message::For_nodejs_Colon);
+  c.line("    // \"lib\": [\"esnext\"],");
+  c.line("    // \"types\": [\"node\"],");
+  c.title(Message::X_and_npm_install_D_types_Slashnode);
+  c.line("");
+  c.title(Message::Other_Outputs);
+  c.option(OPTION_SOURCE_MAP, "true", Shown::Always);
+  c.option(OPTION_DECLARATION, "true", Shown::Always);
+  c.option(OPTION_DECLARATION_MAP, "true", Shown::Always);
+  c.line("");
+  c.title(Message::Stricter_Typechecking_Options);
+  c.option(OPTION_NO_UNCHECKED_INDEXED_ACCESS, "true", Shown::Always);
+  c.option(OPTION_EXACT_OPTIONAL_PROPERTY_TYPES, "true", Shown::Always);
+  c.line("");
+  c.title(Message::Style_Options);
+  c.option(OPTION_NO_IMPLICIT_RETURNS, "true", Shown::WhenChosen);
+  c.option(OPTION_NO_IMPLICIT_OVERRIDE, "true", Shown::WhenChosen);
+  c.option(OPTION_NO_UNUSED_LOCALS, "true", Shown::WhenChosen);
+  c.option(OPTION_NO_UNUSED_PARAMETERS, "true", Shown::WhenChosen);
+  c.option(OPTION_NO_FALLTHROUGH_CASES_IN_SWITCH, "true", Shown::WhenChosen);
+  c.option(OPTION_NO_PROPERTY_ACCESS_FROM_INDEX_SIGNATURE, "true", Shown::WhenChosen);
+  c.line("");
+  c.title(Message::Recommended_Options);
+  c.option(OPTION_STRICT, "true", Shown::Always);
+  c.option(OPTION_JSX, "\"react-jsx\"", Shown::Always);
+  c.option(OPTION_VERBATIM_MODULE_SYNTAX, "true", Shown::Always);
+  c.option(OPTION_ISOLATED_MODULES, "true", Shown::Always);
+  c.option(OPTION_NO_UNCHECKED_SIDE_EFFECT_IMPORTS, "true", Shown::Always);
+  c.option(OPTION_MODULE_DETECTION, "\"force\"", Shown::Always);
+  c.option(OPTION_SKIP_LIB_CHECK, "true", Shown::Always);
+  if !c.rest.is_empty() {
+    c.line("");
+  }
+  while !c.rest.is_empty() {
+    c.next_choice(0);
+  }
+  c.line("  }");
+  c.line("}");
+  return c.text;
+}
+
+/// Writes a `tsconfig.json` in the folder, unless there is one.
+pub fn write_new_config(
+  files: &Files,
+  screen: &mut Screen,
+  look: &Look,
+  settings: Settings,
+  chosen: Vec<ChosenOption>
+) -> void {
+  let path = joined(&screen.folder, &bytes_of("tsconfig.json"));
+  if has_file(files, &path) {
+    let mut arguments = Vec<Vec<u8>>::new();
+    arguments.push(path);
+    screen.show_general(Message::A_tsconfig_json_file_is_already_defined_at_Colon_0, arguments);
+    return;
+  }
+  // As with the output of the compiler, a problem with the disk shows in that there is no file.
+  let _ = write_file(files, &path, &new_config(settings, chosen));
+  let mut out = bytes_of("\n");
+  push_header(&mut out, look, &bytes_of("Created a new tsconfig.json"));
+  push_all(&mut out, &bytes_of("You can learn more at https://aka.ms/tsconfig\n"));
+  screen.write(&out);
+}

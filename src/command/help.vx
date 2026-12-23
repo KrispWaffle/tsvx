@@ -1,0 +1,485 @@
+// Shows how to use the compiler: `tsvx --help`, and `tsvx --help --all` for all options.
+import core::option;
+import std::vec;
+import tsvx::command::look;
+import tsvx::command::option_notes;
+import tsvx::diagnostics::diagnostic;
+import tsvx::diagnostics::messages;
+import tsvx::diagnostics::print;
+import tsvx::options::library_names;
+import tsvx::options::option_table;
+import tsvx::text::bytes;
+import tsvx::text::characters;
+
+/// An option in the help.
+struct HelpEntry {
+  // The option with its names, such as `--help, -h`.
+  label: Vec<u8>,
+  // What it does.
+  about: Vec<u8>,
+  kind: OptionKind,
+  note: OptionNote,
+  is_for_command_line: bool,
+}
+
+fn label_of(info: &OptionInfo) -> Vec<u8> {
+  let mut label = bytes_of("--");
+  push_all(&mut label, &info.name);
+  if !info.short.is_empty() {
+    push_all(&mut label, &bytes_of(", -"));
+    push_all(&mut label, &info.short);
+  }
+  return label;
+}
+
+/// The entries for these options. `first` is the number of the first option in `table`.
+fn entries_of(notes: Vec<OptionNote>, table: &Vec<OptionInfo>, first: i32) -> Vec<HelpEntry> {
+  let mut entries = Vec<HelpEntry>::new();
+  for note in notes {
+    let info = table.get_ref(note.option - first);
+    let is_line_only = match info.place {
+      OptionPlace::CommandLine => {
+        true
+      },
+      _ => {
+        false
+      }
+    };
+    let is_for_line = is_line_only || is_same_message(note.section, Message::Command_line_Options);
+    entries.push(HelpEntry {
+      label: label_of(info),
+      about: words_of(note.about),
+      kind: info.kind,
+      note: note,
+      is_for_command_line: is_for_line
+    });
+  }
+  return entries;
+}
+
+fn is_same_message(a: Message, b: Message) -> bool {
+  return a.code() == b.code();
+}
+
+/// The version, as the compiler shows it.
+pub fn version_line() -> Vec<u8> {
+  return words_with(Message::Version_0, "7.1.2");
+}
+
+fn words_of(message: Message) -> Vec<u8> {
+  let mut out = Vec<u8>::new();
+  push_words(&mut out, &Diagnostic::general(message, Vec<Vec<u8>>::new()));
+  return out;
+}
+
+/// The words of a message with one part to fill in.
+fn words_with(message: Message, part: *const i8) -> Vec<u8> {
+  let mut out = Vec<u8>::new();
+  push_words(&mut out, &Diagnostic::about(message, 0, 0, bytes_of(part)));
+  return out;
+}
+
+fn push_spaces(out: &mut Vec<u8>, count: i32) -> void {
+  for _i in 0..count {
+    out.push(SPACE as u8);
+  }
+}
+
+/// The text with the end of a line and an empty line after it.
+fn push_paragraph(out: &mut Vec<u8>, text: &Vec<u8>) -> void {
+  push_all(out, text);
+  out.push(LINE_FEED as u8);
+  out.push(LINE_FEED as u8);
+}
+
+/// The first line of the help, with the sign of TypeScript at its end when there is room.
+pub fn push_header(out: &mut Vec<u8>, look: &Look, words: &Vec<u8>) -> void {
+  let sign_size = 5;
+  if look.width < words.len() + sign_size {
+    push_paragraph(out, words);
+    return;
+  }
+  let place = (if look.width > 120 { 120 } else { look.width }) - sign_size;
+  push_all(out, words);
+  push_spaces(out, place - words.len());
+  push_all(out, &look.on_blue(&bytes_of("     ")));
+  out.push(LINE_FEED as u8);
+  push_spaces(out, place);
+  push_all(out, &look.on_blue(&look.white(&bytes_of("  TS "))));
+  out.push(LINE_FEED as u8);
+}
+
+fn title() -> Vec<u8> {
+  let mut words = words_of(Message::X_tsc_Colon_The_TypeScript_Compiler);
+  push_all(&mut words, &bytes_of(" - "));
+  push_all(&mut words, &version_line());
+  return words;
+}
+
+/// The names of the values with a number, as `es6/es2015`.
+fn names_with(choices: &Vec<NamedChoice>, value: i32) -> Vec<u8> {
+  let mut names = Vec<u8>::new();
+  for choice in choices.iter() {
+    if choice.value != value || choice.is_old {
+      continue;
+    }
+    if !names.is_empty() {
+      names.push(SLASH as u8);
+    }
+    push_all(&mut names, &choice.name);
+  }
+  return names;
+}
+
+fn push_with_comma(out: &mut Vec<u8>, text: &Vec<u8>) -> void {
+  if !out.is_empty() {
+    push_all(out, &bytes_of(", "));
+  }
+  push_all(out, text);
+}
+
+/// All words that an option can be. Those that mean the same are together.
+fn words_for_choice(option: i32) -> Vec<u8> {
+  let choices = choices_of(option);
+  let mut out = Vec<u8>::new();
+  for i in 0..choices.len() {
+    let choice = choices.get_ref(i);
+    let mut is_known = choice.is_old;
+    for j in 0..i {
+      is_known = is_known || !choices.get_ref(j).is_old && choices.get_ref(j).value == choice.value;
+    }
+    if !is_known {
+      push_with_comma(&mut out, &names_with(&choices, choice.value));
+    }
+  }
+  return out;
+}
+
+/// The same for the names of libraries.
+fn words_for_libraries() -> Vec<u8> {
+  let libraries = library_names();
+  let mut out = Vec<u8>::new();
+  let mut seen = Vec<Vec<u8>>::new();
+  for library in libraries.iter() {
+    if has_text(&seen, &library.file) {
+      continue;
+    }
+    seen.push(copy_bytes(&library.file));
+    let mut names = Vec<u8>::new();
+    for other in libraries.iter() {
+      if other.file == library.file {
+        if !names.is_empty() {
+          names.push(SLASH as u8);
+        }
+        push_all(&mut names, &other.name);
+      }
+    }
+    push_with_comma(&mut out, &names);
+  }
+  return out;
+}
+
+/// What the values of an option are.
+struct ValueNote {
+  // Such as `one of:`.
+  kind: Vec<u8>,
+  // Such as `string`, or the words to choose from.
+  values: Vec<u8>,
+  exists: bool,
+}
+
+fn value_note(kind: Message, values: Vec<u8>) -> ValueNote {
+  return ValueNote {
+    kind: words_of(kind),
+    values: values,
+    exists: true
+  };
+}
+
+fn value_of_entry(entry: &HelpEntry) -> ValueNote {
+  return match entry.kind {
+    OptionKind::Flag => {
+      value_note(Message::X_type_Colon, bytes_of("boolean"))
+    },
+    OptionKind::Number => {
+      value_note(Message::X_type_Colon, bytes_of("number"))
+    },
+    OptionKind::Text => {
+      value_note(Message::X_type_Colon, bytes_of("string"))
+    },
+    OptionKind::Path => {
+      value_note(Message::X_type_Colon, bytes_of("string"))
+    },
+    OptionKind::Choice => {
+      value_note(Message::X_one_of_Colon, words_for_choice(entry.note.option))
+    },
+    OptionKind::Texts => {
+      value_note(Message::X_one_or_more_Colon, bytes_of("string"))
+    },
+    OptionKind::Paths => {
+      value_note(Message::X_one_or_more_Colon, bytes_of("string"))
+    },
+    OptionKind::Libraries => {
+      value_note(Message::X_one_or_more_Colon, words_for_libraries())
+    },
+    OptionKind::Objects => {
+      value_note(Message::X_one_or_more_Colon, Vec<u8>::new())
+    },
+    OptionKind::Object => {
+      ValueNote { kind: Vec<u8>::new(), values: Vec<u8>::new(), exists: false }
+    }
+  };
+}
+
+/// Where the two columns of the help are.
+struct Columns {
+  // Where the text on the left ends, and the one on the right starts.
+  left_end: i32,
+  right_start: i32,
+}
+
+/// Writes a text on the left, and one on the right in as many lines as it needs.
+fn push_columns(
+  out: &mut Vec<u8>,
+  look: &Look,
+  columns: &Columns,
+  left: &Vec<u8>,
+  right: &Vec<u8>,
+  is_blue: bool
+) -> void {
+  let room = look.width - columns.right_start;
+  let mut at = 0;
+  while at < right.len() {
+    let mut start = Vec<u8>::new();
+    if at == 0 {
+      push_spaces(&mut start, columns.left_end - left.len());
+      push_all(&mut start, left);
+    }
+    let gap = columns.right_start - start.len();
+    push_spaces(&mut start, gap);
+    let next = if at + room < right.len() { at + room } else { right.len() };
+    push_all(out, &(if at == 0 && is_blue { look.blue(&start) } else { start }));
+    push_range(out, right, at, next);
+    out.push(LINE_FEED as u8);
+    at = next;
+  }
+}
+
+fn usual_value(note: &OptionNote) -> Vec<u8> {
+  return match note.usual_words {
+    Option::Some(words) => {
+      words_of(words)
+    },
+    Option::None => {
+      if note.usual.is_empty() {
+        bytes_of("undefined")
+      } else {
+        copy_bytes(&note.usual)
+      }
+    }
+  };
+}
+
+fn push_entry(out: &mut Vec<u8>, look: &Look, columns: &Columns, entry: &HelpEntry) -> void {
+  let note = &entry.note;
+  let values = value_of_entry(entry);
+  let is_plain_text = values.exists && is_text(&values.values, "string") && note.usual.is_empty() && note.usual_words.is_none();
+  let has_more = !is_same_message(note.section, Message::Command_line_Options) && !is_plain_text;
+  let usual = usual_value(note);
+  let usual_label = words_of(Message::X_default_Colon);
+  if look.width >= 80 {
+    push_columns(out, look, columns, &entry.label, &entry.about, true);
+    out.push(LINE_FEED as u8);
+    if has_more && values.exists {
+      push_columns(out, look, columns, &values.kind, &values.values, false);
+      out.push(LINE_FEED as u8);
+    }
+    if has_more {
+      push_columns(out, look, columns, &usual_label, &usual, false);
+      out.push(LINE_FEED as u8);
+    }
+    out.push(LINE_FEED as u8);
+    return;
+  }
+  push_all(out, &look.blue(&entry.label));
+  out.push(LINE_FEED as u8);
+  push_all(out, &entry.about);
+  out.push(LINE_FEED as u8);
+  if has_more {
+    if values.exists {
+      push_all(out, &values.kind);
+      out.push(SPACE as u8);
+      push_all(out, &values.values);
+      out.push(LINE_FEED as u8);
+    }
+    push_all(out, &usual_label);
+    out.push(SPACE as u8);
+    push_all(out, &usual);
+    out.push(LINE_FEED as u8);
+  }
+  out.push(LINE_FEED as u8);
+}
+
+/// Writes the entries of a group, in columns that are wide enough for all of them.
+fn push_group(out: &mut Vec<u8>, look: &Look, entries: &Vec<HelpEntry>) -> void {
+  let mut longest = 0;
+  for entry in entries.iter() {
+    if entry.label.len() > longest {
+      longest = entry.label.len();
+    }
+  }
+  let columns = Columns {
+    left_end: longest + 2,
+    right_start: longest + 4
+  };
+  for entry in entries.iter() {
+    push_entry(out, look, &columns, entry);
+  }
+}
+
+fn push_title(out: &mut Vec<u8>, look: &Look, title: Message) -> void {
+  push_paragraph(out, &look.bold(&words_of(title)));
+}
+
+fn push_link(out: &mut Vec<u8>) -> void {
+  push_paragraph(out, &words_with(Message::You_can_learn_about_all_of_the_compiler_options_at_0, "https://aka.ms/tsc"));
+}
+
+fn push_example(out: &mut Vec<u8>, look: &Look, command: *const i8) -> void {
+  push_spaces(out, 2);
+  push_all(out, &look.blue(&bytes_of(command)));
+  out.push(LINE_FEED as u8);
+}
+
+/// Ends the examples with what they do.
+fn push_explanation(out: &mut Vec<u8>, message: Message) -> void {
+  push_spaces(out, 2);
+  push_paragraph(out, &words_of(message));
+}
+
+/// The short help, with the options that most people need.
+pub fn short_help(look: &Look) -> Vec<u8> {
+  let mut out = Vec<u8>::new();
+  let o = &mut out;
+  push_header(o, look, &title());
+  push_title(o, look, Message::COMMON_COMMANDS);
+  push_example(o, look, "tsc");
+  push_explanation(o, Message::Compiles_the_current_project_tsconfig_json_in_the_working_directory);
+  push_example(o, look, "tsc app.ts util.ts");
+  push_explanation(o, Message::Ignoring_tsconfig_json_compiles_the_specified_files_with_default_compiler_options);
+  push_example(o, look, "tsc -b");
+  push_explanation(o, Message::Build_a_composite_project_in_the_working_directory);
+  push_example(o, look, "tsc --init");
+  push_explanation(o, Message::Creates_a_tsconfig_json_with_the_recommended_settings_in_the_working_directory);
+  push_example(o, look, "tsc -p ./path/to/tsconfig.json");
+  push_explanation(o, Message::Compiles_the_TypeScript_project_located_at_the_specified_path);
+  push_example(o, look, "tsc --help --all");
+  push_explanation(o, Message::An_expanded_version_of_this_information_showing_all_possible_compiler_options);
+  push_example(o, look, "tsc --noEmit");
+  push_example(o, look, "tsc --target esnext");
+  push_explanation(o, Message::Compiles_the_current_project_with_additional_settings);
+  let mut flags = Vec<HelpEntry>::new();
+  let mut others = Vec<HelpEntry>::new();
+  for entry in entries_of(notes_of_options(), &all_options(), 0) {
+    if !is_common(entry.note.option) {
+      continue;
+    }
+    if entry.is_for_command_line {
+      flags.push(entry);
+    } else {
+      others.push(entry);
+    }
+  }
+  for entry in entries_of(notes_of_build_options(), &build_options(), OPTION_COUNT) {
+    if entry.note.option == OPTION_BUILD {
+      flags.push(entry);
+    }
+  }
+  push_title(o, look, Message::COMMAND_LINE_FLAGS);
+  push_group(o, look, &flags);
+  push_title(o, look, Message::COMMON_COMPILER_OPTIONS);
+  push_group(o, look, &others);
+  push_link(o);
+  return out;
+}
+
+fn section_of_first(entries: &Vec<HelpEntry>) -> Message {
+  return entries.get_ref(0).note.section;
+}
+
+/// The help about all options.
+pub fn whole_help(look: &Look) -> Vec<u8> {
+  let mut out = Vec<u8>::new();
+  let o = &mut out;
+  push_header(o, look, &title());
+  let mut waiting = entries_of(notes_of_options(), &all_options(), 0);
+  for entry in entries_of(notes_of_build_options(), &build_options(), OPTION_COUNT) {
+    if entry.note.option == OPTION_BUILD {
+      waiting.push(entry);
+    }
+  }
+  // `-?` is `--help` too.
+  for note in notes_of_options() {
+    if note.option == OPTION_HELP {
+      waiting.push(HelpEntry {
+        label: bytes_of("--help, -?"),
+        about: Vec<u8>::new(),
+        kind: OptionKind::Flag,
+        note: note,
+        is_for_command_line: true
+      });
+    }
+  }
+  let mut entries = Vec<HelpEntry>::new();
+  while !waiting.is_empty() {
+    let mut first = 0;
+    for i in 1..waiting.len() {
+      if is_before(&lower_case(&waiting.get_ref(i).label), &lower_case(&waiting.get_ref(first).label)) {
+        first = i;
+      }
+    }
+    let last = waiting.len() - 1;
+    waiting.swap(first, last);
+    entries.push(waiting.pop().expect("the list is not empty"));
+  }
+  push_title(o, look, Message::ALL_COMPILER_OPTIONS);
+  while !entries.is_empty() {
+    let section = section_of_first(&entries);
+    let mut group = Vec<HelpEntry>::new();
+    let mut rest = Vec<HelpEntry>::new();
+    for entry in entries {
+      if is_same_message(entry.note.section, section) {
+        group.push(entry);
+      } else {
+        rest.push(entry);
+      }
+    }
+    push_all(o, &bytes_of("### "));
+    push_paragraph(o, &words_of(section));
+    push_group(o, look, &group);
+    entries = rest;
+  }
+  push_link(o);
+  push_build_options(o, look);
+  return out;
+}
+
+/// The help about `--build`.
+pub fn build_help(look: &Look) -> Vec<u8> {
+  let mut out = Vec<u8>::new();
+  push_header(&mut out, look, &title());
+  push_build_options(&mut out, look);
+  return out;
+}
+
+fn push_build_options(out: &mut Vec<u8>, look: &Look) -> void {
+  push_title(out, look, Message::BUILD_OPTIONS);
+  push_paragraph(out, &words_with(Message::Using_build_b_will_make_tsc_behave_more_like_a_build_orchestrator_than_a_compiler_This_is_used_to_trigger_building_composite_projects_which_you_can_learn_more_about_at_0, "https://aka.ms/tsc-composite-builds"));
+  let mut entries = Vec<HelpEntry>::new();
+  for entry in entries_of(notes_of_build_options(), &build_options(), OPTION_COUNT) {
+    if entry.note.option != OPTION_BUILD {
+      entries.push(entry);
+    }
+  }
+  push_group(out, look, &entries);
+}

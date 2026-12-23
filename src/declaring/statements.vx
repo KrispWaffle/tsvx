@@ -77,6 +77,10 @@ fn visit_statement(c: &mut Checker, d: &mut Declarer, node: Node, placed: &mut V
     }
     return;
   }
+  if kind == SyntaxKind::NamespaceExportDeclaration {
+    placed.push(Placed { source: Node::none(), node: d.own(node) });
+    return;
+  }
   if can_become_visible(kind) {
     if !has_result(d, node) {
       let found = change_statement(c, d, node);
@@ -334,7 +338,10 @@ fn without_export(c: &Checker, d: &mut Declarer, node: Node) -> Node {
   let flags = own_modifiers(d, node);
   let parsed = d.w.draft.parsed_node(node);
   let is_default = parsed.exists() && all_modifiers_of(&c.tree, d.whole(parsed)) & MODIFIER_DEFAULT != 0;
-  let is_kept = flags & MODIFIER_EXPORT == 0 || is_default || d.w.draft.tree.is(node, SyntaxKind::ImportEqualsDeclaration);
+  let kind = d.w.draft.tree.kind(node);
+  // An import is not exported by itself. A type from a comment keeps the word too.
+  let must_keep = kind == SyntaxKind::ImportEqualsDeclaration || kind == SyntaxKind::JSTypeAliasDeclaration;
+  let is_kept = flags & MODIFIER_EXPORT == 0 || is_default || must_keep;
   if is_kept {
     return node;
   }
@@ -358,6 +365,8 @@ fn change_variables(c: &mut Checker, d: &mut Declarer, node: Node) -> Node {
   }
   let mut imports = Vec<Node>::new();
   let mut kept = Vec<Node>::new();
+  // Variables that are partly imported. Their imports come after the others.
+  let mut parts = Vec<Node>::new();
   for variable in variables.iter() {
     let is_required = d.is_commonjs && is_variable_of_require(&c.tree, *variable);
     if is_required && can_import_all(&c.tree, *variable) {
@@ -366,7 +375,12 @@ fn change_variables(c: &mut Checker, d: &mut Declarer, node: Node) -> Node {
       continue;
     }
     kept.push(*variable);
-    if is_required && !is_internal(c, d, *variable) && is_name_visible(c, *variable) {
+    if is_required {
+      parts.push(*variable);
+    }
+  }
+  for variable in parts.iter() {
+    if !is_internal(c, d, *variable) && is_name_visible(c, *variable) {
       let found = import_of_require(c, d, *variable);
       push_visited(&d.w.draft.tree, &mut imports, found);
     }

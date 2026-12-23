@@ -8,7 +8,6 @@ import tsvx::checking::accessible;
 import tsvx::checking::aliases;
 import tsvx::checking::checker;
 import tsvx::checking::checker_errors;
-import tsvx::checking::conditional_types;
 import tsvx::checking::declared_types;
 import tsvx::checking::entity_names;
 import tsvx::checking::expressions;
@@ -367,7 +366,7 @@ fn copy_entity(c: &mut Checker, w: &mut TypeWriter, name: Node) -> CopiedName {
     let word = name_of_parameter(c, w, t);
     let is_alone = name == first;
     let node = if is_alone { new_name_of_text(&mut w.draft, &c.names.bytes(word)) } else { copied_name(c, w, name) };
-    return CopiedName { node: node, is_usable: true };
+    return CopiedName { node: at_place_of(c, w, node, name), is_usable: true };
   }
   let mut is_usable = true;
   if !is_parameter_name(c, symbol) {
@@ -490,6 +489,7 @@ fn copy_predicate(c: &mut Checker, w: &mut TypeWriter, node: Node) -> Node {
     name = copy.node;
   } else {
     name = w.draft.add(c.tree.kind(subject));
+    name = at_place_of(c, w, name, subject);
   }
   let is_assertion = c.tree.asserts_modifier(node).exists();
   let type_node = copy_if_any(c, w, c.tree.type_node(node));
@@ -511,18 +511,19 @@ fn copy_conditional(c: &mut Checker, w: &mut TypeWriter, node: Node) -> Node {
 fn copy_indexed(c: &mut Checker, w: &mut TypeWriter, node: Node) -> Node {
   let object = copy_operand(c, w, c.tree.object_type(node));
   let index = copy_node(c, w, c.tree.index_type(node));
-  return new_indexed_type(&mut w.draft, object, index);
+  let copy = new_indexed_type(&mut w.draft, object, index);
+  // `typeof a["b"]` has no parentheses when it is written like that in the code.
+  w.draft.tree.set_flags(copy, NODE_NONE);
+  return copy;
 }
 
-/// A type with a mark or a word next to it. A simple one loses its parentheses. If it cannot be copied, the
-/// whole type cannot.
+/// A type with a mark or a word next to it. If a simple one cannot be copied, the whole type cannot.
 fn copy_operand(c: &mut Checker, w: &mut TypeWriter, node: Node) -> Node {
-  let inner = skip_type_parentheses(&c.tree, node);
-  let kind = c.tree.kind(inner);
+  let kind = c.tree.kind(node);
   let is_name = kind == SyntaxKind::TypeReference || kind == SyntaxKind::TypeQuery || kind == SyntaxKind::IndexedAccessType;
-  if is_name || kind == SyntaxKind::TypeOperator && c.tree.token(inner) == SyntaxKind::KeyOfKeyword {
-    let copy = try_copy(c, w, inner);
-    return at_place_of(c, w, copy, inner);
+  if is_name || kind == SyntaxKind::TypeOperator && c.tree.token(node) == SyntaxKind::KeyOfKeyword {
+    let copy = try_copy(c, w, node);
+    return at_place_of(c, w, copy, node);
   }
   return copy_node(c, w, node);
 }

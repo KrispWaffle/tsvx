@@ -1,12 +1,14 @@
 // The program `tsvx`, which compiles TypeScript.
 import core::option;
-import core::result;
 import std::fs;
 import std::root;
 import std::string;
 import std::vec;
 import tsvx::command::compile;
+import tsvx::command::help;
+import tsvx::command::init;
 import tsvx::command::screen;
+import tsvx::command::show_config;
 import tsvx::diagnostics::diagnostic;
 import tsvx::diagnostics::messages;
 import tsvx::diagnostics::sources;
@@ -15,14 +17,8 @@ import tsvx::files::path;
 import tsvx::options::command_line;
 import tsvx::options::config_file;
 import tsvx::options::option_table;
-import tsvx::options::settings;
 import tsvx::program::loader;
 import tsvx::text::bytes;
-
-/// The version of TypeScript that the compiler is like.
-fn version() -> Vec<u8> {
-  return bytes_of("7.1.2");
-}
 
 fn no_arguments() -> Vec<Vec<u8>> {
   return Vec<Vec<u8>>::new();
@@ -127,6 +123,15 @@ fn compile_project(
   let mut errors = Vec<Diagnostic>::new();
   return match read_config_file(files, path, &line.settings, &mut sources, &mut errors) {
     Option::Some(config) => {
+      if line.settings.is_on(OPTION_SHOW_CONFIG) {
+        if !errors.is_empty() {
+          screen.show(&errors, &sources);
+          return ERRORS_WITHOUT_OUTPUT;
+        }
+        let folder = copy_bytes(&config.project.source.folder);
+        screen.write(&shown_config(&config.settings, &config.files, &Option<Project>::Some(config.project), &folder));
+        return ALL_WELL;
+      }
       let wish = Wish {
         settings: config.settings,
         folder: copy_bytes(&config.project.source.folder),
@@ -156,9 +161,24 @@ fn main(root: Root, args: Vec<String>) -> i32 {
     screen.show(&line.errors, &Sources::new());
     return ERRORS_WITHOUT_OUTPUT;
   }
-  if line.settings.is_on(OPTION_VERSION) {
-    screen.show_line("", &Diagnostic::general(Message::Version_0, one(version())));
+  let look = look_of(&root.env);
+  if line.settings.is_on(OPTION_INIT) {
+    write_new_config(&root.files, &mut screen, &look, line.settings, line.chosen);
     return ALL_WELL;
+  }
+  if line.settings.is_on(OPTION_VERSION) {
+    screen.write(&version_line());
+    return ALL_WELL;
+  }
+  if line.settings.is_on(OPTION_HELP) || line.settings.is_on(OPTION_ALL) {
+    screen.write(&(if line.settings.is_on(OPTION_ALL) { whole_help(&look) } else { short_help(&look) }));
+    return ALL_WELL;
+  }
+  if line.settings.is_on(OPTION_WATCH) && line.settings.is_on(OPTION_LIST_FILES_ONLY) {
+    let mut names = one(bytes_of("watch"));
+    names.push(bytes_of("listFilesOnly"));
+    screen.show_general(Message::Options_0_and_1_cannot_be_combined, names);
+    return ERRORS_WITHOUT_OUTPUT;
   }
   // The files with the types of the language are beside the program.
   let library_folder = folder_of(&real_path(&root.files, &bytes_of("/proc/self/exe")));
@@ -174,8 +194,21 @@ fn main(root: Root, args: Vec<String>) -> i32 {
     return compile_project(&root.files, &mut screen, line, &config, library_folder);
   }
   if line.files.is_empty() {
-    screen.show_line("", &Diagnostic::general(Message::Version_0, one(version())));
+    if line.settings.is_on(OPTION_SHOW_CONFIG) {
+      screen.show_general(Message::Cannot_find_a_tsconfig_json_file_at_the_current_directory_Colon_0, one(folder));
+    } else {
+      screen.write(&version_line());
+      screen.write(&short_help(&look));
+    }
     return ERRORS_WITHOUT_OUTPUT;
+  }
+  if line.settings.is_on(OPTION_SHOW_CONFIG) {
+    let mut paths = Vec<Vec<u8>>::new();
+    for i in 0..line.files.len() {
+      paths.push(absolute(line.files.get_ref(i), &folder));
+    }
+    screen.write(&shown_config(&line.settings, &paths, &Option<Project>::None, &folder));
+    return ALL_WELL;
   }
   return compile_files(&root.files, &mut screen, line, folder, library_folder);
 }

@@ -1,0 +1,106 @@
+// The types that a declaration file has already, so that the same type at the same place is not worked
+// out again.
+//
+// This is more than a shortcut. A type inside of itself is left out, and the comment about that is only
+// where the type was first written: Microsoft's compiler does the same, and the files have to match.
+import core::marker;
+import std::vec;
+import tsvx::checking::checker;
+import tsvx::checking::type_writer;
+import tsvx::checking::writer_notes;
+import tsvx::output::declared_names;
+import tsvx::syntax::tree;
+import tsvx::types::cache;
+import tsvx::types::numbers;
+
+const WRITTEN : i32 = 1;
+
+/// A type that was written before.
+struct WrittenType {
+  node: Node,
+  // How long its text is, about, and whether something was left out.
+  length: i32,
+  is_too_long: bool,
+  // Which ones of `names` it has.
+  first_name: i32,
+  end_of_names: i32,
+}
+
+impl Copy for WrittenType {}
+
+pub struct WrittenTypes {
+  types: Vec<WrittenType>,
+  names: Vec<UsedName>,
+  // The place of a type in `types`, plus 1.
+  known: Cache,
+}
+
+impl WrittenTypes {
+  pub fn new() -> WrittenTypes {
+    return WrittenTypes {
+      types: Vec<WrittenType>::new(),
+      names: Vec<UsedName>::new(),
+      known: Cache::small()
+    };
+  }
+}
+
+/// Where the writer was before it wrote a type.
+pub struct WritingStart {
+  key: Key,
+  length: i32,
+  used_names: i32,
+}
+
+impl Copy for WritingStart {}
+
+pub fn start_of_writing(w: &TypeWriter, t: Type) -> WritingStart {
+  return WritingStart {
+    key: key4(WRITTEN, w.place, t, w.flags, w.infer_parameters),
+    length: w.length,
+    used_names: w.used_names.len()
+  };
+}
+
+/// A copy of the type as it was written at this place before, or none.
+pub fn written_type(c: &mut Checker, w: &mut TypeWriter, start: WritingStart) -> Node {
+  let number = if remembers(w) { w.written.known.number(start.key) } else { 0 };
+  if number == 0 {
+    return Node::none();
+  }
+  let written = w.written.types[number - 1];
+  for i in written.first_name..written.end_of_names {
+    let used = w.written.names[i];
+    note_name_at(c, w, used.symbol, used.place, used.meaning);
+  }
+  w.is_too_long = w.is_too_long || written.is_too_long;
+  w.length += written.length;
+  return new_deep_copy(&mut w.draft, written.node);
+}
+
+/// Remembers the type, if there was no problem with it.
+pub fn keep_written_type(w: &mut TypeWriter, start: WritingStart, node: Node) -> void {
+  if !remembers(w) || !node.exists() || w.has_failed || has_problem(w) {
+    return;
+  }
+  let first_name = w.written.names.len();
+  for i in start.used_names..w.used_names.len() {
+    let used = w.used_names[i];
+    w.written.names.push(used);
+  }
+  let end_of_names = w.written.names.len();
+  w.written.types.push(WrittenType {
+    node: node,
+    length: w.length - start.length,
+    is_too_long: w.is_too_long,
+    first_name: first_name,
+    end_of_names: end_of_names
+  });
+  let number = w.written.types.len();
+  w.written.known.put_number(start.key, number);
+}
+
+// Texts in messages are written once, each by its own writer.
+fn remembers(w: &TypeWriter) -> bool {
+  return w.has_flag(WRITE_DECLARATION) && w.place.exists();
+}

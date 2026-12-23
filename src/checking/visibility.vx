@@ -404,7 +404,7 @@ pub fn naming_of_symbol(
   }
   let mut symbols = Vec<Symbol>::new();
   symbols.push(symbol);
-  match naming_of_any(c, &symbols, place, symbol, meaning, reveals) {
+  match naming_of_any(c, &symbols, place, symbol, meaning, reveals, true) {
     Option::Some(naming) => {
       return naming;
     },
@@ -437,13 +437,15 @@ fn module_of_declarations(c: &mut Checker, symbol: Symbol) -> Symbol {
 }
 
 /// The answer for the first of the symbols that has one, or for something that it is a member of.
+/// `allows_modules` counts everything in a module as possible, because of `import("..")`.
 fn naming_of_any(
   c: &mut Checker,
   symbols: &Vec<Symbol>,
   place: Node,
   initial: Symbol,
   meaning: i32,
-  reveals: bool
+  reveals: bool,
+  allows_modules: bool
 ) -> Option<Naming> {
   let mut hidden = Symbol::none();
   let mut is_in_module = false;
@@ -457,7 +459,7 @@ fn naming_of_any(
         return naming;
       }
     }
-    if is_named_module(c, symbol) {
+    if allows_modules && is_named_module(c, symbol) {
       if !reveals {
         return Option<Naming>::Some(possible_naming(Vec<Node>::new()));
       }
@@ -467,7 +469,7 @@ fn naming_of_any(
     }
     let containers = containers_of_symbol(c, symbol, place, meaning);
     let next = if initial == symbol { meaning_before_dot(meaning) } else { meaning };
-    let naming = naming_of_any(c, &containers, place, initial, next, reveals);
+    let naming = naming_of_any(c, &containers, place, initial, next, reveals, allows_modules);
     if naming.is_some() {
       return naming;
     }
@@ -496,6 +498,20 @@ pub fn is_value_accessible(c: &mut Checker, symbol: Symbol, place: Node) -> bool
   return naming_of_symbol(c, symbol, place, SYMBOL_VALUE, false).is_possible;
 }
 
+/// Whether code at `place` can name the value `symbol` without `import("..")`.
+pub fn can_name_directly(c: &mut Checker, symbol: Symbol, place: Node) -> bool {
+  let mut symbols = Vec<Symbol>::new();
+  symbols.push(symbol);
+  return match naming_of_any(c, &symbols, place, symbol, SYMBOL_VALUE, false, false) {
+    Option::Some(naming) => {
+      naming.is_possible
+    },
+    Option::None => {
+      false
+    }
+  };
+}
+
 // The names that a file exports without declaring them there.
 
 /// Makes visible what the file exports with `export { a }`, `export = a` and `module.exports = a`, and what
@@ -511,19 +527,19 @@ fn reveal_in(c: &mut Checker, node: Node) -> void {
     SyntaxKind::BinaryExpression => {
       let right = c.tree.right(node);
       if c.tree.is(right, SyntaxKind::Identifier) && is_export_by_assignment(c, node) {
-        let symbol = find_name(c, right, c.tree.text(right), SYMBOL_ANY_MEANING);
+        let symbol = find_name(c, right, c.tree.text(right), SYMBOL_ANY_MEANING | SYMBOL_ALIAS);
         reveal_with_imports(c, symbol);
       }
     },
     SyntaxKind::ExportAssignment => {
       let value = c.tree.expression(node);
       if c.tree.is(value, SyntaxKind::Identifier) {
-        let symbol = find_name(c, value, c.tree.text(value), SYMBOL_ANY_MEANING);
+        let symbol = find_name(c, value, c.tree.text(value), SYMBOL_ANY_MEANING | SYMBOL_ALIAS);
         reveal_with_imports(c, symbol);
       }
     },
     SyntaxKind::ExportSpecifier => {
-      let symbol = target_of_export_specifier(c, node, SYMBOL_ANY_MEANING, false);
+      let symbol = target_of_export_specifier(c, node, SYMBOL_ANY_MEANING | SYMBOL_ALIAS, false);
       reveal_with_imports(c, symbol);
     },
     _ => {
@@ -562,7 +578,7 @@ fn reveal_with_imports(c: &mut Checker, symbol: Symbol) -> void {
       let target = c.tree.module_reference(nodes[i]);
       if c.tree.is(nodes[i], SyntaxKind::ImportEqualsDeclaration) && !c.tree.is(target, SyntaxKind::ExternalModuleReference) {
         let first = leftmost_name(&c.tree, target);
-        next = find_name(c, nodes[i], c.tree.text(first), SYMBOL_ANY_MEANING);
+        next = find_name(c, nodes[i], c.tree.text(first), SYMBOL_ANY_MEANING | SYMBOL_ALIAS);
       }
     }
     current = next;
