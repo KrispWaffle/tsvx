@@ -1,0 +1,570 @@
+// Classes with decorators, on themselves or on their members.
+//
+// `@a class B {}` becomes `let B = (() => { let _classDecorators = [a]; .. return B = _classThis; })();`.
+import core::cmp;
+import std::string;
+import std::vec;
+import tsvx::output::class_members;
+import tsvx::output::classes;
+import tsvx::output::declared_names;
+import tsvx::output::decorated_members;
+import tsvx::output::decorator_calls;
+import tsvx::output::draft;
+import tsvx::output::es_module;
+import tsvx::output::function_names;
+import tsvx::output::helpers;
+import tsvx::output::make;
+import tsvx::output::new_decorators;
+import tsvx::output::outer_expressions;
+import tsvx::output::print_flags;
+import tsvx::output::rewrite;
+import tsvx::output::static_super;
+import tsvx::output::super_calls;
+import tsvx::output::visit;
+import tsvx::syntax::declarations;
+import tsvx::syntax::decorators;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::known_names;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::text::names;
+
+/// `let name = value;`
+fn new_let(d: &mut Draft, name: Node, value: Node) -> Node {
+  let variable = new_variable(d, name, value);
+  return new_variable_statement(d, &one(variable), NODE_LET);
+}
+
+/// `let name = [];`
+fn new_empty_list(d: &mut Draft, name: Node) -> Node {
+  let list = new_array(d, &Vec<Node>::new());
+  return new_let(d, name, list);
+}
+
+/// Whether the member is static, and is private or needs a private field.
+fn has_static_private_part(tree: &Tree, member: Node) -> bool {
+  let has_private = is_private_member(tree, member) || is_auto_accessor(tree, member);
+  return has_private && has_modifier(tree, member, MODIFIER_STATIC);
+}
+
+/// Where the name of the class is, or the class without its decorators.
+fn place_of_name(d: &Draft, class: Node) -> Place {
+  let name = d.tree.name(class);
+  return if name.exists() { d.place(name) } else { d.place_after_decorators(class) };
+}
+
+/// Finds out what the class needs, and gives its number.
+fn add_class(t: &mut NewDecorators, class: Node) -> i32 {
+  let number = t.classes.len();
+  let mut has_static_private = false;
+  let mut has_static_code = false;
+  let mut has_static_method = false;
+  let mut has_method = false;
+  let tree = t.work.tree();
+  for member in tree.items(tree.members(class)) {
+    has_static_private = has_static_private || has_static_private_part(tree, member);
+    if tree.is(member, SyntaxKind::ClassStaticBlockDeclaration) {
+      has_static_code = has_static_code || !is_name_block(&t.work.draft, member);
+    } else if tree.is(member, SyntaxKind::PropertyDeclaration) && has_modifier(tree, member, MODIFIER_STATIC) {
+      has_static_code = has_static_code || tree.initializer(member).exists() || has_modifier(tree, member, MODIFIER_DECORATOR);
+    } else if is_method_or_accessor(tree.kind(member)) && has_modifier(tree, member, MODIFIER_DECORATOR) && tree.body(member).exists() {
+      if has_modifier(tree, member, MODIFIER_STATIC) {
+        has_static_method = true;
+      } else {
+        has_method = true;
+      }
+    }
+  }
+  let is_decorated = has_class_decorator(tree, class, false);
+  let place = place_of_name(&t.work.draft, class);
+  let mut class_variable = Node::none();
+  if is_decorated && has_static_private {
+    // The code for private members can use it in the classes inside.
+    let text = t.work.draft.names.intern_all(&String::from_literal("_classThis").to_bytes());
+    class_variable = new_plain_inner_name(&mut t.work.draft, text);
+  } else if is_decorated {
+    class_variable = new_name_for_file(&mut t.work.draft, String::from_literal("_classThis"));
+  }
+  let d = &mut t.work.draft;
+  let metadata = new_name_for_file(d, String::from_literal("_metadata"));
+  let mut static_initializers = Node::none();
+  if has_static_method {
+    static_initializers = new_name_for_file(d, String::from_literal("_staticExtraInitializers"));
+  }
+  let mut instance_initializers = Node::none();
+  if has_method {
+    instance_initializers = new_name_for_file(d, String::from_literal("_instanceExtraInitializers"));
+  }
+  t.classes.push(DecoratedClass {
+    decorators: Node::none(),
+    descriptor: Node::none(),
+    initializers: Node::none(),
+    variables: ClassVariables {
+      base: Node::none(),
+      class: class_variable
+    },
+    metadata: metadata,
+    instance_initializers: instance_initializers,
+    static_initializers: static_initializers,
+    has_static_code: has_static_code,
+    has_static_private: has_static_private
+  });
+  if has_static_method {
+    let object = this_or_variable(t, number);
+    let call = run_initializers(t, object, static_initializers, Node::none());
+    t.work.draft.set_map_place(call, place);
+    t.waiting.push(WaitingCall {
+      class: number,
+      is_static: true,
+      call: call
+    });
+  }
+  if has_method {
+    let object = t.work.draft.add(SyntaxKind::ThisKeyword);
+    let call = run_initializers(t, object, instance_initializers, Node::none());
+    t.work.draft.set_map_place(call, place);
+    t.waiting.push(WaitingCall {
+      class: number,
+      is_static: false,
+      call: call
+    });
+  }
+  return number;
+}
+
+/// Declares what the decorators of the class itself use.
+fn declare_decorators(
+  t: &mut NewDecorators,
+  number: i32,
+  class: Node,
+  out: &mut Vec<Node>
+) -> void {
+  let values = replace_decorators(t, class);
+  let class_variable = t.classes[number].variables.class;
+  let d = &mut t.work.draft;
+  let decorators = new_name_for_file(d, String::from_literal("_classDecorators"));
+  let descriptor = new_name_for_file(d, String::from_literal("_classDescriptor"));
+  let initializers = new_name_for_file(d, String::from_literal("_classExtraInitializers"));
+  let list = new_array(d, &values);
+  out.push(new_let(d, decorators, list));
+  out.push(new_let(d, descriptor, Node::none()));
+  out.push(new_empty_list(d, initializers));
+  out.push(new_let(d, class_variable, Node::none()));
+  t.classes[number].decorators = decorators;
+  t.classes[number].descriptor = descriptor;
+  t.classes[number].initializers = initializers;
+}
+
+/// Puts the class that this one extends into a variable, and gives the new `extends`.
+fn replace_base(t: &mut NewDecorators, number: i32, class: Node, out: &mut Vec<Node>) -> NodeList {
+  let clause = extends_clause(t.work.tree(), class);
+  let base = t.work.draft.tree.first(t.work.draft.tree.types(clause));
+  if !base.exists() {
+    return NodeList::none();
+  }
+  let mut value = visit_node(t, t.work.draft.tree.expression(base));
+  let variable = new_name_for_file(&mut t.work.draft, String::from_literal("_classSuper"));
+  let class_variable = t.classes[number].variables.class;
+  t.classes[number].variables = ClassVariables { base: variable, class: class_variable };
+  let d = &mut t.work.draft;
+  let inner = skip_outer(&d.tree, value);
+  if is_function_value(d.tree.kind(inner)) || d.tree.is(inner, SyntaxKind::ClassExpression) {
+    if d.tree.is(inner, SyntaxKind::ArrowFunction) || !d.tree.name(inner).exists() {
+      // Without the `0, ` the class would get the name of the variable.
+      let zero = new_number(d, 0);
+      value = new_binary(d, zero, SyntaxKind::CommaToken, value);
+    }
+  }
+  out.push(new_let(d, variable, value));
+  let mut new_base = Change::of(base);
+  new_base.set(d, Field::Expression, variable);
+  new_base.set_list(d, Field::TypeArguments, NodeList::none());
+  let types = d.add_list(&one(new_base.result()));
+  let mut new_clause = Change::of(clause);
+  new_clause.set_list(d, Field::Types, types);
+  return d.add_list(&one(new_clause.result()));
+}
+
+/// The variable for the class, or `this`.
+pkg fn this_or_variable(t: &mut NewDecorators, number: i32) -> Node {
+  let variable = t.classes[number].variables.class;
+  return if variable.exists() { variable } else { t.work.draft.add(SyntaxKind::ThisKeyword) };
+}
+
+/// Visits the members, the constructor after the others. What decorators of fields add is known then.
+fn replace_members(t: &mut NewDecorators, class: Node) -> NodeList {
+  let old = t.work.draft.tree.members(class);
+  let mut others = Vec<Node>::new();
+  for i in 0..t.work.draft.tree.count(old) {
+    let member = t.work.draft.tree.item(old, i);
+    if t.work.draft.tree.is(member, SyntaxKind::Constructor) {
+      others.push(member);
+    } else {
+      let changed = replace_class_member(t, member);
+      push_visited(t.work.tree(), &mut others, changed);
+    }
+  }
+  let mut all = Vec<Node>::with_capacity(others.len());
+  for i in 0..others.len() {
+    if t.work.draft.tree.is(others[i], SyntaxKind::Constructor) {
+      let changed = replace_class_member(t, others[i]);
+      push_visited(t.work.tree(), &mut all, changed);
+    } else {
+      all.push(others[i]);
+    }
+  }
+  return t.work.changed_list(&all, old);
+}
+
+/// Adds statements for the decorators and names of members, which run before the class has its fields.
+fn push_member_decorators(t: &mut NewDecorators, out: &mut Vec<Node>) -> void {
+  let pending = t.take_pending();
+  for i in 0..pending.len() {
+    let value = t.with_outer_this(pending[i]);
+    out.push(new_around(&mut t.work.draft, SyntaxKind::ExpressionStatement, value));
+  }
+}
+
+/// A constructor for calls that wait, when the class has none.
+fn new_constructor(t: &mut NewDecorators, number: i32, class: Node) -> Node {
+  let waiting = t.take_waiting(number, false);
+  if waiting.is_empty() {
+    return Node::none();
+  }
+  let has_super = has_base(t.work.tree(), class);
+  let d = &mut t.work.draft;
+  let mut statements = Vec<Node>::new();
+  if has_super {
+    statements.push(new_super_statement(d));
+  }
+  let calls = new_sequence(d, &waiting);
+  statements.push(new_around(d, SyntaxKind::ExpressionStatement, calls));
+  let list = d.add_list(&statements);
+  let body = new_block(d, list, true);
+  let parameters = d.add_list(&Vec<Node>::new());
+  let constructor = d.add(SyntaxKind::Constructor);
+  d.tree.attach_list(constructor, Field::Parameters, parameters);
+  d.tree.attach(constructor, Field::Body, body);
+  return constructor;
+}
+
+/// Declares the variables for the decorators of members, those of static ones first.
+fn declare_member_variables(t: &mut NewDecorators, number: i32, out: &mut Vec<Node>) -> void {
+  for pass in 0..2 {
+    for i in 0..t.members.len() {
+      let member = t.members[i];
+      if member.class != number || member.is_static != (pass == 0) {
+        continue;
+      }
+      let d = &mut t.work.draft;
+      out.push(new_let(d, member.decorators, Node::none()));
+      if member.initializers.exists() {
+        out.push(new_empty_list(d, member.initializers));
+      }
+      if member.extra_initializers.exists() {
+        out.push(new_empty_list(d, member.extra_initializers));
+      }
+      if member.descriptor.exists() {
+        out.push(new_let(d, member.descriptor, Node::none()));
+      }
+    }
+  }
+}
+
+/// Runs the decorators of the class itself, and gives the class that they return its variables.
+fn push_class_decorators(
+  t: &mut NewDecorators,
+  number: i32,
+  class: Node,
+  name: Node,
+  out: &mut Vec<Node>
+) -> void {
+  let info = t.classes[number];
+  let variable = info.variables.class;
+  let place = t.work.draft.place_after_decorators(class);
+  let d = &mut t.work.draft;
+  let value = new_named_property(d, String::from_literal("value"), variable);
+  let descriptor = new_assignment(d, info.descriptor, new_object(d, &one(value)));
+  let class_name = new_member_of(d, variable, String::from_literal("name"));
+  let context = new_class_context(d, class_name, info.metadata);
+  let mut arguments = two(d.add(SyntaxKind::NullKeyword), descriptor);
+  arguments.push(info.decorators);
+  arguments.push(context);
+  arguments.push(d.add(SyntaxKind::NullKeyword));
+  arguments.push(info.initializers);
+  let new_class = new_member_of(d, info.descriptor, String::from_literal("value"));
+  let inner = new_assignment(d, variable, new_class);
+  let class_change = new_around(d, SyntaxKind::ExpressionStatement, new_assignment(d, name, inner));
+  let call = t.work.new_helper_call(Helper::EsDecorate, &arguments);
+  let statement = new_around(&mut t.work.draft, SyntaxKind::ExpressionStatement, call);
+  t.work.draft.set_map_place(statement, place);
+  out.push(statement);
+  out.push(class_change);
+}
+
+/// The statements that run after the static fields have their values.
+fn last_statements(t: &mut NewDecorators, number: i32, class: Node) -> Vec<Node> {
+  let mut statements = new_call_statements(t, number);
+  let initializers = t.classes[number].initializers;
+  if initializers.exists() {
+    let object = this_or_variable(t, number);
+    let call = run_initializers(t, object, initializers, Node::none());
+    let place = place_of_name(&t.work.draft, class);
+    let statement = new_around(&mut t.work.draft, SyntaxKind::ExpressionStatement, call);
+    t.work.draft.set_map_place(statement, place);
+    statements.push(statement);
+  }
+  return statements;
+}
+
+/// Statements for the static calls that wait.
+pkg fn new_call_statements(t: &mut NewDecorators, number: i32) -> Vec<Node> {
+  let waiting = t.take_waiting(number, true);
+  let mut statements = Vec<Node>::new();
+  for i in 0..waiting.len() {
+    let place = t.work.draft.map_place(waiting[i]);
+    let statement = new_around(&mut t.work.draft, SyntaxKind::ExpressionStatement, waiting[i]);
+    t.work.draft.set_map_place(statement, place);
+    statements.push(statement);
+  }
+  return statements;
+}
+
+pkg fn new_static_block_of(d: &mut Draft, statements: &Vec<Node>) -> Node {
+  let list = d.add_list(statements);
+  let body = new_block(d, list, true);
+  let block = d.add(SyntaxKind::ClassStaticBlockDeclaration);
+  d.tree.attach(block, Field::Body, body);
+  return block;
+}
+
+/// The members with the new blocks and the new constructor. `last` can be empty.
+fn with_new_members(
+  d: &mut Draft,
+  members: NodeList,
+  first_block: Node,
+  constructor: Node,
+  last: &Vec<Node>,
+  class_variable: Node
+) -> NodeList {
+  let old = nodes_of(&d.tree, members);
+  let mut first = 0;
+  for i in 0..old.len() {
+    if is_name_block(d, old[i]) {
+      first = i + 1;
+      break;
+    }
+  }
+  let mut all = Vec<Node>::with_capacity(old.len() + 4);
+  if class_variable.exists() {
+    let object = d.add(SyntaxKind::ThisKeyword);
+    let assignment = new_assignment(d, class_variable, object);
+    let block = new_static_block(d, new_around(d, SyntaxKind::ExpressionStatement, assignment), false);
+    d.set_class_name(block, class_variable);
+    all.push(block);
+  }
+  push_nodes(&mut all, &old, 0, first);
+  all.push(first_block);
+  push_nodes(&mut all, &old, first, old.len());
+  if constructor.exists() {
+    all.push(constructor);
+  }
+  if !last.is_empty() {
+    all.push(new_static_block_of(d, last));
+  }
+  return d.add_list_at(&all, members);
+}
+
+/// Replaces a class for which `is_decorated_class` is true by a function that makes it and is called.
+fn replace_decorated_class(t: &mut NewDecorators, old_class: Node) -> Node {
+  t.work.open_function();
+  let is_decorated = has_class_decorator(t.work.tree(), old_class, false);
+  let mut class = old_class;
+  if is_decorated && !has_class_name(&t.work.draft, class) {
+    let empty = new_string(&mut t.work.draft, Name::empty());
+    class = add_name_block(&mut t.work, class, empty, Node::none());
+  }
+  let name = new_declared_name(&mut t.work.draft, class, LOCAL_COPY);
+  let number = add_class(t, class);
+  let changes_statics = is_decorated && t.classes[number].has_static_private;
+  t.changes_private_statics = t.changes_private_statics || changes_statics;
+
+  // The code of the function, and that of the first and last static block.
+  let mut statements = Vec<Node>::new();
+  let mut first = Vec<Node>::new();
+  if is_decorated {
+    declare_decorators(t, number, class, &mut statements);
+  }
+  let heritage = replace_base(t, number, class, &mut statements);
+  let base = t.classes[number].variables.base;
+  let metadata = t.classes[number].metadata;
+  first.push(new_metadata(&mut t.work.draft, metadata, base));
+
+  t.enter_class(number);
+  let members = replace_members(t, class);
+  push_member_decorators(t, &mut first);
+  let outer_this = t.take_outer_this();
+  if outer_this.exists() {
+    let object = t.work.draft.add(SyntaxKind::ThisKeyword);
+    let mut all = one(new_let(&mut t.work.draft, outer_this, object));
+    push_nodes(&mut all, &statements, 0, statements.len());
+    statements = all;
+  }
+  t.leave();
+
+  let mut constructor = Node::none();
+  if !first_constructor(t.work.tree(), class).exists() {
+    constructor = new_constructor(t, number, class);
+  }
+  let info = t.classes[number];
+  if info.static_initializers.exists() {
+    statements.push(new_empty_list(&mut t.work.draft, info.static_initializers));
+  }
+  if info.instance_initializers.exists() {
+    statements.push(new_empty_list(&mut t.work.draft, info.instance_initializers));
+  }
+  declare_member_variables(t, number, &mut statements);
+  for order in 0..4 {
+    for i in 0..t.steps.len() {
+      if t.steps[i].class == number && t.steps[i].order == order {
+        first.push(t.steps[i].statement);
+      }
+    }
+  }
+  if is_decorated {
+    push_class_decorators(t, number, class, name, &mut first);
+  }
+  let object = this_or_variable(t, number);
+  first.push(new_metadata_property(&mut t.work.draft, object, metadata));
+  let mut last = last_statements(t, number, class);
+  if !info.has_static_code {
+    push_nodes(&mut first, &last, 0, last.len());
+    last.clear();
+  }
+
+  let d = &mut t.work.draft;
+  let first_block = new_static_block_of(d, &first);
+  if changes_statics {
+    // `this` in the block stays the class that the source has, not the one that the decorators return.
+    d.set_print_flags(first_block, CHANGES_PRIVATE_STATICS);
+  }
+  let all_members = with_new_members(d, members, first_block, constructor, &last, info.variables.class);
+  let new_class = d.add(SyntaxKind::ClassExpression);
+  if !is_decorated {
+    d.tree.attach(new_class, Field::Name, d.tree.name(class));
+  }
+  d.tree.attach_list(new_class, Field::HeritageClauses, heritage);
+  d.tree.attach_list(new_class, Field::Members, all_members);
+  d.set_original(new_class, class);
+  if is_decorated {
+    d.set_class_name(new_class, info.variables.class);
+    let variable = new_variable(d, name, new_class);
+    statements.push(new_variable_statement(d, &one(variable), NODE_NONE));
+    statements.push(new_around(d, SyntaxKind::ReturnStatement, new_assignment(d, name, info.variables.class)));
+  } else {
+    statements.push(new_around(d, SyntaxKind::ReturnStatement, new_class));
+  }
+  if changes_statics {
+    d.add_print_flags(new_class, CHANGES_PRIVATE_STATICS);
+    let nodes = nodes_of(&d.tree, all_members);
+    for i in 0..nodes.len() {
+      if has_static_private_part(&d.tree, nodes[i]) {
+        d.add_print_flags(nodes[i], CHANGES_PRIVATE_STATICS);
+      }
+    }
+  }
+  let start = t.work.close_function();
+  let all = t.work.with_start(&statements, &start);
+  return new_immediate_call(&mut t.work.draft, &all);
+}
+
+/// A class without decorators. There can be some in its members.
+fn visit_class(t: &mut NewDecorators, class: Node) -> Node {
+  let mut change = Change::of(class);
+  let modifiers = t.work.modifiers_without(class, MODIFIER_DECORATOR);
+  change.set_list(&mut t.work.draft, Field::Modifiers, modifiers);
+  let heritage = visit_list(t, t.work.draft.tree.heritage_clauses(class));
+  change.set_list(&mut t.work.draft, Field::HeritageClauses, heritage);
+  t.enter_class(NOT_DECORATED);
+  let old = t.work.draft.tree.members(class);
+  let mut members = Vec<Node>::new();
+  for i in 0..t.work.draft.tree.count(old) {
+    let changed = replace_class_member(t, t.work.draft.tree.item(old, i));
+    push_visited(t.work.tree(), &mut members, changed);
+  }
+  t.leave();
+  let list = t.work.changed_list(&members, old);
+  change.set_list(&mut t.work.draft, Field::Members, list);
+  return change.result();
+}
+
+pkg fn replace_class_expression(t: &mut NewDecorators, node: Node) -> Node {
+  if !is_decorated_class(t.work.tree(), node) {
+    return visit_class(t, node);
+  }
+  let call = replace_decorated_class(t, node);
+  t.work.draft.set_original(call, node);
+  return call;
+}
+
+pkg fn replace_class_declaration(t: &mut NewDecorators, node: Node) -> Node {
+  if !is_decorated_class(t.work.tree(), node) {
+    return visit_class(t, node);
+  }
+  let modifiers = modifiers_of(t.work.tree(), node);
+  let mut class = node;
+  if !t.work.draft.tree.name(node).exists() {
+    let original_name = t.work.draft.tree.name(t.work.draft.first_original(node));
+    let text = if original_name.exists() {
+      new_string_from(&mut t.work.draft, original_name)
+    } else {
+      new_string(&mut t.work.draft, Name::at(NAME_DEFAULT))
+    };
+    class = add_name_block(&mut t.work, node, text, Node::none());
+  }
+  let call = replace_decorated_class(t, class);
+  let is_default = modifiers & MODIFIER_EXPORT_DEFAULT == MODIFIER_EXPORT_DEFAULT;
+  if is_default && !t.work.draft.tree.name(class).exists() {
+    return new_default_export(&mut t.work.draft, class, call);
+  }
+  let kept = if is_default {
+    NodeList::none()
+  } else {
+    t.work.modifiers_without(class, MODIFIER_EXPORT | MODIFIER_DECORATOR)
+  };
+  let d = &mut t.work.draft;
+  let name = new_declared_name(d, class, if is_default {
+    LOCAL_COPY
+  } else {
+    LOCAL_NAME | NO_COMMENTS
+  });
+  let variable = new_variable(d, name, call);
+  d.set_original(variable, class);
+  let statement = new_variable_statement(d, &one(variable), NODE_LET);
+  if is_default {
+    let value = new_declared_name(d, class, NO_COMMENTS | NOT_IN_MAP);
+    let export = new_default_export(d, class, value);
+    return new_replacement(d, &two(statement, export));
+  }
+  d.tree.attach_list(statement, Field::Modifiers, kept);
+  d.set_original(statement, class);
+  d.set_comment_place(statement, d.comment_place(class));
+  if modifiers & MODIFIER_EXPORT == 0 {
+    return statement;
+  }
+  let export = new_export_of(d, &one(new_specifier(d, SyntaxKind::ExportSpecifier, Node::none(), name)));
+  d.set_original(export, class);
+  return new_replacement(d, &two(statement, export));
+}
+
+/// `export default value;`
+fn new_default_export(d: &mut Draft, class: Node, value: Node) -> Node {
+  let export = new_around(d, SyntaxKind::ExportAssignment, value);
+  d.set_original(export, class);
+  d.set_comment_place(export, d.comment_place(class));
+  d.set_map_place(export, d.place_after_decorators(class));
+  return export;
+}

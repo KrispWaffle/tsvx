@@ -1,0 +1,110 @@
+// Destructuring assignments with targets that the new code cannot assign to, such as the private member
+// in `[this.#a] = [1]`.
+import std::vec;
+import tsvx::output::draft;
+import tsvx::output::patterns;
+import tsvx::output::precedence;
+import tsvx::output::rewrite;
+import tsvx::output::visit;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::kind_groups;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+
+/// A transform that changes such targets.
+pub trait ReplacesTargets {
+  /// The new form of a target that is no pattern.
+  fn replace_target(self: &mut Self, target: Node) -> Node;
+
+  /// The node, with a class in it that keeps the name that it gets from the node.
+  fn with_name(self: &mut Self, node: Node) -> Node;
+}
+
+/// Changes the targets in a pattern.
+pub fn replace_pattern<T: Transform + ReplacesTargets>(t: &mut T, pattern: Node) -> Node {
+  let old = pattern_elements(t.work.tree(), pattern);
+  let is_array = t.work.draft.tree.is(pattern, SyntaxKind::ArrayLiteralExpression);
+  let mut elements = Vec<Node>::new();
+  for i in 0..t.work.draft.tree.count(old) {
+    let element = t.work.draft.tree.item(old, i);
+    let changed = if is_array {
+      replace_array_element(t, element)
+    } else {
+      replace_property(t, element)
+    };
+    elements.push(changed);
+  }
+  let list = t.work.changed_list(&elements, old);
+  let mut change = Change::of(pattern);
+  let field = if is_array { Field::Elements } else { Field::Properties };
+  change.set_list(&mut t.work.draft, field, list);
+  return change.result();
+}
+
+fn replace_array_element<T: Transform + ReplacesTargets>(t: &mut T, element: Node) -> Node {
+  let kind = t.work.draft.tree.kind(element);
+  if kind == SyntaxKind::SpreadElement {
+    return replace_rest(t, element);
+  }
+  if kind == SyntaxKind::OmittedExpression || !is_target(t.work.tree(), element) {
+    return visit_children(t, element);
+  }
+  return replace_element(t, element);
+}
+
+/// Whether something in an array can be a target of an assignment, by itself or before `=`.
+fn is_target(tree: &Tree, element: Node) -> bool {
+  let is_assignment = binary_operator(tree, element) == SyntaxKind::EqualsToken;
+  return is_assignment || is_left_hand_side(tree.kind(skip_partly_printed(tree, element)));
+}
+
+fn replace_rest<T: Transform + ReplacesTargets>(t: &mut T, node: Node) -> Node {
+  let target = t.work.draft.tree.expression(node);
+  if !is_left_hand_side(t.work.draft.tree.kind(skip_partly_printed(t.work.tree(), target))) {
+    return visit_children(t, node);
+  }
+  let new_target = replace_target_in(t, target);
+  let mut change = Change::of(node);
+  change.set(&mut t.work.draft, Field::Expression, new_target);
+  return change.result();
+}
+
+/// `a` or `a = 1` in a pattern.
+fn replace_element<T: Transform + ReplacesTargets>(t: &mut T, node: Node) -> Node {
+  let named = t.with_name(node);
+  if binary_operator(t.work.tree(), named) != SyntaxKind::EqualsToken {
+    return replace_target_in(t, named);
+  }
+  let target = replace_target_in(t, t.work.draft.tree.left(named));
+  let mut change = Change::of(named);
+  change.set(&mut t.work.draft, Field::Left, target);
+  visit_field(t, &mut change, Field::Right);
+  return change.result();
+}
+
+fn replace_property<T: Transform + ReplacesTargets>(t: &mut T, node: Node) -> Node {
+  let kind = t.work.draft.tree.kind(node);
+  if kind == SyntaxKind::SpreadAssignment {
+    return replace_rest(t, node);
+  }
+  if kind == SyntaxKind::ShorthandPropertyAssignment {
+    let named = t.with_name(node);
+    return visit_children(t, named);
+  }
+  if kind != SyntaxKind::PropertyAssignment || !is_target(t.work.tree(), t.work.draft.tree.initializer(node)) {
+    return visit_children(t, node);
+  }
+  let mut change = Change::of(node);
+  visit_field(t, &mut change, Field::Name);
+  let target = replace_element(t, t.work.draft.tree.initializer(node));
+  change.set(&mut t.work.draft, Field::Initializer, target);
+  return change.result();
+}
+
+fn replace_target_in<T: Transform + ReplacesTargets>(t: &mut T, target: Node) -> Node {
+  if is_assignment_pattern(t.work.draft.tree.kind(target)) {
+    return replace_pattern(t, target);
+  }
+  return t.replace_target(target);
+}

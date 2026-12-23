@@ -1,0 +1,688 @@
+// The members of a class with decorators.
+//
+// The decorators of a member go into a variable where the member was, and a call of `__esDecorate`
+// runs them later. Private methods and accessors move into an object, so that decorators can replace
+// them.
+import std::string;
+import std::vec;
+import tsvx::output::class_members;
+import tsvx::output::decorated_classes;
+import tsvx::output::decorator_calls;
+import tsvx::output::draft;
+import tsvx::output::function_names;
+import tsvx::output::helpers;
+import tsvx::output::make;
+import tsvx::output::new_decorators;
+import tsvx::output::outer_expressions;
+import tsvx::output::pattern_targets;
+import tsvx::output::print_flags;
+import tsvx::output::rewrite;
+import tsvx::output::super_calls;
+import tsvx::output::visit;
+import tsvx::syntax::declarations;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::token_flags;
+import tsvx::syntax::tree;
+import tsvx::text::characters;
+import tsvx::text::names;
+
+const ALL_BUT_STATIC : i32 = MODIFIER_ALL - MODIFIER_STATIC;
+const ALL_BUT_ASYNC : i32 = MODIFIER_ALL - MODIFIER_ASYNC;
+
+/// `__runInitializers(object, initializers, value)`. The value can be none.
+pkg fn run_initializers(
+  t: &mut NewDecorators,
+  object: Node,
+  initializers: Node,
+  value: Node
+) -> Node {
+  let mut arguments = two(object, initializers);
+  if value.exists() {
+    arguments.push(value);
+  }
+  return t.work.new_helper_call(Helper::RunInitializers, &arguments);
+}
+
+/// The expressions of the decorators on a class or member.
+pkg fn replace_decorators(t: &mut NewDecorators, node: Node) -> Vec<Node> {
+  let modifiers = t.work.draft.tree.modifiers(node);
+  let mut values = Vec<Node>::new();
+  for i in 0..t.work.draft.tree.count(modifiers) {
+    let modifier = t.work.draft.tree.item(modifiers, i);
+    if t.work.draft.tree.is(modifier, SyntaxKind::Decorator) {
+      values.push(replace_decorator(t, modifier));
+    }
+  }
+  return values;
+}
+
+fn replace_decorator(t: &mut NewDecorators, decorator: Node) -> Node {
+  let value = visit_node(t, t.work.draft.tree.expression(decorator));
+  t.work.draft.set_print_flags(value, NO_COMMENTS);
+  let inner = skip_outer(t.work.tree(), value);
+  if !is_access(t.work.draft.tree.kind(inner)) {
+    return value;
+  }
+  // `@a.b` is called with `a` for its `this`.
+  let bound = bind_to_object(t, inner);
+  return with_outer(&mut t.work.draft, value, bound);
+}
+
+/// `(_a = a).b.bind(_a)` for `a.b`.
+fn bind_to_object(t: &mut NewDecorators, access: Node) -> Node {
+  let object = t.work.draft.tree.expression(access);
+  let mut function = access;
+  let mut this_value = object;
+  let kind = t.work.draft.tree.kind(skip_parentheses(t.work.tree(), object));
+  let is_same = kind == SyntaxKind::ThisKeyword || is_string_or_number(kind) || kind == SyntaxKind::BigIntLiteral;
+  if t.work.draft.tree.is(object, SyntaxKind::SuperKeyword) {
+    this_value = t.work.draft.add(SyntaxKind::ThisKeyword);
+  } else if !is_same {
+    this_value = t.work.declare_short_name();
+    let d = &mut t.work.draft;
+    let assignment = new_assignment(d, this_value, object);
+    d.put_at(assignment, object);
+    function = if d.tree.is(access, SyntaxKind::PropertyAccessExpression) {
+      new_access(d, assignment, d.tree.name(access))
+    } else {
+      new_element_access(d, assignment, d.tree.argument_expression(access))
+    };
+    d.put_at(function, access);
+  }
+  let bind = new_member_of(&mut t.work.draft, function, String::from_literal("bind"));
+  return new_call(&mut t.work.draft, bind, &one(this_value));
+}
+
+/// The new form of a member: none, one member or several.
+pkg fn replace_class_member(t: &mut NewDecorators, member: Node) -> Node {
+  return match t.work.draft.tree.kind(member) {
+    SyntaxKind::Constructor => {
+      replace_constructor(t, member)
+    },
+    SyntaxKind::MethodDeclaration => {
+      replace_method(t, member)
+    },
+    SyntaxKind::GetAccessor => {
+      replace_method(t, member)
+    },
+    SyntaxKind::SetAccessor => {
+      replace_method(t, member)
+    },
+    SyntaxKind::PropertyDeclaration => {
+      replace_field(t, member)
+    },
+    SyntaxKind::ClassStaticBlockDeclaration => {
+      replace_static_block(t, member)
+    },
+    _ => {
+      visit_node(t, member)
+    }
+  };
+}
+
+/// Adds a text to the start of a name.
+fn push_text(out: &mut Vec<u8>, text: String) -> void {
+  for i in 0..text.len() {
+    out.push(text.byte(i));
+  }
+}
+
+/// A name for a variable of a member, such as `_static_get_a_decorators`.
+fn new_member_variable(t: &mut NewDecorators, member: Node, ending: String) -> Node {
+  let d = &mut t.work.draft;
+  let name = d.tree.name(member);
+  let text = d.names.bytes(d.tree.text(name));
+  let is_private = d.tree.is(name, SyntaxKind::PrivateIdentifier);
+  let is_word = d.tree.is(name, SyntaxKind::Identifier) || is_private;
+  let mut word = Vec<u8>::new();
+  if is_word && !d.has_made_up_name(name) || d.tree.is(name, SyntaxKind::StringLiteral) && is_identifier_text(&text) {
+    push_range(&mut word, &text, if is_private { 1 } else { 0 }, text.len());
+  } else {
+    push_text(&mut word, String::from_literal("member"));
+  }
+  let mut all = Vec<u8>::new();
+  push_text(&mut all, String::from_literal("_"));
+  if is_static(&d.tree, member) {
+    push_text(&mut all, String::from_literal("static_"));
+  }
+  if is_private {
+    push_text(&mut all, String::from_literal("private_"));
+  }
+  if d.tree.is(member, SyntaxKind::GetAccessor) {
+    push_text(&mut all, String::from_literal("get_"));
+  } else if d.tree.is(member, SyntaxKind::SetAccessor) {
+    push_text(&mut all, String::from_literal("set_"));
+  }
+  push_range(&mut all, &word, 0, word.len());
+  push_text(&mut all, ending);
+  return new_plain_inner_name(d, d.names.intern_all(&all));
+}
+
+/// What is known about a member after its decorators and its name.
+struct NewMember {
+  modifiers: NodeList,
+  name: Node,
+  // The variables that the decorators need, or none.
+  initializers: Node,
+  extra_initializers: Node,
+  descriptor: Node,
+}
+
+/// The name of a member as an expression for its decorators.
+struct MemberKey {
+  key: Node,
+  is_computed: bool,
+  // The new name of the member, or none when it is still to be visited.
+  name: Node,
+}
+
+fn key_of_member(t: &mut NewDecorators, name: Node) -> MemberKey {
+  if !t.work.draft.tree.is(name, SyntaxKind::ComputedPropertyName) {
+    let kind = t.work.draft.tree.kind(name);
+    if kind == SyntaxKind::Identifier || kind == SyntaxKind::PrivateIdentifier {
+      return MemberKey {
+        key: name,
+        is_computed: false,
+        name: Node::none()
+      };
+    }
+    let text = new_string_from(&mut t.work.draft, name);
+    return MemberKey {
+      key: text,
+      is_computed: true,
+      name: Node::none()
+    };
+  }
+  let key = t.work.draft.tree.expression(name);
+  if is_string_or_number(t.work.draft.tree.kind(key)) {
+    let text = new_string_from(&mut t.work.draft, key);
+    return MemberKey {
+      key: text,
+      is_computed: true,
+      name: Node::none()
+    };
+  }
+  t.enter_name();
+  let variable = new_name_of(&mut t.work.draft, name);
+  t.work.declare(variable);
+  let value = visit_node(t, key);
+  let call = t.work.new_helper_call(Helper::PropertyKey, &one(value));
+  let assignment = new_assignment(&mut t.work.draft, variable, call);
+  let pending = t.take_pending();
+  let whole = with_values_before(&mut t.work.draft, &pending, assignment);
+  let mut change = Change::of(name);
+  change.set(&mut t.work.draft, Field::Expression, whole);
+  t.leave();
+  return MemberKey {
+    key: variable,
+    is_computed: true,
+    name: change.result()
+  };
+}
+
+fn visit_member_name(t: &mut NewDecorators, name: Node) -> Node {
+  t.enter_name();
+  let changed = if t.work.draft.tree.is(name, SyntaxKind::ComputedPropertyName) {
+    t.replace_computed_name(name)
+  } else {
+    visit_node(t, name)
+  };
+  t.leave();
+  return changed;
+}
+
+fn kind_word(tree: &Tree, member: Node) -> String {
+  return match tree.kind(member) {
+    SyntaxKind::GetAccessor => {
+      String::from_literal("getter")
+    },
+    SyntaxKind::SetAccessor => {
+      String::from_literal("setter")
+    },
+    SyntaxKind::MethodDeclaration => {
+      String::from_literal("method")
+    },
+    _ => {
+      if is_auto_accessor(tree, member) {
+        String::from_literal("accessor")
+      } else {
+        String::from_literal("field")
+      }
+    }
+  };
+}
+
+/// Visits the decorators and the name of a member.
+fn start_member(t: &mut NewDecorators, member: Node) -> NewMember {
+  let name = t.work.draft.tree.name(member);
+  let modifiers = t.work.modifiers_without(member, MODIFIER_DECORATOR);
+  let mut new = NewMember {
+    modifiers: modifiers,
+    name: Node::none(),
+    initializers: Node::none(),
+    extra_initializers: Node::none(),
+    descriptor: Node::none()
+  };
+  if t.class == NOT_DECORATED {
+    new.name = visit_member_name(t, name);
+    return new;
+  }
+  // Decorators run outside of the class, so `this` in them is not the class.
+  let variables = t.variables;
+  t.variables = no_variables();
+  let decorators = replace_decorators(t, member);
+  t.variables = variables;
+  if !decorators.is_empty() {
+    decorate_member(t, member, &decorators, &mut new);
+  }
+  if !new.name.exists() {
+    new.name = visit_member_name(t, name);
+  }
+  let kind = t.work.draft.tree.kind(member);
+  let is_name_first = kind == SyntaxKind::MethodDeclaration || kind == SyntaxKind::PropertyDeclaration;
+  if is_name_first && t.work.draft.tree.count(modifiers) == 0 {
+    // The comments before the member are before its name too.
+    t.work.draft.set_print_flags(new.name, NO_COMMENTS_BEFORE);
+  }
+  return new;
+}
+
+/// Keeps the decorators of a member in a variable, and adds the call that runs them.
+fn decorate_member(
+  t: &mut NewDecorators,
+  member: Node,
+  decorators: &Vec<Node>,
+  new: &mut NewMember
+) -> void {
+  let class = t.class;
+  let info = t.classes[class];
+  let kind = t.work.draft.tree.kind(member);
+  let is_field = kind == SyntaxKind::PropertyDeclaration;
+  let has_accessor = is_auto_accessor(t.work.tree(), member);
+  let is_private = is_private_member(t.work.tree(), member);
+  let is_static_member = is_static(t.work.tree(), member);
+  let variable = new_member_variable(t, member, String::from_literal("_decorators"));
+  let list = new_array(&mut t.work.draft, decorators);
+  t.pending.push(new_assignment(&mut t.work.draft, variable, list));
+
+  let key = key_of_member(t, t.work.draft.tree.name(member));
+  let new_name = key.name;
+  new.name = new_name;
+  let context = new_member_context(&mut t.work.draft, MemberContext {
+    kind: kind_word(t.work.tree(), member),
+    key: key.key,
+    is_computed: key.is_computed,
+    is_static: is_static_member,
+    is_private: is_private,
+    can_read: kind != SyntaxKind::SetAccessor,
+    can_write: is_field || kind == SyntaxKind::SetAccessor,
+    metadata: info.metadata
+  });
+  let mut extra = if is_static_member {
+    info.static_initializers
+  } else {
+    info.instance_initializers
+  };
+  if is_field {
+    new.initializers = new_member_variable(t, member, String::from_literal("_initializers"));
+    extra = new_member_variable(t, member, String::from_literal("_extraInitializers"));
+    new.extra_initializers = extra;
+  }
+  let mut descriptor = t.work.draft.add(SyntaxKind::NullKeyword);
+  if is_private && (!is_field || has_accessor) {
+    let object = new_descriptor(t, member);
+    new.descriptor = new_member_variable(t, member, String::from_literal("_descriptor"));
+    descriptor = new_assignment(&mut t.work.draft, new.descriptor, object);
+  }
+  let d = &mut t.work.draft;
+  let object = d.add(if is_field && !has_accessor {
+    SyntaxKind::NullKeyword
+  } else {
+    SyntaxKind::ThisKeyword
+  });
+  let mut arguments = two(object, descriptor);
+  arguments.push(variable);
+  arguments.push(context);
+  arguments.push(if is_field { new.initializers } else { d.add(SyntaxKind::NullKeyword) });
+  arguments.push(extra);
+  let call = t.work.new_helper_call(Helper::EsDecorate, &arguments);
+  let statement = new_around(&mut t.work.draft, SyntaxKind::ExpressionStatement, call);
+  let place = t.work.draft.place_after_decorators(member);
+  t.work.draft.set_map_place(statement, place);
+  let first = if is_field && !has_accessor { 2 } else { 0 };
+  t.steps.push(DecoratorStep {
+    class: class,
+    order: if is_static_member { first } else { first + 1 },
+    statement: statement
+  });
+  t.members.push(MemberVariables {
+    class: class,
+    is_static: is_static_member,
+    decorators: variable,
+    initializers: new.initializers,
+    extra_initializers: new.extra_initializers,
+    descriptor: new.descriptor
+  });
+}
+
+/// `{ value: __setFunctionName(function () { .. }, "#a") }` for a private method, and `get` and `set` for
+/// accessors.
+fn new_descriptor(t: &mut NewDecorators, member: Node) -> Node {
+  let kind = t.work.draft.tree.kind(member);
+  if kind == SyntaxKind::PropertyDeclaration {
+    return new_accessor_descriptor(t, member);
+  }
+  let parameters = if kind == SyntaxKind::GetAccessor {
+    t.work.draft.add_list(&Vec<Node>::new())
+  } else {
+    visit_list(t, t.work.draft.tree.parameters(member))
+  };
+  let body = visit_node(t, t.work.draft.tree.body(member));
+  let word = match kind {
+    SyntaxKind::GetAccessor => {
+      String::from_literal("get")
+    },
+    SyntaxKind::SetAccessor => {
+      String::from_literal("set")
+    },
+    _ => {
+      String::from_literal("value")
+    }
+  };
+  let property = new_descriptor_function(t, member, word, parameters, body);
+  return new_object(&mut t.work.draft, &one(property));
+}
+
+/// `{ get: .., set: .. }` for `accessor #a`, which use the private field behind it.
+fn new_accessor_descriptor(t: &mut NewDecorators, member: Node) -> Node {
+  let d = &mut t.work.draft;
+  let storage = new_storage_name(d, d.tree.name(member));
+  let read = new_access(d, d.add(SyntaxKind::ThisKeyword), storage);
+  let get_body = new_block_of(d, new_around(d, SyntaxKind::ReturnStatement, read), false);
+  let no_parameters = d.add_list(&Vec<Node>::new());
+  let target = new_access(d, d.add(SyntaxKind::ThisKeyword), storage);
+  let write = new_assignment(d, target, new_identifier_of(d, String::from_literal("value")));
+  let set_body = new_block_of(d, new_around(d, SyntaxKind::ExpressionStatement, write), false);
+  let parameter = new_parameter(d, String::from_literal("value"));
+  let parameters = d.add_list(&one(parameter));
+  let getter = new_descriptor_function(t, member, String::from_literal("get"), no_parameters, get_body);
+  let setter = new_descriptor_function(t, member, String::from_literal("set"), parameters, set_body);
+  return new_object(&mut t.work.draft, &two(getter, setter));
+}
+
+/// `word: __setFunctionName(function () { .. }, "#a", "word")`
+fn new_descriptor_function(
+  t: &mut NewDecorators,
+  member: Node,
+  word: String,
+  parameters: NodeList,
+  body: Node
+) -> Node {
+  let modifiers = t.work.modifiers_without(member, ALL_BUT_ASYNC);
+  let is_method = t.work.draft.tree.is(member, SyntaxKind::MethodDeclaration);
+  let d = &mut t.work.draft;
+  let place = d.place_after_decorators(member);
+  let function = d.add(SyntaxKind::FunctionExpression);
+  d.tree.attach_list(function, Field::Modifiers, modifiers);
+  if is_method {
+    d.tree.attach(function, Field::AsteriskToken, d.tree.asterisk_token(member));
+  }
+  d.tree.attach_list(function, Field::Parameters, parameters);
+  d.tree.attach(function, Field::Body, body);
+  d.set_original(function, member);
+  d.set_map_place(function, place);
+  d.set_print_flags(function, NO_COMMENTS);
+  let mut arguments = two(function, new_string_from(d, d.tree.name(member)));
+  let key = new_identifier_of(d, word);
+  if !is_method {
+    arguments.push(new_string(d, d.tree.text(key)));
+  }
+  let named = t.work.new_helper_call(Helper::SetFunctionName, &arguments);
+  let property = new_property(&mut t.work.draft, key, named);
+  t.work.draft.set_original(property, member);
+  t.work.draft.set_map_place(property, place);
+  t.work.draft.set_print_flags(property, NO_COMMENTS);
+  return property;
+}
+
+/// Keeps the places of the member that the new one replaces.
+fn finish_member(d: &mut Draft, new: Node, old: Node) -> Node {
+  if new != old {
+    d.set_comment_place(new, d.comment_place(old));
+    d.set_map_place(new, d.place_after_decorators(old));
+  }
+  return new;
+}
+
+fn replace_method(t: &mut NewDecorators, member: Node) -> Node {
+  t.enter_member(member);
+  let new = start_member(t, member);
+  if new.descriptor.exists() {
+    t.leave();
+    let modifiers = t.work.modifiers_without(member, ALL_BUT_STATIC);
+    let d = &mut t.work.draft;
+    let accessor = match d.tree.kind(member) {
+      SyntaxKind::MethodDeclaration => {
+        new_method_getter(d, modifiers, new.name, new.descriptor)
+      },
+      SyntaxKind::GetAccessor => {
+        new_getter(d, modifiers, new.name, new.descriptor)
+      },
+      _ => {
+        new_setter(d, modifiers, new.name, new.descriptor)
+      }
+    };
+    return finish_member(d, accessor, member);
+  }
+  let parameters = visit_list(t, t.work.draft.tree.parameters(member));
+  let body = visit_node(t, t.work.draft.tree.body(member));
+  t.leave();
+  let d = &mut t.work.draft;
+  let mut change = Change::of(member);
+  change.set_list(d, Field::Modifiers, new.modifiers);
+  change.set(d, Field::Name, new.name);
+  change.set_list(d, Field::Parameters, parameters);
+  change.set(d, Field::Body, body);
+  return finish_member(d, change.result(), member);
+}
+
+fn replace_constructor(t: &mut NewDecorators, node: Node) -> Node {
+  t.enter_member(node);
+  let mut change = Change::of(node);
+  let modifiers = t.work.modifiers_without(node, MODIFIER_DECORATOR);
+  change.set_list(&mut t.work.draft, Field::Modifiers, modifiers);
+  let parameters = visit_list(t, t.work.draft.tree.parameters(node));
+  change.set_list(&mut t.work.draft, Field::Parameters, parameters);
+  let old_body = t.work.draft.tree.body(node);
+  let mut waiting = Vec<Node>::new();
+  if t.class != NOT_DECORATED && old_body.exists() {
+    waiting = t.take_waiting(t.class, false);
+  }
+  let body = if waiting.is_empty() {
+    visit_node(t, old_body)
+  } else {
+    new_constructor_body(t, old_body, &waiting)
+  };
+  change.set(&mut t.work.draft, Field::Body, body);
+  t.leave();
+  return change.result();
+}
+
+/// The body with calls that run before the rest, or right after `super()`.
+fn new_constructor_body(t: &mut NewDecorators, old_body: Node, calls: &Vec<Node>) -> Node {
+  let sequence = new_sequence(&mut t.work.draft, calls);
+  let added = one(new_around(&mut t.work.draft, SyntaxKind::ExpressionStatement, sequence));
+  let old = nodes_of(t.work.tree(), t.work.draft.tree.statements(old_body));
+  let directives = count_directives(t.work.tree(), &old);
+  let mut statements = Vec<Node>::new();
+  push_nodes(&mut statements, &old, 0, directives);
+  let mut rest = Vec<Node>::new();
+  push_nodes(&mut rest, &old, directives, old.len());
+  let path = path_to_super(t.work.tree(), &rest);
+  if path.is_empty() {
+    push_nodes(&mut statements, &added, 0, added.len());
+    visit_range(t, &mut statements, &rest, 0, rest.len());
+  } else {
+    visit_around_super(t, &mut statements, &rest, &path, 0, &added, 0);
+  }
+  let d = &mut t.work.draft;
+  let body = new_block(d, d.add_list(&statements), true);
+  d.set_original(body, old_body);
+  d.put_at(body, old_body);
+  return body;
+}
+
+fn replace_static_block(t: &mut NewDecorators, node: Node) -> Node {
+  t.enter_member(node);
+  if is_name_block(&t.work.draft, node) {
+    let changed = visit_children(t, node);
+    if changed != node {
+      t.work.draft.set_assigned_name(changed, t.work.draft.assigned_name(node));
+    }
+    t.leave();
+    return changed;
+  }
+  if is_class_variable_block(&t.work.draft, node) {
+    t.variables = no_variables();
+    let changed = visit_children(t, node);
+    t.leave();
+    return changed;
+  }
+  t.work.open_function();
+  let mut changed = visit_children(t, node);
+  let start = t.work.close_function();
+  if !start.is_empty() {
+    let d = &mut t.work.draft;
+    let body = d.tree.body(changed);
+    let mut statements = Vec<Node>::new();
+    push_nodes(&mut statements, &start, 0, start.len());
+    for statement in d.tree.items(d.tree.statements(body)) {
+      statements.push(statement);
+    }
+    let new_body = new_block(d, d.add_list(&statements), d.tree.has_detail(body, MULTI_LINE));
+    changed = d.add(SyntaxKind::ClassStaticBlockDeclaration);
+    d.tree.attach(changed, Field::Body, new_body);
+  }
+  let class = t.class;
+  t.leave();
+  if class == NOT_DECORATED {
+    return changed;
+  }
+  t.classes[class].has_static_code = true;
+  let calls = new_call_statements(t, class);
+  if calls.is_empty() {
+    return changed;
+  }
+  // They are in a block of their own, so that no names get mixed up.
+  let block = new_static_block_of(&mut t.work.draft, &calls);
+  return new_replacement(&mut t.work.draft, &two(block, changed));
+}
+
+fn replace_field(t: &mut NewDecorators, old_field: Node) -> Node {
+  let field = t.with_name(old_field);
+  t.enter_member(field);
+  let new = start_member(t, field);
+  let class = t.class;
+  let is_static_field = is_static(t.work.tree(), field);
+  let value = new_field_value(t, field, new.initializers, is_static_field);
+  t.leave();
+  if class != NOT_DECORATED && new.extra_initializers.exists() {
+    let object = if is_static_field {
+      this_or_variable(t, class)
+    } else {
+      t.work.draft.add(SyntaxKind::ThisKeyword)
+    };
+    let call = run_initializers(t, object, new.extra_initializers, Node::none());
+    t.waiting.push(WaitingCall {
+      class: class,
+      is_static: is_static_field,
+      call: call
+    });
+  }
+  if new.descriptor.exists() {
+    return new_accessor_members(t, field, new, value);
+  }
+  let d = &mut t.work.draft;
+  let mut change = Change::of(field);
+  change.set_list(d, Field::Modifiers, new.modifiers);
+  change.set(d, Field::Name, new.name);
+  change.set(d, Field::PostfixToken, Node::none());
+  change.set(d, Field::Type, Node::none());
+  change.set(d, Field::Initializer, value);
+  return finish_member(d, change.result(), field);
+}
+
+/// The value of a field after its decorators changed it, with the calls that wait before it. None when
+/// there is no value and nothing to run.
+fn new_field_value(
+  t: &mut NewDecorators,
+  field: Node,
+  initializers: Node,
+  is_static_field: bool
+) -> Node {
+  let class = t.class;
+  t.work.open_function();
+  let mut value = visit_node(t, t.work.draft.tree.initializer(field));
+  if initializers.exists() {
+    let object = if is_static_field {
+      this_or_variable(t, class)
+    } else {
+      t.work.draft.add(SyntaxKind::ThisKeyword)
+    };
+    if !value.exists() {
+      value = new_void_zero(&mut t.work.draft);
+    }
+    value = run_initializers(t, object, initializers, value);
+  }
+  let mut statements = t.work.close_function();
+  if !statements.is_empty() {
+    statements.push(new_around(&mut t.work.draft, SyntaxKind::ReturnStatement, value));
+    value = new_immediate_call(&mut t.work.draft, &statements);
+  }
+  if class == NOT_DECORATED {
+    return value;
+  }
+  if is_static_field && value.exists() {
+    t.classes[class].has_static_code = true;
+  }
+  let waiting = t.take_waiting(class, is_static_field);
+  return with_values_before(&mut t.work.draft, &waiting, value);
+}
+
+/// `accessor #a = 1;` becomes a private field, and accessors that call what decorators made of them.
+fn new_accessor_members(t: &mut NewDecorators, field: Node, new: NewMember, value: Node) -> Node {
+  let comments = t.work.draft.comment_place(field);
+  let place = t.work.draft.map_place(field);
+  let name_place = t.work.draft.map_place(t.work.draft.tree.name(field));
+  let kept = t.work.modifiers_without(field, MODIFIER_DECORATOR | MODIFIER_ACCESSOR);
+  let modifiers = t.work.modifiers_without(field, ALL_BUT_STATIC);
+  let d = &mut t.work.draft;
+  let storage = new_storage_name(d, d.tree.name(field));
+  d.set_map_place(storage, name_place);
+  let mut change = Change::of(field);
+  change.set_list(d, Field::Modifiers, kept);
+  change.set(d, Field::Name, storage);
+  change.set(d, Field::PostfixToken, Node::none());
+  change.set(d, Field::Type, Node::none());
+  change.set(d, Field::Initializer, value);
+  let backing = change.result();
+  d.set_print_flags(backing, NO_COMMENTS);
+  d.set_map_place(backing, place);
+
+  let getter = new_getter(d, modifiers, new.name, new.descriptor);
+  d.set_original(getter, field);
+  d.set_comment_place(getter, comments);
+  d.set_map_place(getter, place);
+
+  let setter = new_setter(d, modifiers, new.name, new.descriptor);
+  d.set_original(setter, field);
+  d.set_print_flags(setter, NO_COMMENTS);
+  d.set_map_place(setter, place);
+
+  let mut members = two(backing, getter);
+  members.push(setter);
+  return new_replacement(d, &members);
+}

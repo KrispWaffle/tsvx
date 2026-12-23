@@ -1,0 +1,131 @@
+// Constructors with `super()`, and what has to run right after it.
+import std::string;
+import std::vec;
+import tsvx::output::draft;
+import tsvx::output::make;
+import tsvx::output::outer_expressions;
+import tsvx::output::rewrite;
+import tsvx::output::visit;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+
+/// The constructor of a class, or none.
+pub fn first_constructor(tree: &Tree, class: Node) -> Node {
+  for member in tree.items(tree.members(class)) {
+    if tree.is(member, SyntaxKind::Constructor) {
+      return member;
+    }
+  }
+  return Node::none();
+}
+
+/// The `extends ..` of a class, or none.
+pub fn extends_clause(tree: &Tree, class: Node) -> Node {
+  for clause in tree.items(tree.heritage_clauses(class)) {
+    if tree.token(clause) == SyntaxKind::ExtendsKeyword {
+      return clause;
+    }
+  }
+  return Node::none();
+}
+
+/// Whether a class extends another one.
+pub fn has_base(tree: &Tree, class: Node) -> bool {
+  let base = tree.first(tree.types(extends_clause(tree, class)));
+  return base.exists() && !tree.is(skip_outer(tree, tree.expression(base)), SyntaxKind::NullKeyword);
+}
+
+/// `super(...arguments);`
+pub fn new_super_statement(d: &mut Draft) -> Node {
+  let all = new_identifier_of(d, String::from_literal("arguments"));
+  let spread = new_around(d, SyntaxKind::SpreadElement, all);
+  let base = d.add(SyntaxKind::SuperKeyword);
+  let call = new_call(d, base, &one(spread));
+  return new_around(d, SyntaxKind::ExpressionStatement, call);
+}
+
+/// Where the first `super();` of a constructor is, also inside of `try`.
+pub fn path_to_super(tree: &Tree, statements: &Vec<Node>) -> Vec<i32> {
+  let mut path = Vec<i32>::new();
+  push_path_to_super(tree, statements, &mut path);
+  return path;
+}
+
+fn push_path_to_super(tree: &Tree, statements: &Vec<Node>, path: &mut Vec<i32>) -> bool {
+  for i in 0..statements.len() {
+    path.push(i);
+    if super_call_of(tree, statements[i]).exists() {
+      return true;
+    }
+    if tree.is(statements[i], SyntaxKind::TryStatement) {
+      let inner = nodes_of(tree, tree.statements(tree.try_block(statements[i])));
+      if push_path_to_super(tree, &inner, path) {
+        return true;
+      }
+    }
+    path.pop();
+  }
+  return false;
+}
+
+/// The call in a statement that is only `super(..)`, or none.
+pub fn super_call_of(tree: &Tree, statement: Node) -> Node {
+  if !tree.is(statement, SyntaxKind::ExpressionStatement) {
+    return Node::none();
+  }
+  let call = skip_parentheses(tree, tree.expression(statement));
+  let is_super = tree.is(call, SyntaxKind::CallExpression) && tree.is(tree.expression(call), SyntaxKind::SuperKeyword);
+  return if is_super { call } else { Node::none() };
+}
+
+/// Visits some of the statements, and adds the new ones to `out`.
+pub fn visit_range<T: Transform>(
+  t: &mut T,
+  out: &mut Vec<Node>,
+  statements: &Vec<Node>,
+  from: i32,
+  to: i32
+) -> void {
+  for i in from..to {
+    let visited = t.visit(statements[i]);
+    push_visited(t.work.tree(), out, visited);
+  }
+}
+
+/// Visits the statements, and adds others after the one with `super()`. The path has the number of that
+/// statement, or of the `try` around it and of the statement in that. `dropped` is how many statements
+/// after it are not needed any more.
+pub fn visit_around_super<T: Transform>(
+  t: &mut T,
+  out: &mut Vec<Node>,
+  statements: &Vec<Node>,
+  path: &Vec<i32>,
+  depth: i32,
+  added: &Vec<Node>,
+  dropped: i32
+) -> void {
+  let at = path[depth];
+  let statement = statements[at];
+  visit_range(t, out, statements, 0, at);
+  if !t.work.draft.tree.is(statement, SyntaxKind::TryStatement) {
+    visit_range(t, out, statements, at, at + 1);
+    push_nodes(out, added, 0, added.len());
+    visit_range(t, out, statements, at + 1 + dropped, statements.len());
+    return;
+  }
+  let block = t.work.draft.tree.try_block(statement);
+  let old = t.work.draft.tree.statements(block);
+  let mut inner = Vec<Node>::new();
+  visit_around_super(t, &mut inner, &nodes_of(t.work.tree(), old), path, depth + 1, added, dropped);
+  let list = t.work.draft.add_list_at(&inner, old);
+  let mut new_try_block = Change::of(block);
+  new_try_block.set_list(&mut t.work.draft, Field::Statements, list);
+  let mut change = Change::of(statement);
+  change.set(&mut t.work.draft, Field::TryBlock, new_try_block.result());
+  visit_field(t, &mut change, Field::CatchClause);
+  visit_field(t, &mut change, Field::FinallyBlock);
+  out.push(change.result());
+  visit_range(t, out, statements, at + 1, statements.len());
+}

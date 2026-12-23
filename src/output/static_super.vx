@@ -1,0 +1,217 @@
+// `super` in the static fields and blocks of a class, when their code is not in the class any more or
+// can run with another class for `this`.
+//
+// There `super.a` becomes `Reflect.get(_a, "a", _b)`, where `_a` is the class that this one extends
+// and `_b` is this class.
+import core::marker;
+import std::string;
+import std::vec;
+import tsvx::output::draft;
+import tsvx::output::make;
+import tsvx::output::pattern_values;
+import tsvx::output::patterns;
+import tsvx::output::rewrite;
+import tsvx::output::steps;
+import tsvx::output::visit;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::kind_groups;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+
+/// The variables that `super` and `this` become.
+pub struct ClassVariables {
+  // The class that this one extends.
+  pub base: Node,
+  pub class: Node,
+}
+
+impl Copy for ClassVariables {}
+
+impl ClassVariables {
+  pub fn are_known(self: ClassVariables) -> bool {
+    return self.base.exists() && self.class.exists();
+  }
+}
+
+/// `super.a` or `super[a]`
+pub fn is_super_member(tree: &Tree, node: Node) -> bool {
+  return is_access(tree.kind(node)) && tree.is(tree.expression(node), SyntaxKind::SuperKeyword);
+}
+
+/// The name of the member as an expression, or none for `super.#a`.
+fn key_of<T: Transform>(t: &mut T, node: Node) -> Node {
+  if t.work.draft.tree.is(node, SyntaxKind::ElementAccessExpression) {
+    return visit_node(t, t.work.draft.tree.argument_expression(node));
+  }
+  let name = t.work.draft.tree.name(node);
+  if !t.work.draft.tree.is(name, SyntaxKind::Identifier) {
+    return Node::none();
+  }
+  return new_string_from(&mut t.work.draft, name);
+}
+
+/// `Reflect.get(_a, key, _b)`
+fn new_super_read(d: &mut Draft, values: ClassVariables, key: Node) -> Node {
+  let mut arguments = two(values.base, key);
+  arguments.push(values.class);
+  return new_reflect_call(d, String::from_literal("get"), &arguments);
+}
+
+/// `Reflect.set(_a, key, value, _b)`
+fn new_super_write(d: &mut Draft, values: ClassVariables, key: Node, value: Node) -> Node {
+  let mut arguments = two(values.base, key);
+  arguments.push(value);
+  arguments.push(values.class);
+  return new_reflect_call(d, String::from_literal("set"), &arguments);
+}
+
+fn new_reflect_call(d: &mut Draft, function: String, arguments: &Vec<Node>) -> Node {
+  let reflect = new_identifier_of(d, String::from_literal("Reflect"));
+  let member = new_member_of(d, reflect, function);
+  return new_call(d, member, arguments);
+}
+
+/// `super.a`
+pub fn read_super<T: Transform>(t: &mut T, values: ClassVariables, node: Node) -> Node {
+  let key = if values.are_known() { key_of(t, node) } else { Node::none() };
+  if !key.exists() {
+    return visit_children(t, node);
+  }
+  let read = new_super_read(&mut t.work.draft, values, key);
+  let old = t.work.draft.tree.expression(node);
+  t.work.draft.set_original(read, old);
+  t.work.draft.put_at(read, old);
+  return read;
+}
+
+/// `super.a(b)` becomes `Reflect.get(..).call(_b, b)`.
+pub fn call_super<T: Transform>(t: &mut T, values: ClassVariables, node: Node) -> Node {
+  let function = visit_node(t, t.work.draft.tree.expression(node));
+  let visited = visit_list(t, t.work.draft.tree.arguments(node));
+  let mut arguments = one(values.class);
+  for argument in t.work.draft.tree.items(visited) {
+    arguments.push(argument);
+  }
+  let d = &mut t.work.draft;
+  let member = new_member_of(d, function, String::from_literal("call"));
+  let call = new_call(d, member, &arguments);
+  d.set_original(call, node);
+  d.put_at(call, node);
+  return call;
+}
+
+/// ``super.a`b` `` becomes ``Reflect.get(..).bind(_b) `b` ``.
+pub fn tag_super<T: Transform>(t: &mut T, values: ClassVariables, node: Node) -> Node {
+  let function = visit_node(t, t.work.draft.tree.tag(node));
+  let d = &mut t.work.draft;
+  let member = new_member_of(d, function, String::from_literal("bind"));
+  let bound = new_call(d, member, &one(values.class));
+  d.set_original(bound, node);
+  d.put_at(bound, node);
+  return with_tag(t, node, bound);
+}
+
+/// A tagged template with another tag.
+pub fn with_tag<T: Transform>(t: &mut T, node: Node, tag: Node) -> Node {
+  let mut change = Change::of(node);
+  change.set(&mut t.work.draft, Field::Tag, tag);
+  change.set(&mut t.work.draft, Field::QuestionDotToken, Node::none());
+  change.set_list(&mut t.work.draft, Field::TypeArguments, NodeList::none());
+  visit_field(t, &mut change, Field::Template);
+  return change.result();
+}
+
+/// The two expressions for a key that is needed twice.
+struct TwoKeys {
+  first: Node,
+  again: Node,
+}
+
+fn use_key_twice<T: Transform>(t: &mut T, key: Node) -> TwoKeys {
+  if is_constant_expression(t.work.tree(), key) {
+    return TwoKeys { first: key, again: key };
+  }
+  let variable = t.work.declare_short_name();
+  return TwoKeys {
+    first: new_assignment(&mut t.work.draft, variable, key),
+    again: variable
+  };
+}
+
+/// `super.a = b` becomes `(Reflect.set(_a, "a", _c = b, _b), _c)`.
+pub fn assign_super<T: Transform>(
+  t: &mut T,
+  values: ClassVariables,
+  node: Node,
+  is_discarded: bool
+) -> Node {
+  let left = t.work.draft.tree.left(node);
+  let mut key = if values.are_known() { key_of(t, left) } else { Node::none() };
+  if !key.exists() {
+    return visit_children(t, node);
+  }
+  let operator = binary_operator(t.work.tree(), node);
+  let mut value = visit_node(t, t.work.draft.tree.right(node));
+  if operator != SyntaxKind::EqualsToken {
+    let keys = use_key_twice(t, key);
+    key = keys.first;
+    let d = &mut t.work.draft;
+    let read = new_super_read(d, values, keys.again);
+    d.set_original(read, left);
+    d.put_at(read, left);
+    value = new_binary(d, read, operator_before_equals(operator), value);
+    d.put_at(value, node);
+  }
+  let mut result = Node::none();
+  if !is_discarded {
+    result = t.work.declare_short_name();
+    value = new_assignment(&mut t.work.draft, result, value);
+    t.work.draft.put_at(value, node);
+  }
+  let write = new_super_write(&mut t.work.draft, values, key, value);
+  t.work.draft.set_original(write, node);
+  t.work.draft.put_at(write, node);
+  return with_result(&mut t.work.draft, node, write, result);
+}
+
+/// `super.a++` becomes `(Reflect.set(_a, "a", (_c = Reflect.get(_a, "a", _b), _d = _c++, _c), _b), _d)`.
+/// `operand` is `super.a`, and `read_place` is the node with the place for reading it.
+pub fn step_super<T: Transform>(
+  t: &mut T,
+  values: ClassVariables,
+  node: Node,
+  operand: Node,
+  read_place: Node,
+  is_discarded: bool
+) -> Node {
+  let key = if values.are_known() { key_of(t, operand) } else { Node::none() };
+  if !key.exists() {
+    return visit_children(t, node);
+  }
+  let keys = use_key_twice(t, key);
+  let read = new_super_read(&mut t.work.draft, values, keys.again);
+  t.work.draft.set_original(read, read_place);
+  t.work.draft.put_at(read, read_place);
+  let result = if is_discarded { Node::none() } else { t.work.declare_short_name() };
+  let value = new_stepped_value(&mut t.work, node, read, result);
+  let write = new_super_write(&mut t.work.draft, values, keys.first, value);
+  t.work.draft.set_original(write, node);
+  t.work.draft.put_at(write, node);
+  return with_result(&mut t.work.draft, node, write, result);
+}
+
+/// `super.a` as a target in a pattern.
+pub fn assign_super_in_pattern<T: Transform>(
+  t: &mut T,
+  values: ClassVariables,
+  target: Node
+) -> Node {
+  let key = if values.are_known() { key_of(t, target) } else { Node::none() };
+  if !key.exists() {
+    return visit_children(t, target);
+  }
+  let parameter = new_short_name(&mut t.work.draft);
+  let write = new_super_write(&mut t.work.draft, values, key, parameter);
+  return new_setter_target(&mut t.work.draft, parameter, write);
+}

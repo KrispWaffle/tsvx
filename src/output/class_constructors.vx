@@ -10,11 +10,11 @@ import tsvx::output::function_names;
 import tsvx::output::helpers;
 import tsvx::output::make;
 import tsvx::output::outer_expressions;
-import tsvx::output::parameter_properties;
 import tsvx::output::patterns;
 import tsvx::output::print_flags;
 import tsvx::output::private_names;
 import tsvx::output::rewrite;
+import tsvx::output::super_calls;
 import tsvx::output::visit;
 import tsvx::syntax::declarations;
 import tsvx::syntax::fields;
@@ -24,17 +24,6 @@ import tsvx::syntax::node_groups;
 import tsvx::syntax::token_flags;
 import tsvx::syntax::tree;
 import tsvx::text::names;
-
-/// Whether a class extends another one.
-fn has_base(tree: &Tree, class: Node) -> bool {
-  for clause in tree.items(tree.heritage_clauses(class)) {
-    if tree.token(clause) == SyntaxKind::ExtendsKeyword {
-      let base = tree.first(tree.types(clause));
-      return base.exists() && !tree.is(skip_outer(tree, tree.expression(base)), SyntaxKind::NullKeyword);
-    }
-  }
-  return false;
-}
 
 /// The new constructor of the class. `constructor` is the one that it has, or none.
 pkg fn replace_constructor(c: &mut ClassFields, constructor: Node, class: Node) -> Node {
@@ -118,9 +107,10 @@ fn new_body(c: &mut ClassFields, constructor: Node, class: Node) -> Node {
     if path.is_empty() {
       let first = count_parameter_statements(c, &rest, 0);
       push_nodes(&mut statements, &assignments, 0, assignments.len());
-      push_visited_range(c, &mut statements, &rest, first, rest.len());
+      visit_range(c, &mut statements, &rest, first, rest.len());
     } else {
-      visit_with_values(c, &mut statements, &rest, &path, 0, &assignments);
+      let dropped = count_parameter_statements_after(c, &rest, &path);
+      visit_around_super(c, &mut statements, &rest, &path, 0, &assignments, dropped);
     }
   } else {
     if !constructor.exists() && has_base(c.work.tree(), class) {
@@ -155,28 +145,6 @@ fn gets_value(c: &ClassFields, field: Node) -> bool {
   return c.defines_fields || tree.initializer(field).exists() || is_private || is_auto_accessor(tree, field);
 }
 
-/// `super(...arguments);`
-fn new_super_statement(d: &mut Draft) -> Node {
-  let all = new_identifier_of(d, String::from_literal("arguments"));
-  let spread = new_around(d, SyntaxKind::SpreadElement, all);
-  let base = d.add(SyntaxKind::SuperKeyword);
-  let call = new_call(d, base, &one(spread));
-  return new_around(d, SyntaxKind::ExpressionStatement, call);
-}
-
-fn push_visited_range(
-  c: &mut ClassFields,
-  out: &mut Vec<Node>,
-  statements: &Vec<Node>,
-  from: i32,
-  to: i32
-) -> void {
-  for i in from..to {
-    let visited = c.visit(statements[i]);
-    push_visited(c.work.tree(), out, visited);
-  }
-}
-
 /// Where the statements end that give parameters such as `private a` to their fields. The new code for
 /// the fields does the same.
 fn count_parameter_statements(c: &ClassFields, statements: &Vec<Node>, from: i32) -> i32 {
@@ -187,39 +155,27 @@ fn count_parameter_statements(c: &ClassFields, statements: &Vec<Node>, from: i32
   return end;
 }
 
-/// Visits the statements, and adds the values of the fields after the one with `super()`. The path has
-/// the number of that statement, or of the `try` around it and of the statement in that.
-fn visit_with_values(
-  c: &mut ClassFields,
-  out: &mut Vec<Node>,
+/// How many of these statements come right after `super()`.
+fn count_parameter_statements_after(
+  c: &ClassFields,
   statements: &Vec<Node>,
-  path: &Vec<i32>,
-  depth: i32,
-  assignments: &Vec<Node>
-) -> void {
-  let at = path[depth];
-  let statement = statements[at];
-  let mut next = at + 1;
-  push_visited_range(c, out, statements, 0, at);
-  if c.work.draft.tree.is(statement, SyntaxKind::TryStatement) {
-    let block = c.work.draft.tree.try_block(statement);
-    let old = c.work.draft.tree.statements(block);
-    let mut inner = Vec<Node>::new();
-    visit_with_values(c, &mut inner, &nodes_of(c.work.tree(), old), path, depth + 1, assignments);
-    let list = c.work.draft.add_list_at(&inner, old);
-    let mut new_try_block = Change::of(block);
-    new_try_block.set_list(&mut c.work.draft, Field::Statements, list);
-    let mut change = Change::of(statement);
-    change.set(&mut c.work.draft, Field::TryBlock, new_try_block.result());
-    visit_field(c, &mut change, Field::CatchClause);
-    visit_field(c, &mut change, Field::FinallyBlock);
-    out.push(change.result());
-  } else {
-    push_visited_range(c, out, statements, at, next);
-    next = count_parameter_statements(c, statements, next);
-    push_nodes(out, assignments, 0, assignments.len());
+  path: &Vec<i32>
+) -> i32 {
+  let mut block = Node::none();
+  for depth in 0..path.len() - 1 {
+    let around = if block.exists() {
+      c.work.draft.tree.item(c.work.draft.tree.statements(block), path[depth])
+    } else {
+      statements[path[depth]]
+    };
+    block = c.work.draft.tree.try_block(around);
   }
-  push_visited_range(c, out, statements, next, statements.len());
+  let first = path[path.len() - 1] + 1;
+  if !block.exists() {
+    return count_parameter_statements(c, statements, first) - first;
+  }
+  let inner = nodes_of(c.work.tree(), c.work.draft.tree.statements(block));
+  return count_parameter_statements(c, &inner, first) - first;
 }
 
 /// Adds the statement that does what a field or a static block does.
@@ -296,7 +252,7 @@ fn replace_static_block(c: &mut ClassFields, block: Node) -> Node {
   }
   c.work.open_function();
   let mut statements = Vec<Node>::new();
-  push_visited_range(c, &mut statements, &nodes_of(c.work.tree(), old), 0, c.work.draft.tree.count(old));
+  visit_range(c, &mut statements, &nodes_of(c.work.tree(), old), 0, c.work.draft.tree.count(old));
   let start = c.work.close_function();
   let all = c.work.with_start(&statements, &start);
   let place = c.work.draft.map_place(block);
@@ -329,7 +285,7 @@ fn new_field_value(c: &mut ClassFields, field: Node, object: Node) -> Node {
 }
 
 fn new_field_assignment(c: &mut ClassFields, old_field: Node, object: Node) -> Node {
-  let field = c.with_name(old_field);
+  let field = c.with_class_name(old_field);
   let old_name = c.work.draft.tree.name(field);
   let is_static = has_modifier(c.work.tree(), field, MODIFIER_STATIC);
   let mut name = old_name;

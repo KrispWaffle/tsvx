@@ -1,72 +1,22 @@
-// `super` in static fields and blocks, whose code moves out of the class.
-//
-// There `super.a` becomes `Reflect.get(_a, "a", _b)`, where `_a` is the class that this one extends
-// and `_b` is this class.
-import std::string;
-import std::vec;
+// `super` in the static fields and blocks that move out of a class.
 import tsvx::output::class_fields;
 import tsvx::output::draft;
 import tsvx::output::make;
-import tsvx::output::pattern_values;
-import tsvx::output::patterns;
-import tsvx::output::private_names;
 import tsvx::output::rewrite;
-import tsvx::output::steps;
+import tsvx::output::static_super;
 import tsvx::output::visit;
 import tsvx::syntax::fields;
 import tsvx::syntax::kind;
-import tsvx::syntax::kind_groups;
-import tsvx::syntax::node_groups;
 import tsvx::syntax::tree;
-
-fn is_super_member(tree: &Tree, node: Node) -> bool {
-  return is_access(tree.kind(node)) && tree.is(tree.expression(node), SyntaxKind::SuperKeyword);
-}
 
 /// Whether the node is `super.a` or `super[a]` in code that moves out of the class.
 pkg fn can_replace_super(c: &ClassFields, node: Node) -> bool {
   return c.changes_private && c.scope != 0 && is_super_member(c.work.tree(), node) && is_static_code(c.work.tree(), c.member);
 }
 
-/// Whether there are variables for the two classes. Without them the code is an error.
-fn has_variables(c: &ClassFields) -> bool {
+fn variables_of(c: &ClassFields) -> ClassVariables {
   let scope = c.scopes[c.scope];
-  return scope.variable.exists() && scope.base.exists();
-}
-
-/// The name of the member as an expression, or none for `super.#a`.
-fn key_of(c: &mut ClassFields, node: Node) -> Node {
-  if c.work.draft.tree.is(node, SyntaxKind::ElementAccessExpression) {
-    return visit_node(c, c.work.draft.tree.argument_expression(node));
-  }
-  let name = c.work.draft.tree.name(node);
-  if !c.work.draft.tree.is(name, SyntaxKind::Identifier) {
-    return Node::none();
-  }
-  return new_string_from(&mut c.work.draft, name);
-}
-
-/// `Reflect.get(_a, key, _b)`
-fn new_super_read(c: &mut ClassFields, key: Node) -> Node {
-  let scope = c.scopes[c.scope];
-  let mut arguments = two(scope.base, key);
-  arguments.push(scope.variable);
-  return new_reflect_call(&mut c.work.draft, String::from_literal("get"), &arguments);
-}
-
-/// `Reflect.set(_a, key, value, _b)`
-fn new_super_write(c: &mut ClassFields, key: Node, value: Node) -> Node {
-  let scope = c.scopes[c.scope];
-  let mut arguments = two(scope.base, key);
-  arguments.push(value);
-  arguments.push(scope.variable);
-  return new_reflect_call(&mut c.work.draft, String::from_literal("set"), &arguments);
-}
-
-fn new_reflect_call(d: &mut Draft, function: String, arguments: &Vec<Node>) -> Node {
-  let reflect = new_identifier_of(d, String::from_literal("Reflect"));
-  let member = new_member_of(d, reflect, function);
-  return new_call(d, member, arguments);
+  return ClassVariables { base: scope.base, class: scope.variable };
 }
 
 /// `(void 0).a`. In a class with decorators `super` is an error in static code.
@@ -81,141 +31,58 @@ fn new_bad_super(c: &mut ClassFields, node: Node) -> Node {
   return change.result();
 }
 
+/// `super.a`, where `can_replace_super` is true.
 pkg fn replace_super_access(c: &mut ClassFields, node: Node) -> Node {
   let is_private = c.work.draft.tree.is(node, SyntaxKind::PropertyAccessExpression) && c.work.draft.tree.is(c.work.draft.tree.name(node), SyntaxKind::PrivateIdentifier);
-  if is_private || !can_replace_super(c, node) {
-    return visit_children(c, node);
-  }
-  if c.class_has(WAS_DECORATED) {
+  if c.class_has(WAS_DECORATED) && !is_private {
     return new_bad_super(c, node);
   }
-  if !has_variables(c) {
-    return visit_children(c, node);
-  }
-  let key = key_of(c, node);
-  let read = new_super_read(c, key);
-  let old = c.work.draft.tree.expression(node);
-  c.work.draft.set_original(read, old);
-  c.work.draft.put_at(read, old);
-  return read;
+  return read_super(c, variables_of(c), node);
 }
 
-/// `super.a(b)` becomes `Reflect.get(..).call(_b, b)`.
+/// `super.a(b)`
 pkg fn replace_super_call(c: &mut ClassFields, node: Node) -> Node {
-  let callee = c.work.draft.tree.expression(node);
-  let class = c.scopes[c.scope].variable;
-  if !can_replace_super(c, callee) || !class.exists() {
+  let variables = variables_of(c);
+  if !can_replace_super(c, c.work.draft.tree.expression(node)) || !variables.class.exists() {
     return visit_children(c, node);
   }
-  let function = visit_node(c, callee);
-  let visited = visit_list(c, c.work.draft.tree.arguments(node));
-  let mut arguments = one(class);
-  for argument in c.work.draft.tree.items(visited) {
-    arguments.push(argument);
-  }
-  let d = &mut c.work.draft;
-  let member = new_member_of(d, function, String::from_literal("call"));
-  let call = new_call(d, member, &arguments);
-  d.set_original(call, node);
-  d.put_at(call, node);
-  return call;
+  return call_super(c, variables, node);
 }
 
 pkg fn replace_super_tag(c: &mut ClassFields, node: Node) -> Node {
-  let tag = c.work.draft.tree.tag(node);
-  let class = c.scopes[c.scope].variable;
-  if !can_replace_super(c, tag) || !class.exists() {
+  let variables = variables_of(c);
+  if !can_replace_super(c, c.work.draft.tree.tag(node)) || !variables.class.exists() {
     return visit_children(c, node);
   }
-  let function = visit_node(c, tag);
-  let d = &mut c.work.draft;
-  let member = new_member_of(d, function, String::from_literal("bind"));
-  let bound = new_call(d, member, &one(class));
-  d.set_original(bound, node);
-  d.put_at(bound, node);
-  return with_tag(c, node, bound);
+  return tag_super(c, variables, node);
 }
 
-/// `super.a = b` becomes `(Reflect.set(_a, "a", _c = b, _b), _c)`.
+/// `super.a = b`
 pkg fn replace_super_assignment(c: &mut ClassFields, node: Node, is_discarded: bool) -> Node {
-  let left = c.work.draft.tree.left(node);
-  if c.class_has(WAS_DECORATED) {
-    let target = new_bad_super(c, left);
-    let mut change = Change::of(node);
-    change.set(&mut c.work.draft, Field::Left, target);
-    visit_field(c, &mut change, Field::Right);
-    return change.result();
+  if !c.class_has(WAS_DECORATED) {
+    return assign_super(c, variables_of(c), node, is_discarded);
   }
-  let mut key = if has_variables(c) { key_of(c, left) } else { Node::none() };
-  if !key.exists() {
-    return visit_children(c, node);
-  }
-  let operator = binary_operator(c.work.tree(), node);
-  let mut value = visit_node(c, c.work.draft.tree.right(node));
-  if operator != SyntaxKind::EqualsToken {
-    let mut again = key;
-    if !is_constant_expression(c.work.tree(), key) {
-      again = c.work.declare_short_name();
-      key = new_assignment(&mut c.work.draft, again, key);
-    }
-    let read = new_super_read(c, again);
-    c.work.draft.set_original(read, left);
-    c.work.draft.put_at(read, left);
-    value = new_binary(&mut c.work.draft, read, operator_before_equals(operator), value);
-    c.work.draft.put_at(value, node);
-  }
-  let mut result = Node::none();
-  if !is_discarded {
-    result = c.work.declare_short_name();
-    value = new_assignment(&mut c.work.draft, result, value);
-    c.work.draft.put_at(value, node);
-  }
-  let write = new_super_write(c, key, value);
-  c.work.draft.set_original(write, node);
-  c.work.draft.put_at(write, node);
-  return with_result(&mut c.work.draft, node, write, result);
+  let target = new_bad_super(c, c.work.draft.tree.left(node));
+  let mut change = Change::of(node);
+  change.set(&mut c.work.draft, Field::Left, target);
+  visit_field(c, &mut change, Field::Right);
+  return change.result();
 }
 
-/// `super.a++` becomes `(Reflect.set(_a, "a", (_c = Reflect.get(_a, "a", _b), _d = _c++, _c), _b), _d)`.
+/// `super.a++`
 pkg fn replace_super_step(
   c: &mut ClassFields,
   node: Node,
   operand: Node,
   is_discarded: bool
 ) -> Node {
-  if c.class_has(WAS_DECORATED) {
-    let target = new_bad_super(c, operand);
-    let mut change = Change::of(node);
-    change.set(&mut c.work.draft, Field::Operand, target);
-    return change.result();
+  if !c.class_has(WAS_DECORATED) {
+    return step_super(c, variables_of(c), node, operand, operand, is_discarded);
   }
-  let is_element = c.work.draft.tree.is(operand, SyntaxKind::ElementAccessExpression);
-  let is_private = !is_element && !c.work.draft.tree.is(c.work.draft.tree.name(operand), SyntaxKind::Identifier);
-  if !has_variables(c) || is_private {
-    return visit_children(c, node);
-  }
-  let mut key = Node::none();
-  let mut again = Node::none();
-  if is_element && !is_constant_expression(c.work.tree(), c.work.draft.tree.argument_expression(operand)) {
-    again = c.work.declare_short_name();
-    let value = visit_node(c, c.work.draft.tree.argument_expression(operand));
-    key = new_assignment(&mut c.work.draft, again, value);
-  } else {
-    key = if is_element {
-      c.work.draft.tree.argument_expression(operand)
-    } else {
-      key_of(c, operand)
-    };
-    again = key;
-  }
-  let read = new_super_read(c, again);
-  c.work.draft.put_at(read, operand);
-  let result = if is_discarded { Node::none() } else { c.work.declare_short_name() };
-  let value = new_stepped_value(&mut c.work, node, read, result);
-  let write = new_super_write(c, key, value);
-  c.work.draft.set_original(write, node);
-  c.work.draft.put_at(write, node);
-  return with_result(&mut c.work.draft, node, write, result);
+  let target = new_bad_super(c, operand);
+  let mut change = Change::of(node);
+  change.set(&mut c.work.draft, Field::Operand, target);
+  return change.result();
 }
 
 /// `super.a` as a target in a pattern.
@@ -223,11 +90,5 @@ pkg fn replace_super_target(c: &mut ClassFields, target: Node) -> Node {
   if c.class_has(WAS_DECORATED) {
     return new_bad_super(c, target);
   }
-  let key = if has_variables(c) { key_of(c, target) } else { Node::none() };
-  if !key.exists() {
-    return visit_children(c, target);
-  }
-  let parameter = new_short_name(&mut c.work.draft);
-  let write = new_super_write(c, key, parameter);
-  return new_setter_target(&mut c.work.draft, parameter, write);
+  return assign_super_in_pattern(c, variables_of(c), target);
 }

@@ -1,0 +1,215 @@
+// The objects and functions that go to `__esDecorate`, for the decorators of JavaScript.
+import std::string;
+import std::vec;
+import tsvx::output::draft;
+import tsvx::output::make;
+import tsvx::output::print_flags;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::tree;
+
+/// `name: value`
+pkg fn new_named_property(d: &mut Draft, name: String, value: Node) -> Node {
+  let word = new_identifier_of(d, name);
+  return new_property(d, word, value);
+}
+
+fn new_boolean(d: &mut Draft, value: bool) -> Node {
+  return d.add(if value { SyntaxKind::TrueKeyword } else { SyntaxKind::FalseKeyword });
+}
+
+pkg fn new_parameter(d: &mut Draft, name: String) -> Node {
+  let word = new_identifier_of(d, name);
+  let parameter = d.add(SyntaxKind::Parameter);
+  d.tree.attach(parameter, Field::Name, word);
+  return parameter;
+}
+
+/// `{ kind: "class", name: name, metadata: metadata }`
+pkg fn new_class_context(d: &mut Draft, name: Node, metadata: Node) -> Node {
+  let kind = new_string_of(d, String::from_literal("class"));
+  let mut properties = two(
+    new_named_property(d, String::from_literal("kind"), kind),
+    new_named_property(d, String::from_literal("name"), name)
+  );
+  properties.push(new_named_property(d, String::from_literal("metadata"), metadata));
+  return new_object(d, &properties);
+}
+
+/// What `__esDecorate` has to know about a member.
+pkg struct MemberContext {
+  // `method`, `getter`, `setter`, `accessor` or `field`.
+  pkg kind: String,
+  // The name, or an expression for it.
+  pkg key: Node,
+  // Whether `key` goes between brackets.
+  pkg is_computed: bool,
+  pkg is_static: bool,
+  pkg is_private: bool,
+  pkg can_read: bool,
+  pkg can_write: bool,
+  pkg metadata: Node,
+}
+
+/// `{ kind: "method", name: "a", static: false, private: false, access: { .. }, metadata: _metadata }`
+pkg fn new_member_context(d: &mut Draft, context: MemberContext) -> Node {
+  let key = context.key;
+  let is_computed = context.is_computed;
+  let name = if is_computed { key } else { new_string_from(d, key) };
+  let mut access = one(new_has_function(d, key, is_computed));
+  if context.can_read {
+    access.push(new_get_function(d, key, is_computed));
+  }
+  if context.can_write {
+    access.push(new_set_function(d, key, is_computed));
+  }
+  let kind = new_string_of(d, context.kind);
+  let is_static = new_boolean(d, context.is_static);
+  let is_private = new_boolean(d, context.is_private);
+  let functions = new_object(d, &access);
+  let mut properties = two(
+    new_named_property(d, String::from_literal("kind"), kind),
+    new_named_property(d, String::from_literal("name"), name)
+  );
+  properties.push(new_named_property(d, String::from_literal("static"), is_static));
+  properties.push(new_named_property(d, String::from_literal("private"), is_private));
+  properties.push(new_named_property(d, String::from_literal("access"), functions));
+  properties.push(new_named_property(d, String::from_literal("metadata"), context.metadata));
+  return new_object(d, &properties);
+}
+
+/// `has: obj => "a" in obj`
+fn new_has_function(d: &mut Draft, key: Node, is_computed: bool) -> Node {
+  let is_word = !is_computed && d.tree.is(key, SyntaxKind::Identifier);
+  let name = if is_word { new_string_from(d, key) } else { key };
+  let object = new_identifier_of(d, String::from_literal("obj"));
+  let test = new_binary(d, name, SyntaxKind::InKeyword, object);
+  let parameter = new_parameter(d, String::from_literal("obj"));
+  let function = new_arrow_function(d, &one(parameter), test);
+  return new_named_property(d, String::from_literal("has"), function);
+}
+
+/// `obj.a` or `obj[a]`
+fn new_object_member(d: &mut Draft, key: Node, is_computed: bool) -> Node {
+  let object = new_identifier_of(d, String::from_literal("obj"));
+  return if is_computed { new_element_access(d, object, key) } else { new_access(d, object, key) };
+}
+
+/// `get: obj => obj.a`
+fn new_get_function(d: &mut Draft, key: Node, is_computed: bool) -> Node {
+  let member = new_object_member(d, key, is_computed);
+  let parameter = new_parameter(d, String::from_literal("obj"));
+  let function = new_arrow_function(d, &one(parameter), member);
+  return new_named_property(d, String::from_literal("get"), function);
+}
+
+/// `set: (obj, value) => { obj.a = value; }`
+fn new_set_function(d: &mut Draft, key: Node, is_computed: bool) -> Node {
+  let member = new_object_member(d, key, is_computed);
+  let value = new_identifier_of(d, String::from_literal("value"));
+  let assignment = new_assignment(d, member, value);
+  let body = new_block_of(d, new_around(d, SyntaxKind::ExpressionStatement, assignment), false);
+  let object_parameter = new_parameter(d, String::from_literal("obj"));
+  let value_parameter = new_parameter(d, String::from_literal("value"));
+  let function = new_arrow_function(d, &two(object_parameter, value_parameter), body);
+  return new_named_property(d, String::from_literal("set"), function);
+}
+
+/// `Symbol.metadata`
+fn new_metadata_key(d: &mut Draft) -> Node {
+  let symbol = new_identifier_of(d, String::from_literal("Symbol"));
+  return new_member_of(d, symbol, String::from_literal("metadata"));
+}
+
+/// `const _metadata = typeof Symbol === "function" && Symbol.metadata ? Object.create(..) : void 0;`.
+/// `base` is the class that this one extends, or none.
+pkg fn new_metadata(d: &mut Draft, name: Node, base: Node) -> Node {
+  let mut parent = d.add(SyntaxKind::NullKeyword);
+  if base.exists() {
+    let key = new_metadata_key(d);
+    let inherited = new_element_access(d, base, key);
+    parent = new_binary(d, inherited, SyntaxKind::QuestionQuestionToken, parent);
+  }
+  let object = new_identifier_of(d, String::from_literal("Object"));
+  let create = new_member_of(d, object, String::from_literal("create"));
+  let call = new_call(d, create, &one(parent));
+  let symbol = new_identifier_of(d, String::from_literal("Symbol"));
+  let is_function = new_is_of_type(d, symbol, String::from_literal("function"));
+  let key = new_metadata_key(d);
+  let can_use = new_binary(d, is_function, SyntaxKind::AmpersandAmpersandToken, key);
+  let nothing = new_void_zero(d);
+  let value = new_conditional(d, can_use, call, nothing);
+  let variable = new_variable(d, name, value);
+  return new_variable_statement(d, &one(variable), NODE_CONST);
+}
+
+/// `if (_metadata) Object.defineProperty(class, Symbol.metadata, { .. });`
+pkg fn new_metadata_property(d: &mut Draft, class: Node, metadata: Node) -> Node {
+  let mut properties = Vec<Node>::new();
+  properties.push(new_named_property(d, String::from_literal("enumerable"), new_boolean(d, true)));
+  properties.push(new_named_property(d, String::from_literal("configurable"), new_boolean(d, true)));
+  properties.push(new_named_property(d, String::from_literal("writable"), new_boolean(d, true)));
+  properties.push(new_named_property(d, String::from_literal("value"), metadata));
+  let descriptor = new_object(d, &properties);
+  let object = new_identifier_of(d, String::from_literal("Object"));
+  let define = new_member_of(d, object, String::from_literal("defineProperty"));
+  let mut arguments = two(class, new_metadata_key(d));
+  arguments.push(descriptor);
+  let call = new_call(d, define, &arguments);
+  let statement = new_if(d, metadata, new_around(d, SyntaxKind::ExpressionStatement, call));
+  d.set_print_flags(statement, PRINT_ON_ONE_LINE);
+  return statement;
+}
+
+/// `return function.call(this, value);`, where `function` is `get` or `set` of the descriptor. The value
+/// can be none.
+fn new_forwarding(d: &mut Draft, descriptor: Node, function: String, value: Node) -> Node {
+  let object = d.add(SyntaxKind::ThisKeyword);
+  let mut arguments = one(object);
+  if value.exists() {
+    arguments.push(value);
+  }
+  let member = new_member_of(d, descriptor, function);
+  let call = new_call(d, new_member_of(d, member, String::from_literal("call")), &arguments);
+  return new_around(d, SyntaxKind::ReturnStatement, call);
+}
+
+fn new_accessor(
+  d: &mut Draft,
+  kind: SyntaxKind,
+  modifiers: NodeList,
+  name: Node,
+  parameters: &Vec<Node>,
+  statement: Node
+) -> Node {
+  let list = d.add_list(parameters);
+  let body = new_block_of(d, statement, false);
+  let accessor = d.add(kind);
+  d.tree.attach_list(accessor, Field::Modifiers, modifiers);
+  d.tree.attach(accessor, Field::Name, name);
+  d.tree.attach_list(accessor, Field::Parameters, list);
+  d.tree.attach(accessor, Field::Body, body);
+  return accessor;
+}
+
+/// `get name() { return descriptor.value; }`, for a private method that decorators can replace.
+pkg fn new_method_getter(d: &mut Draft, modifiers: NodeList, name: Node, descriptor: Node) -> Node {
+  let value = new_member_of(d, descriptor, String::from_literal("value"));
+  let statement = new_around(d, SyntaxKind::ReturnStatement, value);
+  return new_accessor(d, SyntaxKind::GetAccessor, modifiers, name, &Vec<Node>::new(), statement);
+}
+
+/// `get name() { return descriptor.get.call(this); }`
+pkg fn new_getter(d: &mut Draft, modifiers: NodeList, name: Node, descriptor: Node) -> Node {
+  let statement = new_forwarding(d, descriptor, String::from_literal("get"), Node::none());
+  return new_accessor(d, SyntaxKind::GetAccessor, modifiers, name, &Vec<Node>::new(), statement);
+}
+
+/// `set name(value) { return descriptor.set.call(this, value); }`
+pkg fn new_setter(d: &mut Draft, modifiers: NodeList, name: Node, descriptor: Node) -> Node {
+  let value = new_identifier_of(d, String::from_literal("value"));
+  let statement = new_forwarding(d, descriptor, String::from_literal("set"), value);
+  let parameter = new_parameter(d, String::from_literal("value"));
+  return new_accessor(d, SyntaxKind::SetAccessor, modifiers, name, &one(parameter), statement);
+}

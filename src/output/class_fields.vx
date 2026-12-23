@@ -24,6 +24,7 @@ import tsvx::output::facts;
 import tsvx::output::function_names;
 import tsvx::output::make;
 import tsvx::output::outer_expressions;
+import tsvx::output::pattern_targets;
 import tsvx::output::print_flags;
 import tsvx::output::private_names;
 import tsvx::output::rewrite;
@@ -186,6 +187,23 @@ impl Transform for ClassFields {
   }
 }
 
+impl ReplacesTargets for ClassFields {
+  fn replace_target(self: &mut ClassFields, target: Node) -> Node {
+    let number = private_name_of(self, target);
+    if number >= 0 {
+      return new_private_target(self, number, target);
+    }
+    if can_replace_super(self, target) {
+      return replace_super_target(self, target);
+    }
+    return visit_children(self, target);
+  }
+
+  fn with_name(self: &mut ClassFields, node: Node) -> Node {
+    return self.with_class_name(node);
+  }
+}
+
 /// What was true around a part of the code.
 struct Around {
   member: Node,
@@ -316,7 +334,11 @@ impl ClassFields {
         self.replace_access(node)
       },
       SyntaxKind::ElementAccessExpression => {
-        replace_super_access(self, node)
+        if can_replace_super(self, node) {
+          replace_super_access(self, node)
+        } else {
+          visit_children(self, node)
+        }
       },
       SyntaxKind::PrefixUnaryExpression => {
         replace_step(self, node, false)
@@ -406,14 +428,19 @@ impl ClassFields {
   /// Whether the class loses its name when it changes, so that the new code has to give it one.
   fn needs_name(self: &ClassFields, value: Node) -> bool {
     let tree = self.work.tree();
-    if !tree.is(value, SyntaxKind::ClassExpression) || has_class_name(&self.work.draft, value) {
+    if !tree.is(value, SyntaxKind::ClassExpression) || tree.name(value).exists() {
       return false;
+    }
+    for member in tree.items(tree.members(value)) {
+      if is_name_block(&self.work.draft, member) {
+        return false;
+      }
     }
     return has_moved_static(self, value);
   }
 
   /// The node, with a class in it that keeps the name that it gets from the node.
-  pkg fn with_name(self: &mut ClassFields, node: Node) -> Node {
+  pkg fn with_class_name(self: &mut ClassFields, node: Node) -> Node {
     let value = named_value(self.work.tree(), node);
     if !value.exists() || !self.needs_name(skip_outer(self.work.tree(), value)) {
       return node;
@@ -423,7 +450,7 @@ impl ClassFields {
   }
 
   fn visit_named(self: &mut ClassFields, node: Node) -> Node {
-    let named = self.with_name(node);
+    let named = self.with_class_name(node);
     return visit_children(self, named);
   }
 

@@ -16,10 +16,12 @@ import tsvx::output::helpers;
 import tsvx::output::make;
 import tsvx::output::outer_expressions;
 import tsvx::output::pattern_values;
+import tsvx::output::pattern_targets;
 import tsvx::output::patterns;
 import tsvx::output::precedence;
 import tsvx::output::print_flags;
 import tsvx::output::rewrite;
+import tsvx::output::static_super;
 import tsvx::output::steps;
 import tsvx::output::super_in_statics;
 import tsvx::output::visit;
@@ -504,7 +506,7 @@ pkg fn replace_binary(c: &mut ClassFields, node: Node, is_discarded: bool) -> No
   if !can_assign {
     return visit_children(c, node);
   }
-  let named = c.with_name(node);
+  let named = c.with_class_name(node);
   let left = c.work.draft.tree.left(named);
   let mut target = left;
   while c.work.draft.tree.is(target, SyntaxKind::PartiallyEmittedExpression) || c.work.draft.tree.is(target, SyntaxKind::ParenthesizedExpression) {
@@ -537,104 +539,8 @@ fn replace_pattern_assignment(c: &mut ClassFields, node: Node) -> Node {
   return new_sequence(&mut c.work.draft, &parts);
 }
 
-/// A pattern whose targets can be private members, as in `[this.#a] = [1]`.
-fn replace_pattern(c: &mut ClassFields, pattern: Node) -> Node {
-  let old = pattern_elements(c.work.tree(), pattern);
-  let is_array = c.work.draft.tree.is(pattern, SyntaxKind::ArrayLiteralExpression);
-  let mut elements = Vec<Node>::new();
-  for i in 0..c.work.draft.tree.count(old) {
-    let element = c.work.draft.tree.item(old, i);
-    let changed = if is_array {
-      replace_array_element(c, element)
-    } else {
-      replace_property(c, element)
-    };
-    elements.push(changed);
-  }
-  let list = c.work.changed_list(&elements, old);
-  let mut change = Change::of(pattern);
-  let field = if is_array { Field::Elements } else { Field::Properties };
-  change.set_list(&mut c.work.draft, field, list);
-  return change.result();
-}
-
-fn replace_array_element(c: &mut ClassFields, element: Node) -> Node {
-  let kind = c.work.draft.tree.kind(element);
-  if kind == SyntaxKind::SpreadElement {
-    return replace_rest(c, element);
-  }
-  if kind == SyntaxKind::OmittedExpression || !is_target(c, element) {
-    return visit_children(c, element);
-  }
-  return replace_element(c, element);
-}
-
-/// Whether something in an array can be a target of an assignment, by itself or before `=`.
-fn is_target(c: &ClassFields, element: Node) -> bool {
-  let tree = c.work.tree();
-  let is_assignment = binary_operator(tree, element) == SyntaxKind::EqualsToken;
-  return is_assignment || is_left_hand_side(tree.kind(skip_partly_printed(tree, element)));
-}
-
-fn replace_rest(c: &mut ClassFields, node: Node) -> Node {
-  let target = c.work.draft.tree.expression(node);
-  if !is_left_hand_side(c.work.draft.tree.kind(skip_partly_printed(c.work.tree(), target))) {
-    return visit_children(c, node);
-  }
-  let new_target = replace_target(c, target);
-  let mut change = Change::of(node);
-  change.set(&mut c.work.draft, Field::Expression, new_target);
-  return change.result();
-}
-
-/// `a` or `a = 1` in a pattern.
-fn replace_element(c: &mut ClassFields, node: Node) -> Node {
-  let named = c.with_name(node);
-  if binary_operator(c.work.tree(), named) != SyntaxKind::EqualsToken {
-    return replace_target(c, named);
-  }
-  let target = replace_target(c, c.work.draft.tree.left(named));
-  let mut change = Change::of(named);
-  change.set(&mut c.work.draft, Field::Left, target);
-  visit_field(c, &mut change, Field::Right);
-  return change.result();
-}
-
-fn replace_property(c: &mut ClassFields, node: Node) -> Node {
-  let kind = c.work.draft.tree.kind(node);
-  if kind == SyntaxKind::SpreadAssignment {
-    return replace_rest(c, node);
-  }
-  if kind == SyntaxKind::ShorthandPropertyAssignment {
-    let named = c.with_name(node);
-    return visit_children(c, named);
-  }
-  if kind != SyntaxKind::PropertyAssignment || !is_target(c, c.work.draft.tree.initializer(node)) {
-    return visit_children(c, node);
-  }
-  let mut change = Change::of(node);
-  visit_field(c, &mut change, Field::Name);
-  let target = replace_element(c, c.work.draft.tree.initializer(node));
-  change.set(&mut c.work.draft, Field::Initializer, target);
-  return change.result();
-}
-
-fn replace_target(c: &mut ClassFields, target: Node) -> Node {
-  if is_assignment_pattern(c.work.draft.tree.kind(target)) {
-    return replace_pattern(c, target);
-  }
-  let number = private_name_of(c, target);
-  if number >= 0 {
-    return new_private_target(c, number, target);
-  }
-  if can_replace_super(c, target) {
-    return replace_super_target(c, target);
-  }
-  return visit_children(c, target);
-}
-
 /// `({ set value(_a) { __classPrivateFieldSet(object, _A_b, _a, "f"); } }).value`
-fn new_private_target(c: &mut ClassFields, number: i32, target: Node) -> Node {
+pkg fn new_private_target(c: &mut ClassFields, number: i32, target: Node) -> Node {
   let parameter = new_name_of(&mut c.work.draft, target);
   let mut object = c.work.draft.tree.expression(target);
   let kind = c.work.draft.tree.kind(object);
@@ -726,13 +632,4 @@ pkg fn replace_tag(c: &mut ClassFields, node: Node) -> Node {
   let bind = new_member_of(&mut c.work.draft, function, String::from_literal("bind"));
   let call = new_call(&mut c.work.draft, bind, &one(object));
   return with_tag(c, node, call);
-}
-
-pkg fn with_tag(c: &mut ClassFields, node: Node, tag: Node) -> Node {
-  let mut change = Change::of(node);
-  change.set(&mut c.work.draft, Field::Tag, tag);
-  change.set(&mut c.work.draft, Field::QuestionDotToken, Node::none());
-  change.set_list(&mut c.work.draft, Field::TypeArguments, NodeList::none());
-  visit_field(c, &mut change, Field::Template);
-  return change.result();
 }

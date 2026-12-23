@@ -1,0 +1,620 @@
+// Changes decorators, as in `@a class B { @c d() {} }`, into calls.
+//
+// A class with decorators becomes a function that is called at once. The decorators run in it, in
+// `static` blocks of the class, in the order that JavaScript gives them. `experimentalDecorators` has
+// other rules, which are in another file.
+import core::cmp;
+import core::marker;
+import core::option;
+import std::string;
+import std::vec;
+import tsvx::options::compiler_options;
+import tsvx::output::decorated_classes;
+import tsvx::output::draft;
+import tsvx::output::facts;
+import tsvx::output::function_names;
+import tsvx::output::make;
+import tsvx::output::outer_expressions;
+import tsvx::output::pattern_targets;
+import tsvx::output::patterns;
+import tsvx::output::print_flags;
+import tsvx::output::rewrite;
+import tsvx::output::static_super;
+import tsvx::output::visit;
+import tsvx::syntax::declarations;
+import tsvx::syntax::decorators;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::kind_groups;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::text::names;
+
+/// The number of a class that has no decorators in it.
+pub const NOT_DECORATED : i32 = -1;
+
+/// The kinds of code that can be around a node.
+enum ScopeKind {
+  Class,
+  Member,
+  MemberName,
+  // A function, or a method of an object.
+  Function,
+}
+
+impl Copy for ScopeKind {}
+
+impl ScopeKind {
+  fn code(self: ScopeKind) -> i32 {
+    return match self {
+      ScopeKind::Class => {
+        0
+      },
+      ScopeKind::Member => {
+        1
+      },
+      ScopeKind::MemberName => {
+        2
+      },
+      ScopeKind::Function => {
+        3
+      }
+    };
+  }
+}
+
+impl PartialEq for ScopeKind {
+  fn eq(self: &ScopeKind, other: &ScopeKind) -> bool {
+    return self.code() == other.code();
+  }
+}
+
+struct Scope {
+  kind: ScopeKind,
+  // The number of the class that this is, or `NOT_DECORATED`.
+  class: i32,
+  // What `super` and `this` become, for a static field or block.
+  variables: ClassVariables,
+  // The `pending_start` of the code around it.
+  pending_start: i32,
+}
+
+impl Copy for Scope {}
+
+/// A class that has decorators, on itself or on its members.
+pkg struct DecoratedClass {
+  // The variables for what decorates the class itself, or none.
+  pkg decorators: Node,
+  pkg descriptor: Node,
+  pkg initializers: Node,
+  // What `super` and `this` become in static code. Both can be none.
+  pkg variables: ClassVariables,
+  pkg metadata: Node,
+  // The variables with the functions that decorators of methods add, or none.
+  pkg instance_initializers: Node,
+  pkg static_initializers: Node,
+  // Whether there is static code from the source, which has to run at its own place.
+  pkg has_static_code: bool,
+  pkg has_static_private: bool,
+}
+
+impl Copy for DecoratedClass {}
+
+/// The variables for a member with decorators. Some can be none.
+pkg struct MemberVariables {
+  pkg class: i32,
+  pkg is_static: bool,
+  pkg decorators: Node,
+  pkg initializers: Node,
+  pkg extra_initializers: Node,
+  pkg descriptor: Node,
+}
+
+impl Copy for MemberVariables {}
+
+/// A statement that runs the decorators of a member.
+pkg struct DecoratorStep {
+  pkg class: i32,
+  // 0 for static methods and accessors, 1 for others, 2 for static fields and 3 for others. The
+  // statements run in this order.
+  pkg order: i32,
+  pkg statement: Node,
+}
+
+impl Copy for DecoratorStep {}
+
+/// A call that has to run before the value of the next field, or at the end.
+pkg struct WaitingCall {
+  pkg class: i32,
+  pkg is_static: bool,
+  pkg call: Node,
+}
+
+impl Copy for WaitingCall {}
+
+pub struct NewDecorators {
+  pkg work: Rewrite,
+  scopes: Vec<Scope>,
+  // The number of the class that the current member is in, or `NOT_DECORATED`.
+  pkg class: i32,
+  // What `super` and `this` become in the current code.
+  pkg variables: ClassVariables,
+  // Expressions that have to run where the current member is, from `pending_start` on.
+  pkg pending: Vec<Node>,
+  pending_start: i32,
+  pkg classes: Vec<DecoratedClass>,
+  pkg members: Vec<MemberVariables>,
+  pkg steps: Vec<DecoratorStep>,
+  pkg waiting: Vec<WaitingCall>,
+  // For decorators with `this`, which is the one of the code around the class.
+  is_replacing_this: bool,
+  outer_this: Node,
+  pkg changes_private_statics: bool,
+}
+
+pkg fn no_variables() -> ClassVariables {
+  return ClassVariables { base: Node::none(), class: Node::none() };
+}
+
+/// Replaces the decorators in `file`, and gives the new file.
+pub fn replace_new_decorators(
+  work: Rewrite,
+  options: CompilerOptions,
+  file: Node
+) -> (Rewrite, Node) {
+  let can_stay = options.target >= TARGET_NEXT && options.defines_class_fields();
+  if options.experimental_decorators || can_stay {
+    return (work, file);
+  }
+  let mut t = NewDecorators {
+    work: work,
+    scopes: Vec<Scope>::new(),
+    class: NOT_DECORATED,
+    variables: no_variables(),
+    pending: Vec<Node>::new(),
+    pending_start: 0,
+    classes: Vec<DecoratedClass>::new(),
+    members: Vec<MemberVariables>::new(),
+    steps: Vec<DecoratorStep>::new(),
+    waiting: Vec<WaitingCall>::new(),
+    is_replacing_this: false,
+    outer_this: Node::none(),
+    changes_private_statics: false
+  };
+  let changed = visit_node(&mut t, file);
+  if t.changes_private_statics {
+    t.work.draft.add_print_flags(changed, CHANGES_PRIVATE_STATICS);
+  }
+  return (t.work, changed);
+}
+
+/// Whether the class or something in it has a decorator.
+pkg fn is_decorated_class(tree: &Tree, class: Node) -> bool {
+  return has_class_decorator(tree, class, false) || has_member_decorator(tree, class, false);
+}
+
+impl Transform for NewDecorators {
+  fn visit(self: &mut NewDecorators, node: Node) -> Node {
+    if self.is_replacing_this {
+      return self.replace_outer_this(node);
+    }
+    let has_this = self.variables.class.exists() && self.work.has(node, HAS_THIS);
+    let has_super = self.variables.are_known() && self.work.has(node, HAS_SUPER);
+    if !has_this && !has_super && !self.work.has(node, HAS_DECORATORS) {
+      return node;
+    }
+    return self.replace(node);
+  }
+}
+
+impl ReplacesTargets for NewDecorators {
+  fn replace_target(self: &mut NewDecorators, target: Node) -> Node {
+    if !self.can_replace_super(target) {
+      return visit_children(self, target);
+    }
+    let setter = assign_super_in_pattern(self, self.variables, target);
+    self.work.draft.set_original(setter, target);
+    self.work.draft.put_at(setter, target);
+    return setter;
+  }
+
+  fn with_name(self: &mut NewDecorators, node: Node) -> Node {
+    let value = named_value(self.work.tree(), node);
+    if !value.exists() {
+      return node;
+    }
+    let class = skip_outer(self.work.tree(), value);
+    let tree = self.work.tree();
+    let is_unnamed = tree.is(class, SyntaxKind::ClassExpression) && !tree.name(class).exists();
+    if !is_unnamed || !is_decorated_class(tree, class) {
+      return node;
+    }
+    // With a decorator on the class it goes into a variable, which would give it a name.
+    let skips_empty = !has_class_decorator(tree, class, false);
+    return keep_name(&mut self.work, node, skips_empty, Name::empty());
+  }
+}
+
+impl NewDecorators {
+  fn enter(
+    self: &mut NewDecorators,
+    kind: ScopeKind,
+    class: i32,
+    variables: ClassVariables
+  ) -> void {
+    self.scopes.push(Scope {
+      kind: kind,
+      class: class,
+      variables: variables,
+      pending_start: self.pending_start
+    });
+    self.update();
+  }
+
+  /// Leaves the innermost scope. What waits in it does not count any more.
+  pkg fn leave(self: &mut NewDecorators) -> void {
+    let scope = self.scopes[self.scopes.len() - 1];
+    if scope.kind == ScopeKind::Class || scope.kind == ScopeKind::Function {
+      self.pending.truncate(self.pending_start);
+      self.pending_start = scope.pending_start;
+    }
+    self.scopes.pop();
+    self.update();
+  }
+
+  /// Finds out what the current scope means for the code in it.
+  fn update(self: &mut NewDecorators) -> void {
+    self.class = NOT_DECORATED;
+    self.variables = no_variables();
+    let count = self.scopes.len();
+    if count == 0 {
+      return;
+    }
+    let top = self.scopes[count - 1];
+    if top.kind == ScopeKind::Class {
+      self.class = top.class;
+    } else if top.kind == ScopeKind::Member {
+      self.use_member(count - 1);
+    } else if top.kind == ScopeKind::MemberName && count >= 4 && self.scopes[count - 4].kind == ScopeKind::Member {
+      // The name of a member is code of what is around the class.
+      self.use_member(count - 4);
+    }
+  }
+
+  fn use_member(self: &mut NewDecorators, scope: i32) -> void {
+    let class = self.scopes[scope - 1].class;
+    let variables = self.scopes[scope].variables;
+    self.class = class;
+    self.variables = variables;
+  }
+
+  pkg fn enter_class(self: &mut NewDecorators, class: i32) -> void {
+    self.enter(ScopeKind::Class, class, no_variables());
+    self.pending_start = self.pending.len();
+  }
+
+  pkg fn enter_member(self: &mut NewDecorators, member: Node) -> void {
+    let is_static_code = self.work.draft.tree.is(member, SyntaxKind::ClassStaticBlockDeclaration) || self.work.draft.tree.is(member, SyntaxKind::PropertyDeclaration) && has_modifier(self.work.tree(), member, MODIFIER_STATIC);
+    let class = self.scopes[self.scopes.len() - 1].class;
+    let variables = if is_static_code && class != NOT_DECORATED {
+      self.classes[class].variables
+    } else {
+      no_variables()
+    };
+    self.enter(ScopeKind::Member, NOT_DECORATED, variables);
+  }
+
+  pkg fn enter_name(self: &mut NewDecorators) -> void {
+    self.enter(ScopeKind::MemberName, NOT_DECORATED, no_variables());
+  }
+
+  fn visit_function(self: &mut NewDecorators, node: Node) -> Node {
+    self.enter(ScopeKind::Function, NOT_DECORATED, no_variables());
+    self.pending_start = self.pending.len();
+    let changed = visit_children(self, node);
+    self.leave();
+    return changed;
+  }
+
+  /// Takes the expressions that wait in the current class.
+  pkg fn take_pending(self: &mut NewDecorators) -> Vec<Node> {
+    let mut taken = Vec<Node>::new();
+    push_nodes(&mut taken, &self.pending, self.pending_start, self.pending.len());
+    self.pending.truncate(self.pending_start);
+    return taken;
+  }
+
+  /// Takes the calls that wait for a value of a field of this class.
+  pkg fn take_waiting(self: &mut NewDecorators, class: i32, is_static: bool) -> Vec<Node> {
+    let mut taken = Vec<Node>::new();
+    let mut kept = Vec<WaitingCall>::new();
+    for i in 0..self.waiting.len() {
+      let waiting = self.waiting[i];
+      if waiting.class == class && waiting.is_static == is_static {
+        taken.push(waiting.call);
+      } else {
+        kept.push(waiting);
+      }
+    }
+    self.waiting = kept;
+    return taken;
+  }
+
+  /// Replaces `this` in a decorator, which runs in a static block of the new code.
+  pkg fn with_outer_this(self: &mut NewDecorators, expression: Node) -> Node {
+    if !self.work.has(expression, HAS_THIS) {
+      return expression;
+    }
+    self.is_replacing_this = true;
+    let changed = visit_node(self, expression);
+    self.is_replacing_this = false;
+    return changed;
+  }
+
+  /// The variable for `this`, when `with_outer_this` needed one since the last call.
+  pkg fn take_outer_this(self: &mut NewDecorators) -> Node {
+    let name = self.outer_this;
+    self.outer_this = Node::none();
+    return name;
+  }
+
+  fn replace_outer_this(self: &mut NewDecorators, node: Node) -> Node {
+    if !self.work.draft.tree.is(node, SyntaxKind::ThisKeyword) {
+      return if self.work.has(node, HAS_THIS) { visit_children(self, node) } else { node };
+    }
+    if !self.outer_this.exists() {
+      let name = new_plain_name(&mut self.work.draft, String::from_literal("_outerThis"));
+      self.outer_this = name;
+    }
+    return self.outer_this;
+  }
+
+  fn can_replace_super(self: &NewDecorators, node: Node) -> bool {
+    return self.variables.are_known() && is_super_member(self.work.tree(), node);
+  }
+
+  fn visit_named(self: &mut NewDecorators, node: Node) -> Node {
+    let named = self.with_name(node);
+    return visit_children(self, named);
+  }
+
+  fn replace(self: &mut NewDecorators, node: Node) -> Node {
+    return match self.work.draft.tree.kind(node) {
+      SyntaxKind::Decorator => {
+        Node::none()
+      },
+      SyntaxKind::ClassDeclaration => {
+        replace_class_declaration(self, node)
+      },
+      SyntaxKind::ClassExpression => {
+        replace_class_expression(self, node)
+      },
+      SyntaxKind::Parameter => {
+        self.replace_parameter(node)
+      },
+      SyntaxKind::PropertyAssignment => {
+        self.visit_named(node)
+      },
+      SyntaxKind::VariableDeclaration => {
+        self.visit_named(node)
+      },
+      SyntaxKind::BindingElement => {
+        self.visit_named(node)
+      },
+      SyntaxKind::ExportAssignment => {
+        self.visit_named(node)
+      },
+      SyntaxKind::ThisKeyword => {
+        if self.variables.class.exists() {
+          self.variables.class
+        } else {
+          node
+        }
+      },
+      SyntaxKind::ForStatement => {
+        self.replace_for(node)
+      },
+      SyntaxKind::ExpressionStatement => {
+        self.discard_inside(node)
+      },
+      SyntaxKind::BinaryExpression => {
+        self.replace_binary(node, false)
+      },
+      SyntaxKind::PrefixUnaryExpression => {
+        self.replace_step(node, false)
+      },
+      SyntaxKind::PostfixUnaryExpression => {
+        self.replace_step(node, false)
+      },
+      SyntaxKind::CallExpression => {
+        if self.variables.class.exists() && is_super_member(self.work.tree(), self.work.draft.tree.expression(node)) {
+          call_super(self, self.variables, node)
+        } else {
+          visit_children(self, node)
+        }
+      },
+      SyntaxKind::TaggedTemplateExpression => {
+        if self.variables.class.exists() && is_super_member(self.work.tree(), self.work.draft.tree.tag(node)) {
+          tag_super(self, self.variables, node)
+        } else {
+          visit_children(self, node)
+        }
+      },
+      SyntaxKind::PropertyAccessExpression => {
+        self.replace_access(node)
+      },
+      SyntaxKind::ElementAccessExpression => {
+        self.replace_access(node)
+      },
+      SyntaxKind::ComputedPropertyName => {
+        self.replace_computed_name(node)
+      },
+      SyntaxKind::MethodDeclaration => {
+        self.visit_function(node)
+      },
+      SyntaxKind::GetAccessor => {
+        self.visit_function(node)
+      },
+      SyntaxKind::SetAccessor => {
+        self.visit_function(node)
+      },
+      SyntaxKind::FunctionExpression => {
+        self.visit_function(node)
+      },
+      SyntaxKind::FunctionDeclaration => {
+        self.visit_function(node)
+      },
+      _ => {
+        visit_children(self, node)
+      }
+    };
+  }
+
+  fn replace_access(self: &mut NewDecorators, node: Node) -> Node {
+    if self.can_replace_super(node) {
+      return read_super(self, self.variables, node);
+    }
+    return visit_children(self, node);
+  }
+
+  /// A parameter loses its decorators, which are an error here.
+  fn replace_parameter(self: &mut NewDecorators, node: Node) -> Node {
+    let named = self.with_name(node);
+    let mut change = Change::of(named);
+    change.set_list(&mut self.work.draft, Field::Modifiers, NodeList::none());
+    visit_field(self, &mut change, Field::Name);
+    visit_field(self, &mut change, Field::Initializer);
+    let changed = change.result();
+    if changed == named {
+      return changed;
+    }
+    let d = &mut self.work.draft;
+    d.set_comment_place(changed, d.place(named));
+    let place = d.place_after_decorators(named);
+    d.tree.set_range(changed, place.start, place.end);
+    d.set_map_place(changed, place);
+    d.set_print_flags(d.tree.name(changed), NO_END_IN_MAP);
+    return changed;
+  }
+
+  /// Visits an expression whose value nothing uses.
+  fn visit_discarded(self: &mut NewDecorators, node: Node) -> Node {
+    if !node.exists() {
+      return node;
+    }
+    return match self.work.draft.tree.kind(node) {
+      SyntaxKind::PrefixUnaryExpression => {
+        self.replace_step(node, true)
+      },
+      SyntaxKind::PostfixUnaryExpression => {
+        self.replace_step(node, true)
+      },
+      SyntaxKind::BinaryExpression => {
+        self.replace_binary(node, true)
+      },
+      SyntaxKind::ParenthesizedExpression => {
+        self.discard_inside(node)
+      },
+      SyntaxKind::PartiallyEmittedExpression => {
+        self.discard_inside(node)
+      },
+      _ => {
+        visit_node(self, node)
+      }
+    };
+  }
+
+  /// Visits what is in parentheses or in a statement, whose value nothing uses.
+  fn discard_inside(self: &mut NewDecorators, node: Node) -> Node {
+    let inner = self.visit_discarded(self.work.draft.tree.expression(node));
+    let mut change = Change::of(node);
+    change.set(&mut self.work.draft, Field::Expression, inner);
+    return change.result();
+  }
+
+  fn replace_for(self: &mut NewDecorators, node: Node) -> Node {
+    let mut change = Change::of(node);
+    let initializer = self.visit_discarded(self.work.draft.tree.initializer(node));
+    change.set(&mut self.work.draft, Field::Initializer, initializer);
+    visit_field(self, &mut change, Field::Condition);
+    let incrementor = self.visit_discarded(self.work.draft.tree.incrementor(node));
+    change.set(&mut self.work.draft, Field::Incrementor, incrementor);
+    let body = visit_loop_body(self, self.work.draft.tree.statement(node));
+    change.set(&mut self.work.draft, Field::Statement, body);
+    return change.result();
+  }
+
+  fn replace_binary(self: &mut NewDecorators, node: Node, is_discarded: bool) -> Node {
+    let operator = binary_operator(self.work.tree(), node);
+    let left = self.work.draft.tree.left(node);
+    let mut change = Change::of(node);
+    if is_destructuring_assignment(self.work.tree(), node) {
+      let pattern = replace_pattern(self, left);
+      change.set(&mut self.work.draft, Field::Left, pattern);
+      visit_field(self, &mut change, Field::Right);
+      return change.result();
+    }
+    if operator == SyntaxKind::CommaToken {
+      let first = self.visit_discarded(left);
+      change.set(&mut self.work.draft, Field::Left, first);
+      let old_right = self.work.draft.tree.right(node);
+      let right = if is_discarded {
+        self.visit_discarded(old_right)
+      } else {
+        visit_node(self, old_right)
+      };
+      change.set(&mut self.work.draft, Field::Right, right);
+      return change.result();
+    }
+    if !is_assignment_operator(operator) {
+      return visit_children(self, node);
+    }
+    let named = self.with_name(node);
+    if named == node && self.can_replace_super(left) {
+      return assign_super(self, self.variables, node, is_discarded);
+    }
+    return visit_children(self, named);
+  }
+
+  fn replace_step(self: &mut NewDecorators, node: Node, is_discarded: bool) -> Node {
+    let operand = skip_parentheses(self.work.tree(), self.work.draft.tree.operand(node));
+    if is_step(self.work.tree(), node) && self.can_replace_super(operand) {
+      return step_super(self, self.variables, node, operand, node, is_discarded);
+    }
+    return visit_children(self, node);
+  }
+
+  /// Visits the name of a member. What waits runs before it.
+  pkg fn replace_computed_name(self: &mut NewDecorators, name: Node) -> Node {
+    let mut key = visit_node(self, self.work.draft.tree.expression(name));
+    if !is_constant_expression(self.work.tree(), key) {
+      let pending = self.take_pending();
+      key = with_values_before(&mut self.work.draft, &pending, key);
+    }
+    let mut change = Change::of(name);
+    change.set(&mut self.work.draft, Field::Expression, key);
+    return change.result();
+  }
+}
+
+/// `(a, b, expression)`. The expression can be none.
+pkg fn with_values_before(d: &mut Draft, values: &Vec<Node>, expression: Node) -> Node {
+  if values.is_empty() {
+    return expression;
+  }
+  let mut all = Vec<Node>::with_capacity(values.len() + 1);
+  push_nodes(&mut all, values, 0, values.len());
+  if !expression.exists() {
+    return new_sequence(d, &all);
+  }
+  if !d.tree.is(expression, SyntaxKind::ParenthesizedExpression) {
+    all.push(expression);
+    return new_sequence(d, &all);
+  }
+  all.push(d.tree.expression(expression));
+  let sequence = new_sequence(d, &all);
+  let mut change = Change::of(expression);
+  change.set(d, Field::Expression, sequence);
+  return change.result();
+}
