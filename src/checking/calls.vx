@@ -1,5 +1,55 @@
 // Calls: `f(a)`, `new A(b)`, `` f`text` ``, decorators, and `a instanceof B` when `B` says how that works.
+import core::option;
 import std::vec;
+import tsvx::binding::symbols;
+import tsvx::checking::arrays;
+import tsvx::checking::call_errors;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::class_bases;
+import tsvx::checking::combined_members;
+import tsvx::checking::contextual_functions;
+import tsvx::checking::declared_types;
+import tsvx::checking::decorator_signatures;
+import tsvx::checking::each_type;
+import tsvx::checking::entity_names;
+import tsvx::checking::expressions;
+import tsvx::checking::generic_arguments;
+import tsvx::checking::global_types;
+import tsvx::checking::identifiers;
+import tsvx::checking::indexed_access;
+import tsvx::checking::iterations;
+import tsvx::checking::late_members;
+import tsvx::checking::later;
+import tsvx::checking::missing_properties;
+import tsvx::checking::module_names;
+import tsvx::checking::module_values;
+import tsvx::checking::optional_types;
+import tsvx::checking::overloads;
+import tsvx::checking::parameters;
+import tsvx::checking::promises;
+import tsvx::checking::properties;
+import tsvx::checking::reduced_types;
+import tsvx::checking::relations;
+import tsvx::checking::signature_instances;
+import tsvx::checking::signatures;
+import tsvx::checking::symbol_types;
+import tsvx::checking::this_and_super;
+import tsvx::checking::type_nodes;
+import tsvx::checking::type_text;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::declarations;
+import tsvx::syntax::decorators;
+import tsvx::syntax::kind;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::optional_chains;
+import tsvx::syntax::tree;
+import tsvx::text::bytes;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
 
 /// The type of `f(a)` or `new A(b)`.
 pub fn check_call(c: &mut Checker, node: Node, mode: i32) -> Type {
@@ -95,7 +145,7 @@ pub fn check_import_call(c: &mut Checker, node: Node) -> Type {
   if count > 1 {
     attributes = check_import_options(c, c.tree.item(list, 1));
   }
-  if is_source_import(&c.tree, node) {
+  if is_source_import(c, node) {
     let source = library_type(c, "AbstractModuleSource");
     return promise_result(c, node, source);
   }
@@ -132,9 +182,10 @@ fn check_import_options(c: &mut Checker, node: Node) -> Type {
   return type_of_property(c, t, name_of(c, "with"));
 }
 
-fn is_source_import(tree: &Tree, call: Node) -> bool {
-  let called = tree.expression(call);
-  return tree.is(called, SyntaxKind::MetaProperty) && is_word(tree, tree.name(called), NAME_SOURCE);
+// Whether it is `import.source("..")`.
+fn is_source_import(c: &Checker, call: Node) -> bool {
+  let called = c.tree.expression(call);
+  return c.tree.is(called, SyntaxKind::MetaProperty) && is_text(&text_of(c, c.tree.text(c.tree.name(called))), "source");
 }
 
 // Which signature a call means.
@@ -293,7 +344,8 @@ fn resolve_new(c: &mut Checker, node: Node, mode: i32) -> Signature {
     }
     return resolve_untyped(c, node);
   }
-  let constructs = c.signature_lists.elements(signatures_of_type(c, t, true));
+  let own_signatures = signatures_of_type(c, t, true);
+  let constructs = c.signature_lists.elements(own_signatures);
   if !constructs.is_empty() {
     if report_hidden_constructor(c, node, &constructs) {
       return resolve_wrong(c, node);
@@ -305,7 +357,8 @@ fn resolve_new(c: &mut Checker, node: Node, mode: i32) -> Signature {
     }
     return resolve_call(c, node, &constructs, SIGNATURE_NONE, Option<Message>::None, mode);
   }
-  let calls = c.signature_lists.elements(signatures_of_type(c, t, false));
+  let signatures = signatures_of_type(c, t, false);
+  let calls = c.signature_lists.elements(signatures);
   if calls.is_empty() {
     report_not_callable(c, class, t, true);
     return resolve_wrong(c, node);
@@ -435,12 +488,8 @@ fn resolve_decorator(c: &mut Checker, node: Node, mode: i32) -> Signature {
   }
   let message = message_for_decorator(&c.tree, node);
   if candidates.is_empty() {
-    let mut whole = message_at(c, called, message, Vec<Vec<u8>>::new());
     let reason = why_not_callable(c, called, apparent, false);
-    whole.start = reason.start;
-    whole.length = reason.length;
-    whole.explain(reason);
-    let number = add_error(c, whole);
+    let number = add_error(c, reason.under(message, Vec<Vec<u8>>::new()));
     explain_namespace_import(c, apparent, false, number);
     return resolve_wrong(c, node);
   }

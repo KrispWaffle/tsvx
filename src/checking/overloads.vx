@@ -3,7 +3,65 @@
 // Each signature is tried in the order of the declarations. The first one that the arguments fit to is
 // taken. Functions among the arguments can need the types of the parameters, so they are left out at
 // first and looked at again when the others fit.
+import core::option;
 import std::vec;
+import tsvx::binding::symbols;
+import tsvx::checking::arrays;
+import tsvx::checking::call_arguments;
+import tsvx::checking::call_errors;
+import tsvx::checking::calls;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::combined_properties;
+import tsvx::checking::comparison;
+import tsvx::checking::constraints;
+import tsvx::checking::contextual_functions;
+import tsvx::checking::contextual_types;
+import tsvx::checking::each_type;
+import tsvx::checking::elaborate;
+import tsvx::checking::expressions;
+import tsvx::checking::facts_of_types;
+import tsvx::checking::index_infos;
+import tsvx::checking::infer_types;
+import tsvx::checking::inference;
+import tsvx::checking::instantiate;
+import tsvx::checking::intersections;
+import tsvx::checking::late_members;
+import tsvx::checking::later;
+import tsvx::checking::made_nodes;
+import tsvx::checking::mappers;
+import tsvx::checking::optional_types;
+import tsvx::checking::parameters;
+import tsvx::checking::promises;
+import tsvx::checking::reduced_types;
+import tsvx::checking::relations;
+import tsvx::checking::signature_instances;
+import tsvx::checking::signatures;
+import tsvx::checking::symbol_types;
+import tsvx::checking::tuples;
+import tsvx::checking::type_nodes;
+import tsvx::checking::type_references;
+import tsvx::checking::type_text;
+import tsvx::checking::unions;
+import tsvx::checking::widening;
+import tsvx::diagnostics::diagnostic;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::declarations;
+import tsvx::syntax::kind;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::numbered;
+import tsvx::syntax::optional_chains;
+import tsvx::syntax::tree;
+import tsvx::text::bytes;
+import tsvx::text::characters;
+import tsvx::types::cache;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+import tsvx::types::relation;
+import tsvx::types::type_flags;
+import tsvx::types::types;
 
 /// One search for the signature that a call means.
 pub struct CallSearch {
@@ -151,7 +209,7 @@ fn signature_in_chain(c: &mut Checker, signature: Signature, chain: i32) -> Sign
   if c.types.signature(signature).flags & SIGNATURE_CALL_CHAIN_FLAGS == chain {
     return signature;
   }
-  let key = key2(CACHED_CHAIN_SIGNATURE, signature, TypeFlagsOf { flags: chain });
+  let key = key2(CACHED_CHAIN_SIGNATURE, signature, chain);
   if c.cache.has(key) {
     return Signature::of_number(c.cache.number(key));
   }
@@ -284,7 +342,7 @@ fn has_right_count(c: &mut Checker, search: &CallSearch, signature: Signature) -
   if kind == SyntaxKind::TaggedTemplateExpression {
     let template = c.tree.template(node);
     let last = if c.tree.is(template, SyntaxKind::TemplateExpression) { c.tree.literal(c.tree.last(c.tree.template_spans(template))) } else { template };
-    is_unfinished = c.tree.is_missing(last) || c.tree.has_token_flag(last, UNTERMINATED);
+    is_unfinished = c.tree.is_missing(last) || is_open_template(c, last);
   } else if kind == SyntaxKind::Decorator {
     count = decorator_argument_count(c, node, signature);
   } else if kind == SyntaxKind::BinaryExpression {
@@ -324,6 +382,12 @@ fn has_right_count(c: &mut Checker, search: &CallSearch, signature: Signature) -
     }
   }
   return true;
+}
+
+// Whether the closing `` ` `` is missing.
+fn is_open_template(c: &Checker, node: Node) -> bool {
+  let text = &c.program.files.get_ref(file_of(c, node)).text;
+  return code_at(text, c.tree.end(node) - 1) != BACKTICK;
 }
 
 /// How many arguments a decorator gets when the program runs.
@@ -461,7 +525,7 @@ fn note_count_of_rest(c: &mut Checker, search: &CallSearch, rest: Type, start: i
     }
   }
   let mut inference = inference_at(c, context, place);
-  inference.implied_arity = search.arguments.len() - start;
+  inference.implied_count = search.arguments.len() - start;
   set_inference(c, context, place, inference);
 }
 
@@ -488,7 +552,7 @@ fn infer_from_expected_result(c: &mut Checker, node: Node, signature: Signature,
     let function = single_call_signature(c, instance);
     let mut source = instance;
     if function.exists() && is_generic_signature(c, function) {
-      let own = signature_with_own_parameters(c, function);
+      let own = signature_with_arguments(c, function, &type_parameters_of(c, function), false);
       source = type_of_signature(c, own);
     }
     infer_types(c, context, source, result, PRIORITY_RETURN_TYPE);
@@ -500,11 +564,8 @@ fn infer_from_expected_result(c: &mut Checker, node: Node, signature: Signature,
   let outer_mapper = if outer.exists() { outer_returned_mapper(c, outer) } else { Mapper::none() };
   let source = instantiate_type(c, expected, outer_mapper);
   infer_types(c, returned, source, result, PRIORITY_RETURN_TYPE);
-  let mut mapper = Mapper::none();
-  if has_some_inference(c, returned) {
-    let found = clone_found_part(c, returned);
-    mapper = if found.exists() { fixing_mapper(c, found) } else { mapper };
-  }
+  let found = clone_found_part(c, returned);
+  let mapper = if found.exists() { fixing_mapper(c, found) } else { Mapper::none() };
   set_returned_mapper(c, context, mapper);
 }
 
@@ -647,8 +708,7 @@ fn hint_at_await(c: &mut Checker, place: Node, source: Type, target: Type, relat
   let awaited = awaited_type_of_promise(c, source);
   if awaited.exists() && is_related_to(c, awaited, target, relation) {
     let hint = message_at(c, place, Message::Did_you_forget_to_use_await, Vec<Vec<u8>>::new());
-    let first = errors.get_mut(0);
-    first.relate(hint);
+    errors[0].relate(hint);
   }
 }
 
@@ -806,4 +866,31 @@ fn element_of_rest(c: &mut Checker, signature: Signature) -> Type {
   }
   let number = c.number_type;
   return type_of_index(c, rest, number);
+}
+
+/// Whether the arguments of the search fit to another signature.
+pub fn would_fit(c: &mut Checker, search: &CallSearch, signature: Signature) -> bool {
+  let mut candidates = Vec<Signature>::new();
+  candidates.push(signature);
+  let mut other = CallSearch {
+    node: search.node,
+    arguments: copy_nodes(&search.arguments),
+    type_arguments: search.type_arguments,
+    candidates: candidates,
+    mode: search.mode,
+    is_only_one: !is_generic_signature(c, signature),
+    is_recursive: search.is_recursive,
+    with_wrong_argument: Vec<Signature>::new(),
+    with_wrong_count: Signature::none(),
+    with_wrong_type_argument: Signature::none()
+  };
+  return choose_signature(c, &mut other, Relation::Assignable).exists();
+}
+
+fn copy_nodes(nodes: &Vec<Node>) -> Vec<Node> {
+  let mut copy = Vec<Node>::with_capacity(nodes.len());
+  for node in nodes.iter() {
+    copy.push(*node);
+  }
+  return copy;
 }

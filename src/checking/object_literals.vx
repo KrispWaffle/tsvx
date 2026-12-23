@@ -1,0 +1,406 @@
+// The types of object literals: `{ a: 1, [key]: 2, ...rest, f() {} }`.
+import std::vec;
+
+// The properties since the last `...` in the literal.
+struct LiteralPart {
+  node: Node,
+  // Whether the literal is a pattern: `({ a, b } = value)`.
+  is_pattern: bool,
+  is_readonly: bool,
+  // The type that the context expects, or none.
+  wanted: Type,
+  flags: i32,
+  scope: Scope,
+  members: Vec<Symbol>,
+  // The members before this place are not in the index signatures.
+  offset: i32,
+  has_strings: bool,
+  has_numbers: bool,
+  has_symbols: bool,
+}
+
+/// The type of an object literal.
+pub fn check_object_literal(c: &mut Checker, node: Node, mode: i32) -> Type {
+  let symbol = c.nodes.symbol(node);
+  let list = c.tree.properties(node);
+  let exports = c.symbols.exports(symbol);
+  if c.tree.count(list) == 0 && c.symbols.count(exports) != 0 {
+    let holder = plain_object_type(c, symbol, exports);
+    if is_script_object(c, node) {
+      c.types.add_object_flags(holder, OBJECT_JS_LITERAL);
+    }
+    return holder;
+  }
+  check_later(c, node);
+  let is_pattern = is_assignment_target(&c.tree, node);
+  check_object_literal_grammar(c, node, is_pattern);
+  keep_expected_type(c, node);
+  let mut part = LiteralPart {
+    node: node,
+    is_pattern: is_pattern,
+    is_readonly: is_const_context(c, node),
+    wanted: expected_type(c, node, CONTEXT_NONE),
+    flags: OBJECT_FRESH_LITERAL,
+    scope: c.symbols.add_scope(),
+    members: Vec<Symbol>::new(),
+    offset: 0,
+    has_strings: false,
+    has_numbers: false,
+    has_symbols: false
+  };
+  for property in c.tree.nodes_of(list) {
+    check_name_if_computed(c, property);
+  }
+  let all = c.symbols.add_scope();
+  let mut spread = c.empty_object_type;
+  for property in c.tree.nodes_of(list) {
+    if c.tree.is(property, SyntaxKind::SpreadAssignment) {
+      if !part.members.is_empty() {
+        spread = add_part(c, &mut part, spread);
+      }
+      spread = add_spread(c, &mut part, spread, property, all, mode);
+    } else {
+      add_member(c, &mut part, property, all, mode);
+    }
+  }
+  stop_expecting(c);
+  if is_error_type(c, spread) {
+    return c.error_type;
+  }
+  if spread == c.empty_object_type {
+    return type_of_part(c, &part);
+  }
+  if !part.members.is_empty() {
+    spread = add_part(c, &mut part, spread);
+  }
+  // A type without properties stands for the literal without the spread parts.
+  if spread == c.empty_object_type {
+    return type_of_part(c, &part);
+  }
+  if !c.types.is(spread, TYPE_UNION) || !has_member(c, spread, c.empty_object_type) {
+    return spread;
+  }
+  let empty = c.empty_object_type;
+  let own = type_of_part(c, &part);
+  return map_type(c, spread, |_k: &mut Checker, one: Type| if one == empty { own } else { one });
+}
+
+fn has_member(c: &Checker, union: Type, t: Type) -> bool {
+  for part in c.lists.elements(c.types.types_of(union)) {
+    if part == t {
+      return true;
+    }
+  }
+  return false;
+}
+
+fn check_name_if_computed(c: &mut Checker, property: Node) -> Type {
+  let name = c.tree.name(property);
+  return if c.tree.is(name, SyntaxKind::ComputedPropertyName) { check_computed_name(c, name) } else { Type::none() };
+}
+
+// Whether the code can add properties to the object later, as JavaScript does.
+fn is_script_object(c: &Checker, node: Node) -> bool {
+  return c.tree.has_flag(node, NODE_JAVASCRIPT_FILE) && !c.tree.has_flag(node, NODE_JSON_FILE);
+}
+
+fn add_member(c: &mut Checker, part: &mut LiteralPart, node: Node, all: Scope, mode: i32) -> void {
+  let key = check_name_if_computed(c, node);
+  let mut member = symbol_of(c, node);
+  let kind = c.tree.kind(node);
+  if kind == SyntaxKind::GetAccessor || kind == SyntaxKind::SetAccessor {
+    check_later(c, node);
+  } else {
+    let t = type_of_member(c, node, part.is_pattern, mode);
+    part.flags |= c.types.object_flags(t) & OBJECT_PROPAGATING_FLAGS;
+    member = property_for(c, part, node, member, key, t);
+    if c.strict_null_checks {
+      c.symbols.put(all, c.symbols.name(member), member);
+    }
+    note_for_inference(c, part, node, t, mode);
+  }
+  if !key.exists() || can_name_property(c, key) {
+    c.symbols.put(part.scope, c.symbols.name(member), member);
+  } else {
+    let keys = c.string_number_symbol_type;
+    if is_type_assignable_to(c, key, keys) {
+      note_open_key(c, part, key);
+    }
+  }
+  part.members.push(member);
+}
+
+fn type_of_member(c: &mut Checker, node: Node, is_pattern: bool, mode: i32) -> Type {
+  return match c.tree.kind(node) {
+    SyntaxKind::PropertyAssignment => {
+      check_property_assignment(c, node, mode)
+    },
+    SyntaxKind::ShorthandPropertyAssignment => {
+      check_shorthand_property(c, node, is_pattern, mode)
+    },
+    _ => {
+      check_object_method(c, node, mode)
+    }
+  };
+}
+
+// The property of the type for a member of the literal.
+fn property_for(
+  c: &mut Checker,
+  part: &LiteralPart,
+  node: Node,
+  member: Symbol,
+  key: Type,
+  t: Type
+) -> Symbol {
+  let readonly = if part.is_readonly { MADE_READONLY } else { 0 };
+  let made = c.symbols.add_like(member, c.symbols.flags(member) | SYMBOL_PROPERTY);
+  let has_key = key.exists() && can_name_property(c, key);
+  if has_key {
+    let name = property_name_of(c, key);
+    c.symbols.set_name(made, name);
+  }
+  set_made_flags(c, made, if has_key { readonly | MADE_LATE } else { readonly });
+  let links = c.values.edit(made);
+  links.set_resolved(t);
+  links.set_target(member);
+  if has_key {
+    links.set_name(key);
+  }
+  if part.is_pattern && has_default_value(&c.tree, node) {
+    c.symbols.add_flags(made, SYMBOL_OPTIONAL);
+  } else if is_for_pattern(c, part.wanted) && !c.types.has(part.wanted, OBJECT_OBJECT_LITERAL_PATTERN_WITH_COMPUTED_PROPERTIES) {
+    let implied = property_of_type(c, part.wanted, c.symbols.name(member));
+    let strings = c.string_type;
+    if implied.exists() {
+      c.symbols.add_flags(made, c.symbols.flags(implied) & SYMBOL_OPTIONAL);
+    } else if !info_of_type(c, part.wanted, strings).exists() {
+      let text = symbol_text(c, member);
+      let whole = type_text(c, part.wanted);
+      error2(c, c.tree.name(node), Message::Object_literal_may_only_specify_known_properties_and_0_does_not_exist_in_type_1, text, whole);
+    }
+  }
+  return made;
+}
+
+// Whether the expected type is the one of a pattern such as `{ a, b = 1 }`.
+fn is_for_pattern(c: &Checker, wanted: Type) -> bool {
+  if !wanted.exists() {
+    return false;
+  }
+  let kind = c.tree.kind(c.type_patterns.get(wanted));
+  return kind == SyntaxKind::ObjectBindingPattern || kind == SyntaxKind::ObjectLiteralExpression;
+}
+
+fn has_default_value(tree: &Tree, node: Node) -> bool {
+  return match tree.kind(node) {
+    SyntaxKind::BindingElement => {
+      tree.initializer(node).exists()
+    },
+    SyntaxKind::PropertyAssignment => {
+      has_default_value(tree, tree.initializer(node))
+    },
+    SyntaxKind::ShorthandPropertyAssignment => {
+      tree.object_assignment_initializer(node).exists()
+    },
+    SyntaxKind::BinaryExpression => {
+      tree.is(tree.operator_token(node), SyntaxKind::EqualsToken)
+    },
+    _ => {
+      false
+    }
+  };
+}
+
+// What is known of this property can already say something about type parameters in the next ones.
+fn note_for_inference(c: &mut Checker, part: &LiteralPart, node: Node, t: Type, mode: i32) -> void {
+  let kind = c.tree.kind(node);
+  let can_infer = part.wanted.exists() && mode & MODE_INFERENTIAL != 0 && mode & MODE_SKIP_CONTEXT_SENSITIVE == 0;
+  if !can_infer || kind == SyntaxKind::ShorthandPropertyAssignment || !is_context_sensitive(c, node) {
+    return;
+  }
+  let context = inference_around(c, part.node);
+  add_inference_site(c, context, if kind == SyntaxKind::PropertyAssignment { c.tree.initializer(node) } else { node }, t);
+}
+
+// Notes a name that is only known as a text, number or symbol.
+fn note_open_key(c: &mut Checker, part: &mut LiteralPart, key: Type) -> void {
+  let number = c.number_type;
+  let symbol = c.symbol_type;
+  if is_type_assignable_to(c, key, number) {
+    part.has_numbers = true;
+  } else if is_type_assignable_to(c, key, symbol) {
+    part.has_symbols = true;
+  } else {
+    part.has_strings = true;
+  }
+}
+
+fn type_of_part(c: &mut Checker, part: &LiteralPart) -> Type {
+  let mut infos = Vec<IndexInfo>::new();
+  if part.has_strings || part.has_numbers || part.has_symbols {
+    let mut members = Vec<Symbol>::new();
+    for i in part.offset..part.members.len() {
+      members.push(part.members[i]);
+    }
+    if part.has_strings {
+      infos.push(info_of_members(c, part.is_readonly, &members, c.string_type));
+    }
+    if part.has_numbers {
+      infos.push(info_of_members(c, part.is_readonly, &members, c.number_type));
+    }
+    if part.has_symbols {
+      infos.push(info_of_members(c, part.is_readonly, &members, c.symbol_type));
+    }
+  }
+  let mut flags = part.flags | OBJECT_OBJECT_LITERAL | OBJECT_CONTAINS_OBJECT_OR_ARRAY_LITERAL;
+  if !part.wanted.exists() && is_script_object(c, part.node) {
+    flags |= OBJECT_JS_LITERAL;
+  }
+  if part.is_pattern && !infos.is_empty() {
+    flags |= OBJECT_OBJECT_LITERAL_PATTERN_WITH_COMPUTED_PROPERTIES;
+  }
+  let mut members_of_it = only_properties(part.scope);
+  members_of_it.infos = info_list(c, &infos);
+  let made = anonymous_type(c, c.nodes.symbol(part.node), members_of_it);
+  c.types.add_object_flags(made, flags);
+  if part.is_pattern {
+    let pattern = c.type_patterns.edit(made);
+    *pattern = part.node;
+  }
+  return made;
+}
+
+// Adds the properties up to here to what was spread before, and starts anew.
+fn add_part(c: &mut Checker, part: &mut LiteralPart, spread: Type) -> Type {
+  let own = type_of_part(c, part);
+  let joined = spread_type(c, spread, own, object_of(c, part));
+  part.members.clear();
+  let scope = c.symbols.add_scope();
+  part.scope = scope;
+  part.has_strings = false;
+  part.has_numbers = false;
+  part.has_symbols = false;
+  return joined;
+}
+
+fn object_of(c: &Checker, part: &LiteralPart) -> SpreadObject {
+  return SpreadObject {
+    symbol: c.nodes.symbol(part.node),
+    flags: part.flags,
+    is_readonly: part.is_readonly
+  };
+}
+
+fn add_spread(
+  c: &mut Checker,
+  part: &mut LiteralPart,
+  before: Type,
+  node: Node,
+  all: Scope,
+  mode: i32
+) -> Type {
+  let value = check_expression_with(c, c.tree.expression(node), mode & MODE_INFERENTIAL);
+  let t = reduced_type(c, value);
+  if !is_valid_spread_type(c, t) {
+    error(c, node, Message::Spread_types_may_only_be_created_from_object_types);
+    return c.error_type;
+  }
+  let merged = join_with_empty(c, t, part.is_readonly);
+  if c.strict_null_checks {
+    check_overwritten(c, merged, all, node);
+  }
+  part.offset = part.members.len();
+  if is_error_type(c, before) {
+    return before;
+  }
+  return spread_type(c, before, merged, object_of(c, part));
+}
+
+// Reports `a` in `{ a: 1, ...b }` when `b` always has an `a`.
+fn check_overwritten(c: &mut Checker, t: Type, all: Scope, spread: Node) -> void {
+  if c.symbols.count(all) == 0 {
+    return;
+  }
+  let properties = properties_of_type(c, t);
+  for property in c.symbol_lists.elements(properties) {
+    if c.symbols.has_flag(property, SYMBOL_OPTIONAL) || made_flags(c, property) & MADE_PARTIAL != 0 {
+      continue;
+    }
+    let left = c.symbols.find(all, c.symbols.name(property));
+    if left.exists() {
+      let text = text_of(c, c.symbols.name(left));
+      let number = error1(c, c.symbols.value_declaration(left), Message::X_0_is_specified_more_than_once_so_this_usage_will_be_overwritten, text);
+      relate(c, number, spread, Message::This_spread_always_overwrites_this_property, Vec<Vec<u8>>::new());
+    }
+  }
+}
+
+// The members.
+
+/// The type of the value in `a: value`.
+pub fn check_property_assignment(c: &mut Checker, node: Node, mode: i32) -> Type {
+  check_name_if_computed(c, node);
+  return check_member_value(c, node, c.tree.initializer(node), mode);
+}
+
+/// The type of the property `a` of `{ a }`, or of `{ a = 1 }` in a pattern.
+pub fn check_shorthand_property(c: &mut Checker, node: Node, in_pattern: bool, mode: i32) -> Type {
+  let fallback = c.tree.object_assignment_initializer(node);
+  let value = if !in_pattern && fallback.exists() { fallback } else { c.tree.name(node) };
+  return check_member_value(c, node, value, mode);
+}
+
+fn check_member_value(c: &mut Checker, node: Node, value: Node, mode: i32) -> Type {
+  let t = check_mutable_value(c, value, mode);
+  let written = c.tree.type_node(node);
+  if !written.exists() {
+    return t;
+  }
+  let declared = type_from_node(c, written);
+  check_value_assignable(c, t, declared, node, value, Option<Message>::None);
+  return declared;
+}
+
+/// The type of `f` in `{ f() {} }`.
+pub fn check_object_method(c: &mut Checker, node: Node, mode: i32) -> Type {
+  check_method_grammar(c, node);
+  check_name_if_computed(c, node);
+  let t = check_function(c, node, mode);
+  return instance_for_context(c, node, t, mode);
+}
+
+/// The type of the expression in the name `[a]`.
+pub fn check_computed_name(c: &mut Checker, node: Node) -> Type {
+  let known = c.node_links.get(node).resolved;
+  if known.exists() {
+    return known;
+  }
+  let expression = c.tree.expression(node);
+  if is_misread_mapped_type(&c.tree, node) {
+    let wrong = c.error_type;
+    c.node_links.edit(node).set_resolved(wrong);
+    return wrong;
+  }
+  let circular = c.circular_constraint_type;
+  c.node_links.edit(node).set_resolved(circular);
+  let value = check_expression(c, expression);
+  let t = regular_type(c, value);
+  c.node_links.edit(node).set_resolved(t);
+  let keys = c.string_number_symbol_type;
+  let is_key = !c.types.is(t, TYPE_NULLABLE) && (fits_to_kind(c, t, TYPE_STRING_LIKE | TYPE_NUMBER_LIKE | TYPE_SYMBOL_LIKE) || is_type_assignable_to(c, t, keys));
+  if !is_key {
+    error(c, node, Message::A_computed_property_name_must_be_of_type_string_number_symbol_or_any);
+  }
+  return t;
+}
+
+// Whether it is `[K in T]` where no mapped type can be.
+fn is_misread_mapped_type(tree: &Tree, name: Node) -> bool {
+  let expression = tree.expression(name);
+  let member = tree.parent(name);
+  let kind = tree.kind(tree.parent(member));
+  let can_be = kind == SyntaxKind::TypeLiteral || is_class(kind) || kind == SyntaxKind::InterfaceDeclaration;
+  let is_in = tree.is(expression, SyntaxKind::BinaryExpression) && tree.is(tree.operator_token(expression), SyntaxKind::InKeyword);
+  return can_be && is_in && !is_accessor(tree.kind(member));
+}

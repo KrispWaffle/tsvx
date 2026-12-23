@@ -1,5 +1,57 @@
 // `a.b`, `a?.b`, `a[b]`, `a.#b`, and `a.b` in `typeof a.b`.
-import std::vec;
+import core::marker;
+import tsvx::binding::flow;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::access_errors;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::class_bases;
+import tsvx::checking::constraints;
+import tsvx::checking::declaration_types;
+import tsvx::checking::declared_before_use;
+import tsvx::checking::declared_types;
+import tsvx::checking::each_type;
+import tsvx::checking::expressions;
+import tsvx::checking::find_name;
+import tsvx::checking::generic_types;
+import tsvx::checking::identifiers;
+import tsvx::checking::index_infos;
+import tsvx::checking::indexed_access;
+import tsvx::checking::keys;
+import tsvx::checking::late_members;
+import tsvx::checking::later;
+import tsvx::checking::literals;
+import tsvx::checking::mapped_types;
+import tsvx::checking::mappers;
+import tsvx::checking::merge_symbols;
+import tsvx::checking::missing_properties;
+import tsvx::checking::names_in_code;
+import tsvx::checking::optional_types;
+import tsvx::checking::properties;
+import tsvx::checking::reduced_types;
+import tsvx::checking::relations;
+import tsvx::checking::symbol_types;
+import tsvx::checking::this_and_super;
+import tsvx::checking::type_text;
+import tsvx::checking::unions;
+import tsvx::checking::widening;
+import tsvx::diagnostics::messages;
+import tsvx::options::option_table;
+import tsvx::syntax::assignments;
+import tsvx::syntax::declarations;
+import tsvx::syntax::kind;
+import tsvx::syntax::known_names;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::optional_chains;
+import tsvx::syntax::tree;
+import tsvx::text::bytes;
+import tsvx::text::names;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
 
 /// The type of `a.b`. `is_target` is for the left side of an assignment.
 pub fn check_property_access(c: &mut Checker, node: Node, mode: i32, is_target: bool) -> Type {
@@ -19,7 +71,7 @@ pub fn check_property_access(c: &mut Checker, node: Node, mode: i32, is_target: 
 /// The type of `a.b` in `typeof a.b`.
 pub fn check_qualified_name(c: &mut Checker, node: Node, mode: i32) -> Type {
   let object = c.tree.left(node);
-  let is_this = c.tree.is(object, SyntaxKind::Identifier) && c.tree.text(object).is(NAME_FOR_THIS) && is_in_type_query(&c.tree, node);
+  let is_this = c.tree.is(object, SyntaxKind::Identifier) && c.tree.text(object).is(NAME_THIS) && is_in_type_query(&c.tree, node);
   let t = if is_this {
     let this = check_this(c, object);
     check_non_null_type(c, this, object)
@@ -137,7 +189,7 @@ fn type_of_unknown_member(c: &mut Checker, member: Member, t: Type, apparent: Ty
   let is_private = c.tree.is(member.name, SyntaxKind::PrivateIdentifier);
   let is_target = is_assignment_target(&c.tree, node);
   let mut info = IndexInfo::none();
-  if !is_private && (!is_target || !is_generic_object_type(c, t) || is_this_type(c, t)) {
+  if !is_private && (!is_target || !is_generic_object_type(c, t) || is_this_parameter_type(c, t)) {
     info = info_for_name(c, apparent, c.tree.text(member.name));
   }
   if !info.exists() {
@@ -151,7 +203,7 @@ fn type_of_unknown_member(c: &mut Checker, member: Member, t: Type, apparent: Ty
     }
     let is_missing = text_of(c, c.tree.text(member.name)).is_empty();
     if !is_missing && !report_extended_interface(c, node) {
-      report_missing_property(c, member.name, if is_this_type(c, t) { apparent } else { t }, is_unchecked);
+      report_missing_property(c, member.name, if is_this_parameter_type(c, t) { apparent } else { t }, is_unchecked);
     }
     return Type::none();
   }
@@ -369,7 +421,7 @@ fn type_of_element(c: &mut Checker, node: Node, t: Type, mode: i32) -> Type {
     if !is_definite_assignment_target(&c.tree, node) {
       flags |= ACCESS_EXPRESSION_POSITION;
     }
-    if is_generic_object_type(c, object) && !is_this_type(c, object) {
+    if is_generic_object_type(c, object) && !is_this_parameter_type(c, object) {
       flags |= ACCESS_NO_INDEX_SIGNATURES;
     }
   }
@@ -422,11 +474,11 @@ pub fn check_index_type(c: &mut Checker, t: Type, node: Node) -> Type {
   if !c.types.is(t, TYPE_INDEXED_ACCESS) {
     return t;
   }
-  let object = c.types.indexed_access(t).object;
-  let index = c.types.indexed_access(t).index;
+  let object = c.types.access(t).object;
+  let index = c.types.access(t).index;
   let number = c.number_type;
   let has_numbers = info_of_type(c, object, number).exists();
-  let keys = index_type(c, object, INDEX_NONE);
+  let keys = index_type(c, object);
   let mut fits = true;
   for part in parts_of(c, index).iter() {
     fits = fits && (is_type_assignable_to(c, *part, keys) || has_numbers && fits_index_key(c, *part, number));

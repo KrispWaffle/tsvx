@@ -1,0 +1,305 @@
+// What functions return, as far as their code says it.
+import std::vec;
+
+/// The type of the result of a function that does not say it.
+pub fn return_type_of_body(c: &mut Checker, function: Node) -> Type {
+  return return_type_of_body_with(c, function, MODE_NORMAL);
+}
+
+
+/// The same. `mode` are `MODE_..` flags for the expressions in it.
+pub fn return_type_of_body_with(c: &mut Checker, function: Node, mode: i32) -> Type {
+  let body = c.tree.body(function);
+  if !body.exists() {
+    return c.error_type;
+  }
+  let own_mode = mode & !MODE_SKIP_GENERIC_FUNCTIONS;
+  let is_async = has_async_word(&c.tree, function);
+  if !c.tree.is(body, SyntaxKind::Block) {
+    let value = type_of_result_value(c, function, body, own_mode);
+    let result = widened_result(c, function, value);
+    return if is_async { promise_type(c, result) } else { result };
+  }
+  if is_generator(&c.tree, function) {
+    return generator_of_body(c, function, own_mode, is_async);
+  }
+  let returned = returned_types(c, function, own_mode);
+  let mut result = c.never_type;
+  if !returned.is_never {
+    if !returned.types.is_empty() {
+      let union = union_with(c, &returned.types, REDUCE_SUBTYPES, TypeAlias::none(), Type::none());
+      result = widened_result(c, function, union);
+      return if is_async { promise_type(c, result) } else { result };
+    }
+    result = if expects_undefined(c, function) { c.undefined_type } else { c.void_type };
+  }
+  return if is_async { promise_result(c, function, result) } else { result };
+}
+
+fn generator_of_body(c: &mut Checker, function: Node, mode: i32, is_async: bool) -> Type {
+  let returned = returned_types(c, function, mode);
+  let mut found = IterationTypes::none();
+  if !returned.is_never && !returned.types.is_empty() {
+    found.result = union_with(c, &returned.types, REDUCE_SUBTYPES, TypeAlias::none(), Type::none());
+  }
+  let mut given = Vec<Type>::new();
+  let mut sent = Vec<Type>::new();
+  add_yielded_types(c, function, mode, is_async, &mut given, &mut sent);
+  if !given.is_empty() {
+    found.given = union_with(c, &given, REDUCE_SUBTYPES, TypeAlias::none(), Type::none());
+  }
+  if !sent.is_empty() {
+    found.sent = intersection_type(c, &sent);
+  }
+  let mut types = widened_iteration_types(c, function, found, is_async);
+  if !types.result.exists() {
+    types.result = if returned.is_never { c.never_type } else { c.void_type };
+  }
+  if !types.given.exists() {
+    types.given = c.never_type;
+  }
+  if !types.sent.exists() {
+    let expected = contextual_sent_type(c, function);
+    types.sent = if expected.exists() { expected } else { c.unknown_type };
+  }
+  return generator_type(c, types, is_async);
+}
+
+fn expects_undefined(c: &mut Checker, function: Node) -> bool {
+  let wanted = contextual_return_type(c, function, CONTEXT_NONE);
+  if !wanted.exists() {
+    return false;
+  }
+  let result = unwrapped_result(c, function, wanted);
+  return result.exists() && some_type(c, result, |k: &mut Checker, part: Type| k.types.is(part, TYPE_UNDEFINED));
+}
+
+// The values that are returned.
+
+struct ReturnedTypes {
+  types: Vec<Type>,
+  // Whether the function never returns.
+  is_never: bool,
+}
+
+fn returned_types(c: &mut Checker, function: Node, mode: i32) -> ReturnedTypes {
+  let is_async = has_async_word(&c.tree, function);
+  let mut found = ReturnedTypes { types: Vec<Type>::new(), is_never: false };
+  let mut has_empty_return = can_reach_end(c, function);
+  let mut has_never = false;
+  for statement in return_statements(&c.tree, c.tree.body(function)) {
+    let written = c.tree.expression(statement);
+    if !written.exists() {
+      has_empty_return = true;
+      continue;
+    }
+    let mut value = skip_parentheses(&c.tree, written);
+    if is_async && c.tree.is(value, SyntaxKind::AwaitExpression) {
+      value = skip_parentheses(&c.tree, c.tree.expression(value));
+    }
+    if is_call_of_itself(c, function, value) {
+      has_never = true;
+      continue;
+    }
+    let t = type_of_result_value(c, function, value, mode);
+    has_never = has_never || c.types.is(t, TYPE_NEVER);
+    add_new_type(&mut found.types, t);
+  }
+  if found.types.is_empty() && !has_empty_return && (has_never || can_return_never(&c.tree, function)) {
+    found.is_never = true;
+    return found;
+  }
+  if c.strict_null_checks && !found.types.is_empty() && has_empty_return {
+    add_new_type(&mut found.types, c.undefined_type);
+  }
+  return found;
+}
+
+fn add_new_type(types: &mut Vec<Type>, t: Type) -> void {
+  if index_of(types, t) < 0 {
+    types.push(t);
+  }
+}
+
+fn type_of_result_value(c: &mut Checker, function: Node, value: Node, mode: i32) -> Type {
+  let mut t = check_expression_cached_with(c, value, mode);
+  if has_async_word(&c.tree, function) {
+    let place = AwaitPlace::at(function, Message::The_return_type_of_an_async_function_must_either_be_a_valid_promise_or_must_not_contain_a_callable_then_member);
+    let awaited = check_awaited_type(c, t, false, place);
+    t = without_awaited_alias(c, awaited);
+  }
+  return if is_const_context(c, value) { regular_type(c, t) } else { t };
+}
+
+// Whether the value is `f()` in the function `f`. That says nothing about the result.
+fn is_call_of_itself(c: &mut Checker, function: Node, value: Node) -> bool {
+  let called = c.tree.expression(value);
+  if !c.tree.is(value, SyntaxKind::CallExpression) || !c.tree.is(called, SyntaxKind::Identifier) {
+    return false;
+  }
+  let t = check_expression_cached(c, called);
+  let own = c.nodes.symbol(function);
+  if c.types.symbol(t) != merged_symbol(c, own) || !own.exists() {
+    return false;
+  }
+  return !is_function_value(c.tree.kind(c.symbols.value_declaration(own))) || is_constant_reference(c, called);
+}
+
+/// Whether `never` can be the result without anyone writing it. Other functions return `void` then.
+fn can_return_never(tree: &Tree, function: Node) -> bool {
+  return is_function_value(tree.kind(function)) || is_object_method(tree, function);
+}
+
+/// Whether the function can end without a `return` or `throw`.
+pub fn can_reach_end(c: &mut Checker, function: Node) -> bool {
+  let end = c.nodes.end_flow(function);
+  return end.exists() && is_reachable(c, end);
+}
+
+fn add_yielded_types(
+  c: &mut Checker,
+  function: Node,
+  mode: i32,
+  is_async: bool,
+  given: &mut Vec<Type>,
+  sent: &mut Vec<Type>
+) -> void {
+  let any = c.any_type;
+  for node in yield_expressions(&c.tree, c.tree.body(function)) {
+    let value = c.tree.expression(node);
+    let mut t = c.undefined_widening_type;
+    if value.exists() {
+      t = check_expression_with(c, value, mode);
+      if is_const_context(c, value) {
+        t = regular_type(c, t);
+      }
+    }
+    let own = type_of_yielded(c, node, t, any, is_async);
+    if own.exists() {
+      add_new_type(given, own);
+    }
+    let next = if c.tree.asterisk_token(node).exists() {
+      let how = if is_async { ITERATION_ASYNC_YIELD } else { ITERATION_YIELD };
+      iteration_types_of(c, t, how, value).sent
+    } else {
+      contextual_type(c, node, CONTEXT_NONE)
+    };
+    if next.exists() {
+      add_new_type(sent, next);
+    }
+  }
+}
+
+// Widening.
+
+// What is expected of the results of a function, if they are literals that this can keep.
+fn expected_result(c: &mut Checker, function: Node, own: Type) -> Type {
+  let signature = contextual_signature(c, function);
+  if !signature.exists() {
+    return Type::none();
+  }
+  if signature == signature_of_declaration(c, function) {
+    return own;
+  }
+  let result = return_type_of(c, signature);
+  return contextual_instance(c, result, function, CONTEXT_NONE);
+}
+
+fn widened_result(c: &mut Checker, function: Node, t: Type) -> Type {
+  report_widening(c, function, t, AnySource::Result);
+  if !is_unit_type(c, t) {
+    return widened_type(c, t);
+  }
+  let expected = expected_result(c, function, t);
+  let wanted = if expected.exists() && has_async_word(&c.tree, function) {
+    promised_type(c, expected, Node::none())
+  } else {
+    expected
+  };
+  let own = widened_like_literal(c, t, wanted);
+  return widened_type(c, own);
+}
+
+fn widened_iteration_types(c: &mut Checker, function: Node, found: IterationTypes, is_async: bool) -> IterationTypes {
+  let mut types = found;
+  if types.given.exists() {
+    report_widening(c, function, types.given, AnySource::Yield);
+  }
+  if types.result.exists() {
+    report_widening(c, function, types.result, AnySource::Result);
+  }
+  if types.sent.exists() {
+    report_widening(c, function, types.sent, AnySource::Next);
+  }
+  if is_unit(c, types.given) || is_unit(c, types.result) || is_unit(c, types.sent) {
+    let expected = expected_result(c, function, Type::none());
+    let wanted = if expected.exists() { iteration_types_unless_any(c, expected, is_async) } else { IterationTypes::none() };
+    types.given = widened_unit(c, types.given, wanted.given);
+    types.result = widened_unit(c, types.result, wanted.result);
+    types.sent = widened_unit(c, types.sent, wanted.sent);
+  }
+  if types.given.exists() {
+    types.given = widened_type(c, types.given);
+  }
+  if types.result.exists() {
+    types.result = widened_type(c, types.result);
+  }
+  if types.sent.exists() {
+    types.sent = widened_type(c, types.sent);
+  }
+  return types;
+}
+
+fn is_unit(c: &Checker, t: Type) -> bool {
+  return t.exists() && is_unit_type(c, t);
+}
+
+fn widened_unit(c: &mut Checker, t: Type, wanted: Type) -> Type {
+  return if is_unit(c, t) { widened_like_literal(c, t, wanted) } else { t };
+}
+
+/// Whether to say that a result became `any`. Not if the expected type explains it.
+pub fn must_report_for_context(c: &mut Checker, function: Node, source: AnySource) -> bool {
+  let signature = contextual_signature(c, function);
+  if !signature.exists() {
+    return true;
+  }
+  let result = return_type_of(c, signature);
+  let is_async = has_async_word(&c.tree, function);
+  if source == AnySource::Result {
+    let own = if is_generator(&c.tree, function) {
+      iteration_types_unless_any(c, result, is_async).result
+    } else if is_async {
+      plain_awaited_type(c, result)
+    } else {
+      result
+    };
+    return is_generic_type(c, if own.exists() { own } else { result });
+  }
+  let types = iteration_types_unless_any(c, result, is_async);
+  let own = if source == AnySource::Yield { types.given } else { types.sent };
+  return own.exists() && is_generic_type(c, own);
+}
+
+/// What `return` has to give in a function with this type of result: the type in the promise or in the
+/// generator.
+pub fn unwrapped_result(c: &mut Checker, function: Node, t: Type) -> Type {
+  let is_async = has_async_word(&c.tree, function);
+  let mut result = t;
+  if is_generator(&c.tree, function) {
+    result = iteration_types_unless_any(c, t, is_async).result;
+    if !result.exists() {
+      return c.error_type;
+    }
+    if !is_async {
+      return result;
+    }
+    let own = without_awaited_alias(c, result);
+    return plain_awaited_type(c, own);
+  }
+  if !is_async {
+    return t;
+  }
+  let awaited = plain_awaited_type(c, t);
+  return if awaited.exists() { awaited } else { c.error_type };
+}

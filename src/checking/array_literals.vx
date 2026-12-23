@@ -1,0 +1,151 @@
+// The types of array literals: `[a, b, ...c]`.
+import std::vec;
+
+// What is known of the elements so far.
+struct LiteralElements {
+  types: Vec<Type>,
+  elements: Vec<TupleElement>,
+  // Whether an element was left out: `[a, , b]`. Then those after it are optional.
+  has_hole: bool,
+}
+
+impl LiteralElements {
+  fn add(self: &mut LiteralElements, t: Type, flags: i32) -> void {
+    self.types.push(t);
+    self.elements.push(TupleElement { flags: flags, label: Node::none() });
+  }
+}
+
+/// The type of an array literal: a tuple where the context asks for one, and an array otherwise.
+pub fn check_array_literal(c: &mut Checker, node: Node, mode: i32) -> Type {
+  let is_pattern = is_assignment_target(&c.tree, node);
+  keep_expected_type(c, node);
+  let is_const = is_const_context(c, node);
+  let wanted = expected_type(c, node, CONTEXT_NONE);
+  let is_for_tuple = is_spread_into_call(&c.tree, node) || wanted.exists() && some_type(c, wanted, |k: &mut Checker, part: Type| asks_for_tuple(k, part));
+  let mut found = LiteralElements {
+    types: Vec<Type>::new(),
+    elements: Vec<TupleElement>::new(),
+    has_hole: false
+  };
+  for element in c.tree.nodes_of(c.tree.elements(node)) {
+    if c.tree.is(element, SyntaxKind::SpreadElement) {
+      add_spread_element(c, &mut found, element, is_pattern, mode);
+    } else if c.exact_optional_property_types && c.tree.is(element, SyntaxKind::OmittedExpression) {
+      found.has_hole = true;
+      found.add(c.undefined_or_missing_type, ELEMENT_OPTIONAL);
+    } else {
+      let value = check_mutable_value(c, element, mode);
+      let t = add_optionality(c, value, true, found.has_hole);
+      found.add(t, if found.has_hole { ELEMENT_OPTIONAL } else { ELEMENT_REQUIRED });
+      let can_infer = is_for_tuple && mode & MODE_INFERENTIAL != 0 && mode & MODE_SKIP_CONTEXT_SENSITIVE == 0;
+      if can_infer && is_context_sensitive(c, element) {
+        let context = inference_around(c, node);
+        add_inference_site(c, context, element, value);
+      }
+    }
+  }
+  stop_expecting(c);
+  if is_pattern {
+    return tuple_type_with(c, &found.types, &found.elements, false);
+  }
+  if mode & MODE_FORCE_TUPLE != 0 || is_const || is_for_tuple {
+    let is_mutable = wanted.exists() && some_type(c, wanted, |k: &mut Checker, part: Type| is_mutable_array_like_type(k, part));
+    let tuple = tuple_type_with(c, &found.types, &found.elements, is_const && !is_mutable);
+    return array_literal_type(c, tuple);
+  }
+  let element = common_element_type(c, &mut found);
+  let array = if is_const { readonly_array_type(c, element) } else { array_type(c, element) };
+  return array_literal_type(c, array);
+}
+
+fn asks_for_tuple(c: &mut Checker, t: Type) -> bool {
+  if is_tuple_like(c, t) {
+    return true;
+  }
+  if !is_generic_mapped_type(c, t) || c.types.mapped(t).name_type.exists() {
+    return false;
+  }
+  return homomorphic_variable(c, mapped_target(c, t)).exists();
+}
+
+// Whether the literal is in `f(...[a, b])`.
+fn is_spread_into_call(tree: &Tree, node: Node) -> bool {
+  let mut parent = tree.parent(node);
+  while tree.is(parent, SyntaxKind::ParenthesizedExpression) {
+    parent = tree.parent(parent);
+  }
+  let kind = tree.kind(tree.parent(parent));
+  return tree.is(parent, SyntaxKind::SpreadElement) && (kind == SyntaxKind::CallExpression || kind == SyntaxKind::NewExpression);
+}
+
+fn add_spread_element(c: &mut Checker, found: &mut LiteralElements, element: Node, is_pattern: bool, mode: i32) -> void {
+  let value = c.tree.expression(element);
+  let t = check_expression_with(c, value, mode);
+  if is_array_like_type(c, t) {
+    found.add(t, ELEMENT_VARIADIC);
+    return;
+  }
+  let sent = c.undefined_type;
+  if !is_pattern {
+    let own = check_iterated_type(c, ITERATION_SPREAD, t, sent, value);
+    found.add(own, ELEMENT_REST);
+    return;
+  }
+  let number = c.number_type;
+  let mut rest = type_of_index(c, t, number);
+  if !rest.exists() {
+    rest = iterated_type(c, ITERATION_DESTRUCTURING, t, sent, Node::none(), false);
+  }
+  found.add(if rest.exists() { rest } else { c.unknown_type }, ELEMENT_REST);
+}
+
+fn common_element_type(c: &mut Checker, found: &mut LiteralElements) -> Type {
+  if found.types.is_empty() {
+    return if c.strict_null_checks { c.implicit_never_type } else { c.undefined_widening_type };
+  }
+  let number = c.number_type;
+  let mut types = Vec<Type>::with_capacity(found.types.len());
+  for i in 0..found.types.len() {
+    let mut t = found.types[i];
+    if found.elements[i].flags & ELEMENT_VARIADIC != 0 {
+      let own = indexed_access_or_none(c, t, number, ACCESS_NONE, Node::none(), TypeAlias::none());
+      t = if own.exists() { own } else { c.any_type };
+    }
+    types.push(t);
+  }
+  return union_with(c, &types, REDUCE_SUBTYPES, TypeAlias::none(), Type::none());
+}
+
+// The same array or tuple, but known to come from a literal.
+fn array_literal_type(c: &mut Checker, t: Type) -> Type {
+  if !c.types.is_object(t, OBJECT_REFERENCE) {
+    return t;
+  }
+  let key = key1(CACHED_ARRAY_LITERAL, t.number());
+  let known = c.cache.get(key);
+  if known.exists() {
+    return known;
+  }
+  let literal = clone_reference(c, t);
+  c.types.add_object_flags(literal, OBJECT_ARRAY_LITERAL | OBJECT_CONTAINS_OBJECT_OR_ARRAY_LITERAL);
+  c.cache.put(key, literal);
+  return literal;
+}
+
+/// Whether the type has numbered members, as a tuple has.
+pub fn is_tuple_like(c: &mut Checker, t: Type) -> bool {
+  if is_tuple_type(c, t) {
+    return true;
+  }
+  let first = name_of_index(c, 0);
+  if property_of_type(c, t, first).exists() {
+    return true;
+  }
+  if !is_array_like_type(c, t) {
+    return false;
+  }
+  let word = name_of(c, "length");
+  let length = type_of_property(c, t, word);
+  return length.exists() && every_type(c, length, |k: &mut Checker, part: Type| k.types.is(part, TYPE_NUMBER_LITERAL));
+}

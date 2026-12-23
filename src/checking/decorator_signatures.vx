@@ -1,5 +1,31 @@
 // How a decorator is called: with the class or the member that it decorates, and what it should return.
 import std::vec;
+import tsvx::binding::symbols;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::declared_types;
+import tsvx::checking::global_types;
+import tsvx::checking::indexed_access;
+import tsvx::checking::intersections;
+import tsvx::checking::keys;
+import tsvx::checking::late_members;
+import tsvx::checking::later;
+import tsvx::checking::literals;
+import tsvx::checking::made_nodes;
+import tsvx::checking::members;
+import tsvx::checking::signature_instances;
+import tsvx::checking::signatures;
+import tsvx::checking::symbol_types;
+import tsvx::checking::type_references;
+import tsvx::checking::unions;
+import tsvx::syntax::declarations;
+import tsvx::syntax::kind;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::types::cache;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
 
 /// The signature that a decorator should have, or none if it is at a wrong place.
 pub fn signature_of_decorator(c: &mut Checker, decorator: Node) -> Signature {
@@ -37,7 +63,7 @@ fn legacy_signature(c: &mut Checker, node: Node) -> Signature {
   let mut parameters = Vec<Symbol>::new();
   if is_class(c.tree.kind(node)) {
     let class = type_of_declared(c, node);
-    parameters.push(made_parameter(c, "target", class));
+    parameters.push(named_parameter(c, "target", class));
     let result = or_void(c, class);
     return made_signature(c, &parameters, result);
   }
@@ -48,15 +74,15 @@ fn legacy_signature(c: &mut Checker, node: Node) -> Signature {
     return Signature::none();
   }
   let owner = owner_type(c, node);
-  parameters.push(made_parameter(c, "target", owner));
+  parameters.push(named_parameter(c, "target", owner));
   let key = type_of_member_key(c, node);
-  parameters.push(made_parameter(c, "propertyKey", key));
+  parameters.push(named_parameter(c, "propertyKey", key));
   let is_property = c.tree.is(node, SyntaxKind::PropertyDeclaration);
   let mut result = c.void_type;
   if !is_property || has_modifier(&c.tree, node, MODIFIER_ACCESSOR) {
     let member = type_of_declared(c, node);
     let descriptor = library_instance(c, "TypedPropertyDescriptor", member, Type::none());
-    parameters.push(made_parameter(c, "descriptor", descriptor));
+    parameters.push(named_parameter(c, "descriptor", descriptor));
     if !is_property {
       result = descriptor;
     }
@@ -79,9 +105,9 @@ fn legacy_signature_of_parameter(c: &mut Checker, node: Node) -> Signature {
   let key = if is_constructor { c.undefined_type } else { type_of_member_key(c, function) };
   let index = number_literal_type(c, (if has_this { place - 1 } else { place }) as f64);
   let mut parameters = Vec<Symbol>::new();
-  parameters.push(made_parameter(c, "target", owner));
-  parameters.push(made_parameter(c, "propertyKey", key));
-  parameters.push(made_parameter(c, "parameterIndex", index));
+  parameters.push(named_parameter(c, "target", owner));
+  parameters.push(named_parameter(c, "propertyKey", key));
+  parameters.push(named_parameter(c, "parameterIndex", index));
   return made_signature(c, &parameters, c.void_type);
 }
 
@@ -106,7 +132,7 @@ fn type_of_member_key(c: &mut Checker, member: Node) -> Type {
     return c.error_type;
   }
   let key = check_computed_name(c, name);
-  return if fits_to_kind(c, key, TYPE_ES_SYMBOL_LIKE) { key } else { c.string_type };
+  return if fits_to_kind(c, key, TYPE_SYMBOL_LIKE) { key } else { c.string_type };
 }
 
 // The type `name<first, second>` of the library, or an empty type if there is none.
@@ -154,7 +180,7 @@ fn standard_signature(c: &mut Checker, node: Node) -> Signature {
     target = function_with(c, &parameters, value);
     result = target;
   } else if kind == SyntaxKind::SetAccessor {
-    parameters.push(made_parameter(c, "value", value));
+    parameters.push(named_parameter(c, "value", value));
     target = function_with(c, &parameters, c.void_type);
     result = target;
   } else if is_accessor {
@@ -170,8 +196,8 @@ fn standard_signature(c: &mut Checker, node: Node) -> Signature {
 
 fn signature_with_context(c: &mut Checker, target: Type, context: Type, result: Type) -> Signature {
   let mut parameters = Vec<Symbol>::new();
-  parameters.push(made_parameter(c, "target", target));
-  parameters.push(made_parameter(c, "context", context));
+  parameters.push(named_parameter(c, "target", target));
+  parameters.push(named_parameter(c, "context", context));
   let returned = or_void(c, result);
   return made_signature(c, &parameters, returned);
 }
@@ -184,9 +210,9 @@ fn function_with(c: &mut Checker, parameters: &Vec<Symbol>, result: Type) -> Typ
 // `(this: This, value: Value) => Value`
 fn initializer_function(c: &mut Checker, owner: Type, value: Type) -> Type {
   let mut parameters = Vec<Symbol>::new();
-  parameters.push(made_parameter(c, "value", value));
+  parameters.push(named_parameter(c, "value", value));
   let signature = made_signature(c, &parameters, value);
-  let this_parameter = made_parameter(c, "this", owner);
+  let this_parameter = named_parameter(c, "this", owner);
   let edited = c.types.edit_signature(signature);
   edited.this_parameter = this_parameter;
   return type_of_signature(c, signature);

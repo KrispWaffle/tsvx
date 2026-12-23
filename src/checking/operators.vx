@@ -1,5 +1,55 @@
 // Operators: `a + b`, `!a`, `a++`, `a ?? b`, `a ? b : c` and assignments.
+import core::marker;
+import core::option;
 import std::vec;
+import tsvx::checking::assigned_patterns;
+import tsvx::checking::calls;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::constants;
+import tsvx::checking::constraints;
+import tsvx::checking::each_type;
+import tsvx::checking::elaborate;
+import tsvx::checking::empty_types;
+import tsvx::checking::entity_names;
+import tsvx::checking::expressions;
+import tsvx::checking::facts_of_types;
+import tsvx::checking::find_name;
+import tsvx::checking::global_types;
+import tsvx::checking::identifiers;
+import tsvx::checking::indexed_access;
+import tsvx::checking::intersections;
+import tsvx::checking::iterations;
+import tsvx::checking::literal_expressions;
+import tsvx::checking::literals;
+import tsvx::checking::missing_properties;
+import tsvx::checking::promises;
+import tsvx::checking::properties;
+import tsvx::checking::property_access;
+import tsvx::checking::relation_errors;
+import tsvx::checking::relations;
+import tsvx::checking::signatures;
+import tsvx::checking::truth_checks;
+import tsvx::checking::type_text;
+import tsvx::checking::unions;
+import tsvx::diagnostics::messages;
+import tsvx::options::compiler_options;
+import tsvx::options::option_table;
+import tsvx::syntax::assigned_members;
+import tsvx::syntax::kind;
+import tsvx::syntax::kind_groups;
+import tsvx::syntax::known_names;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::syntax::trivia;
+import tsvx::text::bytes;
+import tsvx::text::names;
+import tsvx::text::number;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+import tsvx::types::type_facts;
+import tsvx::types::type_flags;
 
 // One operand.
 
@@ -28,7 +78,7 @@ pub fn check_prefix(c: &mut Checker, node: Node) -> Type {
   }
   check_non_null_type(c, t, operand);
   let text = operator.text().to_bytes();
-  if may_be_with_constraint(c, t, TYPE_ES_SYMBOL_LIKE) {
+  if may_be_with_constraint(c, t, TYPE_SYMBOL_LIKE) {
     error1(c, operand, Message::The_0_operator_cannot_be_applied_to_type_symbol, copy_bytes(&text));
   }
   if operator != SyntaxKind::PlusToken {
@@ -331,9 +381,9 @@ fn type_of_addition(c: &mut Checker, left: Type, right: Type) -> Type {
 
 // Whether no operand can be a symbol. If one can, it is an error.
 fn check_no_symbols(c: &mut Checker, all: Operation, operator: SyntaxKind, left: Type, right: Type) -> bool {
-  let place = if may_be_with_constraint(c, left, TYPE_ES_SYMBOL_LIKE) {
+  let place = if may_be_with_constraint(c, left, TYPE_SYMBOL_LIKE) {
     all.left
-  } else if may_be_with_constraint(c, right, TYPE_ES_SYMBOL_LIKE) {
+  } else if may_be_with_constraint(c, right, TYPE_SYMBOL_LIKE) {
     all.right
   } else {
     return true;
@@ -400,8 +450,8 @@ fn check_comparison_with_nan(c: &mut Checker, all: Operation, is_equal: bool) ->
   let place = if is_left { all.right } else { all.left };
   let value = skip_parentheses(&c.tree, place);
   let mut text = bytes_of(if is_equal { "Number.isNaN(" } else { "!Number.isNaN(" });
-  text.push_all(&(if is_entity_name(&c.tree, value) { dotted_text(c, value) } else { bytes_of("...") }));
-  text.push_all(&bytes_of(")"));
+  push_all(&mut text, &(if is_entity_name(&c.tree, value) { dotted_text(c, value) } else { bytes_of("...") }));
+  push_all(&mut text, &bytes_of(")"));
   relate1(c, report, place, Message::Did_you_mean_0, text);
 }
 
@@ -550,7 +600,7 @@ fn can_be_simple_value(c: &mut Checker, t: Type) -> bool {
       return false;
     }
     let base = base_constraint_or_type(k, part);
-    return is_empty_anonymous_object(k, base);
+    return is_empty_anonymous(k, base);
   });
 }
 
@@ -649,7 +699,7 @@ fn report_mixed(c: &mut Checker, node: Node, first: SyntaxKind, second: SyntaxKi
 }
 
 fn check_unused_left(c: &mut Checker, all: Operation) -> void {
-  if c.options.allow_unreachable_code.is_on() || !has_no_effect(&c.tree, all.left) || is_call_without_object(c, all.node) {
+  if c.program.settings.is_on(OPTION_ALLOW_UNREACHABLE_CODE) || !has_no_effect(&c.tree, all.left) || is_call_without_object(c, all.node) {
     return;
   }
   // After `<a/><b/>` there is an error about a missing parent already.
@@ -657,8 +707,8 @@ fn check_unused_left(c: &mut Checker, all: Operation) -> void {
   let start = skip_trivia(&file.text, c.tree.start(all.left));
   let syntax = &file.bound.file.errors;
   for i in 0..syntax.len() {
-    let known = syntax.get_ref(i);
-    if known.message.code() == Message::JSX_expressions_must_have_one_parent_element.code() && known.start <= start && start < known.end {
+    let known = syntax.get(i);
+    if known.message.code() == Message::JSX_expressions_must_have_one_parent_element.code() && known.start <= start && start < known.start + known.length {
       return;
     }
   }
@@ -724,9 +774,9 @@ fn check_assignment(c: &mut Checker, all: Operation, operator: SyntaxKind, old: 
 // `exports.a = undefined` before the real value of `exports.a`.
 fn is_first_of_exports(c: &Checker, all: Operation, right: Type) -> bool {
   let node = c.tree.parent(all.left);
-  if !c.types.is(right, TYPE_UNDEFINED) || !c.nodes.symbol(node).exists() || !is_exports_member(&c.tree, node) {
+  if !c.types.is(right, TYPE_UNDEFINED) || !c.nodes.symbol(node).exists() || !is_module_exports(&c.tree, node) {
     return false;
   }
   let symbol = c.node_links.get(all.left).symbol;
-  return symbol.exists() && c.symbols.declarations(symbol).len() > 1;
+  return symbol.exists() && c.symbols.has_many_declarations(symbol);
 }

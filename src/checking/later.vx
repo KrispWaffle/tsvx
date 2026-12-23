@@ -2,37 +2,23 @@
 // flow and inference.
 import core::option;
 import std::vec;
+import tsvx::binding::flow;
 import tsvx::binding::symbols;
+import tsvx::checking::arrays;
 import tsvx::checking::checker;
 import tsvx::checking::checker_errors;
-import tsvx::checking::global_types;
+import tsvx::checking::expressions;
 import tsvx::checking::implicit_any;
-import tsvx::checking::literal_expressions;
-import tsvx::checking::type_references;
+import tsvx::checking::type_nodes;
+import tsvx::diagnostics::diagnostic;
 import tsvx::diagnostics::messages;
 import tsvx::syntax::tree;
-import tsvx::text::names;
+import tsvx::types::checker_flags;
 import tsvx::types::numbers;
-
-pub fn check_expression(c: &mut Checker, node: Node) -> Type {
-  let t = literal_expression_type(c, node);
-  return if t.exists() { t } else { c.any_type };
-}
-
-pub fn check_expression_cached(c: &mut Checker, node: Node) -> Type {
-  return check_expression(c, node);
-}
+import tsvx::types::relation;
 
 pub fn check_computed_name(c: &mut Checker, node: Node) -> Type {
   return check_expression(c, c.tree.expression(node));
-}
-
-pub fn contextual_type(_c: &mut Checker, _node: Node, _flags: i32) -> Type {
-  return Type::none();
-}
-
-pub fn contextual_type_of_method(_c: &mut Checker, _node: Node, _flags: i32) -> Type {
-  return Type::none();
 }
 
 pub fn return_type_of_body(c: &mut Checker, _node: Node) -> Type {
@@ -82,20 +68,8 @@ pub fn check_type_argument(
   return true;
 }
 
-pub fn is_context_sensitive(_c: &mut Checker, _node: Node) -> bool {
-  return false;
-}
-
 pub fn flow_type_of_reference(_c: &mut Checker, _node: Node, t: Type) -> Type {
   return t;
-}
-
-pub fn flow_container(_c: &Checker, _node: Node) -> Node {
-  return Node::none();
-}
-
-pub fn type_of_contextual_property(_c: &mut Checker, _t: Type, _name: Name) -> Type {
-  return Type::none();
 }
 
 pub fn mark_property_as_used(
@@ -110,68 +84,12 @@ pub fn is_own_access_in_constructor(_c: &mut Checker, _node: Node, _property: Sy
   return false;
 }
 
-pub fn awaited_type(_c: &mut Checker, t: Type) -> Type {
-  return t;
-}
-
-/// `Promise<t>`, or `unknown` when the library has no promises.
-pub fn promise_type(c: &mut Checker, t: Type) -> Type {
-  let name = name_of(c, "Promise");
-  let target = global_type(c, name, 1, true);
-  if target == c.empty_generic_type {
-    return c.unknown_type;
-  }
-  let value = awaited_type(c, t);
-  let mut arguments = Vec<Type>::new();
-  arguments.push(value);
-  return type_reference(c, target, &arguments);
-}
-
-pub fn check_expression_with(c: &mut Checker, node: Node, _mode: i32) -> Type {
-  return check_expression(c, node);
-}
-
-pub fn check_expression_cached_with(c: &mut Checker, node: Node, _mode: i32) -> Type {
-  return check_expression(c, node);
-}
-
-pub fn check_expression_in_context(
-  c: &mut Checker,
-  node: Node,
-  _context: Type,
-  _mode: i32
-) -> Type {
-  return check_expression(c, node);
-}
-
-pub fn quick_type_of_expression(_c: &mut Checker, _node: Node) -> Type {
-  return Type::none();
-}
-
 pub fn type_of_initializer(c: &mut Checker, node: Node) -> Type {
   return check_expression(c, node);
 }
 
 pub fn check_values_of_for_of(c: &mut Checker, _node: Node) -> Type {
   return c.any_type;
-}
-
-pub fn check_iterated_type(
-  c: &mut Checker,
-  _how: i32,
-  _t: Type,
-  _sent: Type,
-  _place: Node
-) -> Type {
-  return c.any_type;
-}
-
-pub fn contextual_this_type(_c: &mut Checker, _function: Node) -> Type {
-  return Type::none();
-}
-
-pub fn contextual_parameter_type(_c: &mut Checker, _node: Node) -> Type {
-  return Type::none();
 }
 
 pub fn flow_type_in_places(_c: &mut Checker, _property: Symbol, _places: &Vec<Node>) -> Type {
@@ -184,4 +102,187 @@ pub fn flow_type_of_part(_c: &mut Checker, _node: Node, t: Type) -> Type {
 
 pub fn must_report_for_context(_c: &mut Checker, _node: Node, _source: AnySource) -> bool {
   return false;
+}
+
+// Object and array literals, functions and classes.
+
+pub fn check_array_literal(c: &mut Checker, _node: Node, _mode: i32) -> Type {
+  return c.any_type;
+}
+
+pub fn check_object_literal(c: &mut Checker, _node: Node, _mode: i32) -> Type {
+  return c.any_type;
+}
+
+pub fn check_class_expression(c: &mut Checker, _node: Node) -> Type {
+  return c.any_type;
+}
+
+pub fn check_function(c: &mut Checker, _node: Node, _mode: i32) -> Type {
+  return c.any_type;
+}
+
+pub fn is_tuple_like(c: &mut Checker, t: Type) -> bool {
+  return is_tuple_type(c, t);
+}
+
+// Statements and types.
+
+pub fn check_later(_c: &mut Checker, _node: Node) -> void {
+}
+
+pub fn check_element(c: &mut Checker, node: Node) -> void {
+  type_from_node(c, node);
+}
+
+pub fn check_elements(c: &mut Checker, list: NodeList) -> void {
+  for node in c.tree.nodes_of(list) {
+    check_element(c, node);
+  }
+}
+
+// The flow of control.
+
+pub fn narrowed_type_from(
+  c: &mut Checker,
+  _node: Node,
+  declared: Type,
+  _first: Type,
+  _container: Node,
+  _flow: Flow
+) -> Type {
+  return if declared == c.auto_type || declared == c.auto_array_type { c.any_type } else { declared };
+}
+
+pub fn is_after_super_call(_c: &mut Checker, _flow: Flow) -> bool {
+  return true;
+}
+
+pub fn is_growing_array(_c: &mut Checker, _node: Node) -> bool {
+  return false;
+}
+
+pub fn is_in_flow_loop(_c: &Checker) -> bool {
+  return false;
+}
+
+/// The type of an expression, also inside of a loop that is being looked at.
+pub fn check_expression_outside_loops(c: &mut Checker, node: Node) -> Type {
+  return check_expression_with(c, node, MODE_NORMAL);
+}
+
+/// The type of an expression that is looked at more than once. It is kept.
+pub fn check_expression_for_type(c: &mut Checker, node: Node) -> Type {
+  return check_expression(c, node);
+}
+
+pub fn effects_signature(c: &mut Checker, _node: Node) -> Signature {
+  return c.any_signature;
+}
+
+pub fn explain_unclear_name(_c: &mut Checker, _called: Node, _number: ErrorNumber) -> void {
+}
+
+// Rules of the grammar.
+
+pub fn check_assertion_grammar(_c: &mut Checker, _node: Node) -> void {
+}
+
+pub fn check_await_grammar(_c: &mut Checker, _node: Node) -> void {
+}
+
+pub fn check_yield_grammar(_c: &mut Checker, _node: Node) -> void {
+}
+
+pub fn check_import_call_grammar(_c: &mut Checker, _node: Node) -> void {
+}
+
+pub fn check_meta_property_grammar(_c: &mut Checker, _node: Node) -> void {
+}
+
+pub fn check_number_grammar(_c: &mut Checker, _node: Node) -> void {
+}
+
+pub fn check_private_name_grammar(_c: &mut Checker, _node: Node) -> void {
+}
+
+pub fn check_regular_expression(_c: &mut Checker, _node: Node) -> void {
+}
+
+pub fn check_type_arguments_grammar(_c: &mut Checker, _node: Node) -> void {
+}
+
+// JSX.
+
+pub fn check_jsx_attributes(c: &mut Checker, _node: Node, _mode: i32) -> Type {
+  return c.any_type;
+}
+
+pub fn check_jsx_element(c: &mut Checker, _node: Node, _mode: i32) -> Type {
+  return c.any_type;
+}
+
+pub fn check_jsx_expression(c: &mut Checker, _node: Node, _mode: i32) -> Type {
+  return c.any_type;
+}
+
+pub fn check_jsx_fragment(c: &mut Checker, _node: Node) -> Type {
+  return c.any_type;
+}
+
+pub fn resolve_jsx(c: &mut Checker, _node: Node, _mode: i32) -> Signature {
+  return c.any_signature;
+}
+
+pub fn compare_jsx_attributes(
+  _c: &mut Checker,
+  _node: Node,
+  _signature: Signature,
+  _relation: Relation,
+  _mode: i32,
+  _reports: bool,
+  _errors: &mut Vec<Diagnostic>
+) -> bool {
+  return true;
+}
+
+pub fn explain_jsx_attributes(
+  _c: &mut Checker,
+  _node: Node,
+  _source: Type,
+  _target: Type,
+  _relation: Relation,
+  _errors: &mut Vec<Diagnostic>
+) -> bool {
+  return false;
+}
+
+pub fn infer_jsx_type_arguments(
+  _c: &mut Checker,
+  _node: Node,
+  _signature: Signature,
+  _mode: i32,
+  _context: InferenceContext
+) -> Vec<Type> {
+  return Vec<Type>::new();
+}
+
+pub fn first_type_of_jsx_signature(c: &mut Checker, _signature: Signature, _call: Node) -> Type {
+  return c.any_type;
+}
+
+pub fn type_for_jsx_attribute(_c: &mut Checker, _node: Node, _flags: i32) -> Type {
+  return Type::none();
+}
+
+pub fn type_for_jsx_attributes(_c: &mut Checker, _node: Node, _flags: i32) -> Type {
+  return Type::none();
+}
+
+pub fn type_for_jsx_expression(_c: &mut Checker, _node: Node, _flags: i32) -> Type {
+  return Type::none();
+}
+
+pub fn type_for_jsx_values(_c: &mut Checker, _node: Node, t: Type) -> Type {
+  return t;
 }
