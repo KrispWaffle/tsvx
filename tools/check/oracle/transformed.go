@@ -111,6 +111,14 @@ func readSteps(text string) (*core.CompilerOptions, []transformers.TransformerFa
 				}
 				return moduletransforms.NewImpliedModuleTransformer(o)
 			})
+		case "target-2021":
+			options.Target = core.ScriptTargetES2021
+		case "target-2022":
+			options.Target = core.ScriptTargetES2022
+		case "define-fields":
+			options.UseDefineForClassFields = core.TSTrue
+		case "set-fields":
+			options.UseDefineForClassFields = core.TSFalse
 		case "commonjs":
 			options.Module = core.ModuleKindCommonJS
 		case "es2015":

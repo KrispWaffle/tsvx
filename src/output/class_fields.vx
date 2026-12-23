@@ -1,0 +1,564 @@
+// The code for fields, private names, static blocks and `accessor`, for targets that do not have them.
+//
+//   class A {                  class A {
+//     b = 1;                     constructor() {
+//     #c = 2;                      this.b = 1;
+//     static d = 3;                _A_c.set(this, 2);
+//   }                            }
+//                              }
+//                              _A_c = new WeakMap();
+//                              A.d = 3;
+//
+// This file has the state of the transform, and what it does with the code in a class. The other parts
+// are in `classes.vx`, `class_members.vx`, `class_constructors.vx`, `private_names.vx` and
+// `super_in_statics.vx`.
+import core::marker;
+import core::option;
+import std::hash_map;
+import std::vec;
+import tsvx::options::compiler_options;
+import tsvx::output::answers;
+import tsvx::output::classes;
+import tsvx::output::draft;
+import tsvx::output::facts;
+import tsvx::output::function_names;
+import tsvx::output::make;
+import tsvx::output::outer_expressions;
+import tsvx::output::print_flags;
+import tsvx::output::private_names;
+import tsvx::output::rewrite;
+import tsvx::output::super_in_statics;
+import tsvx::output::visit;
+import tsvx::syntax::declarations;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::text::names;
+
+// What is known about a class. Each is one bit.
+pkg const WAS_DECORATED : i32 = 1;
+/// The new code needs a variable for the class.
+pkg const NEEDS_VARIABLE : i32 = 2;
+/// The new code needs a variable for the class that this one extends.
+pkg const NEEDS_BASE : i32 = 4;
+/// There is a `this` in a static field or block.
+pkg const HAS_STATIC_THIS : i32 = 8;
+/// The values of fields go to the constructor.
+pkg const MOVES_FIELDS : i32 = 16;
+
+/// A class that is being changed.
+pub struct ClassScope {
+  // The class around this one, by its number, or 0.
+  outer: i32,
+  pkg facts: i32,
+  // The class in the source.
+  pkg declaration: Node,
+  // The variable for the class, or none.
+  pkg variable: Node,
+  // The same, when the class has decorators.
+  pkg decorated_name: Node,
+  // The variable for the class that this one extends, or none.
+  pkg base: Node,
+  // What the name of the class becomes in it, or none when that stays.
+  pkg alias: Node,
+  // Starts the names of the variables for private members, or none.
+  pkg name: Node,
+  // The variable for the set of objects that have the private methods, or none.
+  pkg objects: Node,
+}
+
+impl Copy for ClassScope {}
+
+pub struct ClassFields {
+  pkg work: Rewrite,
+  pkg answers: Answers,
+  // Whether private names and static blocks have to go, which is so before ES2022.
+  pkg changes_private: bool,
+  pkg changes_accessors: bool,
+  pkg changes_fields: bool,
+  // Whether a field is defined, as JavaScript does it, and not only given a value.
+  pkg defines_fields: bool,
+  pkg has_old_decorators: bool,
+  // Whether private static members have to go in this file whatever the target is.
+  pkg changes_private_statics: bool,
+  // Values that have to be worked out at the next place where that can be, and where those of the
+  // current class start.
+  pkg pending: Vec<Node>,
+  pkg pending_start: i32,
+  // Statements that go after the current variable statement.
+  pkg later: Vec<Node>,
+  later_start: i32,
+  // Number 0 stands for no class.
+  pkg scopes: Vec<ClassScope>,
+  pkg scope: i32,
+  // The classes around this place by their numbers, also those whose scope the code is not in, as in
+  // the computed name of a member.
+  pkg open_classes: Vec<i32>,
+  pkg has_aliases: bool,
+  pkg private_names: Vec<PrivateName>,
+  pkg private_numbers: HashMap<i64, i32>,
+  pkg class: Node,
+  // The member of the class around this place, or none inside of a function.
+  pkg member: Node,
+  pkg is_in_loop: bool,
+  pkg is_in_computed_name: bool,
+  current: Node,
+  parent: Node,
+}
+
+/// Replaces the fields of classes in `file` by what `options` ask for, and gives the new file.
+pub fn replace_class_fields(
+  work: Rewrite,
+  options: CompilerOptions,
+  answers: Answers,
+  file: Node
+) -> (Rewrite, Answers, Node) {
+  let defines = options.defines_class_fields();
+  if options.target >= TARGET_NEXT && defines {
+    return (work, answers, file);
+  }
+  let is_old = options.target < TARGET_ES2022;
+  let mut scopes = Vec<ClassScope>::new();
+  scopes.push(empty_scope());
+  let changes_statics = work.draft.has_print_flag(file, CHANGES_PRIVATE_STATICS);
+  let mut c = ClassFields {
+    work: work,
+    answers: answers,
+    changes_private: is_old,
+    changes_accessors: options.target < TARGET_NEXT,
+    changes_fields: is_old || !defines,
+    defines_fields: defines,
+    has_old_decorators: options.experimental_decorators,
+    changes_private_statics: changes_statics,
+    pending: Vec<Node>::new(),
+    pending_start: 0,
+    later: Vec<Node>::new(),
+    later_start: 0,
+    scopes: scopes,
+    scope: 0,
+    open_classes: Vec<i32>::new(),
+    has_aliases: false,
+    private_names: Vec<PrivateName>::new(),
+    private_numbers: HashMap<i64, i32>::new(),
+    class: Node::none(),
+    member: Node::none(),
+    is_in_loop: false,
+    is_in_computed_name: false,
+    current: Node::none(),
+    parent: Node::none()
+  };
+  let changed = visit_node(&mut c, file);
+  return (c.work, c.answers, changed);
+}
+
+fn empty_scope() -> ClassScope {
+  return ClassScope {
+    outer: 0,
+    facts: 0,
+    declaration: Node::none(),
+    variable: Node::none(),
+    decorated_name: Node::none(),
+    base: Node::none(),
+    alias: Node::none(),
+    name: Node::none(),
+    objects: Node::none()
+  };
+}
+
+impl Transform for ClassFields {
+  fn visit(self: &mut ClassFields, node: Node) -> Node {
+    let outer = self.parent;
+    let around = self.current;
+    self.parent = around;
+    self.current = node;
+    let changed = if self.work.has(node, HAS_CLASS_FIELDS | HAS_THIS_OR_SUPER) {
+      self.replace(node)
+    } else if self.class.exists() && self.has_aliases {
+      self.replace_names(node)
+    } else {
+      node
+    };
+    self.current = around;
+    self.parent = outer;
+    return changed;
+  }
+}
+
+/// What was true around a part of the code.
+struct Around {
+  member: Node,
+  is_in_loop: bool,
+}
+
+impl Copy for Around {}
+
+impl ClassFields {
+  fn enter(self: &mut ClassFields, member: Node, is_in_loop: bool) -> Around {
+    let around = Around {
+      member: self.member,
+      is_in_loop: self.is_in_loop
+    };
+    self.member = member;
+    self.is_in_loop = is_in_loop;
+    return around;
+  }
+
+  fn leave(self: &mut ClassFields, around: Around) -> void {
+    let member = around.member;
+    self.member = member;
+    self.is_in_loop = around.is_in_loop;
+  }
+
+  /// Starts a class, and gives the number of the scope around it.
+  pkg fn open_scope(self: &mut ClassFields, class: Node) -> i32 {
+    let outer = self.scope;
+    let mut scope = empty_scope();
+    scope.outer = outer;
+    scope.declaration = self.work.draft.first_original(class);
+    self.scope = self.scopes.len();
+    self.scopes.push(scope);
+    self.open_classes.push(self.scope);
+    return outer;
+  }
+
+  pkg fn close_scope(self: &mut ClassFields, outer: i32) -> void {
+    self.open_classes.pop();
+    self.scope = outer;
+  }
+
+  pkg fn outer_of(self: &ClassFields, scope: i32) -> i32 {
+    return self.scopes[scope].outer;
+  }
+
+  /// Whether the class around this place has any of the facts.
+  pkg fn class_has(self: &ClassFields, facts: i32) -> bool {
+    return self.scopes[self.scope].facts & facts != 0;
+  }
+
+  fn replace_names(self: &mut ClassFields, node: Node) -> Node {
+    return match self.work.draft.tree.kind(node) {
+      SyntaxKind::Identifier => {
+        self.replace_name(node)
+      },
+      SyntaxKind::PropertyAccessExpression => {
+        self.replace_object(node)
+      },
+      _ => {
+        visit_children(self, node)
+      }
+    };
+  }
+
+  /// The name of a class in its own code can be a variable, because a static field can be worked out
+  /// when the name has no value, or has the value that a decorator gave it.
+  fn replace_name(self: &mut ClassFields, name: Node) -> Node {
+    let declaration = self.answers.source(self.work.draft.first_original(name)).declaration;
+    if !declaration.exists() {
+      return name;
+    }
+    for i in 0..self.open_classes.len() {
+      let scope = self.scopes[self.open_classes[i]];
+      if scope.declaration == declaration && scope.alias.exists() {
+        let copy = new_copy(&mut self.work.draft, scope.alias);
+        let place = self.work.draft.place(name);
+        self.work.draft.set_map_place(copy, place);
+        self.work.draft.set_comment_place(copy, place);
+        return copy;
+      }
+    }
+    return name;
+  }
+
+  /// Visits `a` in `a.b`. The name of a member is never the name of a class.
+  fn replace_object(self: &mut ClassFields, node: Node) -> Node {
+    if !self.work.draft.tree.is(self.work.draft.tree.name(node), SyntaxKind::Identifier) {
+      return visit_children(self, node);
+    }
+    let mut change = Change::of(node);
+    visit_field(self, &mut change, Field::Expression);
+    return change.result();
+  }
+
+  fn replace(self: &mut ClassFields, node: Node) -> Node {
+    let kind = self.work.draft.tree.kind(node);
+    let function = Node::none();
+    return match kind {
+      SyntaxKind::ClassDeclaration => {
+        replace_class(self, node)
+      },
+      SyntaxKind::ClassExpression => {
+        replace_class(self, node)
+      },
+      SyntaxKind::PropertyAssignment => {
+        self.visit_named(node)
+      },
+      SyntaxKind::VariableDeclaration => {
+        self.visit_named(node)
+      },
+      SyntaxKind::Parameter => {
+        self.visit_named(node)
+      },
+      SyntaxKind::BindingElement => {
+        self.visit_named(node)
+      },
+      SyntaxKind::ExportAssignment => {
+        self.visit_named(node)
+      },
+      SyntaxKind::VariableStatement => {
+        self.replace_variables(node)
+      },
+      SyntaxKind::PrivateIdentifier => {
+        self.replace_unknown_name(node)
+      },
+      SyntaxKind::PropertyAccessExpression => {
+        self.replace_access(node)
+      },
+      SyntaxKind::ElementAccessExpression => {
+        replace_super_access(self, node)
+      },
+      SyntaxKind::PrefixUnaryExpression => {
+        replace_step(self, node, false)
+      },
+      SyntaxKind::PostfixUnaryExpression => {
+        replace_step(self, node, false)
+      },
+      SyntaxKind::BinaryExpression => {
+        replace_binary(self, node, false)
+      },
+      SyntaxKind::CallExpression => {
+        replace_call(self, node)
+      },
+      SyntaxKind::TaggedTemplateExpression => {
+        replace_tag(self, node)
+      },
+      SyntaxKind::ExpressionStatement => {
+        self.replace_expression_statement(node)
+      },
+      SyntaxKind::ForStatement => {
+        self.replace_for(node)
+      },
+      SyntaxKind::ForInStatement => {
+        self.visit_inside(node, self.member, true)
+      },
+      SyntaxKind::ForOfStatement => {
+        self.visit_inside(node, self.member, true)
+      },
+      SyntaxKind::DoStatement => {
+        self.visit_inside(node, self.member, true)
+      },
+      SyntaxKind::WhileStatement => {
+        self.visit_inside(node, self.member, true)
+      },
+      SyntaxKind::ThisKeyword => {
+        self.replace_this(node)
+      },
+      SyntaxKind::FunctionDeclaration => {
+        self.visit_inside(node, function, false)
+      },
+      SyntaxKind::FunctionExpression => {
+        let member = if self.was_static_member(node) { self.member } else { function };
+        self.visit_inside(node, member, false)
+      },
+      SyntaxKind::Constructor => {
+        self.visit_inside(node, node, false)
+      },
+      SyntaxKind::MethodDeclaration => {
+        self.visit_inside(node, node, false)
+      },
+      SyntaxKind::GetAccessor => {
+        self.visit_inside(node, node, false)
+      },
+      SyntaxKind::SetAccessor => {
+        self.visit_inside(node, node, false)
+      },
+      _ => {
+        visit_children(self, node)
+      }
+    };
+  }
+
+  /// Visits the parts of a function or a loop.
+  fn visit_inside(self: &mut ClassFields, node: Node, member: Node, is_in_loop: bool) -> Node {
+    let around = self.enter(member, is_in_loop);
+    let changed = visit_children(self, node);
+    self.leave(around);
+    return changed;
+  }
+
+  /// Whether the function was a static member of the class before a decorator took it out. In that
+  /// case `this` in it is the class.
+  fn was_static_member(self: &ClassFields, function: Node) -> bool {
+    let original = self.work.draft.first_original(function);
+    if !self.member.exists() || !self.class.exists() || original == function {
+      return false;
+    }
+    let tree = self.work.tree();
+    for member in tree.items(tree.members(self.class)) {
+      if is_static(tree, member) && self.work.draft.first_original(member) == original {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// Whether the class loses its name when it changes, so that the new code has to give it one.
+  fn needs_name(self: &ClassFields, value: Node) -> bool {
+    let tree = self.work.tree();
+    if !tree.is(value, SyntaxKind::ClassExpression) || has_class_name(&self.work.draft, value) {
+      return false;
+    }
+    return has_moved_static(self, value);
+  }
+
+  /// The node, with a class in it that keeps the name that it gets from the node.
+  pkg fn with_name(self: &mut ClassFields, node: Node) -> Node {
+    let value = named_value(self.work.tree(), node);
+    if !value.exists() || !self.needs_name(skip_outer(self.work.tree(), value)) {
+      return node;
+    }
+    let is_export = self.work.draft.tree.is(node, SyntaxKind::ExportAssignment);
+    return keep_name(&mut self.work, node, is_export, Name::empty());
+  }
+
+  fn visit_named(self: &mut ClassFields, node: Node) -> Node {
+    let named = self.with_name(node);
+    return visit_children(self, named);
+  }
+
+  fn replace_variables(self: &mut ClassFields, node: Node) -> Node {
+    let outer = self.later_start;
+    let first = self.later.len();
+    self.later_start = first;
+    let changed = visit_children(self, node);
+    let mut statements = one(changed);
+    push_nodes(&mut statements, &self.later, first, self.later.len());
+    self.later.truncate(first);
+    self.later_start = outer;
+    return new_replacement(&mut self.work.draft, &statements);
+  }
+
+  /// A private name that no class around it has is an error. No name comes in its place, so that the
+  /// output is an error too.
+  fn replace_unknown_name(self: &mut ClassFields, node: Node) -> Node {
+    let around = self.work.draft.tree.kind(self.parent);
+    if !self.changes_private || is_statement(around) || is_declaration_statement(around) {
+      return node;
+    }
+    let nothing = new_identifier(&mut self.work.draft, Name::empty());
+    self.work.draft.set_original(nothing, node);
+    return nothing;
+  }
+
+  fn replace_access(self: &mut ClassFields, node: Node) -> Node {
+    let private = private_name_of(self, node);
+    if private >= 0 {
+      let object = visit_node(self, self.work.draft.tree.expression(node));
+      let read = new_private_read(self, private, object);
+      self.work.draft.set_original(read, node);
+      self.work.draft.put_at(read, node);
+      return read;
+    }
+    if can_replace_super(self, node) {
+      return replace_super_access(self, node);
+    }
+    return self.replace_object(node);
+  }
+
+  fn replace_expression_statement(self: &mut ClassFields, node: Node) -> Node {
+    let value = self.work.draft.tree.expression(node);
+    if self.changes_private && self.work.draft.tree.is(value, SyntaxKind::PrivateIdentifier) {
+      return node;
+    }
+    let changed = self.visit_discarded(value);
+    let mut change = Change::of(node);
+    change.set(&mut self.work.draft, Field::Expression, changed);
+    return change.result();
+  }
+
+  /// Visits an expression whose value nothing uses.
+  pkg fn visit_discarded(self: &mut ClassFields, node: Node) -> Node {
+    return match self.work.draft.tree.kind(node) {
+      SyntaxKind::PrefixUnaryExpression => {
+        replace_step(self, node, true)
+      },
+      SyntaxKind::PostfixUnaryExpression => {
+        replace_step(self, node, true)
+      },
+      SyntaxKind::BinaryExpression => {
+        replace_binary(self, node, true)
+      },
+      SyntaxKind::ParenthesizedExpression => {
+        let inner = self.visit_discarded(self.work.draft.tree.expression(node));
+        let mut change = Change::of(node);
+        change.set(&mut self.work.draft, Field::Expression, inner);
+        change.result()
+      },
+      SyntaxKind::Unknown => {
+        node
+      },
+      _ => {
+        visit_node(self, node)
+      }
+    };
+  }
+
+  fn replace_for(self: &mut ClassFields, node: Node) -> Node {
+    let mut change = Change::of(node);
+    let initializer = self.visit_discarded(self.work.draft.tree.initializer(node));
+    change.set(&mut self.work.draft, Field::Initializer, initializer);
+    visit_field(self, &mut change, Field::Condition);
+    let incrementor = self.visit_discarded(self.work.draft.tree.incrementor(node));
+    change.set(&mut self.work.draft, Field::Incrementor, incrementor);
+    let around = self.enter(self.member, true);
+    let body = visit_loop_body(self, self.work.draft.tree.statement(node));
+    self.leave(around);
+    change.set(&mut self.work.draft, Field::Statement, body);
+    return change.result();
+  }
+
+  /// The variable that holds the class around this place, or none.
+  pkg fn class_variable(self: &ClassFields) -> Node {
+    let scope = self.scopes[self.scope];
+    return if scope.decorated_name.exists() { scope.decorated_name } else { scope.variable };
+  }
+
+  /// `this` in a static field or block is the class.
+  fn replace_this(self: &mut ClassFields, node: Node) -> Node {
+    if !self.changes_private || self.scope == 0 {
+      return node;
+    }
+    let variable = self.class_variable();
+    let was_decorated = self.class_has(WAS_DECORATED);
+    // The code for decorators already keeps `this` in a computed name what it is outside of the class.
+    if self.is_in_computed_name && (!was_decorated || self.has_old_decorators) && variable.exists() {
+      return variable;
+    }
+    if !is_static_code(self.work.tree(), self.member) {
+      return node;
+    }
+    if variable.exists() {
+      return variable;
+    }
+    if was_decorated && self.has_old_decorators {
+      let nothing = new_void_zero(&mut self.work.draft);
+      return new_around(&mut self.work.draft, SyntaxKind::ParenthesizedExpression, nothing);
+    }
+    return node;
+  }
+
+  /// Takes the values that wait to be worked out in the current class.
+  pkg fn take_pending(self: &mut ClassFields) -> Vec<Node> {
+    let mut taken = Vec<Node>::new();
+    push_nodes(&mut taken, &self.pending, self.pending_start, self.pending.len());
+    self.pending.truncate(self.pending_start);
+    return taken;
+  }
+}
+
+/// Whether the member is a static field or a static block, whose code runs when the class is made.
+pkg fn is_static_code(tree: &Tree, member: Node) -> bool {
+  let is_field = tree.is(member, SyntaxKind::PropertyDeclaration) && has_modifier(tree, member, MODIFIER_STATIC);
+  return is_field || tree.is(member, SyntaxKind::ClassStaticBlockDeclaration);
+}

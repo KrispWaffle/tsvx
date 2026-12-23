@@ -1,0 +1,595 @@
+// The members of a class whose fields, private members or static blocks go away.
+import core::option;
+import std::string;
+import std::vec;
+import tsvx::output::class_constructors;
+import tsvx::output::class_fields;
+import tsvx::output::classes;
+import tsvx::output::draft;
+import tsvx::output::facts;
+import tsvx::output::function_names;
+import tsvx::output::generated_names;
+import tsvx::output::make;
+import tsvx::output::patterns;
+import tsvx::output::precedence;
+import tsvx::output::print_flags;
+import tsvx::output::private_names;
+import tsvx::output::rewrite;
+import tsvx::output::visit;
+import tsvx::syntax::declarations;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::text::names;
+
+/// The new members of a class.
+pkg struct NewMembers {
+  pkg list: NodeList,
+  // An expression that has to run before the class, or none.
+  pkg before: Node,
+}
+
+/// `#a`, as a field, a method or an accessor.
+pkg fn is_private_member(tree: &Tree, member: Node) -> bool {
+  let kind = tree.kind(member);
+  let can_be_private = kind == SyntaxKind::PropertyDeclaration || is_method_or_accessor(kind);
+  return can_be_private && tree.is(tree.name(member), SyntaxKind::PrivateIdentifier);
+}
+
+/// `accessor a`
+pkg fn is_auto_accessor(tree: &Tree, member: Node) -> bool {
+  return tree.is(member, SyntaxKind::PropertyDeclaration) && has_modifier(tree, member, MODIFIER_ACCESSOR);
+}
+
+/// A private method or accessor of the objects of a class.
+pkg fn is_private_method(tree: &Tree, member: Node) -> bool {
+  let is_method = is_method_or_accessor(tree.kind(member)) || is_auto_accessor(tree, member);
+  return is_method && is_private_member(tree, member) && !is_static(tree, member);
+}
+
+/// Whether a private member moves out of the class.
+pkg fn moves_out(c: &ClassFields, member: Node) -> bool {
+  let is_marked = c.work.draft.has_print_flag(member, CHANGES_PRIVATE_STATICS);
+  return c.changes_private || is_marked && has_modifier(c.work.tree(), member, MODIFIER_STATIC);
+}
+
+/// Whether `accessor` goes away in the current class.
+fn changes_accessors(c: &ClassFields) -> bool {
+  return c.changes_accessors || c.class_has(MOVES_FIELDS);
+}
+
+/// The name of the private field behind `accessor name`.
+pkg fn new_storage_name(d: &mut Draft, name: Node) -> Node {
+  let mut info = MadeUpName::new(NameStyle::OfNode);
+  info.node = name;
+  info.can_be_plain = true;
+  info.suffix = d.names.intern_all(&String::from_literal("_accessor_storage").to_bytes());
+  let storage = d.add(SyntaxKind::PrivateIdentifier);
+  if is_identifier_kind(d.tree.kind(name)) {
+    d.tree.set_text(storage, d.tree.text(name));
+  }
+  d.make_up_name(storage, info);
+  return storage;
+}
+
+fn is_identifier_kind(kind: SyntaxKind) -> bool {
+  return kind == SyntaxKind::Identifier || kind == SyntaxKind::PrivateIdentifier;
+}
+
+/// Changes the members of the current class.
+pkg fn replace_members(c: &mut ClassFields, class: Node) -> NewMembers {
+  let old = c.work.draft.tree.members(class);
+  let members = nodes_of(c.work.tree(), old);
+  if c.changes_private || c.changes_private_statics {
+    declare_private_members(c, class, &members);
+  }
+  let mut new = Vec<Node>::with_capacity(members.len() + 1);
+  let mut has_constructor = false;
+  for i in 0..members.len() {
+    let visited = replace_member(c, members[i]);
+    has_constructor = has_constructor || c.work.draft.tree.is(visited, SyntaxKind::Constructor);
+    push_visited(c.work.tree(), &mut new, visited);
+  }
+  let mut added = Vec<Node>::new();
+  if !has_constructor {
+    let constructor = replace_constructor(c, Node::none(), class);
+    if constructor.exists() {
+      added.push(constructor);
+    }
+  }
+  let mut before = Node::none();
+  if !c.changes_private {
+    let pending = c.take_pending();
+    if !pending.is_empty() {
+      let value = new_sequence(&mut c.work.draft, &pending);
+      let mut statement = new_around(&mut c.work.draft, SyntaxKind::ExpressionStatement, value);
+      if c.work.has(statement, HAS_THIS_OR_SUPER) {
+        // `this` in a static block is the class. So the code runs in a function from outside of it.
+        let function = c.work.declare_short_name();
+        let d = &mut c.work.draft;
+        let body = new_block_of(d, statement, false);
+        let arrow = new_arrow_function(d, &Vec<Node>::new(), body);
+        before = new_assignment(d, function, arrow);
+        let call = new_call(d, function, &Vec<Node>::new());
+        statement = new_around(d, SyntaxKind::ExpressionStatement, call);
+      }
+      added.push(new_static_block(&mut c.work.draft, statement, false));
+    }
+  }
+  if added.is_empty() {
+    return NewMembers {
+      list: c.work.changed_list(&new, old),
+      before: before
+    };
+  }
+  let all = with_added(&c.work.draft, &new, &added);
+  return NewMembers {
+    list: c.work.draft.add_list_at(&all, old),
+    before: before
+  };
+}
+
+/// Puts members before the others, but after the blocks that set the variable and the name of the
+/// class.
+fn with_added(d: &Draft, members: &Vec<Node>, added: &Vec<Node>) -> Vec<Node> {
+  let mut variable_block = -1;
+  let mut name_block = -1;
+  for i in 0..members.len() {
+    if variable_block < 0 && is_class_variable_block(d, members[i]) {
+      variable_block = i;
+    }
+    if name_block < 0 && is_name_block(d, members[i]) {
+      name_block = i;
+    }
+  }
+  let mut all = Vec<Node>::with_capacity(members.len() + added.len());
+  if variable_block >= 0 {
+    all.push(members[variable_block]);
+  }
+  if name_block >= 0 {
+    all.push(members[name_block]);
+  }
+  push_nodes(&mut all, added, 0, added.len());
+  for i in 0..members.len() {
+    if i != variable_block && i != name_block {
+      all.push(members[i]);
+    }
+  }
+  return all;
+}
+
+pkg fn new_static_block(d: &mut Draft, statement: Node, is_multi_line: bool) -> Node {
+  let body = new_block_of(d, statement, is_multi_line);
+  let block = d.add(SyntaxKind::ClassStaticBlockDeclaration);
+  d.tree.attach(block, Field::Body, body);
+  return block;
+}
+
+fn declare_private_members(c: &mut ClassFields, class: Node, members: &Vec<Node>) -> void {
+  let mut has_method = false;
+  for i in 0..members.len() {
+    let member = members[i];
+    if !is_private_member(c.work.tree(), member) {
+      continue;
+    }
+    has_method = has_method || is_private_method(c.work.tree(), member);
+    if moves_out(c, member) {
+      declare_private_name(c, member);
+    } else {
+      keep_private_name(c, c.work.draft.tree.name(member));
+    }
+  }
+  if has_method && c.changes_private {
+    make_private_objects(c);
+  }
+  if !changes_accessors(c) {
+    return;
+  }
+  let changes_statics = c.work.draft.has_print_flag(class, CHANGES_PRIVATE_STATICS);
+  for i in 0..members.len() {
+    let member = members[i];
+    if !is_auto_accessor(c.work.tree(), member) {
+      continue;
+    }
+    let storage = new_storage_name(&mut c.work.draft, c.work.draft.tree.name(member));
+    if c.changes_private || changes_statics && has_modifier(c.work.tree(), member, MODIFIER_STATIC) {
+      declare_private_field(c, member, storage);
+    } else if own_private_name(c, storage) < 0 {
+      keep_private_name(c, storage);
+    }
+  }
+}
+
+/// The new form of a member: none, one member or several.
+fn replace_member(c: &mut ClassFields, member: Node) -> Node {
+  let outer = c.member;
+  c.member = member;
+  let changed = match c.work.draft.tree.kind(member) {
+    SyntaxKind::Constructor => {
+      replace_constructor(c, member, c.class)
+    },
+    SyntaxKind::MethodDeclaration => {
+      replace_method(c, member)
+    },
+    SyntaxKind::GetAccessor => {
+      replace_method(c, member)
+    },
+    SyntaxKind::SetAccessor => {
+      replace_method(c, member)
+    },
+    SyntaxKind::PropertyDeclaration => {
+      replace_field(c, member)
+    },
+    SyntaxKind::ClassStaticBlockDeclaration => {
+      if c.changes_private {
+        Node::none()
+      } else {
+        visit_children(c, member)
+      }
+    },
+    SyntaxKind::SemicolonClassElement => {
+      member
+    },
+    _ => {
+      c.visit(member)
+    }
+  };
+  c.member = outer;
+  return changed;
+}
+
+fn new_modifiers(c: &mut ClassFields, member: Node) -> NodeList {
+  let removed = if changes_accessors(c) {
+    MODIFIER_ACCESSOR | MODIFIER_DECORATOR
+  } else {
+    MODIFIER_DECORATOR
+  };
+  return c.work.modifiers_without(member, removed);
+}
+
+/// Visits an expression in the computed name of a member. It runs outside of the class.
+fn visit_key(c: &mut ClassFields, key: Node) -> Node {
+  let scope = c.scope;
+  let was_in_name = c.is_in_computed_name;
+  c.is_in_computed_name = true;
+  if c.outer_of(scope) != 0 {
+    c.scope = c.outer_of(scope);
+  }
+  let visited = visit_node(c, key);
+  c.scope = scope;
+  c.is_in_computed_name = was_in_name;
+  return visited;
+}
+
+/// The name of a member. The values that wait run before a computed one.
+fn replace_member_name(c: &mut ClassFields, name: Node) -> Node {
+  if !c.work.draft.tree.is(name, SyntaxKind::ComputedPropertyName) {
+    return visit_node(c, name);
+  }
+  let mut key = visit_key(c, c.work.draft.tree.expression(name));
+  let mut pending = c.take_pending();
+  if !pending.is_empty() {
+    if c.work.draft.tree.is(key, SyntaxKind::ParenthesizedExpression) {
+      pending.push(c.work.draft.tree.expression(key));
+      let all = new_sequence(&mut c.work.draft, &pending);
+      let mut group = Change::of(key);
+      group.set(&mut c.work.draft, Field::Expression, all);
+      key = group.result();
+    } else {
+      pending.push(key);
+      key = new_sequence(&mut c.work.draft, &pending);
+    }
+  }
+  let mut change = Change::of(name);
+  change.set(&mut c.work.draft, Field::Expression, key);
+  return change.result();
+}
+
+/// A method or accessor. A private one becomes a function outside of the class.
+fn replace_method(c: &mut ClassFields, member: Node) -> Node {
+  let name = c.work.draft.tree.name(member);
+  if !is_private_member(c.work.tree(), member) || !moves_out(c, member) {
+    let mut change = Change::of(member);
+    let modifiers = new_modifiers(c, member);
+    change.set_list(&mut c.work.draft, Field::Modifiers, modifiers);
+    let new_name = replace_member_name(c, name);
+    change.set(&mut c.work.draft, Field::Name, new_name);
+    let parameters = visit_parameters(c, c.work.draft.tree.parameters(member));
+    change.set_list(&mut c.work.draft, Field::Parameters, parameters);
+    let body = visit_function_body(c, c.work.draft.tree.body(member));
+    change.set(&mut c.work.draft, Field::Body, body);
+    return change.result();
+  }
+  let own = own_private_name(c, name);
+  if own < 0 || c.private_names[own].kind == PrivateKind::Kept || !c.private_names[own].is_valid {
+    return member;
+  }
+  let info = c.private_names[own];
+  let variable = match c.work.draft.tree.kind(member) {
+    SyntaxKind::GetAccessor => {
+      info.getter
+    },
+    SyntaxKind::SetAccessor => {
+      info.setter
+    },
+    _ => {
+      if info.kind == PrivateKind::Method {
+        info.value
+      } else {
+        Node::none()
+      }
+    }
+  };
+  if !variable.exists() {
+    return Node::none();
+  }
+  let modifiers = c.work.modifiers_without(member, MODIFIER_STATIC | MODIFIER_ACCESSOR);
+  let was_in_loop = c.is_in_loop;
+  c.is_in_loop = false;
+  c.work.open_function();
+  let body = visit_function_body(c, c.work.draft.tree.body(member));
+  let parameters = visit_list(c, c.work.draft.tree.parameters(member));
+  c.is_in_loop = was_in_loop;
+  let d = &mut c.work.draft;
+  let function = d.add(SyntaxKind::FunctionExpression);
+  d.tree.attach_list(function, Field::Modifiers, modifiers);
+  if d.tree.is(member, SyntaxKind::MethodDeclaration) {
+    d.tree.attach(function, Field::AsteriskToken, d.tree.asterisk_token(member));
+  }
+  d.tree.attach(function, Field::Name, variable);
+  d.tree.attach_list(function, Field::Parameters, parameters);
+  d.tree.attach(function, Field::Body, body);
+  let assignment = new_assignment(d, variable, function);
+  c.pending.push(assignment);
+  return Node::none();
+}
+
+fn replace_field(c: &mut ClassFields, field: Node) -> Node {
+  let is_marked = has_modifier(c.work.tree(), field, MODIFIER_STATIC) && c.work.draft.has_print_flag(field, CHANGES_PRIVATE_STATICS);
+  if is_auto_accessor(c.work.tree(), field) && (changes_accessors(c) || is_marked) {
+    return replace_auto_accessor(c, field);
+  }
+  return replace_plain_field(c, field);
+}
+
+/// The two halves of a name that has to be computed only once.
+struct AccessorNames {
+  getter: Node,
+  setter: Node,
+}
+
+fn names_of_accessor(c: &mut ClassFields, name: Node) -> AccessorNames {
+  let key = c.work.draft.tree.expression(name);
+  if !c.work.draft.tree.is(name, SyntaxKind::ComputedPropertyName) || is_constant_expression(c.work.tree(), key) {
+    return AccessorNames { getter: name, setter: name };
+  }
+  let known = kept_key(c.work.tree(), name);
+  let mut first = Node::none();
+  let mut again = Node::none();
+  if known.exists() {
+    first = visit_node(c, key);
+    again = c.work.draft.tree.left(known);
+  } else {
+    let place = c.work.draft.place(key);
+    again = new_short_name(&mut c.work.draft);
+    c.work.draft.set_map_place(again, place);
+    c.work.declare(again);
+    let value = visit_node(c, key);
+    first = new_assignment(&mut c.work.draft, again, value);
+    c.work.draft.set_map_place(first, place);
+  }
+  let mut getter = Change::of(name);
+  getter.set(&mut c.work.draft, Field::Expression, first);
+  let mut setter = Change::of(name);
+  setter.set(&mut c.work.draft, Field::Expression, again);
+  return AccessorNames {
+    getter: getter.result(),
+    setter: setter.result()
+  };
+}
+
+/// The assignment that keeps the value of a computed name in a variable, or none.
+pkg fn kept_key(tree: &Tree, name: Node) -> Node {
+  if !tree.is(name, SyntaxKind::ComputedPropertyName) {
+    return Node::none();
+  }
+  let mut value = tree.expression(name);
+  while binary_operator(tree, value) == SyntaxKind::CommaToken {
+    value = tree.right(value);
+  }
+  let is_kept = binary_operator(tree, value) == SyntaxKind::EqualsToken && tree.is(tree.left(value), SyntaxKind::Identifier);
+  return if is_kept { value } else { Node::none() };
+}
+
+/// `accessor a = 1;` becomes `#a_accessor_storage = 1;` with a getter and a setter for `a`.
+fn replace_auto_accessor(c: &mut ClassFields, field: Node) -> Node {
+  let comments = c.work.draft.comment_place(field);
+  let place = c.work.draft.map_place(field);
+  let name = c.work.draft.tree.name(field);
+  let names = names_of_accessor(c, name);
+  let modifiers = new_modifiers(c, field);
+
+  let mut change = Change::of(field);
+  let storage = new_storage_name(&mut c.work.draft, name);
+  change.set_list(&mut c.work.draft, Field::Modifiers, modifiers);
+  change.set(&mut c.work.draft, Field::Name, storage);
+  change.set(&mut c.work.draft, Field::PostfixToken, Node::none());
+  change.set(&mut c.work.draft, Field::Type, Node::none());
+  let backing = change.result();
+  c.work.draft.add_print_flags(backing, NO_COMMENTS);
+  c.work.draft.set_map_place(backing, place);
+
+  let mut object = Node::none();
+  if is_static(c.work.tree(), field) {
+    object = c.class_variable();
+    if !object.exists() {
+      object = c.work.draft.tree.name(c.class);
+    }
+  }
+  if !object.exists() {
+    object = c.work.draft.add(SyntaxKind::ThisKeyword);
+  }
+
+  let getter = new_accessor(&mut c.work.draft, SyntaxKind::GetAccessor, field, names.getter, object);
+  let d = &mut c.work.draft;
+  d.tree.attach_list(getter, Field::Modifiers, modifiers);
+  d.set_original(getter, field);
+  d.set_comment_place(getter, comments);
+  d.set_map_place(getter, place);
+
+  let setter = new_accessor(d, SyntaxKind::SetAccessor, field, names.setter, object);
+  if modifiers.exists() {
+    let mut copies = Vec<Node>::new();
+    for modifier in d.tree.items(modifiers) {
+      copies.push(modifier);
+    }
+    for i in 0..copies.len() {
+      copies[i] = d.add(d.tree.kind(copies[i]));
+    }
+    let list = d.add_list(&copies);
+    d.tree.attach_list(setter, Field::Modifiers, list);
+  }
+  d.set_original(setter, field);
+  d.add_print_flags(setter, NO_COMMENTS);
+  d.set_map_place(setter, place);
+
+  let mut members = Vec<Node>::new();
+  let new_field = replace_plain_field(c, backing);
+  push_visited(c.work.tree(), &mut members, new_field);
+  let new_getter = replace_member(c, getter);
+  push_visited(c.work.tree(), &mut members, new_getter);
+  let new_setter = replace_member(c, setter);
+  push_visited(c.work.tree(), &mut members, new_setter);
+  return new_replacement(&mut c.work.draft, &members);
+}
+
+/// `get name() { return object.#a; }` or `set name(value) { object.#a = value; }`
+fn new_accessor(d: &mut Draft, kind: SyntaxKind, field: Node, name: Node, object: Node) -> Node {
+  let storage = new_storage_name(d, d.tree.name(field));
+  let access = new_access(d, object, storage);
+  let mut parameters = Vec<Node>::new();
+  let mut statement = Node::none();
+  if kind == SyntaxKind::GetAccessor {
+    statement = new_around(d, SyntaxKind::ReturnStatement, access);
+  } else {
+    let parameter = d.add(SyntaxKind::Parameter);
+    let parameter_name = new_identifier_of(d, String::from_literal("value"));
+    d.tree.attach(parameter, Field::Name, parameter_name);
+    parameters.push(parameter);
+    let value = new_identifier_of(d, String::from_literal("value"));
+    statement = new_around(d, SyntaxKind::ExpressionStatement, new_assignment(d, access, value));
+  }
+  let body = new_block_of(d, statement, false);
+  let list = d.add_list(&parameters);
+  let accessor = d.add(kind);
+  d.tree.attach(accessor, Field::Name, name);
+  d.tree.attach_list(accessor, Field::Parameters, list);
+  d.tree.attach(accessor, Field::Body, body);
+  return accessor;
+}
+
+/// A field that is not `accessor`, or that stays `accessor`.
+fn replace_plain_field(c: &mut ClassFields, field: Node) -> Node {
+  if is_private_member(c.work.tree(), field) {
+    return replace_private_field(c, field);
+  }
+  if !c.changes_fields || is_auto_accessor(c.work.tree(), field) {
+    return visit_field_parts(c, field);
+  }
+  let has_value = c.work.draft.tree.initializer(field).exists();
+  let key = kept_name(c, c.work.draft.tree.name(field), has_value || c.defines_fields);
+  if key.exists() {
+    push_parts(c, key);
+  }
+  if !is_static(c.work.tree(), field) || c.changes_private {
+    return Node::none();
+  }
+  let class = c.work.draft.add(SyntaxKind::ThisKeyword);
+  let statement = new_member_statement(c, field, class);
+  if !statement.exists() {
+    return Node::none();
+  }
+  let block = new_static_block(&mut c.work.draft, statement, false);
+  let place = c.work.draft.place(field);
+  c.work.draft.set_original(block, field);
+  c.work.draft.set_comment_place(block, place);
+  c.work.draft.add_print_flags(statement, NO_COMMENTS);
+  return block;
+}
+
+/// Adds the parts of an expression with commas to those that wait.
+fn push_parts(c: &mut ClassFields, expression: Node) -> void {
+  let tree = c.work.tree();
+  if tree.is(expression, SyntaxKind::ParenthesizedExpression) && c.work.draft.is_nowhere(expression) {
+    push_parts(c, tree.expression(expression));
+  } else if binary_operator(tree, expression) == SyntaxKind::CommaToken {
+    let last = tree.right(expression);
+    push_parts(c, tree.left(expression));
+    push_parts(c, last);
+  } else {
+    c.pending.push(expression);
+  }
+}
+
+fn visit_field_parts(c: &mut ClassFields, field: Node) -> Node {
+  let mut change = Change::of(field);
+  let modifiers = new_modifiers(c, field);
+  change.set_list(&mut c.work.draft, Field::Modifiers, modifiers);
+  let name = replace_member_name(c, c.work.draft.tree.name(field));
+  change.set(&mut c.work.draft, Field::Name, name);
+  change.set(&mut c.work.draft, Field::PostfixToken, Node::none());
+  change.set(&mut c.work.draft, Field::Type, Node::none());
+  visit_field(c, &mut change, Field::Initializer);
+  return change.result();
+}
+
+fn replace_private_field(c: &mut ClassFields, field: Node) -> Node {
+  if moves_out(c, field) {
+    let own = own_private_name(c, c.work.draft.tree.name(field));
+    if own < 0 || c.private_names[own].kind == PrivateKind::Kept || !c.private_names[own].is_valid {
+      return field;
+    }
+    if c.private_names[own].is_static && !c.changes_private {
+      let class = c.work.draft.add(SyntaxKind::ThisKeyword);
+      let statement = new_member_statement(c, field, class);
+      if statement.exists() {
+        return new_static_block(&mut c.work.draft, statement, true);
+      }
+    }
+    return Node::none();
+  }
+  if !c.defines_fields && !has_modifier(c.work.tree(), field, MODIFIER_STATIC) && c.class_has(MOVES_FIELDS) {
+    // The constructor gives it the value, so that it comes after those of the other fields.
+    let mut change = Change::of(field);
+    change.set(&mut c.work.draft, Field::PostfixToken, Node::none());
+    change.set(&mut c.work.draft, Field::Type, Node::none());
+    change.set(&mut c.work.draft, Field::Initializer, Node::none());
+    return change.result();
+  }
+  let named = c.with_name(field);
+  return visit_field_parts(c, named);
+}
+
+/// The expression for a computed name that has to run where the field was. When `is_needed_again`, it
+/// keeps its value in a variable. None when nothing has to run.
+fn kept_name(c: &mut ClassFields, name: Node, is_needed_again: bool) -> Node {
+  if !c.work.draft.tree.is(name, SyntaxKind::ComputedPropertyName) {
+    return Node::none();
+  }
+  let is_kept = kept_key(c.work.tree(), name).exists();
+  let key = visit_key(c, c.work.draft.tree.expression(name));
+  let inner = skip_partly_printed(c.work.tree(), key);
+  let is_constant = is_constant_expression(c.work.tree(), inner);
+  let keeps_itself = binary_operator(c.work.tree(), inner) == SyntaxKind::EqualsToken && c.work.draft.has_made_up_name(c.work.draft.tree.left(inner));
+  if !is_kept && !keeps_itself && !is_constant && is_needed_again {
+    let variable = new_name_of(&mut c.work.draft, name);
+    declare_for_class(c, variable);
+    return new_assignment(&mut c.work.draft, variable, key);
+  }
+  if is_constant || c.work.draft.tree.is(inner, SyntaxKind::Identifier) {
+    return Node::none();
+  }
+  return key;
+}

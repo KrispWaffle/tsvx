@@ -8,7 +8,7 @@ TypeScript 7.1.2. Work in progress: it does not compile a program yet.
 | Scanner | Done. It gives the same tokens and errors as TypeScript on every test file |
 | Parser | Done for TypeScript, TSX and JSON, with the same trees and errors as TypeScript. JavaScript files still need the types in their JSDoc comments |
 | Binder | Done for the same files, with the same symbols, scopes, code flow and errors as TypeScript |
-| JavaScript output | The printer, the removal of types, the code for enums, namespaces and parameter properties, the CommonJS and ES module formats, and the removal of unused imports are done, with the same text and source maps as TypeScript. So is newer syntax for older versions of JavaScript, down to ES2015: `using`, `async`, `for await`, object rest and spread, `?.`, `??` and more. Next: class fields, decorators and JSX |
+| JavaScript output | The printer, the removal of types, the code for enums, namespaces and parameter properties, the CommonJS and ES module formats, and the removal of unused imports are done, with the same text and source maps as TypeScript. So is newer syntax for older versions of JavaScript, down to ES2015: `using`, `async`, `for await`, object rest and spread, `?.`, `??`, class fields, private names, static blocks, `accessor` and more. Next: decorators and JSX |
 | Modules, options, declaration files, checker | Not started |
 
 ## Where the output is not the same

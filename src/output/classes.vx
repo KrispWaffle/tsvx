@@ -1,0 +1,489 @@
+// Puts a class back together after its fields, private members and static blocks went away.
+//
+// What the class does when it is made comes after it. For a declaration these are statements:
+// `class A {}` and then `A.b = 1;`. For an expression it is `(_a = class {}, _a.b = 1, _a)`.
+import core::option;
+import std::string;
+import std::vec;
+import tsvx::output::answers;
+import tsvx::output::class_constructors;
+import tsvx::output::class_fields;
+import tsvx::output::class_members;
+import tsvx::output::declared_names;
+import tsvx::output::draft;
+import tsvx::output::facts;
+import tsvx::output::function_names;
+import tsvx::output::make;
+import tsvx::output::print_flags;
+import tsvx::output::private_names;
+import tsvx::output::rewrite;
+import tsvx::output::visit;
+import tsvx::syntax::declarations;
+import tsvx::syntax::decorators;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::tree;
+import tsvx::text::characters;
+import tsvx::text::names;
+
+const LOCAL_COPY : i32 = LOCAL_NAME + NO_COMMENTS + NOT_IN_MAP;
+
+/// Whether the private static members of the class or all its private members go away.
+fn moves_statics(c: &ClassFields, class: Node) -> bool {
+  return c.changes_private || c.work.draft.has_print_flag(class, CHANGES_PRIVATE_STATICS);
+}
+
+/// Whether something in the class has to run after the class is made.
+pkg fn has_moved_static(c: &ClassFields, class: Node) -> bool {
+  if !moves_statics(c, class) {
+    return false;
+  }
+  let tree = c.work.tree();
+  for member in tree.items(tree.members(class)) {
+    if tree.is(member, SyntaxKind::ClassStaticBlockDeclaration) {
+      return true;
+    }
+    if is_static_code(tree, member) && (is_private_member(tree, member) || c.changes_fields && tree.initializer(member).exists()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// The static fields and blocks of a class.
+fn static_code_of(tree: &Tree, class: Node) -> Vec<Node> {
+  let mut found = Vec<Node>::new();
+  for member in tree.items(tree.members(class)) {
+    if is_static_code(tree, member) {
+      found.push(member);
+    }
+  }
+  return found;
+}
+
+/// Replaces a class and what it does when it is made.
+pkg fn replace_class(c: &mut ClassFields, node: Node) -> Node {
+  let outer_class = c.class;
+  let outer_pending = c.pending_start;
+  let outer = c.open_scope(node);
+  c.class = node;
+  c.pending_start = c.pending.len();
+  if moves_statics(c, node) {
+    let name = name_for_variables(c, node);
+    c.scopes[c.scope].name = name;
+  }
+  if c.changes_private && has_private_method(c.work.tree(), node) {
+    declare_private_objects(c);
+  }
+  let facts = find_class_facts(c, node);
+  c.scopes[c.scope].facts = facts;
+  let decorated_name = c.work.draft.class_name(node);
+  c.scopes[c.scope].decorated_name = decorated_name;
+  let changed = if c.work.draft.tree.is(node, SyntaxKind::ClassDeclaration) {
+    replace_declaration(c, node)
+  } else {
+    replace_expression(c, node)
+  };
+  c.close_scope(outer);
+  c.class = outer_class;
+  c.pending.truncate(c.pending_start);
+  c.pending_start = outer_pending;
+  return changed;
+}
+
+fn has_private_method(tree: &Tree, class: Node) -> bool {
+  for member in tree.items(tree.members(class)) {
+    if is_private_method(tree, member) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// What the variables for private members start with: the name of the class, or of what it is
+/// assigned to.
+fn name_for_variables(c: &mut ClassFields, class: Node) -> Node {
+  let name = name_of_declaration(c.work.tree(), class);
+  if name.exists() && c.work.draft.tree.is(name, SyntaxKind::Identifier) {
+    return name;
+  }
+  let assigned = c.work.draft.assigned_name(class);
+  if !assigned.exists() || !c.work.draft.tree.is(assigned, SyntaxKind::StringLiteral) {
+    return Node::none();
+  }
+  let source = c.work.draft.text_source(assigned);
+  if source.exists() && c.work.draft.tree.is(source, SyntaxKind::Identifier) {
+    return source;
+  }
+  let text = c.work.draft.tree.text(assigned);
+  if !is_identifier_text(&c.work.draft.names.bytes(text)) {
+    return Node::none();
+  }
+  return new_identifier(&mut c.work.draft, text);
+}
+
+/// Whether something in the member names the class. Computed names do not count, because they are
+/// worked out while the name of the class still means the class.
+fn names_class(c: &ClassFields, member: Node, class: Node) -> bool {
+  let tree = c.work.tree();
+  let declaration = c.work.draft.first_original(class);
+  if tree.part_number(member, Field::Body) >= 0 && has_name_of(c, tree.body(member), declaration) {
+    return true;
+  }
+  return tree.is(member, SyntaxKind::PropertyDeclaration) && has_name_of(c, tree.initializer(member), declaration);
+}
+
+fn has_name_of(c: &ClassFields, node: Node, declaration: Node) -> bool {
+  let tree = c.work.tree();
+  if !node.exists() {
+    return false;
+  }
+  if tree.is(node, SyntaxKind::Identifier) {
+    return c.answers.source(node).declaration == declaration;
+  }
+  if tree.is(node, SyntaxKind::PropertyAccessExpression) {
+    return has_name_of(c, tree.expression(node), declaration);
+  }
+  let mut walk = tree.walk(node);
+  let mut child = tree.next_child(&mut walk);
+  while child.exists() {
+    if has_name_of(c, child, declaration) {
+      return true;
+    }
+    child = tree.next_child(&mut walk);
+  }
+  return false;
+}
+
+fn class_names_itself(c: &ClassFields, class: Node) -> bool {
+  let tree = c.work.tree();
+  for member in tree.items(tree.members(class)) {
+    if names_class(c, member, class) {
+      return true;
+    }
+  }
+  return false;
+}
+
+fn find_class_facts(c: &mut ClassFields, class: Node) -> i32 {
+  let mut facts = 0;
+  let original = c.work.draft.first_original(class);
+  if has_class_decorator(c.work.tree(), original, c.has_old_decorators) || c.has_old_decorators && has_constructor_decorator(c.work.tree(), original) {
+    facts |= WAS_DECORATED;
+  }
+  let was_decorated = facts & WAS_DECORATED != 0;
+  if c.changes_private && has_name_block(&c.work.draft, class) {
+    facts |= NEEDS_VARIABLE;
+  }
+  let members = nodes_of(c.work.tree(), c.work.draft.tree.members(class));
+  let has_name = c.work.draft.tree.name(class).exists() || c.work.draft.class_name(class).exists();
+  let mut moves = false;
+  for i in 0..members.len() {
+    let member = members[i];
+    let has_accessor = is_auto_accessor(c.work.tree(), member);
+    let is_private = is_private_member(c.work.tree(), member);
+    if c.changes_private && is_class_variable_block(&c.work.draft, member) {
+      facts |= NEEDS_VARIABLE;
+    }
+    if is_static(c.work.tree(), member) {
+      let needs_variable = c.changes_private && (is_private || has_accessor);
+      if needs_variable || has_accessor && c.changes_accessors && !has_name {
+        facts |= NEEDS_VARIABLE;
+      }
+      if c.changes_private && is_static_code(c.work.tree(), member) {
+        if c.work.has(member, HAS_THIS) {
+          facts |= if was_decorated {
+            HAS_STATIC_THIS
+          } else {
+            HAS_STATIC_THIS | NEEDS_VARIABLE
+          };
+        }
+        if c.work.has(member, HAS_SUPER) && !was_decorated {
+          facts |= NEEDS_VARIABLE | NEEDS_BASE;
+        }
+      }
+      continue;
+    }
+    if has_modifier(c.work.tree(), c.work.draft.first_original(member), MODIFIER_ABSTRACT) {
+      continue;
+    }
+    if has_accessor {
+      moves = moves || c.changes_private && (is_private || c.changes_accessors);
+    } else if is_private {
+      moves = moves || c.changes_private;
+      if names_class(c, member, class) {
+        facts |= NEEDS_VARIABLE;
+      }
+    } else if c.work.draft.tree.is(member, SyntaxKind::PropertyDeclaration) {
+      let has_value = c.work.draft.tree.initializer(member).exists();
+      moves = moves || (if c.defines_fields { c.changes_fields } else { has_value });
+    }
+  }
+  return if moves { facts | MOVES_FIELDS } else { facts };
+}
+
+/// Visits the classes and interfaces that the class names. When the new code needs the class that this
+/// one extends, that gets a variable.
+fn replace_heritage(c: &mut ClassFields, class: Node) -> NodeList {
+  let old = c.work.draft.tree.heritage_clauses(class);
+  let mut clauses = Vec<Node>::new();
+  for i in 0..c.work.draft.tree.count(old) {
+    let clause = c.work.draft.tree.item(old, i);
+    let old_types = c.work.draft.tree.types(clause);
+    let mut types = Vec<Node>::new();
+    for j in 0..c.work.draft.tree.count(old_types) {
+      types.push(replace_base(c, c.work.draft.tree.item(old_types, j)));
+    }
+    let list = c.work.changed_list(&types, old_types);
+    let mut change = Change::of(clause);
+    change.set_list(&mut c.work.draft, Field::Types, list);
+    clauses.push(change.result());
+  }
+  return c.work.changed_list(&clauses, old);
+}
+
+fn replace_base(c: &mut ClassFields, node: Node) -> Node {
+  let mut change = Change::of(node);
+  if !c.class_has(NEEDS_BASE) {
+    visit_field(c, &mut change, Field::Expression);
+    return change.result();
+  }
+  let variable = new_inner_name(&mut c.work.draft);
+  c.work.declare(variable);
+  c.scopes[c.scope].base = variable;
+  let value = visit_node(c, c.work.draft.tree.expression(node));
+  let assignment = new_assignment(&mut c.work.draft, variable, value);
+  change.set(&mut c.work.draft, Field::Expression, assignment);
+  change.set_list(&mut c.work.draft, Field::TypeArguments, NodeList::none());
+  return change.result();
+}
+
+/// Says that the name of the class is the variable for it in the code of the class.
+fn use_alias(c: &mut ClassFields) -> void {
+  let variable = c.scopes[c.scope].variable;
+  if variable.exists() {
+    c.scopes[c.scope].alias = variable;
+    c.has_aliases = true;
+  }
+}
+
+/// The class with its new parts. The members come last, because they can use what the others found.
+struct NewClass {
+  change: Change,
+  // An expression that has to run before the class, or none.
+  before: Node,
+}
+
+fn replace_parts(c: &mut ClassFields, class: Node) -> NewClass {
+  let mut change = Change::of(class);
+  let removed = if c.changes_accessors {
+    MODIFIER_ACCESSOR | MODIFIER_DECORATOR
+  } else {
+    MODIFIER_DECORATOR
+  };
+  let modifiers = c.work.modifiers_without(class, removed);
+  change.set_list(&mut c.work.draft, Field::Modifiers, modifiers);
+  let heritage = replace_heritage(c, class);
+  change.set_list(&mut c.work.draft, Field::TypeParameters, NodeList::none());
+  change.set_list(&mut c.work.draft, Field::HeritageClauses, heritage);
+  let members = replace_members(c, class);
+  change.set_list(&mut c.work.draft, Field::Members, members.list);
+  return NewClass { change: change, before: members.before };
+}
+
+fn replace_declaration(c: &mut ClassFields, node: Node) -> Node {
+  let mut first = Node::none();
+  if c.class_has(NEEDS_VARIABLE) {
+    let mut variable = c.scopes[c.scope].decorated_name;
+    if c.changes_private && variable.exists() {
+      c.scopes[c.scope].variable = variable;
+    } else {
+      variable = new_inner_name(&mut c.work.draft);
+      c.work.declare(variable);
+      let copy = new_copy(&mut c.work.draft, variable);
+      c.scopes[c.scope].variable = copy;
+    }
+    let local = new_declared_name(&mut c.work.draft, node, LOCAL_COPY);
+    first = new_assignment(&mut c.work.draft, variable, local);
+  }
+  if class_names_itself(c, node) {
+    use_alias(c);
+  }
+  let mut new = replace_parts(c, node);
+  let mut values = Vec<Node>::new();
+  if first.exists() {
+    values.push(first);
+  }
+  let pending = c.take_pending();
+  push_nodes(&mut values, &pending, 0, pending.len());
+  let mut after = Vec<Node>::new();
+  if !values.is_empty() {
+    let value = new_sequence(&mut c.work.draft, &values);
+    after.push(new_around(&mut c.work.draft, SyntaxKind::ExpressionStatement, value));
+  }
+  let statics = static_code_of(c.work.tree(), node);
+  if (!c.defines_fields || c.changes_private) && !statics.is_empty() {
+    if !c.work.draft.tree.name(node).exists() {
+      let name = new_name_of(&mut c.work.draft, node);
+      new.change.set(&mut c.work.draft, Field::Name, name);
+    }
+    let object = new_declared_name(&mut c.work.draft, node, LOCAL_COPY);
+    push_static_statements(c, &mut after, &statics, object);
+  }
+  if !after.is_empty() && modifiers_of(c.work.tree(), node) & MODIFIER_EXPORT_DEFAULT == MODIFIER_EXPORT_DEFAULT {
+    let modifiers = c.work.modifiers_without(new.change.result(), MODIFIER_EXPORT_DEFAULT);
+    new.change.set_list(&mut c.work.draft, Field::Modifiers, modifiers);
+    let local = new_declared_name(&mut c.work.draft, node, LOCAL_COPY);
+    after.push(new_around(&mut c.work.draft, SyntaxKind::ExportAssignment, local));
+  }
+  let mut statements = Vec<Node>::new();
+  if new.before.exists() {
+    statements.push(new_around(&mut c.work.draft, SyntaxKind::ExpressionStatement, new.before));
+  }
+  statements.push(new.change.result());
+  push_nodes(&mut statements, &after, 0, after.len());
+  return new_replacement(&mut c.work.draft, &statements);
+}
+
+fn push_static_statements(
+  c: &mut ClassFields,
+  out: &mut Vec<Node>,
+  members: &Vec<Node>,
+  object: Node
+) -> void {
+  if !c.changes_private {
+    return;
+  }
+  for i in 0..members.len() {
+    push_member_statement(c, out, members[i], object);
+  }
+}
+
+/// Declares the variable for a class expression. In a loop each class needs its own when a computed
+/// name of a field is in it.
+fn declare_class_variable(c: &mut ClassFields, variable: Node) -> void {
+  if is_made_in_loop(c) && has_computed_field(c.work.tree(), c.class) {
+    c.work.declare_in_block(variable);
+  } else {
+    c.work.declare(variable);
+  }
+}
+
+fn has_computed_field(tree: &Tree, class: Node) -> bool {
+  for member in tree.items(tree.members(class)) {
+    let is_field = tree.is(member, SyntaxKind::PropertyDeclaration) && !has_modifier(tree, member, MODIFIER_STATIC);
+    if is_field && tree.is(tree.name(member), SyntaxKind::ComputedPropertyName) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// Finds a variable for a class expression.
+fn new_class_variable(c: &mut ClassFields) -> Node {
+  let variable = new_inner_name(&mut c.work.draft);
+  let copy = new_copy(&mut c.work.draft, variable);
+  c.scopes[c.scope].variable = copy;
+  return variable;
+}
+
+/// Whether the members of the class put values into variables outside of it.
+fn has_private_object_member(tree: &Tree, class: Node) -> bool {
+  for member in tree.items(tree.members(class)) {
+    if is_private_member(tree, member) && !has_modifier(tree, member, MODIFIER_STATIC) {
+      return true;
+    }
+  }
+  return false;
+}
+
+fn replace_expression(c: &mut ClassFields, node: Node) -> Node {
+  let decorated_name = c.scopes[c.scope].decorated_name;
+  let was_declaration = c.class_has(WAS_DECORATED);
+  let mut variable = Node::none();
+  if c.class_has(NEEDS_VARIABLE) {
+    if moves_statics(c, node) && decorated_name.exists() {
+      variable = decorated_name;
+      c.scopes[c.scope].variable = decorated_name;
+    } else {
+      variable = new_class_variable(c);
+      declare_class_variable(c, variable);
+    }
+  }
+  let statics = static_code_of(c.work.tree(), node);
+  let has_statics = has_moved_static(c, node);
+  let names_itself = !was_declaration && class_names_itself(c, node);
+  let is_moved = has_statics || c.changes_private && has_private_object_member(c.work.tree(), node);
+  // The members need the name of the variable, but its place in the list of variables is after theirs.
+  let is_declared_late = names_itself && is_moved && !variable.exists();
+  if is_declared_late {
+    variable = new_class_variable(c);
+  }
+  if names_itself && is_moved {
+    use_alias(c);
+  }
+  let new = replace_parts(c, node);
+  if is_declared_late {
+    declare_class_variable(c, variable);
+  }
+  let class = new.change.result();
+  let mut expressions = Vec<Node>::new();
+  if new.before.exists() {
+    expressions.push(new.before);
+  }
+  let pending = c.take_pending();
+  if !has_statics && pending.is_empty() {
+    expressions.push(class);
+  } else if was_declaration {
+    // The class was a declaration before the decorators changed it. What comes after it are statements.
+    for i in 0..pending.len() {
+      let statement = new_around(&mut c.work.draft, SyntaxKind::ExpressionStatement, pending[i]);
+      c.later.push(statement);
+    }
+    if !statics.is_empty() {
+      let mut object = decorated_name;
+      if !object.exists() {
+        object = new_declared_name(&mut c.work.draft, node, LOCAL_COPY);
+      }
+      let mut statements = Vec<Node>::new();
+      push_static_statements(c, &mut statements, &statics, object);
+      push_nodes(&mut c.later, &statements, 0, statements.len());
+    }
+    if !variable.exists() && c.changes_private {
+      variable = decorated_name;
+    }
+    let is_kept = variable.exists();
+    expressions.push(if is_kept {
+      new_assignment(&mut c.work.draft, variable, class)
+    } else {
+      class
+    });
+  } else {
+    if !variable.exists() {
+      variable = new_class_variable(c);
+      declare_class_variable(c, variable);
+      if names_itself {
+        use_alias(c);
+      }
+    }
+    expressions.push(new_assignment(&mut c.work.draft, variable, class));
+    push_nodes(&mut expressions, &pending, 0, pending.len());
+    for i in 0..statics.len() {
+      let value = new_member_expression(c, statics[i], variable);
+      if value.exists() {
+        c.work.draft.change_original(value, statics[i]);
+        c.work.draft.take_places(value, statics[i]);
+        expressions.push(value);
+      }
+    }
+    expressions.push(new_copy(&mut c.work.draft, variable));
+  }
+  if expressions.len() > 1 {
+    c.work.draft.add_print_flags(class, PRINT_INDENTED);
+    for i in 0..expressions.len() {
+      c.work.draft.add_print_flags(expressions[i], PRINT_ON_NEW_LINE);
+    }
+  }
+  return new_sequence(&mut c.work.draft, &expressions);
+}

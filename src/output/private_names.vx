@@ -1,0 +1,738 @@
+// Private members for targets that do not have them.
+//
+// The values of a private field are in a `WeakMap` with the objects as its keys. The private methods
+// are functions outside of the class, and a `WeakSet` has the objects that may use them. For static
+// members the class itself takes the place of both.
+import core::cmp;
+import core::marker;
+import core::option;
+import std::hash_map;
+import std::string;
+import std::vec;
+import tsvx::output::class_fields;
+import tsvx::output::draft;
+import tsvx::output::generated_names;
+import tsvx::output::helpers;
+import tsvx::output::make;
+import tsvx::output::outer_expressions;
+import tsvx::output::pattern_values;
+import tsvx::output::patterns;
+import tsvx::output::precedence;
+import tsvx::output::print_flags;
+import tsvx::output::rewrite;
+import tsvx::output::steps;
+import tsvx::output::super_in_statics;
+import tsvx::output::visit;
+import tsvx::syntax::declarations;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::kind_groups;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::text::characters;
+import tsvx::text::names;
+
+pub enum PrivateKind {
+  Field,
+  Method,
+  Accessor,
+  // The target has it, so it stays.
+  Kept,
+}
+
+impl Copy for PrivateKind {}
+
+impl PartialEq for PrivateKind {
+  fn eq(self: &PrivateKind, other: &PrivateKind) -> bool {
+    return self.code() == other.code();
+  }
+}
+
+impl PrivateKind {
+  fn code(self: &PrivateKind) -> i32 {
+    return match *self {
+      PrivateKind::Field => {
+        0
+      },
+      PrivateKind::Method => {
+        1
+      },
+      PrivateKind::Accessor => {
+        2
+      },
+      PrivateKind::Kept => {
+        3
+      }
+    };
+  }
+
+  /// What the helper functions call it.
+  fn letter(self: &PrivateKind) -> String {
+    return match *self {
+      PrivateKind::Method => {
+        String::from_literal("m")
+      },
+      PrivateKind::Accessor => {
+        String::from_literal("a")
+      },
+      _ => {
+        String::from_literal("f")
+      }
+    };
+  }
+}
+
+/// A private member of a class.
+pub struct PrivateName {
+  pkg kind: PrivateKind,
+  pkg is_static: bool,
+  // Whether it is the first member with the name, and the name can be used.
+  pkg is_valid: bool,
+  // The map or set with the objects that have the member, or the class for a static member.
+  pkg owner: Node,
+  // The variable with the value of a static field, or with a method. None for other members.
+  pkg value: Node,
+  pkg getter: Node,
+  pkg setter: Node,
+}
+
+impl Copy for PrivateName {}
+
+// The number of a private name in a scope. A made-up name goes by the node that it is made from.
+fn key_of(c: &ClassFields, scope: i32, name: Node) -> i64 {
+  let number = match c.work.draft.made_up_name(name) {
+    Option<MadeUpName>::Some(info) => {
+      node_of_name(&c.work.draft, info, name).index() * 2 + 1
+    },
+    Option<MadeUpName>::None() => {
+      c.work.draft.tree.text(name).index() * 2
+    }
+  };
+  return (scope as i64) * 4294967296i64 + (number as i64);
+}
+
+fn number_in(c: &ClassFields, scope: i32, name: Node) -> i32 {
+  let key = key_of(c, scope, name);
+  return match c.private_numbers.get(&key) {
+    Option<&i32>::Some(number) => {
+      *number
+    },
+    Option<&i32>::None() => {
+      -1
+    }
+  };
+}
+
+/// The number of a private member of the current class, or -1.
+pkg fn own_private_name(c: &ClassFields, name: Node) -> i32 {
+  return number_in(c, c.scope, name);
+}
+
+/// The number of the private member that a name stands for, or -1 when there is none or it stays.
+pkg fn find_private_name(c: &ClassFields, name: Node) -> i32 {
+  let mut scope = c.scope;
+  while scope != 0 {
+    let number = number_in(c, scope, name);
+    if number >= 0 {
+      return if c.private_names[number].kind == PrivateKind::Kept { -1 } else { number };
+    }
+    scope = c.outer_of(scope);
+  }
+  return -1;
+}
+
+/// The same for `a.#b`. For other nodes it is -1.
+pkg fn private_name_of(c: &ClassFields, node: Node) -> i32 {
+  let tree = c.work.tree();
+  let is_private = tree.is(node, SyntaxKind::PropertyAccessExpression) && tree.is(tree.name(node), SyntaxKind::PrivateIdentifier);
+  return if is_private { find_private_name(c, tree.name(node)) } else { -1 };
+}
+
+fn set_private_name(c: &mut ClassFields, name: Node, info: PrivateName) -> void {
+  let key = key_of(c, c.scope, name);
+  let number = c.private_names.len();
+  c.private_numbers.insert(key, number);
+  c.private_names.push(info);
+}
+
+/// Notes a private member that stays as it is.
+pkg fn keep_private_name(c: &mut ClassFields, name: Node) -> void {
+  let nothing = Node::none();
+  set_private_name(c, name, PrivateName {
+    kind: PrivateKind::Kept,
+    is_static: false,
+    is_valid: false,
+    owner: nothing,
+    value: nothing,
+    getter: nothing,
+    setter: nothing
+  });
+}
+
+/// Finds variables for a private member of the current class.
+pkg fn declare_private_name(c: &mut ClassFields, member: Node) -> void {
+  let name = c.work.draft.tree.name(member);
+  let kind = c.work.draft.tree.kind(member);
+  if kind == SyntaxKind::PropertyDeclaration && !has_modifier(c.work.tree(), member, MODIFIER_ACCESSOR) {
+    declare_private_field(c, member, name);
+    return;
+  }
+  let before = own_private_name(c, name);
+  let is_static = has_modifier(c.work.tree(), member, MODIFIER_STATIC);
+  let is_valid = can_use_name(c, name);
+  let owner = if is_static { c.class_variable() } else { c.scopes[c.scope].objects };
+  if kind == SyntaxKind::MethodDeclaration {
+    let function = new_private_variable(c, name, String::from_literal(""));
+    set_private_name(c, name, PrivateName {
+      kind: PrivateKind::Method,
+      is_static: is_static,
+      is_valid: is_valid,
+      owner: owner,
+      value: function,
+      getter: Node::none(),
+      setter: Node::none()
+    });
+    return;
+  }
+  let is_field = kind == SyntaxKind::PropertyDeclaration;
+  let mut getter = Node::none();
+  let mut setter = Node::none();
+  if is_field || kind == SyntaxKind::GetAccessor {
+    getter = new_private_variable(c, name, String::from_literal("_get"));
+  }
+  if is_field || kind == SyntaxKind::SetAccessor {
+    setter = new_private_variable(c, name, String::from_literal("_set"));
+  }
+  let new = PrivateName {
+    kind: PrivateKind::Accessor,
+    is_static: is_static,
+    is_valid: is_valid,
+    owner: owner,
+    value: Node::none(),
+    getter: getter,
+    setter: setter
+  };
+  if !is_field && before >= 0 && joins_accessor(c.private_names[before], new) {
+    let old = c.private_names[before];
+    c.private_names[before] = PrivateName {
+      kind: old.kind,
+      is_static: old.is_static,
+      is_valid: old.is_valid,
+      owner: old.owner,
+      value: old.value,
+      getter: if getter.exists() { getter } else { old.getter },
+      setter: if setter.exists() { setter } else { old.setter }
+    };
+    return;
+  }
+  set_private_name(c, name, new);
+}
+
+/// Whether two accessors are the two halves of one member.
+fn joins_accessor(old: PrivateName, new: PrivateName) -> bool {
+  let is_new_half = if new.getter.exists() { !old.getter.exists() } else { !old.setter.exists() };
+  return old.kind == PrivateKind::Accessor && old.is_static == new.is_static && is_new_half;
+}
+
+fn can_use_name(c: &ClassFields, name: Node) -> bool {
+  if own_private_name(c, name) >= 0 {
+    return false;
+  }
+  if c.work.draft.has_made_up_name(name) {
+    return true;
+  }
+  let text = c.work.draft.names.bytes(c.work.draft.tree.text(name));
+  let reserved = String::from_literal("#constructor");
+  return text.len() != reserved.len() || !starts_with(&text, 0, &reserved);
+}
+
+/// The same for a private field. The name is another one than in the source for the field behind
+/// `accessor a`.
+pkg fn declare_private_field(c: &mut ClassFields, field: Node, name: Node) -> void {
+  let is_static = has_modifier(c.work.tree(), field, MODIFIER_STATIC);
+  let is_valid = can_use_name(c, name);
+  let class = c.class_variable();
+  let variable = new_private_variable(c, name, String::from_literal(""));
+  set_private_name(c, name, PrivateName {
+    kind: PrivateKind::Field,
+    is_static: is_static,
+    is_valid: is_valid,
+    owner: if is_static { class } else { variable },
+    value: if is_static { variable } else { Node::none() },
+    getter: Node::none(),
+    setter: Node::none()
+  });
+  if !is_static {
+    let map = new_collection(&mut c.work.draft, String::from_literal("WeakMap"));
+    let assignment = new_assignment(&mut c.work.draft, variable, map);
+    c.pending.push(assignment);
+  }
+}
+
+/// `new WeakMap()` or `new WeakSet()`
+fn new_collection(d: &mut Draft, class_name: String) -> Node {
+  let node = d.add(SyntaxKind::NewExpression);
+  let class = new_identifier_of(d, class_name);
+  let nothing = d.add_list(&Vec<Node>::new());
+  d.tree.attach(node, Field::Expression, class);
+  d.tree.attach_list(node, Field::Arguments, nothing);
+  return node;
+}
+
+/// Declares the variable for the set of objects that have the private methods.
+pkg fn declare_private_objects(c: &mut ClassFields) -> void {
+  let text = String::from_literal("instances").to_bytes();
+  let variable = new_variable_for_class(c, &text, Name::empty());
+  c.scopes[c.scope].objects = variable;
+}
+
+/// Makes that set when the class is there.
+pkg fn make_private_objects(c: &mut ClassFields) -> void {
+  let set = new_collection(&mut c.work.draft, String::from_literal("WeakSet"));
+  let assignment = new_assignment(&mut c.work.draft, c.scopes[c.scope].objects, set);
+  c.pending.push(assignment);
+}
+
+/// `_A_b` for `#b` in the class `A`.
+fn new_private_variable(c: &mut ClassFields, name: Node, ending: String) -> Node {
+  let suffix = c.work.draft.names.intern_all(&ending.to_bytes());
+  if !c.work.draft.has_made_up_name(name) {
+    let all = c.work.draft.names.bytes(c.work.draft.tree.text(name));
+    let mut text = Vec<u8>::new();
+    push_range(&mut text, &all, if starts_with(&all, 0, &String::from_literal("#")) {
+      1
+    } else {
+      0
+    }, all.len());
+    return new_variable_for_class(c, &text, suffix);
+  }
+  let mut info = MadeUpName::new(NameStyle::OfNode);
+  info.node = name;
+  info.is_kept_free_inside = true;
+  info.can_be_plain = true;
+  let start = start_of_names(c);
+  info.prefix = c.work.draft.names.intern_all(&start);
+  info.suffix = suffix;
+  let variable = new_made_up_name(&mut c.work.draft, info);
+  declare_for_class(c, variable);
+  return variable;
+}
+
+fn start_of_names(c: &ClassFields) -> Vec<u8> {
+  let mut text = String::from_literal("_").to_bytes();
+  let class_name = c.scopes[c.scope].name;
+  if class_name.exists() {
+    let name = c.work.draft.names.bytes(c.work.draft.tree.text(class_name));
+    push_range(&mut text, &name, 0, name.len());
+    push_text(&mut text, &String::from_literal("_"));
+  }
+  return text;
+}
+
+fn new_variable_for_class(c: &mut ClassFields, ending: &Vec<u8>, suffix: Name) -> Node {
+  let mut text = start_of_names(c);
+  push_range(&mut text, ending, 0, ending.len());
+  let mut info = MadeUpName::new(NameStyle::Numbered);
+  info.is_kept_free_inside = true;
+  info.can_be_plain = true;
+  info.suffix = suffix;
+  let name = c.work.draft.names.intern_all(&text);
+  let variable = new_identifier(&mut c.work.draft, name);
+  c.work.draft.make_up_name(variable, info);
+  declare_for_class(c, variable);
+  return variable;
+}
+
+/// Declares a variable that belongs to the current class. A class expression in a loop makes a new
+/// class each time, which needs its own variables.
+pkg fn declare_for_class(c: &mut ClassFields, variable: Node) -> void {
+  if is_made_in_loop(c) {
+    c.work.declare_in_block(variable);
+  } else {
+    c.work.declare(variable);
+  }
+}
+
+pkg fn is_made_in_loop(c: &ClassFields) -> bool {
+  return c.is_in_loop && c.work.draft.tree.is(c.class, SyntaxKind::ClassExpression);
+}
+
+/// Leaves out the comments before an object that is now the argument of a helper function.
+fn drop_comments_before(d: &mut Draft, object: Node) -> void {
+  d.set_comment_place(object, Place { start: NOWHERE, end: d.tree.end(object) });
+}
+
+/// `__classPrivateFieldGet(object, _A_b, "f")`. The object is visited already.
+pkg fn new_private_read(c: &mut ClassFields, number: i32, object: Node) -> Node {
+  let info = c.private_names[number];
+  let d = &mut c.work.draft;
+  drop_comments_before(d, object);
+  let mut arguments = two(object, info.owner);
+  arguments.push(new_string_of(d, info.kind.letter()));
+  let value = if info.kind == PrivateKind::Accessor { info.getter } else { info.value };
+  if value.exists() {
+    arguments.push(value);
+  }
+  return c.work.new_helper_call(Helper::GetPrivate, &arguments);
+}
+
+/// `__classPrivateFieldSet(object, _A_b, value, "f")`. The object and the value are visited already.
+fn new_private_write(c: &mut ClassFields, number: i32, object: Node, value: Node) -> Node {
+  let info = c.private_names[number];
+  let mut arguments = two(object, info.owner);
+  arguments.push(value);
+  arguments.push(new_string_of(&mut c.work.draft, info.kind.letter()));
+  let place = match info.kind {
+    PrivateKind::Accessor => {
+      info.setter
+    },
+    PrivateKind::Method => {
+      Node::none()
+    },
+    _ => {
+      info.value
+    }
+  };
+  if place.exists() {
+    arguments.push(place);
+  }
+  return c.work.new_helper_call(Helper::SetPrivate, &arguments);
+}
+
+/// An object for two places. In the first one it can be put into a variable.
+struct TwoUses {
+  first: Node,
+  again: Node,
+}
+
+fn use_twice(c: &mut ClassFields, object: Node) -> TwoUses {
+  let mut copy = object;
+  if !c.work.draft.is_nowhere(object) {
+    copy = new_copy(&mut c.work.draft, object);
+  }
+  if is_constant_expression(c.work.tree(), object) {
+    return TwoUses { first: copy, again: copy };
+  }
+  let variable = c.work.declare_short_name();
+  return TwoUses {
+    first: new_assignment(&mut c.work.draft, variable, copy),
+    again: variable
+  };
+}
+
+/// `object.#a = value`, or the same with an operator before `=`. The object is visited already.
+pkg fn new_private_assignment(
+  c: &mut ClassFields,
+  number: i32,
+  object: Node,
+  value: Node,
+  operator: SyntaxKind
+) -> Node {
+  if is_logical_assignment(operator) {
+    let uses = use_twice(c, object);
+    let target = new_copy(&mut c.work.draft, uses.again);
+    let read = new_private_read(c, number, uses.first);
+    let new_value = visit_node(c, value);
+    drop_comments_before(&mut c.work.draft, target);
+    c.work.draft.add_print_flags(target, NO_COMMENTS);
+    let write = new_private_write(c, number, target, new_value);
+    return new_binary(&mut c.work.draft, read, operator_before_equals(operator), write);
+  }
+  let mut new_value = visit_node(c, value);
+  let mut target = object;
+  if operator != SyntaxKind::EqualsToken {
+    let uses = use_twice(c, object);
+    target = uses.first;
+    let read = new_private_read(c, number, uses.again);
+    new_value = new_binary(&mut c.work.draft, read, operator_before_equals(operator), new_value);
+  }
+  drop_comments_before(&mut c.work.draft, target);
+  return new_private_write(c, number, target, new_value);
+}
+
+/// `#a in b` becomes `__classPrivateFieldIn(_A_a, b)`.
+fn replace_private_in(c: &mut ClassFields, node: Node) -> Node {
+  let number = find_private_name(c, c.work.draft.tree.left(node));
+  if number < 0 {
+    return visit_children(c, node);
+  }
+  let object = visit_node(c, c.work.draft.tree.right(node));
+  let test = c.work.new_helper_call(Helper::HasPrivate, &two(c.private_names[number].owner, object));
+  c.work.draft.set_original(test, node);
+  return test;
+}
+
+/// `object.#a++`
+pkg fn replace_step(c: &mut ClassFields, node: Node, is_discarded: bool) -> Node {
+  if !is_step(c.work.tree(), node) {
+    return visit_children(c, node);
+  }
+  let operand = skip_parentheses(c.work.tree(), c.work.draft.tree.operand(node));
+  let number = private_name_of(c, operand);
+  if number < 0 {
+    return if can_replace_super(c, operand) {
+      replace_super_step(c, node, operand, is_discarded)
+    } else {
+      visit_children(c, node)
+    };
+  }
+  let object = visit_node(c, c.work.draft.tree.expression(operand));
+  let uses = use_twice(c, object);
+  let read = new_private_read(c, number, uses.again);
+  let is_after = c.work.draft.tree.is(node, SyntaxKind::PostfixUnaryExpression);
+  let result = if is_after && !is_discarded { c.work.declare_short_name() } else { Node::none() };
+  let value = new_stepped_value(&mut c.work, node, read, result);
+  drop_comments_before(&mut c.work.draft, uses.first);
+  let write = new_private_write(c, number, uses.first, value);
+  c.work.draft.set_original(write, node);
+  c.work.draft.put_at(write, node);
+  return with_result(&mut c.work.draft, node, write, result);
+}
+
+/// `object.#a = value`, and what else can be on the left of `=`.
+pkg fn replace_binary(c: &mut ClassFields, node: Node, is_discarded: bool) -> Node {
+  let operator = binary_operator(c.work.tree(), node);
+  if operator == SyntaxKind::InKeyword && c.work.draft.tree.is(c.work.draft.tree.left(node), SyntaxKind::PrivateIdentifier) {
+    return replace_private_in(c, node);
+  }
+  if is_destructuring_assignment(c.work.tree(), node) {
+    return replace_pattern_assignment(c, node);
+  }
+  let can_assign = is_assignment_operator(operator) && is_left_hand_side(c.work.draft.tree.kind(skip_partly_printed(c.work.tree(), c.work.draft.tree.left(node))));
+  if !can_assign {
+    return visit_children(c, node);
+  }
+  let named = c.with_name(node);
+  let left = c.work.draft.tree.left(named);
+  let mut target = left;
+  while c.work.draft.tree.is(target, SyntaxKind::PartiallyEmittedExpression) || c.work.draft.tree.is(target, SyntaxKind::ParenthesizedExpression) {
+    target = c.work.draft.tree.expression(target);
+  }
+  let number = private_name_of(c, target);
+  if number >= 0 {
+    let object = visit_node(c, c.work.draft.tree.expression(target));
+    let assignment = new_private_assignment(c, number, object, c.work.draft.tree.right(named), operator);
+    c.work.draft.set_original(assignment, named);
+    c.work.draft.put_at(assignment, named);
+    return assignment;
+  }
+  if can_replace_super(c, left) {
+    return replace_super_assignment(c, named, is_discarded);
+  }
+  return visit_children(c, named);
+}
+
+fn replace_pattern_assignment(c: &mut ClassFields, node: Node) -> Node {
+  let outer = c.pending_start;
+  c.pending_start = c.pending.len();
+  let pattern = replace_pattern(c, c.work.draft.tree.left(node));
+  let mut change = Change::of(node);
+  change.set(&mut c.work.draft, Field::Left, pattern);
+  visit_field(c, &mut change, Field::Right);
+  let mut parts = c.take_pending();
+  c.pending_start = outer;
+  parts.push(change.result());
+  return new_sequence(&mut c.work.draft, &parts);
+}
+
+/// A pattern whose targets can be private members, as in `[this.#a] = [1]`.
+fn replace_pattern(c: &mut ClassFields, pattern: Node) -> Node {
+  let old = pattern_elements(c.work.tree(), pattern);
+  let is_array = c.work.draft.tree.is(pattern, SyntaxKind::ArrayLiteralExpression);
+  let mut elements = Vec<Node>::new();
+  for i in 0..c.work.draft.tree.count(old) {
+    let element = c.work.draft.tree.item(old, i);
+    let changed = if is_array {
+      replace_array_element(c, element)
+    } else {
+      replace_property(c, element)
+    };
+    elements.push(changed);
+  }
+  let list = c.work.changed_list(&elements, old);
+  let mut change = Change::of(pattern);
+  let field = if is_array { Field::Elements } else { Field::Properties };
+  change.set_list(&mut c.work.draft, field, list);
+  return change.result();
+}
+
+fn replace_array_element(c: &mut ClassFields, element: Node) -> Node {
+  let kind = c.work.draft.tree.kind(element);
+  if kind == SyntaxKind::SpreadElement {
+    return replace_rest(c, element);
+  }
+  if kind == SyntaxKind::OmittedExpression || !is_target(c, element) {
+    return visit_children(c, element);
+  }
+  return replace_element(c, element);
+}
+
+/// Whether something in an array can be a target of an assignment, by itself or before `=`.
+fn is_target(c: &ClassFields, element: Node) -> bool {
+  let tree = c.work.tree();
+  let is_assignment = binary_operator(tree, element) == SyntaxKind::EqualsToken;
+  return is_assignment || is_left_hand_side(tree.kind(skip_partly_printed(tree, element)));
+}
+
+fn replace_rest(c: &mut ClassFields, node: Node) -> Node {
+  let target = c.work.draft.tree.expression(node);
+  if !is_left_hand_side(c.work.draft.tree.kind(skip_partly_printed(c.work.tree(), target))) {
+    return visit_children(c, node);
+  }
+  let new_target = replace_target(c, target);
+  let mut change = Change::of(node);
+  change.set(&mut c.work.draft, Field::Expression, new_target);
+  return change.result();
+}
+
+/// `a` or `a = 1` in a pattern.
+fn replace_element(c: &mut ClassFields, node: Node) -> Node {
+  let named = c.with_name(node);
+  if binary_operator(c.work.tree(), named) != SyntaxKind::EqualsToken {
+    return replace_target(c, named);
+  }
+  let target = replace_target(c, c.work.draft.tree.left(named));
+  let mut change = Change::of(named);
+  change.set(&mut c.work.draft, Field::Left, target);
+  visit_field(c, &mut change, Field::Right);
+  return change.result();
+}
+
+fn replace_property(c: &mut ClassFields, node: Node) -> Node {
+  let kind = c.work.draft.tree.kind(node);
+  if kind == SyntaxKind::SpreadAssignment {
+    return replace_rest(c, node);
+  }
+  if kind == SyntaxKind::ShorthandPropertyAssignment {
+    let named = c.with_name(node);
+    return visit_children(c, named);
+  }
+  if kind != SyntaxKind::PropertyAssignment || !is_target(c, c.work.draft.tree.initializer(node)) {
+    return visit_children(c, node);
+  }
+  let mut change = Change::of(node);
+  visit_field(c, &mut change, Field::Name);
+  let target = replace_element(c, c.work.draft.tree.initializer(node));
+  change.set(&mut c.work.draft, Field::Initializer, target);
+  return change.result();
+}
+
+fn replace_target(c: &mut ClassFields, target: Node) -> Node {
+  if is_assignment_pattern(c.work.draft.tree.kind(target)) {
+    return replace_pattern(c, target);
+  }
+  let number = private_name_of(c, target);
+  if number >= 0 {
+    return new_private_target(c, number, target);
+  }
+  if can_replace_super(c, target) {
+    return replace_super_target(c, target);
+  }
+  return visit_children(c, target);
+}
+
+/// `({ set value(_a) { __classPrivateFieldSet(object, _A_b, _a, "f"); } }).value`
+fn new_private_target(c: &mut ClassFields, number: i32, target: Node) -> Node {
+  let parameter = new_name_of(&mut c.work.draft, target);
+  let mut object = c.work.draft.tree.expression(target);
+  let kind = c.work.draft.tree.kind(object);
+  // `this` is another object in the function.
+  let is_bound = kind == SyntaxKind::ThisKeyword || kind == SyntaxKind::SuperKeyword;
+  if is_bound || !can_be_repeated(c.work.tree(), object) {
+    let variable = new_inner_name(&mut c.work.draft);
+    c.work.declare(variable);
+    let value = visit_node(c, object);
+    c.pending.push(new_assignment(&mut c.work.draft, variable, value));
+    object = variable;
+  }
+  let visited = visit_node(c, object);
+  let assignment = new_private_assignment(c, number, visited, parameter, SyntaxKind::EqualsToken);
+  return new_setter_target(&mut c.work.draft, parameter, assignment);
+}
+
+/// A function that is called with an object for its `this`.
+struct Bound {
+  function: Node,
+  object: Node,
+}
+
+/// Takes `object.#a` apart for a call. The object is put into a variable when it is needed twice.
+fn bind_private(c: &mut ClassFields, access: Node) -> Bound {
+  let object = c.work.draft.tree.expression(access);
+  let kind = c.work.draft.tree.kind(skip_parentheses(c.work.tree(), object));
+  if kind == SyntaxKind::SuperKeyword {
+    return Bound {
+      function: access,
+      object: c.work.draft.add(SyntaxKind::ThisKeyword)
+    };
+  }
+  let is_simple = kind == SyntaxKind::Identifier || kind == SyntaxKind::ThisKeyword || kind == SyntaxKind::NumericLiteral || kind == SyntaxKind::BigIntLiteral || kind == SyntaxKind::StringLiteral;
+  if is_simple {
+    return Bound { function: access, object: object };
+  }
+  let variable = c.work.declare_short_name();
+  let d = &mut c.work.draft;
+  let assignment = new_assignment(d, variable, object);
+  let group = new_around(d, SyntaxKind::ParenthesizedExpression, assignment);
+  return Bound {
+    function: new_access(d, group, d.tree.name(access)),
+    object: variable
+  };
+}
+
+/// `object.#a(b)` becomes `__classPrivateFieldGet(object, ..).call(object, b)`.
+pkg fn replace_call(c: &mut ClassFields, node: Node) -> Node {
+  let callee = c.work.draft.tree.expression(node);
+  let inner = skip_outer(c.work.tree(), callee);
+  if private_name_of(c, inner) < 0 {
+    return replace_super_call(c, node);
+  }
+  let bound = bind_private(c, inner);
+  let read = visit_node(c, bound.function);
+  let function = with_outer(&mut c.work.draft, callee, read);
+  let mut arguments = one(visit_node(c, bound.object));
+  let visited = visit_list(c, c.work.draft.tree.arguments(node));
+  for argument in c.work.draft.tree.items(visited) {
+    arguments.push(argument);
+  }
+  let d = &mut c.work.draft;
+  let call = new_member_of(d, function, String::from_literal("call"));
+  if d.tree.has_flag(node, NODE_OPTIONAL_CHAIN) {
+    d.tree.attach(call, Field::QuestionDotToken, d.tree.question_dot_token(node));
+    d.tree.add_flags(call, NODE_OPTIONAL_CHAIN);
+  }
+  let list = d.add_list(&arguments);
+  let mut change = Change::of(node);
+  change.set(d, Field::Expression, call);
+  change.set(d, Field::QuestionDotToken, Node::none());
+  change.set_list(d, Field::TypeArguments, NodeList::none());
+  change.set_list(d, Field::Arguments, list);
+  return change.result();
+}
+
+/// A tag that is a private method keeps its object with `bind`.
+pkg fn replace_tag(c: &mut ClassFields, node: Node) -> Node {
+  let tag = c.work.draft.tree.tag(node);
+  let inner = skip_outer(c.work.tree(), tag);
+  if private_name_of(c, inner) < 0 {
+    return replace_super_tag(c, node);
+  }
+  let bound = bind_private(c, inner);
+  let read = visit_node(c, bound.function);
+  let function = with_outer(&mut c.work.draft, tag, read);
+  let object = visit_node(c, bound.object);
+  let bind = new_member_of(&mut c.work.draft, function, String::from_literal("bind"));
+  let call = new_call(&mut c.work.draft, bind, &one(object));
+  return with_tag(c, node, call);
+}
+
+pkg fn with_tag(c: &mut ClassFields, node: Node, tag: Node) -> Node {
+  let mut change = Change::of(node);
+  change.set(&mut c.work.draft, Field::Tag, tag);
+  change.set(&mut c.work.draft, Field::QuestionDotToken, Node::none());
+  change.set_list(&mut c.work.draft, Field::TypeArguments, NodeList::none());
+  visit_field(c, &mut change, Field::Template);
+  return change.result();
+}
