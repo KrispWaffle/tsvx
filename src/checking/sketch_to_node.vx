@@ -1,7 +1,48 @@
 // Writes types from what the code says about them, and finds out whether that is the type that the checker
 // has.
-import core::option;
 import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::arrays;
+import tsvx::checking::checker;
+import tsvx::checking::contextual_types;
+import tsvx::checking::declared_to_node;
+import tsvx::checking::expressions;
+import tsvx::checking::facts_of_types;
+import tsvx::checking::identifiers;
+import tsvx::checking::instances;
+import tsvx::checking::literals;
+import tsvx::checking::object_to_node;
+import tsvx::checking::optional_types;
+import tsvx::checking::parameters;
+import tsvx::checking::properties;
+import tsvx::checking::relations;
+import tsvx::checking::reused_types;
+import tsvx::checking::signature_to_node;
+import tsvx::checking::signatures;
+import tsvx::checking::sketches;
+import tsvx::checking::symbol_types;
+import tsvx::checking::type_nodes;
+import tsvx::checking::type_references;
+import tsvx::checking::type_to_node;
+import tsvx::checking::type_writer;
+import tsvx::checking::unions;
+import tsvx::checking::widening;
+import tsvx::checking::writer_notes;
+import tsvx::checking::writer_scopes;
+import tsvx::output::make;
+import tsvx::output::make_types;
+import tsvx::syntax::fields;
+import tsvx::syntax::function_contents;
+import tsvx::syntax::kind;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::token_flags;
+import tsvx::syntax::tree;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+import tsvx::types::type_facts;
+import tsvx::types::type_flags;
+import tsvx::types::types;
 
 /// The node of a type that has this sketch. When the code alone does not say what the type is, or cannot be
 /// used as it is, the type itself is written.
@@ -137,7 +178,7 @@ fn word_to_node(w: &mut TypeWriter, kind: SyntaxKind) -> Node {
 fn inferred_to_node(c: &mut Checker, w: &mut TypeWriter, sketch: Sketch) -> Node {
   let node = w.sketches.node(sketch);
   let parent = c.tree.parent(node);
-  let is_declared = is_declaration(&c.tree, parent);
+  let is_declared = is_declared_value(c.tree.kind(parent));
   if w.sketches.count(sketch) == 0 && is_dotted_name(&c.tree, node) && is_declared {
     note_guess(w, parent);
   } else {
@@ -157,6 +198,15 @@ fn inferred_to_node(c: &mut Checker, w: &mut TypeWriter, sketch: Sketch) -> Node
   }
   let t = type_of_expression(c, node);
   return type_to_node(c, w, t);
+}
+
+/// Whether something of this kind is a declaration that can have an expression as its value.
+fn is_declared_value(kind: SyntaxKind) -> bool {
+  let is_variable = kind == SyntaxKind::VariableDeclaration || kind == SyntaxKind::Parameter || kind == SyntaxKind::BindingElement || kind == SyntaxKind::PropertyDeclaration;
+  let is_property = kind == SyntaxKind::PropertyAssignment || kind == SyntaxKind::ShorthandPropertyAssignment || kind == SyntaxKind::SpreadAssignment;
+  let is_attribute = kind == SyntaxKind::JsxAttribute || kind == SyntaxKind::JsxSpreadAttribute;
+  let is_other = kind == SyntaxKind::EnumMember || kind == SyntaxKind::ExportAssignment || kind == SyntaxKind::BinaryExpression || kind == SyntaxKind::CallExpression;
+  return is_variable || is_property || is_attribute || is_other;
 }
 
 /// Whether the type of a constant expression stays as narrow as it is.
@@ -233,7 +283,7 @@ fn function_to_node(
   let node = w.draft.add(kind);
   let mut type_parameters = Vec<Node>::new();
   for written in c.tree.nodes_of(c.tree.type_parameters(w.sketches.node(sketch))).iter() {
-    type_parameters.push(reused_node(c, w, written));
+    type_parameters.push(reused_node(c, w, *written));
   }
   if !type_parameters.is_empty() {
     let list = w.draft.add_list(&type_parameters);
@@ -531,7 +581,7 @@ fn is_tuple_of_sketch(
   t: Type,
   reports: bool
 ) -> bool {
-  if !is_tuple_type(c, t) || tuple_of(c, t).flags & ELEMENT_NON_REQUIRED != 0 {
+  if !is_tuple_type(c, t) || tuple_of(c, t).combined_flags & ELEMENT_NON_REQUIRED != 0 {
     return false;
   }
   let list = type_arguments_of(c, t);

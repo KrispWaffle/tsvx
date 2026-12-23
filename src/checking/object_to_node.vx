@@ -1,18 +1,23 @@
 // Makes the nodes of object types: `{ a: string; b(): void }`, `typeof A`, `new () => A`.
 import core::convert;
+import core::marker;
 import std::vec;
 import tsvx::binding::symbol_flags;
 import tsvx::binding::symbols;
 import tsvx::checking::checker;
 import tsvx::checking::checker_errors;
+import tsvx::checking::constraints;
+import tsvx::checking::declared_to_node;
 import tsvx::checking::declared_types;
 import tsvx::checking::each_type;
 import tsvx::checking::expressions;
 import tsvx::checking::generic_types;
 import tsvx::checking::identifiers;
+import tsvx::checking::instantiate;
 import tsvx::checking::intersections;
 import tsvx::checking::late_members;
 import tsvx::checking::mapped_types;
+import tsvx::checking::mappers;
 import tsvx::checking::members;
 import tsvx::checking::merge_symbols;
 import tsvx::checking::optional_types;
@@ -25,9 +30,12 @@ import tsvx::checking::signatures;
 import tsvx::checking::symbol_to_node;
 import tsvx::checking::symbol_types;
 import tsvx::checking::type_nodes;
+import tsvx::checking::type_text;
 import tsvx::checking::type_to_node;
 import tsvx::checking::type_writer;
 import tsvx::checking::visibility;
+import tsvx::checking::writer_notes;
+import tsvx::checking::writer_scopes;
 import tsvx::output::make;
 import tsvx::output::make_types;
 import tsvx::output::print_flags;
@@ -35,6 +43,7 @@ import tsvx::syntax::declarations;
 import tsvx::syntax::fields;
 import tsvx::syntax::kind;
 import tsvx::syntax::known_names;
+import tsvx::syntax::modifier_flags;
 import tsvx::syntax::node_groups;
 import tsvx::syntax::numbered;
 import tsvx::syntax::token_flags;
@@ -63,7 +72,7 @@ pub fn anonymous_to_node(c: &mut Checker, w: &mut TypeWriter, t: Type) -> Node {
         return w.left_out();
       }
       w.visited.push(t.number());
-      let node = reused_type(c, w, written);
+      let node = reused_node(c, w, written);
       w.visited.pop();
       if node.exists() {
         return node;
@@ -72,7 +81,7 @@ pub fn anonymous_to_node(c: &mut Checker, w: &mut TypeWriter, t: Type) -> Node {
     return visit_type(c, w, t);
   }
   let meaning = if is_instance_side(c, t) { SYMBOL_TYPE } else { SYMBOL_VALUE };
-  let value = symbol_of_value(c, w, symbol, t);
+  let value = symbol_of_value(c, w, symbol, t, meaning);
   if value.exists() {
     return symbol_to_type(c, w, value, meaning, NodeList::none());
   }
@@ -96,19 +105,43 @@ fn is_instance_side(c: &mut Checker, t: Type) -> bool {
 }
 
 /// The symbol to write after `typeof` for the type, or none to write its members.
-fn symbol_of_value(c: &mut Checker, w: &TypeWriter, symbol: Symbol, t: Type) -> Symbol {
+fn symbol_of_value(
+  c: &mut Checker,
+  w: &TypeWriter,
+  symbol: Symbol,
+  t: Type,
+  meaning: i32
+) -> Symbol {
   if c.symbols.has_flag(symbol, SYMBOL_ENUM | SYMBOL_VALUE_MODULE) {
     return symbol;
   }
-  if c.symbols.has_flag(symbol, SYMBOL_CLASS) && !variable_base_of_class(c, symbol).exists() {
+  let is_class = c.symbols.has_flag(symbol, SYMBOL_CLASS) && !variable_base_of_class(c, symbol).exists();
+  if is_class && !shows_members(c, w, symbol, meaning) {
     return symbol;
   }
   let is_found = is_static_method(c, symbol) || is_outer_function(c, symbol);
   let variable = variable_of_function(c, symbol);
-  if !is_found && !variable.exists() || !w.is_visiting(t) {
+  if !is_found && !variable.exists() {
     return Symbol::none();
   }
-  return if variable.exists() && !is_found { merged_symbol(c, variable) } else { symbol };
+  let is_variable = variable.exists() && !is_found;
+  let value = if is_variable && c.tree.parent(c.symbols.value_declaration(symbol)) != w.place {
+    merged_symbol(c, variable)
+  } else {
+    symbol
+  };
+  // A declaration file has `typeof f` wherever it can name the function.
+  let is_shown = if w.has_flag(WRITE_DECLARATION) { is_value_accessible(c, value, w.place) } else { w.is_visiting(t) };
+  return if is_shown { value } else { Symbol::none() };
+}
+
+/// Whether a class is written as a type literal, because the text cannot name it.
+fn shows_members(c: &mut Checker, w: &TypeWriter, class: Symbol, meaning: i32) -> bool {
+  let kind = c.tree.kind(c.symbols.value_declaration(class));
+  if !w.has_flag(WRITE_CLASS_MEMBERS) || !is_class(kind) {
+    return false;
+  }
+  return kind != SyntaxKind::ClassDeclaration || !naming_of_symbol(c, class, w.place, meaning, false).is_possible;
 }
 
 fn is_static_method(c: &Checker, symbol: Symbol) -> bool {
@@ -186,6 +219,12 @@ pub fn object_to_node(c: &mut Checker, w: &mut TypeWriter, t: Type) -> Node {
   let constructs = c.signature_lists.elements(shape.constructs);
   let info_count = c.info_lists.count(shape.infos);
   let property_count = c.symbol_lists.count(shape.properties);
+  let mut shown_count = property_count;
+  if w.has_flag(WRITE_CLASS_MEMBERS) {
+    for property in c.symbol_lists.elements(shape.properties).iter() {
+      shown_count -= i32::from(c.symbols.has_flag(*property, SYMBOL_PROTOTYPE));
+    }
+  }
   if property_count + info_count == 0 {
     if calls.is_empty() && constructs.is_empty() {
       w.length += 2;
@@ -207,17 +246,24 @@ pub fn object_to_node(c: &mut Checker, w: &mut TypeWriter, t: Type) -> Node {
   }
   if !types.is_empty() {
     // A type literal cannot have an abstract constructor, so it becomes `(abstract new () => A) & { .. }`.
-    if calls.len() + constructs.len() - types.len() + info_count + property_count != 0 {
+    if calls.len() + constructs.len() - types.len() + info_count + shown_count != 0 {
       let rest = type_without_abstract(c, t);
       types.push(rest);
     }
     let whole = intersection_type(c, &types);
     return type_to_node(c, w, whole);
   }
+  let old_flags = w.flags;
+  w.flags |= WRITING_MEMBERS;
   let members = members_to_nodes(c, w, t);
+  w.flags = old_flags;
   w.length += 2;
   let list = w.draft.add_list(&members);
-  return new_type_literal(&mut w.draft, list);
+  let node = new_type_literal(&mut w.draft, list);
+  if w.has_flag(WRITE_DECLARATION) {
+    w.draft.set_print_flags(node, 0);
+  }
+  return node;
 }
 
 /// The same type without its abstract constructors.
@@ -270,11 +316,19 @@ fn members_to_nodes(c: &mut Checker, w: &mut TypeWriter, t: Type) -> Vec<Node> {
   let infos = c.info_lists.elements(shape.infos);
   for i in 0..infos.len() {
     let value = if c.types.has(t, OBJECT_REVERSE_MAPPED) { w.left_out() } else { Node::none() };
-    members.push(index_info_to_node(c, w, infos[i], value));
+    if !add_computed_members(c, w, infos[i], value, &mut members) {
+      members.push(index_info_to_node(c, w, infos[i], value));
+    }
   }
   let properties = c.symbol_lists.elements(shape.properties);
   let count = properties.len();
   for i in 0..count {
+    if w.has_flag(WRITE_CLASS_MEMBERS) {
+      if c.symbols.has_flag(properties[i], SYMBOL_PROTOTYPE) {
+        continue;
+      }
+      note_private(c, w, properties[i]);
+    }
     if w.is_full() && i + 3 < count - 1 {
       if w.has_flag(WRITE_ALL) {
         w.add_comment(members[members.len() - 1], &count_left_out(count - i - 1, " more elided ..."), false);
@@ -287,6 +341,71 @@ fn members_to_nodes(c: &mut Checker, w: &mut TypeWriter, t: Type) -> Vec<Node> {
     add_property(c, w, properties[i], &mut members);
   }
   return members;
+}
+
+/// Notes a member that a type literal cannot have, because only its class can use it.
+fn note_private(c: &Checker, w: &mut TypeWriter, property: Symbol) -> void {
+  if modifiers_of_symbol(c, property) & (MODIFIER_PRIVATE | MODIFIER_PROTECTED) != 0 {
+    note_problem(w, WriterNote::Private(c.symbols.name(property)));
+  }
+  let name = c.tree.name(c.symbols.value_declaration(property));
+  if c.tree.is(name, SyntaxKind::PrivateIdentifier) {
+    note_problem(w, WriterNote::Private(c.tree.text(name)));
+  }
+}
+
+/// Adds the members with computed names that an index signature comes from, such as `[a.b]: string`. This is
+/// false if some of these names mean nothing where the type will be.
+fn add_computed_members(
+  c: &mut Checker,
+  w: &mut TypeWriter,
+  info: IndexInfo,
+  value: Node,
+  members: &mut Vec<Node>
+) -> bool {
+  let record = c.types.info(info);
+  let components = c.node_lists.elements(record.components);
+  if components.is_empty() || !w.place.exists() {
+    return false;
+  }
+  for component in components.iter() {
+    let key = key_of_member(c, *component);
+    if !is_dotted_name(&c.tree, key) || !naming_of_entity(c, key, w.place, false).is_possible {
+      return false;
+    }
+  }
+  let mut added = Vec<Node>::new();
+  for component in components.iter() {
+    // The members for the properties have the others.
+    if has_late_name(c, *component) {
+      continue;
+    }
+    let name = reused_node(c, w, c.tree.name(*component));
+    if !name.exists() {
+      return false;
+    }
+    note_key(c, w, key_of_member(c, *component), w.place);
+    let type_node = if value.exists() {
+      value
+    } else {
+      let t = type_of_symbol(c, symbol_of(c, *component));
+      type_to_node(c, w, t)
+    };
+    let is_optional = has_question(&c.tree, *component);
+    let node = new_property_signature(&mut w.draft, record.is_readonly, name, is_optional, type_node);
+    keep_comments(c, w, node, *component);
+    added.push(node);
+  }
+  for node in added.iter() {
+    members.push(*node);
+  }
+  return true;
+}
+
+/// The expression in `[a.b]: string`, or none.
+fn key_of_member(c: &Checker, member: Node) -> Node {
+  let name = c.tree.name(member);
+  return if c.tree.is(name, SyntaxKind::ComputedPropertyName) { c.tree.expression(name) } else { Node::none() };
 }
 
 /// A member that is only a name.
@@ -326,6 +445,7 @@ fn add_property(
   let is_hidden = is_repeated_property(c, w, property);
   let t = if is_hidden { c.any_type } else { present_type_of_symbol(c, property) };
   let old_place = w.place;
+  note_late_name(c, w, property);
   let node = c.symbols.value_declaration(property);
   let first = if node.exists() { node } else { c.symbols.first_declaration(property) };
   let place = if first.exists() { first } else { old_place };
@@ -349,7 +469,10 @@ fn add_property(
     let list = signatures_of_type(c, present, false);
     let signatures = c.signature_lists.elements(list);
     for i in 0..signatures.len() {
-      members.push(signature_to_node(c, w, signatures[i], SyntaxKind::MethodSignature, name, is_optional));
+      let member = signature_to_node(c, w, signatures[i], SyntaxKind::MethodSignature, name, is_optional);
+      let declaration = c.types.signature(signatures[i]).declaration;
+      keep_comments(c, w, member, if declaration.exists() { declaration } else { node });
+      members.push(member);
     }
     if !signatures.is_empty() || !is_optional {
       return;
@@ -359,7 +482,35 @@ fn add_property(
   if is_readonly {
     w.length += 9;
   }
-  members.push(new_property_signature(&mut w.draft, is_readonly, name, is_optional, type_node));
+  let member = new_property_signature(&mut w.draft, is_readonly, name, is_optional, type_node);
+  keep_comments(c, w, member, node);
+  members.push(member);
+}
+
+/// Notes the names in the name of a property such as `[a.b]`, whose type says what the name is.
+fn note_late_name(c: &mut Checker, w: &mut TypeWriter, property: Symbol) -> void {
+  if !is_unique_name(c, c.symbols.name(property)) {
+    return;
+  }
+  let node = c.symbols.first_declaration(property);
+  if !node.exists() {
+    let text = symbol_text(c, property);
+    let name = c.names.intern_all(&text);
+    note_problem(w, WriterNote::Unwritable(name));
+    return;
+  }
+  if !has_late_name(c, node) {
+    return;
+  }
+  let name = name_of_declaration(&c.tree, node);
+  let key = if c.tree.is(name, SyntaxKind::ElementAccessExpression) {
+    c.tree.argument_expression(name)
+  } else {
+    c.tree.expression(name)
+  };
+  if is_dotted_name(&c.tree, key) {
+    note_key(c, w, key, w.place);
+  }
 }
 
 fn property_type_to_node(c: &mut Checker, w: &mut TypeWriter, property: Symbol, t: Type) -> Node {
@@ -367,7 +518,7 @@ fn property_type_to_node(c: &mut Checker, w: &mut TypeWriter, property: Symbol, 
   if is_reverse_mapped {
     w.reverse_mapped.push(property);
   }
-  let node = type_of_declaration_to_node(c, w, property, Node::none(), t);
+  let node = type_of_declaration_to_node(c, w, property, Node::none(), t, true);
   if is_reverse_mapped {
     w.reverse_mapped.pop();
   }
@@ -407,7 +558,9 @@ fn add_accessors(
     return false;
   }
   let getter = made_signature(c, &Vec<Symbol>::new(), t);
-  members.push(signature_to_node(c, w, getter, SyntaxKind::GetAccessor, name, false));
+  let getter_node = signature_to_node(c, w, getter, SyntaxKind::GetAccessor, name, false);
+  keep_comments(c, w, getter_node, field);
+  members.push(getter_node);
   let word = name_of(c, "arg");
   let parameter = made_parameter(c, word, written, false, false);
   let mut parameters = Vec<Symbol>::new();
@@ -442,7 +595,9 @@ fn add_accessor(
   if mapper.exists() {
     signature = instantiate_signature(c, signature, mapper);
   }
-  members.push(signature_to_node(c, w, signature, kind, name, false));
+  let member = signature_to_node(c, w, signature, kind, name, false);
+  keep_comments(c, w, member, node);
+  members.push(member);
 }
 
 /// Whether the property of a reverse mapped type is inside of one like it, so that its type would never end.
@@ -581,7 +736,8 @@ fn name_type_to_node(
     return plain_name_to_node(w, &text, is_string, is_single, is_method);
   }
   if c.types.is(t, TYPE_UNIQUE_SYMBOL) {
-    let key = symbol_to_expression(c, w, symbol, SYMBOL_VALUE);
+    // The names in it are noted for the place of the whole type.
+    let key = known_symbol_to_expression(c, w, symbol, SYMBOL_VALUE);
     return new_around(&mut w.draft, SyntaxKind::ComputedPropertyName, key);
   }
   return Node::none();
@@ -599,7 +755,7 @@ fn form_of_name(text: &Vec<u8>, is_string: bool, is_method: bool) -> NameForm {
   return if is_number { NameForm::Number } else { NameForm::Text };
 }
 
-fn plain_name_to_node(
+pub fn plain_name_to_node(
   w: &mut TypeWriter,
   text: &Vec<u8>,
   is_string: bool,
@@ -632,16 +788,33 @@ fn quoted_name_to_node(w: &mut TypeWriter, text: &Vec<u8>, is_single: bool) -> N
 /// `{ readonly [K in keyof T as N]?: V }`
 fn mapped_to_node(c: &mut Checker, w: &mut TypeWriter, t: Type) -> Node {
   let declaration = c.types.mapped(t).declaration;
-  let template = template_of_mapped_type(c, t);
   let parameter = parameter_of_mapped_type(c, t);
-  let constraint = if is_over_keys(c, t) {
-    let source = modifiers_type_of(c, t);
-    let target = type_to_node(c, w, source);
-    new_type_operator(&mut w.draft, SyntaxKind::KeyOfKeyword, target)
+  let source = modifiers_type_of(c, t);
+  let keys = keys_of_mapped_type(c, t);
+  let wrapper = wrapper_of_mapped(c, w, t);
+  let mut template = template_of_mapped_type(c, t);
+  let mut variable = Vec<u8>::new();
+  if !wrapper.is_none() {
+    let made = made_type_parameter(c);
+    let word = name_of_parameter(c, w, made);
+    variable = c.names.bytes(word);
+    if wrapper.is_source() {
+      template = template_with_variable(c, t, made);
+    }
+  }
+  let mut constraint = Node::none();
+  if is_over_keys(c, t) {
+    let target = if wrapper.is_none() { type_to_node(c, w, source) } else { new_reference_of(&mut w.draft, &variable) };
+    constraint = new_type_operator(&mut w.draft, SyntaxKind::KeyOfKeyword, target);
+  } else if wrapper.is_none() {
+    constraint = type_to_node(c, w, keys);
   } else {
-    let keys = keys_of_mapped_type(c, t);
-    type_to_node(c, w, keys)
-  };
+    constraint = new_reference_of(&mut w.draft, &variable);
+  }
+  let nothing = Vec<Symbol>::new();
+  let mut parameters = Vec<Type>::new();
+  parameters.push(parameter);
+  let scope = enter_scope(c, w, declaration, &nothing, &nothing, &parameters, Mapper::none());
   let parameter_node = type_parameter_with(c, w, parameter, constraint);
   let mut name_node = Node::none();
   if c.tree.name_type(declaration).exists() {
@@ -651,6 +824,7 @@ fn mapped_to_node(c: &mut Checker, w: &mut TypeWriter, t: Type) -> Node {
   let is_optional = mapped_modifiers(c, t) & MAPPED_INCLUDE_OPTIONAL != 0;
   let value = remove_missing_type(c, template, is_optional);
   let value_node = type_to_node(c, w, value);
+  leave_scope(c, w, scope);
   let readonly_token = copied_token(c, w, c.tree.readonly_token(declaration));
   let question = copied_token(c, w, c.tree.question_token(declaration));
   let node = w.draft.add(SyntaxKind::MappedType);
@@ -661,7 +835,107 @@ fn mapped_to_node(c: &mut Checker, w: &mut TypeWriter, t: Type) -> Node {
   w.draft.tree.attach(node, Field::Type, value_node);
   w.draft.add_print_flags(node, PRINT_ON_ONE_LINE);
   w.length += 10;
-  return node;
+  if wrapper.is_none() {
+    return node;
+  }
+  let mut checked = Node::none();
+  let mut limit = Node::none();
+  if wrapper.is_source() {
+    checked = type_to_node(c, w, source);
+    let written = written_constraint_of_source(c, w, t);
+    if !c.types.is(written, TYPE_UNKNOWN) {
+      limit = type_to_node(c, w, written);
+    }
+  } else {
+    checked = type_to_node(c, w, keys);
+    let target = type_to_node(c, w, source);
+    limit = new_type_operator(&mut w.draft, SyntaxKind::KeyOfKeyword, target);
+  }
+  let inferred = new_infer_name(w, &variable, limit);
+  let never = new_keyword(&mut w.draft, SyntaxKind::NeverKeyword);
+  return new_conditional_type(&mut w.draft, checked, inferred, node, never);
+}
+
+/// What must be a type parameter in the text of a mapped type. Otherwise the type would forget which
+/// properties are optional or readonly.
+enum MappedWrapper {
+  None,
+  // `T extends infer S ? { [K in keyof S]: V } : never`
+  Source,
+  // `Keys extends infer P extends keyof T ? { [K in P]: V } : never`
+  Keys,
+}
+
+impl Copy for MappedWrapper {}
+
+impl MappedWrapper {
+  fn is_none(self: MappedWrapper) -> bool {
+    return match self {
+      MappedWrapper::None => {
+        true
+      },
+      _ => {
+        false
+      }
+    };
+  }
+
+  fn is_source(self: MappedWrapper) -> bool {
+    return match self {
+      MappedWrapper::Source => {
+        true
+      },
+      _ => {
+        false
+      }
+    };
+  }
+}
+
+fn wrapper_of_mapped(c: &mut Checker, w: &TypeWriter, t: Type) -> MappedWrapper {
+  if !w.has_flag(WRITE_DECLARATION) {
+    return MappedWrapper::None;
+  }
+  if is_over_keys(c, t) {
+    let target = c.types.shape(t).target;
+    let is_instance = target.exists() && homomorphic_variable(c, target).exists() && !homomorphic_variable(c, t).exists();
+    return if is_instance { MappedWrapper::Source } else { MappedWrapper::None };
+  }
+  let source = modifiers_type_of(c, t);
+  if c.types.is(source, TYPE_UNKNOWN) {
+    return MappedWrapper::None;
+  }
+  let keys = keys_of_mapped_type(c, t);
+  if c.types.is(keys, TYPE_TYPE_PARAMETER) {
+    let limit = constraint_of_type_parameter(c, keys);
+    if c.types.is(limit, TYPE_INDEX) {
+      return MappedWrapper::None;
+    }
+  }
+  return MappedWrapper::Keys;
+}
+
+/// The type of the properties, for `keyof S` where `S` is this type parameter.
+fn template_with_variable(c: &mut Checker, t: Type, made: Type) -> Type {
+  let target = c.types.shape(t).target;
+  let template = template_of_mapped_type(c, target);
+  let own = parameter_of_mapped_type(c, target);
+  let source = modifiers_type_of(c, target);
+  let parameter = parameter_of_mapped_type(c, t);
+  let sources = c.lists.two(own, source);
+  let targets = c.lists.two(parameter, made);
+  let mapper = type_mapper(c, sources, targets);
+  return instantiate_type(c, template, mapper);
+}
+
+/// What the type after `keyof` must be according to its declaration, or `unknown`.
+fn written_constraint_of_source(c: &mut Checker, w: &TypeWriter, t: Type) -> Type {
+  let declaration = c.types.mapped(t).declaration;
+  let source = c.tree.type_node(c.tree.constraint(c.tree.type_parameter(declaration)));
+  let declared = reused_type_of(c, w, source);
+  let constraint = constraint_of_type_parameter(c, declared);
+  let whole = if constraint.exists() { constraint } else { c.unknown_type };
+  return instantiate_type(c, whole, c.types.shape(t).mapper);
 }
 
 fn copied_token(c: &Checker, w: &mut TypeWriter, token: Node) -> Node {

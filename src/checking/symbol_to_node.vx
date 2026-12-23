@@ -11,9 +11,12 @@ import tsvx::checking::late_members;
 import tsvx::checking::merge_symbols;
 import tsvx::checking::module_exports;
 import tsvx::checking::module_formats;
+import tsvx::checking::module_specifiers;
 import tsvx::checking::properties;
 import tsvx::checking::resolve_alias;
 import tsvx::checking::type_writer;
+import tsvx::checking::writer_notes;
+import tsvx::modules::resolver;
 import tsvx::output::literal_text;
 import tsvx::output::make;
 import tsvx::output::make_types;
@@ -70,7 +73,7 @@ fn full_chain(
   if chain.is_empty() || needs_qualification(c, chain[0], w.place, before) {
     let first = if chain.is_empty() { symbol } else { chain[0] };
     let mut containers = containers_of_symbol(c, first, w.place, meaning);
-    sort_containers(c, &mut containers);
+    sort_containers(c, w, &mut containers);
     for i in 0..containers.len() {
       let start = full_chain(c, w, containers[i], meaning_before_dot(meaning), false, takes_module);
       if start.is_empty() {
@@ -116,20 +119,20 @@ fn joined_chain(
 }
 
 /// Puts the containers in order: modules with the shortest names first, others by their declarations.
-fn sort_containers(c: &Checker, containers: &mut Vec<Symbol>) -> void {
+fn sort_containers(c: &mut Checker, w: &TypeWriter, containers: &mut Vec<Symbol>) -> void {
   for i in 1..containers.len() {
     let mut at = i;
-    while at > 0 && compare_containers(c, containers[at - 1], containers[at]) > 0 {
+    while at > 0 && compare_containers(c, w, containers[at - 1], containers[at]) > 0 {
       containers.swap(at - 1, at);
       at -= 1;
     }
   }
 }
 
-fn compare_containers(c: &Checker, a: Symbol, b: Symbol) -> i32 {
+fn compare_containers(c: &mut Checker, w: &TypeWriter, a: Symbol, b: Symbol) -> i32 {
   if is_named_module(c, a) && is_named_module(c, b) {
-    let first = module_specifier_of(c, a);
-    let second = module_specifier_of(c, b);
+    let first = plain_specifier(c, w, a);
+    let second = plain_specifier(c, w, b);
     let is_relative = starts_with_code(&second, DOT);
     if starts_with_code(&first, DOT) == is_relative {
       return count_code(&first, SLASH) - count_code(&second, SLASH);
@@ -137,6 +140,12 @@ fn compare_containers(c: &Checker, a: Symbol, b: Symbol) -> i32 {
     return if is_relative { -1 } else { 1 };
   }
   return compare_symbols(c, a, b);
+}
+
+/// The name of the module for the file of the writer.
+fn plain_specifier(c: &mut Checker, w: &TypeWriter, module: Symbol) -> Vec<u8> {
+  let specifier = specifier_of_module(c, w, module, ImportMode::Unset);
+  return specifier.text;
 }
 
 fn starts_with_code(text: &Vec<u8>, code: i32) -> bool {
@@ -289,10 +298,11 @@ pub fn symbol_to_type(
   meaning: i32,
   arguments: NodeList
 ) -> Node {
+  note_name(c, w, symbol, meaning);
   let chain = chain_of_symbol(c, w, symbol, meaning, !w.has_flag(WRITE_HIDDEN_ALIASES));
   let is_value = meaning == SYMBOL_VALUE;
   if is_named_module(c, chain[0]) {
-    return import_type(c, w, &chain, is_value, arguments);
+    return import_type(c, w, symbol, &chain, is_value, arguments);
   }
   let name = name_in_chain(c, w, &chain, chain.len() - 1, 0);
   if w.draft.tree.is(name, SyntaxKind::IndexedAccessType) {
@@ -308,6 +318,7 @@ pub fn symbol_to_type(
 fn import_type(
   c: &mut Checker,
   w: &mut TypeWriter,
+  symbol: Symbol,
   chain: &Vec<Symbol>,
   is_value: bool,
   arguments: NodeList
@@ -317,10 +328,10 @@ fn import_type(
   } else {
     Node::none()
   };
-  let specifier = module_specifier_of(c, chain[0]);
-  w.length += specifier.len() + 10;
+  let specifier = specifier_for_import(c, w, chain[0], symbol);
+  w.length += specifier.text.len() + 10;
   if !w.draft.tree.is(rest, SyntaxKind::IndexedAccessType) {
-    return new_import_type(&mut w.draft, is_value, &specifier, rest, arguments);
+    return import_of_specifier(c, w, &specifier, is_value, rest, arguments);
   }
   // In `A["B"]["C"]`, the import goes before the innermost type.
   let mut innermost = rest;
@@ -334,7 +345,7 @@ fn import_type(
   } else {
     w.draft.tree.type_name(object)
   };
-  let root = new_import_type(&mut w.draft, is_value || is_query, &specifier, name, arguments);
+  let root = import_of_specifier(c, w, &specifier, is_value || is_query, name, arguments);
   w.draft.tree.attach(innermost, Field::ObjectType, root);
   return rest;
 }
@@ -491,6 +502,17 @@ pub fn symbol_to_expression(
   symbol: Symbol,
   meaning: i32
 ) -> Node {
+  note_name(c, w, symbol, meaning);
+  return known_symbol_to_expression(c, w, symbol, meaning);
+}
+
+/// `a.b["c"]`, when the writer knows already that the names are used.
+pub fn known_symbol_to_expression(
+  c: &mut Checker,
+  w: &mut TypeWriter,
+  symbol: Symbol,
+  meaning: i32
+) -> Node {
   let chain = chain_of_symbol(c, w, symbol, meaning, false);
   return expression_of_chain(c, w, &chain, chain.len() - 1);
 }
@@ -511,7 +533,7 @@ fn expression_of_chain(
   }
   let is_quoted = starts_with_code(&text, DOUBLE_QUOTE) || starts_with_code(&text, SINGLE_QUOTE);
   if is_quoted && is_named_module(c, symbol) {
-    let specifier = module_specifier_of(c, symbol);
+    let specifier = plain_specifier(c, w, symbol);
     w.length += specifier.len() + 2;
     return new_text_literal(&mut w.draft, SyntaxKind::StringLiteral, &specifier);
   }
