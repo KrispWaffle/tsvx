@@ -1,0 +1,339 @@
+// What a module exports, and which helper functions its imports need, for output with `exports`.
+import core::cmp;
+import core::hash;
+import core::option;
+import std::hash_map;
+import std::hash_set;
+import std::vec;
+import tsvx::output::answers;
+import tsvx::output::draft;
+import tsvx::output::make;
+import tsvx::output::print_flags;
+import tsvx::syntax::declarations;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::known_names;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::text::names;
+
+/// A node in one of the groups of `NodeGroups`.
+struct GroupedNode {
+  node: Node,
+  // The number of the next one in the group plus 1, or 0.
+  next: i32,
+}
+
+impl Copy for GroupedNode {}
+
+/// Nodes in groups, where a number says which group it is.
+struct NodeGroups {
+  first: HashMap<i32, i32>,
+  last: HashMap<i32, i32>,
+  nodes: Vec<GroupedNode>,
+}
+
+impl NodeGroups {
+  fn new() -> NodeGroups {
+    return NodeGroups {
+      first: HashMap<i32, i32>::new(),
+      last: HashMap<i32, i32>::new(),
+      nodes: Vec<GroupedNode>::new()
+    };
+  }
+
+  fn add(self: &mut NodeGroups, group: i32, node: Node) -> void {
+    self.nodes.push(GroupedNode { node: node, next: 0 });
+    let number = self.nodes.len();
+    match self.last.get(&group) {
+      Option::Some(last) => {
+        self.nodes[*last - 1].next = number;
+      },
+      Option::None => {
+        self.first.insert(group, number);
+      }
+    }
+    self.last.insert(group, number);
+  }
+
+  /// Adds the nodes of a group to `to`, without those that are there.
+  fn push_group(self: &NodeGroups, group: i32, to: &mut Vec<Node>) -> void {
+    let mut number = match self.first.get(&group) {
+      Option::Some(first) => {
+        *first
+      },
+      Option::None => {
+        0
+      }
+    };
+    while number != 0 {
+      let grouped = self.nodes[number - 1];
+      push_new(to, grouped.node);
+      number = grouped.next;
+    }
+  }
+}
+
+fn push_new(to: &mut Vec<Node>, node: Node) -> void {
+  for i in 0..to.len() {
+    if to[i] == node {
+      return;
+    }
+  }
+  to.push(node);
+}
+
+/// What a module exports.
+pub struct ModuleContents {
+  // The `b as c` of `export { b as c }`, by the name `b`.
+  specifiers: NodeGroups,
+  // The names under which a declaration is exported. For `export let a` that is none, because the
+  // export is all there is of the variable.
+  exported_as: NodeGroups,
+  // All exported names, except those of functions.
+  pub get names : Vec<Node>,
+  // The functions in the file that are exported.
+  pub get functions : Vec<Node>,
+  // The `export = a`, or none.
+  pub get export_equals : Node,
+}
+
+impl ModuleContents {
+  pub fn has_specifiers(self: &ModuleContents) -> bool {
+    return !self.specifiers.nodes.is_empty();
+  }
+
+  /// The parts of `export { .. }` that export the name.
+  pub fn specifiers_of(self: &ModuleContents, name: Name) -> Vec<Node> {
+    let mut found = Vec<Node>::new();
+    self.specifiers.push_group(name.index(), &mut found);
+    return found;
+  }
+
+  /// Adds the names under which a declaration is exported.
+  pub fn push_exported_names(self: &ModuleContents, declaration: Node, to: &mut Vec<Node>) -> void {
+    self.exported_as.push_group(declaration.index(), to);
+  }
+}
+
+struct Collector {
+  contents: ModuleContents,
+  seen: HashSet<i32>,
+  has_default: bool,
+}
+
+/// Collects what the statements of a file export.
+pub fn contents_of_module(d: &mut Draft, answers: &Answers, file: Node) -> ModuleContents {
+  let mut c = Collector {
+    contents: ModuleContents {
+      specifiers: NodeGroups::new(),
+      exported_as: NodeGroups::new(),
+      names: Vec<Node>::new(),
+      functions: Vec<Node>::new(),
+      export_equals: Node::none()
+    },
+    seen: HashSet<i32>::new(),
+    has_default: false
+  };
+  let statements = d.tree.statements(file);
+  for i in 0..d.tree.count(statements) {
+    let statement = d.tree.item(statements, i);
+    c.collect(d, answers, statement);
+  }
+  return c.contents;
+}
+
+impl Collector {
+  fn collect(self: &mut Collector, d: &mut Draft, answers: &Answers, node: Node) -> void {
+    let flags = modifiers_of(&d.tree, node);
+    let is_exported = flags & MODIFIER_EXPORT != 0;
+    let is_default = flags & MODIFIER_DEFAULT != 0;
+    match d.tree.kind(node) {
+      SyntaxKind::NotEmittedStatement => {
+        // `declare export = a` is gone from the output, but the file still has it.
+        self.note_export_equals(&d.tree, d.first_original(node));
+      },
+      SyntaxKind::ExportAssignment => {
+        self.note_export_equals(&d.tree, node);
+      },
+      SyntaxKind::ExportDeclaration => {
+        self.collect_export(d, answers, node);
+      },
+      SyntaxKind::VariableStatement => {
+        if is_exported {
+          self.collect_variables(d, d.tree.declarations(d.tree.declaration_list(node)));
+        }
+      },
+      SyntaxKind::FunctionDeclaration => {
+        if is_exported {
+          self.add_function(d, node, Node::none(), is_default);
+        }
+      },
+      SyntaxKind::ClassDeclaration => {
+        if is_exported {
+          self.collect_class(d, node, is_default);
+        }
+      },
+      _ => {}
+    }
+  }
+
+  fn note_export_equals(self: &mut Collector, tree: &Tree, node: Node) -> void {
+    let is_equals = tree.is(node, SyntaxKind::ExportAssignment) && tree.has_detail(node, EXPORT_EQUALS);
+    if is_equals && !self.contents.export_equals.exists() {
+      self.contents.export_equals = node;
+    }
+  }
+
+  /// Notes an exported name, and gives whether it is a new one.
+  fn is_new(self: &mut Collector, tree: &Tree, name: Node) -> bool {
+    let text = tree.text(name).index();
+    if self.seen.contains(&text) {
+      return false;
+    }
+    self.seen.insert(text);
+    return true;
+  }
+
+  fn add_exported_as(self: &mut Collector, d: &Draft, declaration: Node, name: Node) -> void {
+    self.contents.exported_as.add(d.first_original(declaration).index(), name);
+  }
+
+  fn collect_export(self: &mut Collector, d: &mut Draft, answers: &Answers, node: Node) -> void {
+    let clause = d.tree.export_clause(node);
+    if d.tree.is(clause, SyntaxKind::NamespaceExport) {
+      let name = d.tree.name(clause);
+      if self.is_new(&d.tree, name) {
+        self.add_exported_as(d, node, name);
+        self.contents.names.push(name);
+      }
+      return;
+    }
+    let is_from_here = !d.tree.module_specifier(node).exists();
+    let specifiers = d.tree.elements(clause);
+    for i in 0..d.tree.count(specifiers) {
+      let specifier = d.tree.item(specifiers, i);
+      self.collect_specifier(d, answers, specifier, is_from_here);
+    }
+  }
+
+  fn collect_specifier(
+    self: &mut Collector,
+    d: &mut Draft,
+    answers: &Answers,
+    specifier: Node,
+    is_from_here: bool
+  ) -> void {
+    let exported = d.tree.name(specifier);
+    if !self.is_new(&d.tree, exported) {
+      return;
+    }
+    let name = source_name(&d.tree, specifier);
+    if !d.tree.is(name, SyntaxKind::StringLiteral) {
+      if is_from_here {
+        self.contents.specifiers.add(d.tree.text(name).index(), specifier);
+      }
+      let source = answers.source(d.first_original(name));
+      let declaration = if source.imported.exists() { source.imported } else { source.declaration };
+      if d.tree.is(declaration, SyntaxKind::FunctionDeclaration) {
+        let text = d.tree.text(exported);
+        self.seen.remove(&text.index());
+        self.add_function(d, declaration, exported, text.index() == NAME_DEFAULT);
+        return;
+      }
+      if declaration.exists() {
+        self.add_exported_as(d, declaration, exported);
+      }
+    }
+    self.contents.names.push(exported);
+  }
+
+  /// Adds a function that is exported with the name `exported`, or with its own when that is none.
+  fn add_function(
+    self: &mut Collector,
+    d: &mut Draft,
+    function: Node,
+    exported: Node,
+    is_default: bool
+  ) -> void {
+    push_new(&mut self.contents.functions, d.first_original(function));
+    if is_default {
+      if !self.has_default {
+        let name = if exported.exists() { exported } else { new_name_of(d, function) };
+        self.add_exported_as(d, function, name);
+        self.has_default = true;
+      }
+      return;
+    }
+    let name = if exported.exists() { exported } else { d.tree.name(function) };
+    if self.is_new(&d.tree, name) {
+      self.add_exported_as(d, function, name);
+    }
+  }
+
+  fn collect_class(self: &mut Collector, d: &mut Draft, node: Node, is_default: bool) -> void {
+    let name = d.tree.name(node);
+    if is_default {
+      if !self.has_default {
+        self.add_exported_as(d, node, if name.exists() { name } else { new_name_of(d, node) });
+        self.has_default = true;
+      }
+    } else if name.exists() && self.is_new(&d.tree, name) {
+      self.add_exported_as(d, node, name);
+      self.contents.names.push(name);
+    }
+  }
+
+  fn collect_variables(self: &mut Collector, d: &Draft, variables: NodeList) -> void {
+    for variable in d.tree.items(variables) {
+      let name = d.tree.name(variable);
+      if is_binding_pattern(d.tree.kind(name)) {
+        self.collect_variables(d, d.tree.elements(name));
+      } else if name.exists() && !d.has_made_up_name(name) && self.is_new(&d.tree, name) {
+        self.contents.names.push(name);
+        if d.has_print_flag(name, LOCAL_NAME) {
+          self.add_exported_as(d, variable, name);
+        }
+      }
+    }
+  }
+}
+
+/// The name that something has where it comes from: `a` in `{ a as b }`.
+pub fn source_name(tree: &Tree, specifier: Node) -> Node {
+  let property = tree.property_name(specifier);
+  return if property.exists() { property } else { tree.name(specifier) };
+}
+
+/// What an import needs so that CommonJS modules, which have no default export, look like modules of
+/// JavaScript.
+pub enum ImportNeed {
+  Nothing,
+  Default,
+  Star,
+}
+
+impl Copy for ImportNeed {}
+
+pub fn need_of_import(tree: &Tree, imported: Node) -> ImportNeed {
+  let clause = tree.import_clause(imported);
+  let bindings = tree.named_bindings(clause);
+  if tree.is(bindings, SyntaxKind::NamespaceImport) {
+    return ImportNeed::Star;
+  }
+  let has_name = tree.name(clause).exists();
+  let mut default_count = 0;
+  let mut other_count = 0;
+  for specifier in tree.items(tree.elements(bindings)) {
+    if tree.text(source_name(tree, specifier)).index() == NAME_DEFAULT {
+      default_count += 1;
+    } else {
+      other_count += 1;
+    }
+  }
+  if other_count > 0 && (default_count > 0 || has_name) {
+    return ImportNeed::Star;
+  }
+  return if has_name || default_count > 0 { ImportNeed::Default } else { ImportNeed::Nothing };
+}

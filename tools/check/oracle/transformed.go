@@ -21,6 +21,8 @@ import (
 	"github.com/microsoft/TypeScript/tsc/internal/printer"
 	"github.com/microsoft/TypeScript/tsc/internal/sourcemap"
 	"github.com/microsoft/TypeScript/tsc/internal/transformers"
+	"github.com/microsoft/TypeScript/tsc/internal/transformers/estransforms"
+	"github.com/microsoft/TypeScript/tsc/internal/transformers/moduletransforms"
 	"github.com/microsoft/TypeScript/tsc/internal/transformers/tstransforms"
 	"github.com/microsoft/TypeScript/tsc/internal/tsoptions"
 	"github.com/microsoft/TypeScript/tsc/internal/tspath"
@@ -43,7 +45,7 @@ func (fs *oneFile) ReadFile(path tspath.RootedFilePath) (string, bool) {
 }
 
 // load makes a program of one file, which sees neither its imports nor the library.
-func load(path string, text string, options *core.CompilerOptions, context_ *printer.EmitContext) (*ast.SourceFile, printer.EmitResolver) {
+func load(path string, text string, options *core.CompilerOptions, context_ *printer.EmitContext) (*ast.SourceFile, printer.EmitResolver, *compiler.Program) {
 	options.AllowNonTsExtensions = core.TSTrue
 	options.NoResolve = core.TSTrue
 	options.NoLib = core.TSTrue
@@ -62,7 +64,7 @@ func load(path string, text string, options *core.CompilerOptions, context_ *pri
 	}
 	file := program.GetSourceFile(name)
 	checker, _ := program.GetTypeCheckerForFile(context.Background(), file)
-	return file, checker.NewEmitResolver(context_)
+	return file, checker.NewEmitResolver(context_), program
 }
 
 func readSteps(text string) (*core.CompilerOptions, []transformers.TransformerFactory) {
@@ -74,6 +76,31 @@ func readSteps(text string) (*core.CompilerOptions, []transformers.TransformerFa
 			steps = append(steps, tstransforms.NewTypeEraserTransformer)
 		case "enums":
 			steps = append(steps, tstransforms.NewRuntimeSyntaxTransformer)
+		case "strict":
+			steps = append(steps, estransforms.NewUseStrictTransformer)
+		case "modules":
+			steps = append(steps, func(o *transformers.TransformOptions) *transformers.Transformer {
+				if o.CompilerOptions.GetEmitModuleKind() == core.ModuleKindPreserve {
+					return moduletransforms.NewESModuleTransformer(o)
+				}
+				return moduletransforms.NewImpliedModuleTransformer(o)
+			})
+		case "commonjs":
+			options.Module = core.ModuleKindCommonJS
+		case "es2015":
+			options.Module = core.ModuleKindES2015
+		case "esnext":
+			options.Module = core.ModuleKindESNext
+		case "node-next":
+			options.Module = core.ModuleKindNodeNext
+		case "preserve":
+			options.Module = core.ModuleKindPreserve
+		case "isolated":
+			options.IsolatedModules = core.TSTrue
+		case "import-helpers":
+			options.ImportHelpers = core.TSTrue
+		case "rewrite-extensions":
+			options.RewriteRelativeImportExtensions = core.TSTrue
 		case "keep-const-enums":
 			options.PreserveConstEnums = core.TSTrue
 		case "old-decorators":
@@ -110,17 +137,23 @@ func dump(path string, stepNames string) (result []byte) {
 	context := printer.NewEmitContext()
 	var file *ast.SourceFile
 	var resolver printer.EmitResolver
+	var references binder.ReferenceResolver = binder.NewReferenceResolver(options, binder.ReferenceResolverHooks{})
+	format := func(ast.HasFileName) core.ModuleKind { return options.GetEmitModuleKind() }
 	if kind == core.ScriptKindJSON || stepNames == "types" {
 		file = parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: tspath.RootedFilePath(path)}, string(text), kind)
 		binder.BindSourceFile(file)
 	} else {
-		file, resolver = load(path, string(text), options, context)
+		var program *compiler.Program
+		file, resolver, program = load(path, string(text), options, context)
+		references = resolver
+		format = program.GetEmitModuleFormatOfFile
 	}
 	transformOptions := &transformers.TransformOptions{
-		Context:         context,
-		CompilerOptions: options,
-		EmitResolver:    resolver,
-		Resolver:        binder.NewReferenceResolver(options, binder.ReferenceResolverHooks{}),
+		Context:                   context,
+		CompilerOptions:           options,
+		EmitResolver:              resolver,
+		Resolver:                  references,
+		GetEmitModuleFormatOfFile: format,
 	}
 	changed := file
 	for _, step := range steps {
@@ -128,6 +161,7 @@ func dump(path string, stepNames string) (result []byte) {
 			changed = t.TransformSourceFile(changed)
 		}
 	}
+	context.AddEmitHelper(changed.AsNode(), context.ReadEmitHelpers()...)
 	p := printer.NewPrinter(printer.PrinterOptions{NewLine: core.NewLineKindLF}, printer.PrintHandlers{}, context)
 	writer := printer.NewTextWriter("\n", 0)
 	gen := sourcemap.NewGenerator("a.js", "", tspath.RootedDirectoryPath("/"), tspath.CaseSensitive)

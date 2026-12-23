@@ -1,0 +1,561 @@
+// Changes a module into one that uses `require` and `exports`, as programs for Node.js do.
+//
+//   import { a } from "b";            const b_1 = require("b");
+//   export let c = a;                 exports.c = b_1.a;
+//
+// What other modules import is a member of `exports`. A variable that is exported where it is
+// declared has its value only there, so `c` is `exports.c` in all of the file. Other things have
+// their value in the file too, and every change of it has to go to `exports` as well.
+import core::marker;
+import std::string;
+import std::vec;
+import tsvx::options::compiler_options;
+import tsvx::output::answers;
+import tsvx::output::commonjs_assignments;
+import tsvx::output::commonjs_exports;
+import tsvx::output::commonjs_imports;
+import tsvx::output::commonjs_variables;
+import tsvx::output::draft;
+import tsvx::output::facts;
+import tsvx::output::file_format;
+import tsvx::output::flatten_pattern;
+import tsvx::output::helper_imports;
+import tsvx::output::make;
+import tsvx::output::module_contents;
+import tsvx::output::print_flags;
+import tsvx::output::references;
+import tsvx::output::rewrite;
+import tsvx::output::visit;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+
+/// What a node is for, where it is visited.
+pub enum Use {
+  // A statement of the file itself.
+  FileStatement,
+  // A statement inside of others, but not of a function. A `var` in it is one of the file.
+  NestedStatement,
+  Value,
+  // An expression whose value nothing looks at.
+  Discarded,
+}
+
+impl Copy for Use {}
+
+pub struct CommonJs {
+  pkg work: Rewrite,
+  pkg options: CompilerOptions,
+  pkg answers: Answers,
+  pkg format: FileFormat,
+  pkg contents: ModuleContents,
+  // What the nodes are for that are visited next.
+  next_use: Use,
+  // The node that is being visited, and the one around it.
+  current: Node,
+  parent: Node,
+}
+
+/// Changes `file` into a CommonJS module, and gives the new file. A script only changes when it has
+/// `import(..)`.
+pub fn use_commonjs(
+  work: Rewrite,
+  options: CompilerOptions,
+  answers: Answers,
+  format: FileFormat,
+  file: Node
+) -> (Rewrite, Answers, Node) {
+  let mut work = work;
+  let is_changed = format.is_any_module(options) || work.has(file, HAS_IMPORT_CALL);
+  if format.is_declaration || !is_changed {
+    return (work, answers, file);
+  }
+  let contents = contents_of_module(&mut work.draft, &answers, file);
+  let mut c = CommonJs {
+    work: work,
+    options: options,
+    answers: answers,
+    format: format,
+    contents: contents,
+    next_use: Use::Value,
+    current: file,
+    parent: Node::none()
+  };
+  let changed = c.change_file(file);
+  return (c.work, c.answers, changed);
+}
+
+impl Transform for CommonJs {
+  fn visit(self: &mut CommonJs, node: Node) -> Node {
+    let use_of_node = self.next_use;
+    self.next_use = Use::Value;
+    let outer = self.enter(node);
+    let visited = match use_of_node {
+      Use::FileStatement => {
+        self.visit_file_statement(node)
+      },
+      Use::NestedStatement => {
+        self.visit_nested_statement(node)
+      },
+      Use::Value => {
+        self.visit_expression(node, false)
+      },
+      Use::Discarded => {
+        self.visit_expression(node, true)
+      }
+    };
+    self.leave(outer);
+    self.next_use = use_of_node;
+    return visited;
+  }
+}
+
+impl Assigner for CommonJs {
+  fn assign(self: &mut CommonJs, name: Node, value: Node, place: Place) -> Node {
+    return assign_and_export(self, name, value, place);
+  }
+}
+
+impl CommonJs {
+  /// Visits a node that is there for `use_of_node`.
+  pkg fn visit_as(self: &mut CommonJs, node: Node, use_of_node: Use) -> Node {
+    self.next_use = use_of_node;
+    let visited = visit_node(self, node);
+    self.next_use = Use::Value;
+    return visited;
+  }
+
+  fn visit_list_as(self: &mut CommonJs, list: NodeList, use_of_node: Use) -> NodeList {
+    self.next_use = use_of_node;
+    let visited = visit_list(self, list);
+    self.next_use = Use::Value;
+    return visited;
+  }
+
+  fn visit_children_as(self: &mut CommonJs, node: Node, use_of_node: Use) -> Node {
+    self.next_use = use_of_node;
+    let visited = visit_children(self, node);
+    self.next_use = Use::Value;
+    return visited;
+  }
+
+  /// Makes `node` the one that is being visited, and returns what `leave` needs afterwards.
+  pkg fn enter(self: &mut CommonJs, node: Node) -> Node {
+    let outer = self.parent;
+    let around = self.current;
+    self.parent = around;
+    self.current = node;
+    return outer;
+  }
+
+  pkg fn leave(self: &mut CommonJs, outer: Node) -> void {
+    let around = self.parent;
+    self.current = around;
+    self.parent = outer;
+  }
+
+  /// Visits an expression that belongs to `around` and not to the node that is being visited.
+  pkg fn visit_expression_of(self: &mut CommonJs, around: Node, expression: Node) -> Node {
+    let outer = self.enter(around);
+    let visited = visit_node(self, expression);
+    self.leave(outer);
+    return visited;
+  }
+
+  fn change_file(self: &mut CommonJs, file: Node) -> Node {
+    self.work.open_function();
+    let old = nodes_of(self.work.tree(), self.work.draft.tree.statements(file));
+    let directives = count_directives(self.work.tree(), &old);
+    let first = directives + count_added(&self.work.draft, &old, directives);
+    let mut statements = Vec<Node>::with_capacity(old.len());
+    push_nodes(&mut statements, &old, 0, directives);
+    self.push_visited_statements(&mut statements, &old, directives, first);
+    push_start_of_exports(self, &mut statements);
+    self.push_visited_statements(&mut statements, &old, first, old.len());
+    push_export_equals(self, &mut statements);
+    let start = self.work.close_function();
+    let all = self.work.with_start(&statements, &start);
+    let changed = with_file_statements(&mut self.work.draft, file, &all);
+    let imported = new_helper_import(&mut self.work.draft, self.options, self.format, changed);
+    if !imported.exists() {
+      return changed;
+    }
+    let require = self.visit_as(imported, Use::FileStatement);
+    return insert_after_start(&mut self.work.draft, changed, &one(require));
+  }
+
+  fn push_visited_statements(
+    self: &mut CommonJs,
+    to: &mut Vec<Node>,
+    statements: &Vec<Node>,
+    start: i32,
+    end: i32
+  ) -> void {
+    self.next_use = Use::FileStatement;
+    for i in start..end {
+      let visited = self.visit(statements[i]);
+      push_visited(self.work.tree(), to, visited);
+    }
+    self.next_use = Use::Value;
+  }
+
+  fn visit_file_statement(self: &mut CommonJs, node: Node) -> Node {
+    return match self.work.draft.tree.kind(node) {
+      SyntaxKind::ImportDeclaration => {
+        replace_import(self, node)
+      },
+      SyntaxKind::ImportEqualsDeclaration => {
+        replace_import_equals(self, node)
+      },
+      SyntaxKind::ExportDeclaration => {
+        replace_export(self, node)
+      },
+      SyntaxKind::ExportAssignment => {
+        replace_export_assignment(self, node)
+      },
+      SyntaxKind::FunctionDeclaration => {
+        replace_exported_function(self, node)
+      },
+      SyntaxKind::ClassDeclaration => {
+        replace_exported_class(self, node)
+      },
+      _ => {
+        self.visit_nested_statement(node)
+      }
+    };
+  }
+
+  /// Visits a statement in which a `var` can be one that the file exports.
+  fn visit_nested_statement(self: &mut CommonJs, node: Node) -> Node {
+    let nested = Use::NestedStatement;
+    return match self.work.draft.tree.kind(node) {
+      SyntaxKind::VariableStatement => {
+        replace_variables(self, node)
+      },
+      SyntaxKind::ForStatement => {
+        replace_for(self, node)
+      },
+      SyntaxKind::ForInStatement => {
+        replace_for_in(self, node)
+      },
+      SyntaxKind::ForOfStatement => {
+        replace_for_in(self, node)
+      },
+      SyntaxKind::DoStatement => {
+        self.visit_around_statement(node)
+      },
+      SyntaxKind::WhileStatement => {
+        self.visit_around_statement(node)
+      },
+      SyntaxKind::LabeledStatement => {
+        self.visit_around_statement(node)
+      },
+      SyntaxKind::WithStatement => {
+        self.visit_around_statement(node)
+      },
+      SyntaxKind::IfStatement => {
+        self.visit_if(node)
+      },
+      SyntaxKind::SwitchStatement => {
+        self.visit_parts(node, Field::Expression, Field::CaseBlock)
+      },
+      SyntaxKind::CaseClause => {
+        self.visit_clause(node)
+      },
+      SyntaxKind::DefaultClause => {
+        self.visit_clause(node)
+      },
+      SyntaxKind::CatchClause => {
+        self.visit_parts(node, Field::VariableDeclaration, Field::Block)
+      },
+      SyntaxKind::CaseBlock => {
+        self.visit_children_as(node, nested)
+      },
+      SyntaxKind::TryStatement => {
+        self.visit_children_as(node, nested)
+      },
+      SyntaxKind::Block => {
+        self.visit_children_as(node, nested)
+      },
+      _ => {
+        self.visit_expression(node, false)
+      }
+    };
+  }
+
+  /// Visits a value in a statement, and a statement in it.
+  fn visit_parts(self: &mut CommonJs, node: Node, value: Field, inner: Field) -> Node {
+    let mut change = Change::of(node);
+    visit_field(self, &mut change, value);
+    let statement = self.visit_as(self.work.draft.tree.child(node, inner), Use::NestedStatement);
+    change.set(&mut self.work.draft, inner, statement);
+    return change.result();
+  }
+
+  fn visit_clause(self: &mut CommonJs, node: Node) -> Node {
+    let mut change = Change::of(node);
+    if self.work.draft.tree.is(node, SyntaxKind::CaseClause) {
+      visit_field(self, &mut change, Field::Expression);
+    }
+    let statements = self.visit_list_as(self.work.draft.tree.statements(node), Use::NestedStatement);
+    change.set_list(&mut self.work.draft, Field::Statements, statements);
+    return change.result();
+  }
+
+  /// Visits a statement with one other in it, and what comes before or after that.
+  fn visit_around_statement(self: &mut CommonJs, node: Node) -> Node {
+    let kind = self.work.draft.tree.kind(node);
+    let statement = self.work.draft.tree.statement(node);
+    let mut change = Change::of(node);
+    if kind == SyntaxKind::DoStatement || kind == SyntaxKind::WhileStatement {
+      if kind == SyntaxKind::WhileStatement {
+        visit_field(self, &mut change, Field::Expression);
+      }
+      let body = self.visit_nested_body(statement);
+      change.set(&mut self.work.draft, Field::Statement, body);
+      if kind == SyntaxKind::DoStatement {
+        visit_field(self, &mut change, Field::Expression);
+      }
+      return change.result();
+    }
+    let mut inner = self.visit_nested_one(statement);
+    if !inner.exists() {
+      inner = self.work.draft.add(SyntaxKind::EmptyStatement);
+    }
+    change.set(&mut self.work.draft, Field::Statement, inner);
+    if kind == SyntaxKind::WithStatement {
+      visit_field(self, &mut change, Field::Expression);
+    }
+    return change.result();
+  }
+
+  fn visit_if(self: &mut CommonJs, node: Node) -> Node {
+    let mut change = Change::of(node);
+    visit_field(self, &mut change, Field::Expression);
+    let mut first = self.visit_nested_one(self.work.draft.tree.then_statement(node));
+    if !first.exists() {
+      let nothing = self.work.draft.add_list(&Vec<Node>::new());
+      first = new_block(&mut self.work.draft, nothing, false);
+    }
+    change.set(&mut self.work.draft, Field::ThenStatement, first);
+    let second = self.visit_nested_one(self.work.draft.tree.else_statement(node));
+    change.set(&mut self.work.draft, Field::ElseStatement, second);
+    return change.result();
+  }
+
+  fn visit_nested_one(self: &mut CommonJs, statement: Node) -> Node {
+    self.next_use = Use::NestedStatement;
+    let visited = visit_one(self, statement);
+    self.next_use = Use::Value;
+    return visited;
+  }
+
+  /// Visits the body of a loop that is not in a function.
+  pkg fn visit_nested_body(self: &mut CommonJs, body: Node) -> Node {
+    self.next_use = Use::NestedStatement;
+    let visited = visit_loop_body(self, body);
+    self.next_use = Use::Value;
+    return visited;
+  }
+
+  /// Visits a node that is not a statement of the file. `is_discarded` says that nothing looks at
+  /// its value.
+  fn visit_expression(self: &mut CommonJs, node: Node, is_discarded: bool) -> Node {
+    if !self.work.has(node, HAS_IMPORT_CALL | HAS_IDENTIFIER) {
+      return node;
+    }
+    let value_use = if is_discarded { Use::Discarded } else { Use::Value };
+    return match self.work.draft.tree.kind(node) {
+      SyntaxKind::ForStatement => {
+        self.visit_for(node)
+      },
+      SyntaxKind::ForInStatement => {
+        self.visit_for_in(node)
+      },
+      SyntaxKind::ForOfStatement => {
+        self.visit_for_in(node)
+      },
+      SyntaxKind::ExpressionStatement => {
+        self.visit_children_as(node, Use::Discarded)
+      },
+      SyntaxKind::VoidExpression => {
+        self.visit_children_as(node, Use::Discarded)
+      },
+      SyntaxKind::ParenthesizedExpression => {
+        self.visit_children_as(node, value_use)
+      },
+      SyntaxKind::PartiallyEmittedExpression => {
+        self.visit_children_as(node, value_use)
+      },
+      SyntaxKind::CallExpression => {
+        replace_call(self, node)
+      },
+      SyntaxKind::TaggedTemplateExpression => {
+        replace_tagged_template(self, node)
+      },
+      SyntaxKind::BinaryExpression => {
+        replace_binary(self, node, is_discarded)
+      },
+      SyntaxKind::PrefixUnaryExpression => {
+        replace_step_before(self, node)
+      },
+      SyntaxKind::PostfixUnaryExpression => {
+        replace_step_after(self, node, is_discarded)
+      },
+      SyntaxKind::ShorthandPropertyAssignment => {
+        self.replace_shorthand(node)
+      },
+      SyntaxKind::Identifier => {
+        if is_reference(self.work.tree(), node, self.parent) {
+          self.replace_name(node)
+        } else {
+          node
+        }
+      },
+      _ => {
+        visit_children(self, node)
+      }
+    };
+  }
+
+  fn visit_for(self: &mut CommonJs, node: Node) -> Node {
+    let mut change = Change::of(node);
+    self.visit_discarded_field(&mut change, Field::Initializer);
+    visit_field(self, &mut change, Field::Condition);
+    self.visit_discarded_field(&mut change, Field::Incrementor);
+    let body = visit_loop_body(self, self.work.draft.tree.statement(node));
+    change.set(&mut self.work.draft, Field::Statement, body);
+    return change.result();
+  }
+
+  fn visit_for_in(self: &mut CommonJs, node: Node) -> Node {
+    let mut change = Change::of(node);
+    self.visit_discarded_field(&mut change, Field::Initializer);
+    visit_field(self, &mut change, Field::Expression);
+    let body = visit_loop_body(self, self.work.draft.tree.statement(node));
+    change.set(&mut self.work.draft, Field::Statement, body);
+    return change.result();
+  }
+
+  pkg fn visit_discarded_field(self: &mut CommonJs, change: &mut Change, field: Field) -> void {
+    let visited = self.visit_as(self.work.draft.tree.child(change.node, field), Use::Discarded);
+    change.set(&mut self.work.draft, field, visited);
+  }
+
+  /// `exports.name` or `b_1.name` for the name of a value that is exported or imported, and the name
+  /// itself for all others.
+  pkg fn replace_name(self: &mut CommonJs, name: Node) -> Node {
+    if self.work.draft.has_made_up_name(name) || self.work.draft.has_print_flag(name, HELPER_NAME | LOCAL_NAME) || is_name_of_scope(&self.work.draft, name) {
+      return name;
+    }
+    let original = self.work.draft.first_original(name);
+    let place = self.answers.export_place(original);
+    let is_only_there = !place.has_local || self.work.draft.has_print_flag(name, EXPORT_NAME);
+    if self.work.draft.tree.is(place.container, SyntaxKind::SourceFile) && is_only_there {
+      let member = new_copy(&mut self.work.draft, name);
+      let access = new_export_access(&mut self.work.draft, member);
+      return self.put_in_place(access, name);
+    }
+    let imported = self.answers.source(original).imported;
+    if self.work.draft.tree.is(imported, SyntaxKind::ImportClause) {
+      let module = new_name_of(&mut self.work.draft, self.work.draft.tree.parent(imported));
+      let access = new_member_of(&mut self.work.draft, module, String::from_literal("default"));
+      return self.put_in_place(access, name);
+    }
+    if self.work.draft.tree.is(imported, SyntaxKind::ImportSpecifier) {
+      let declaration = nearest(self.work.tree(), imported, SyntaxKind::ImportDeclaration);
+      let member = source_name(self.work.tree(), imported);
+      let module = new_name_of(&mut self.work.draft, declaration);
+      let access = new_member_access(&mut self.work.draft, module, member);
+      return self.put_in_place(access, name);
+    }
+    return name;
+  }
+
+  fn put_in_place(self: &mut CommonJs, access: Node, name: Node) -> Node {
+    self.work.draft.take_places(access, name);
+    self.work.draft.put_at(access, name);
+    return access;
+  }
+
+  /// `{ a }` becomes `{ a: b_1.a }`.
+  fn replace_shorthand(self: &mut CommonJs, node: Node) -> Node {
+    let name = self.work.draft.tree.name(node);
+    let mut value = self.replace_name(name);
+    let default_value = visit_node(self, self.work.draft.tree.object_assignment_initializer(node));
+    if value == name {
+      let mut change = Change::of(node);
+      change.set(&mut self.work.draft, Field::ObjectAssignmentInitializer, default_value);
+      return change.result();
+    }
+    if default_value.exists() {
+      value = new_assignment(&mut self.work.draft, value, default_value);
+    }
+    let property = new_property(&mut self.work.draft, name, value);
+    self.work.draft.take_places(property, node);
+    self.work.draft.put_at(property, node);
+    return property;
+  }
+
+  /// The names under which the value of a name is exported, besides the one of `export let`.
+  pkg fn exported_names_of(self: &CommonJs, name: Node) -> Vec<Node> {
+    let mut names = Vec<Node>::new();
+    let d = &self.work.draft;
+    match d.made_up_name(name) {
+      Option::Some(info) => {
+        // Only the name of a class that a transform took apart is one that the source exports.
+        if info.is_for_file && info.can_be_plain && info.is_kept_free_inside {
+          let specifiers = self.contents.specifiers_of(d.tree.text(name));
+          for i in 0..specifiers.len() {
+            names.push(d.tree.name(specifiers[i]));
+          }
+        }
+        return names;
+      },
+      Option::None => {}
+    }
+    let source = self.answers.source(d.first_original(name));
+    if source.imported.exists() {
+      self.contents.push_exported_names(source.imported, &mut names);
+      return names;
+    }
+    for i in 0..self.answers.declaration_count(source) {
+      self.contents.push_exported_names(self.answers.declaration(source, i), &mut names);
+    }
+    return names;
+  }
+
+  /// Whether the variable or function with this name is exported where it is declared.
+  pkg fn is_exported_in_place(self: &CommonJs, name: Node) -> bool {
+    let place = self.answers.export_place(self.work.draft.first_original(name));
+    return self.work.draft.tree.is(place.container, SyntaxKind::SourceFile) && !place.has_local;
+  }
+}
+
+/// Whether the name was that of an enum or namespace in the source.
+fn is_name_of_scope(d: &Draft, name: Node) -> bool {
+  let original = d.first_original(name);
+  let parent = d.tree.parent(original);
+  let is_scope = d.tree.is(parent, SyntaxKind::EnumDeclaration) || d.tree.is(parent, SyntaxKind::ModuleDeclaration);
+  return is_scope && d.tree.name(parent) == original;
+}
+
+/// `exports.name`
+pub fn new_export_access(d: &mut Draft, name: Node) -> Node {
+  let exports = new_identifier_of(d, String::from_literal("exports"));
+  return new_access(d, exports, name);
+}
+
+/// `object.name`, or `object["name"]` when the name is written as a string. The name comes from
+/// another place, so it has no comments and no place of its own in the source map.
+pub fn new_member_access(d: &mut Draft, object: Node, name: Node) -> Node {
+  if d.tree.is(name, SyntaxKind::StringLiteral) {
+    let key = new_string_from(d, name);
+    return new_element_access(d, object, key);
+  }
+  let member = new_copy(d, name);
+  d.add_print_flags(member, NOT_IN_MAP | NO_COMMENTS);
+  return new_access(d, object, member);
+}

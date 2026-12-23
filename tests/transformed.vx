@@ -18,13 +18,17 @@ import tsvx::checking::one_file;
 import tsvx::files::kinds;
 import tsvx::files::read;
 import tsvx::output::answers;
+import tsvx::output::commonjs;
 import tsvx::output::draft;
 import tsvx::output::erase_types;
+import tsvx::output::es_module;
+import tsvx::output::file_format;
 import tsvx::options::compiler_options;
 import tsvx::output::print_modules;
 import tsvx::output::printer;
 import tsvx::output::rewrite;
 import tsvx::output::runtime_syntax;
+import tsvx::output::use_strict;
 import tsvx::syntax::source_file;
 import tsvx::syntax::tree;
 import tsvx::text::characters;
@@ -34,6 +38,8 @@ struct Steps {
   options: CompilerOptions,
   erases_types: bool,
   replaces_enums: bool,
+  makes_strict: bool,
+  changes_module: bool,
 }
 
 fn has_step(steps: &String, name: String) -> bool {
@@ -61,14 +67,40 @@ fn read_steps(text: &String) -> Steps {
   options.preserve_const_enums = has_step(text, String::from_literal("keep-const-enums"));
   options.experimental_decorators = has_step(text, String::from_literal("old-decorators"));
   options.verbatim_module_syntax = has_step(text, String::from_literal("keep-imports"));
+  options.isolated_modules = has_step(text, String::from_literal("isolated"));
+  options.import_helpers = has_step(text, String::from_literal("import-helpers"));
+  options.rewrite_relative_import_extensions = has_step(text, String::from_literal("rewrite-extensions"));
+  if has_step(text, String::from_literal("commonjs")) {
+    options.module = MODULE_COMMONJS;
+  }
+  if has_step(text, String::from_literal("es2015")) {
+    options.module = MODULE_ES2015;
+  }
+  if has_step(text, String::from_literal("esnext")) {
+    options.module = MODULE_ESNEXT;
+  }
+  if has_step(text, String::from_literal("node-next")) {
+    options.module = MODULE_NODE_NEXT;
+  }
+  if has_step(text, String::from_literal("preserve")) {
+    options.module = MODULE_PRESERVE;
+  }
   return Steps {
     options: options,
     erases_types: has_step(text, String::from_literal("types")),
-    replaces_enums: has_step(text, String::from_literal("enums"))
+    replaces_enums: has_step(text, String::from_literal("enums")),
+    makes_strict: has_step(text, String::from_literal("strict")),
+    changes_module: has_step(text, String::from_literal("modules"))
   };
 }
 
-fn transform(file: &SourceFile, answers: Answers, steps: &Steps) -> (Rewrite, Node) {
+fn transform(
+  file: &SourceFile,
+  first_answers: Answers,
+  format: FileFormat,
+  steps: &Steps
+) -> (Rewrite, Node) {
+  let mut answers = first_answers;
   let mut state = (Rewrite::new(Draft::of_file(file)), file.root);
   if steps.erases_types {
     let (work, root) = state;
@@ -76,8 +108,24 @@ fn transform(file: &SourceFile, answers: Answers, steps: &Steps) -> (Rewrite, No
   }
   if steps.replaces_enums {
     let (work, root) = state;
-    let (new_work, _answers, new_root) = replace_runtime_syntax(work, steps.options, answers, root);
+    let (new_work, same_answers, new_root) = replace_runtime_syntax(work, steps.options, answers, root);
+    answers = same_answers;
     state = (new_work, new_root);
+  }
+  if steps.makes_strict {
+    let (work, root) = state;
+    let mut strict_work = work;
+    let strict_root = add_use_strict(&mut strict_work.draft, steps.options, format, root);
+    state = (strict_work, strict_root);
+  }
+  if steps.changes_module {
+    let (work, root) = state;
+    if steps.options.module_kind() == MODULE_PRESERVE || format.is_es_module() {
+      state = finish_es_module(work, steps.options, format, root);
+    } else {
+      let (new_work, _answers, new_root) = use_commonjs(work, steps.options, answers, format, root);
+      state = (new_work, new_root);
+    }
   }
   return state;
 }
@@ -94,7 +142,8 @@ fn print_transformed(
   let mut options = PrintOptions::new();
   options.makes_map = true;
   let (bound, answers) = answer_one_file(bind_source_file(text, path, parsed), steps.options);
-  let (work, root) = transform(&bound.file, answers, steps);
+  let format = FileFormat::of(&bound.file, path, steps.options, PackageType::Unknown);
+  let (work, root) = transform(&bound.file, answers, format, steps);
   let mut printer = Printer::for_file(source, &bound.file, work.draft, options);
   print_file(&mut printer, root);
   let printed = printer.text();
@@ -137,7 +186,7 @@ fn main(root: Root, args: Vec<String>) -> i32 {
       ParseOptions {
         script: script_kind_of(&path),
         is_declaration: is_declaration_file(&path),
-        is_always_module: false,
+        is_always_module: is_always_module(&path, steps.options, PackageType::Unknown),
         is_module_with_jsx: false
       }
     );

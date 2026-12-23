@@ -1,0 +1,308 @@
+// The code for changes of values that a CommonJS module exports, and for calls of what it imports.
+import core::marker;
+import core::option;
+import std::string;
+import std::vec;
+import tsvx::options::compiler_options;
+import tsvx::output::commonjs;
+import tsvx::output::commonjs_exports;
+import tsvx::output::draft;
+import tsvx::output::flatten_pattern;
+import tsvx::output::helpers;
+import tsvx::output::make;
+import tsvx::output::module_names;
+import tsvx::output::patterns;
+import tsvx::output::print_flags;
+import tsvx::output::rewrite;
+import tsvx::output::visit;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::kind_groups;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+
+pub fn replace_binary(c: &mut CommonJs, node: Node, is_discarded: bool) -> Node {
+  if is_destructuring_assignment(c.work.tree(), node) {
+    return replace_pattern(c, node, is_discarded);
+  }
+  let operator = binary_operator(c.work.tree(), node);
+  if is_assignment_operator(operator) {
+    return replace_assignment(c, node);
+  }
+  if operator != SyntaxKind::CommaToken {
+    return visit_children(c, node);
+  }
+  let mut change = Change::of(node);
+  c.visit_discarded_field(&mut change, Field::Left);
+  let last_use = if is_discarded { Use::Discarded } else { Use::Value };
+  let last = c.visit_as(c.work.draft.tree.right(node), last_use);
+  change.set(&mut c.work.draft, Field::Right, last);
+  return change.result();
+}
+
+/// `a = 1` becomes `exports.a = a = 1` when `a` is exported.
+fn replace_assignment(c: &mut CommonJs, node: Node) -> Node {
+  let target = c.work.draft.tree.left(node);
+  let is_name = c.work.draft.tree.is(target, SyntaxKind::Identifier) && !c.work.draft.has_print_flag(target, LOCAL_NAME);
+  let mut expression = visit_children(c, node);
+  if !is_name {
+    return expression;
+  }
+  let names = c.exported_names_of(target);
+  let place = c.work.draft.place(node);
+  for i in 0..names.len() {
+    expression = new_export(&mut c.work.draft, names[i], expression, false);
+    c.work.draft.set_comment_place(expression, place);
+  }
+  return expression;
+}
+
+/// `[a, b] = c` stays when each name in it can be one other expression, such as `exports.a`.
+fn replace_pattern(c: &mut CommonJs, node: Node, is_discarded: bool) -> Node {
+  if has_several_exports(c, c.work.draft.tree.left(node)) {
+    return flatten_assignment(c, node, !is_discarded, FlattenLevel::All);
+  }
+  return visit_children(c, node);
+}
+
+/// The same for the assignment that takes the place of an exported variable with a pattern.
+pub fn replace_pattern_of_variable(c: &mut CommonJs, assignment: Node) -> Node {
+  let outer = c.enter(assignment);
+  let replaced = replace_pattern(c, assignment, true);
+  c.leave(outer);
+  return replaced;
+}
+
+/// Whether a name in the pattern is exported in a way that takes more than one assignment.
+fn has_several_exports(c: &CommonJs, target: Node) -> bool {
+  let tree = c.work.tree();
+  if is_assignment_pattern(tree.kind(target)) {
+    for element in tree.items(pattern_elements(tree, target)) {
+      let kind = tree.kind(element);
+      if is_method_or_accessor(kind) {
+        return false;
+      }
+      let part = if kind == SyntaxKind::PropertyAssignment {
+        tree.initializer(element)
+      } else if kind == SyntaxKind::ShorthandPropertyAssignment {
+        tree.name(element)
+      } else if kind == SyntaxKind::SpreadAssignment || kind == SyntaxKind::SpreadElement {
+        tree.expression(element)
+      } else {
+        element
+      };
+      if has_several_exports(c, part) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if !tree.is(target, SyntaxKind::Identifier) {
+    return false;
+  }
+  let names = c.exported_names_of(target);
+  if c.work.draft.has_print_flag(target, EXPORT_NAME) {
+    return names.len() > 1;
+  }
+  if names.is_empty() {
+    return false;
+  }
+  let is_same = names.len() == 1 && tree.text(names[0]) == tree.text(target);
+  return !(is_same && c.is_exported_in_place(target));
+}
+
+/// Gives a value to a name from a pattern, and to all its exports.
+pub fn assign_and_export(c: &mut CommonJs, name: Node, value: Node, place: Place) -> Node {
+  let names = c.exported_names_of(name);
+  let is_in_place = c.is_exported_in_place(name);
+  let d = &mut c.work.draft;
+  let mut expression = if is_in_place {
+    let member = new_copy(d, name);
+    d.add_print_flags(member, NO_COMMENTS | NOT_IN_MAP);
+    let access = new_export_access(d, member);
+    d.add_print_flags(access, NO_COMMENTS);
+    let assignment = new_assignment(d, access, value);
+    d.take_places(assignment, name);
+    assignment
+  } else {
+    new_assignment(d, name, value)
+  };
+  for i in 0..names.len() {
+    expression = new_export(d, names[i], expression, false);
+    d.set_comment_place(expression, place);
+  }
+  return expression;
+}
+
+/// The names under which `a` in `++a` or `a--` is exported, or none for other expressions.
+fn exported_names_of_step(c: &CommonJs, node: Node) -> Vec<Node> {
+  let operand = c.work.draft.tree.operand(node);
+  let is_name = c.work.draft.tree.is(operand, SyntaxKind::Identifier) && !c.work.draft.has_print_flag(operand, LOCAL_NAME);
+  if !is_name || !is_step(c.work.tree(), node) {
+    return Vec<Node>::new();
+  }
+  return c.exported_names_of(operand);
+}
+
+/// `++a` becomes `exports.a = ++a`.
+pub fn replace_step_before(c: &mut CommonJs, node: Node) -> Node {
+  let names = exported_names_of_step(c, node);
+  let mut expression = visit_children(c, node);
+  for i in 0..names.len() {
+    expression = new_export(&mut c.work.draft, names[i], expression, false);
+    c.work.draft.take_places(expression, node);
+  }
+  return expression;
+}
+
+/// `a++` becomes `exports.a = (a++, a)`, or `(exports.a = (_a = a++, a), _a)` when something needs
+/// its value.
+pub fn replace_step_after(c: &mut CommonJs, node: Node, is_discarded: bool) -> Node {
+  let names = exported_names_of_step(c, node);
+  let mut expression = visit_children(c, node);
+  if names.is_empty() {
+    return expression;
+  }
+  let mut old_value = Node::none();
+  if !is_discarded {
+    old_value = c.work.declare_short_name();
+    expression = new_assignment(&mut c.work.draft, old_value, expression);
+    c.work.draft.take_places(expression, node);
+  }
+  let copy = new_copy(&mut c.work.draft, c.work.draft.tree.operand(node));
+  let new_value = visit_node(c, copy);
+  expression = new_binary(&mut c.work.draft, expression, SyntaxKind::CommaToken, new_value);
+  c.work.draft.take_places(expression, node);
+  for i in 0..names.len() {
+    expression = new_export(&mut c.work.draft, names[i], expression, false);
+    c.work.draft.take_places(expression, node);
+  }
+  if old_value.exists() {
+    expression = new_binary(&mut c.work.draft, expression, SyntaxKind::CommaToken, old_value);
+    c.work.draft.take_places(expression, node);
+  }
+  return expression;
+}
+
+/// `f()` becomes `(0, a_1.f)()` when `f` is imported, so that `f` does not get `a_1` as its `this`.
+pub fn replace_call(c: &mut CommonJs, node: Node) -> Node {
+  let function = c.work.draft.tree.expression(node);
+  let rewrites = rewrites_import_call(c.work.tree(), c.options, node);
+  if c.work.draft.tree.is(function, SyntaxKind::ImportKeyword) && !keeps_import_calls(c) {
+    return replace_import_call(c, node, rewrites);
+  }
+  if rewrites {
+    return rewrite_import_call(c, node);
+  }
+  if !c.work.draft.tree.is(function, SyntaxKind::Identifier) {
+    return visit_children(c, node);
+  }
+  let new_function = c.replace_name(function);
+  let mut change = Change::of(node);
+  change.set(&mut c.work.draft, Field::Expression, new_function);
+  visit_field(c, &mut change, Field::Arguments);
+  return without_this(c, change.result(), function, new_function);
+}
+
+/// The same for the function before a template.
+pub fn replace_tagged_template(c: &mut CommonJs, node: Node) -> Node {
+  let function = c.work.draft.tree.tag(node);
+  if !c.work.draft.tree.is(function, SyntaxKind::Identifier) {
+    return visit_children(c, node);
+  }
+  let new_function = c.replace_name(function);
+  let mut change = Change::of(node);
+  change.set(&mut c.work.draft, Field::Tag, new_function);
+  visit_field(c, &mut change, Field::Template);
+  return without_this(c, change.result(), function, new_function);
+}
+
+fn without_this(c: &mut CommonJs, call: Node, function: Node, new_function: Node) -> Node {
+  let is_name = c.work.draft.tree.is(new_function, SyntaxKind::Identifier);
+  if !is_name && !c.work.draft.has_print_flag(function, HELPER_NAME) {
+    c.work.draft.add_print_flags(call, CALL_WITHOUT_THIS);
+  }
+  return call;
+}
+
+/// Whether `import(..)` stays, because programs for Node.js can use it in all files.
+fn keeps_import_calls(c: &CommonJs) -> bool {
+  return c.options.has_node_formats() || c.options.module_kind() == MODULE_PRESERVE || c.format.is_es_module();
+}
+
+/// The name of the module in an `import(..)` whose name has to change. When the name is only known
+/// when the program runs, a helper changes it.
+pub fn new_module_argument(work: &mut Rewrite, options: CompilerOptions, name: Node) -> Node {
+  if is_plain_text(work.tree(), name) {
+    return rewrite_module_name(&mut work.draft, options, name);
+  }
+  let mut arguments = one(name);
+  if options.keeps_jsx() {
+    arguments.push(work.draft.add(SyntaxKind::TrueKeyword));
+  }
+  return work.new_helper_call(Helper::RewriteImportExtension, &arguments);
+}
+
+fn rewrite_import_call(c: &mut CommonJs, node: Node) -> Node {
+  let arguments = c.work.draft.tree.arguments(node);
+  let mut nodes = Vec<Node>::new();
+  for i in 0..c.work.draft.tree.count(arguments) {
+    let mut argument = visit_node(c, c.work.draft.tree.item(arguments, i));
+    if i == 0 {
+      argument = new_module_argument(&mut c.work, c.options, argument);
+    }
+    nodes.push(argument);
+  }
+  let list = c.work.draft.add_list_at(&nodes, arguments);
+  let mut change = Change::of(node);
+  change.set_list(&mut c.work.draft, Field::Arguments, list);
+  return change.result();
+}
+
+/// `import("a")` becomes `Promise.resolve().then(() => __importStar(require("a")))`, and `import(a)`
+/// becomes `` Promise.resolve(`${a}`).then(s => __importStar(require(s))) ``. That is because the
+/// name has to be worked out now, but the module can only run later.
+fn replace_import_call(c: &mut CommonJs, node: Node, rewrites: bool) -> Node {
+  let first = c.work.draft.tree.first(c.work.draft.tree.arguments(node));
+  let mut name = visit_node(c, first);
+  if name.exists() && rewrites {
+    name = new_module_argument(&mut c.work, c.options, name);
+  }
+  let is_worked_out_now = name.exists() && !is_constant_expression(c.work.tree(), name);
+  let mut now = Vec<Node>::new();
+  let mut later = Vec<Node>::new();
+  let mut parameters = Vec<Node>::new();
+  let d = &mut c.work.draft;
+  if is_worked_out_now {
+    now.push(new_template_of(d, name));
+    later.push(new_identifier_of(d, String::from_literal("s")));
+    let parameter = d.add(SyntaxKind::Parameter);
+    let parameter_name = new_identifier_of(d, String::from_literal("s"));
+    d.tree.attach(parameter, Field::Name, parameter_name);
+    parameters.push(parameter);
+  } else if name.exists() {
+    later.push(name);
+  }
+  let promise = new_identifier_of(d, String::from_literal("Promise"));
+  let resolve = new_member_of(d, promise, String::from_literal("resolve"));
+  let resolved = new_call(d, resolve, &now);
+  let require = new_identifier_of(d, String::from_literal("require"));
+  let module = new_call(d, require, &later);
+  let star = c.work.new_helper_call(Helper::ImportStar, &one(module));
+  let function = new_arrow_function(&mut c.work.draft, &parameters, star);
+  let then = new_member_of(&mut c.work.draft, resolved, String::from_literal("then"));
+  return new_call(&mut c.work.draft, then, &one(function));
+}
+
+/// `` `${value}` ``
+fn new_template_of(d: &mut Draft, value: Node) -> Node {
+  let head = d.add(SyntaxKind::TemplateHead);
+  let tail = d.add(SyntaxKind::TemplateTail);
+  let span = new_around(d, SyntaxKind::TemplateSpan, value);
+  d.tree.attach(span, Field::Literal, tail);
+  let template = d.add(SyntaxKind::TemplateExpression);
+  let spans = d.add_list(&one(span));
+  d.tree.attach(template, Field::Head, head);
+  d.tree.attach_list(template, Field::TemplateSpans, spans);
+  return template;
+}

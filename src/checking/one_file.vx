@@ -4,6 +4,7 @@ import core::cmp;
 import core::hash;
 import core::marker;
 import core::option;
+import std::hash_map;
 import std::hash_set;
 import std::vec;
 import tsvx::binding::bound_file;
@@ -153,6 +154,48 @@ impl OneFile {
     return target;
   }
 
+  /// The import that a symbol is from, or none when it has a value in the file. A default import
+  /// counts even with `type`: only what the other file has could tell that it is a type.
+  fn import_of(self: &OneFile, symbol: Symbol) -> Node {
+    let symbols = &self.bound.symbols;
+    let is_only_import = symbols.has_flag(symbol, SYMBOL_ALIAS) && !symbols.has_flag(symbol, SYMBOL_VALUE);
+    if !is_only_import {
+      return Node::none();
+    }
+    let tree = &self.bound.file.tree;
+    let mut imported = Node::none();
+    for declaration in symbols.declarations(symbol) {
+      if is_import_or_export_name(tree, declaration) {
+        imported = declaration;
+      }
+    }
+    let is_default = tree.is(imported, SyntaxKind::ImportClause);
+    return if !is_default && is_type_only(tree, imported) { Node::none() } else { imported };
+  }
+
+  /// Adds the answer about where the values of a symbol are from.
+  fn add_source(self: &OneFile, answers: &mut Answers, symbol: Symbol) -> i32 {
+    let symbols = &self.bound.symbols;
+    let imported = self.import_of(symbol);
+    let mut declared = symbol;
+    if symbols.has_flag(symbol, SYMBOL_EXPORT_VALUE) && symbols.export_symbol(symbol).exists() {
+      declared = symbols.export_symbol(symbol);
+    }
+    let mut declarations = Vec<Node>::new();
+    for declaration in symbols.declarations(declared) {
+      if can_declare_value(self.bound.file.tree.kind(declaration)) {
+        declarations.push(declaration);
+      }
+    }
+    return answers.add_source(imported, symbols.value_declaration(declared), &declarations);
+  }
+
+  /// What the name of a value stands for where it is.
+  fn value_of_name(self: &mut OneFile, name: Node) -> Symbol {
+    let text = self.bound.file.tree.text(name);
+    return resolve_name(self, name, text, SYMBOL_EXPORT_VALUE | SYMBOL_VALUE | SYMBOL_ALIAS).symbol;
+  }
+
   /// Where the value of a name is exported.
   fn export_place(self: &mut OneFile, name: Node) -> ExportPlace {
     let tree = &self.bound.file.tree;
@@ -234,6 +277,39 @@ impl OneFile {
   }
 }
 
+/// Whether the node gives a name to something from another place.
+fn is_import_or_export_name(tree: &Tree, node: Node) -> bool {
+  let kind = tree.kind(node);
+  if kind == SyntaxKind::ImportClause {
+    return tree.name(node).exists();
+  }
+  if kind == SyntaxKind::ExportAssignment {
+    let value = tree.expression(node);
+    return is_entity_name(tree, value) || tree.is(value, SyntaxKind::ClassExpression);
+  }
+  let is_import = kind == SyntaxKind::ImportEqualsDeclaration || kind == SyntaxKind::NamespaceImport || kind == SyntaxKind::ImportSpecifier;
+  return is_import || kind == SyntaxKind::NamespaceExportDeclaration || kind == SyntaxKind::NamespaceExport || kind == SyntaxKind::ExportSpecifier;
+}
+
+/// Whether an import or export, or the statement around it, is only for types.
+fn is_type_only(tree: &Tree, node: Node) -> bool {
+  let mut around = node;
+  while around.exists() {
+    if tree.has_detail(around, TYPE_ONLY) || tree.is(around, SyntaxKind::ImportClause) && tree.token(around) == SyntaxKind::TypeKeyword {
+      return true;
+    }
+    around = tree.parent(around);
+  }
+  return false;
+}
+
+fn can_declare_value(kind: SyntaxKind) -> bool {
+  let is_variable = kind == SyntaxKind::VariableDeclaration || kind == SyntaxKind::Parameter || kind == SyntaxKind::BindingElement;
+  let is_member = kind == SyntaxKind::PropertyDeclaration || kind == SyntaxKind::PropertyAssignment || kind == SyntaxKind::ShorthandPropertyAssignment || kind == SyntaxKind::EnumMember || is_method_or_accessor(kind);
+  let is_scope = is_class(kind) || kind == SyntaxKind::FunctionDeclaration || is_function_value(kind) || kind == SyntaxKind::EnumDeclaration || kind == SyntaxKind::ModuleDeclaration;
+  return is_variable || is_member || is_scope || kind == SyntaxKind::ObjectLiteralExpression;
+}
+
 /// Answers what the output of a file has to know.
 pub fn answer_one_file(bound: BoundFile, options: CompilerOptions) -> (BoundFile, Answers) {
   let count = bound.file.tree.len();
@@ -272,20 +348,39 @@ pub fn answer_one_file(bound: BoundFile, options: CompilerOptions) -> (BoundFile
       _ => {},
     }
   }
+  let mut found = Vec<Symbol>::new();
   let mut places = Vec<ExportPlace>::new();
   if has_exports {
     for i in 0..names.len() {
+      found.push(one.value_of_name(names[i]));
       places.push(one.export_place(names[i]));
     }
   }
-  let mut answers = Answers::new(count, one.enum_values);
+  let mut answers = Answers::new(count);
+  let mut sources = HashMap<i32, i32>::new();
   for i in 0..places.len() {
     if places[i].container.exists() {
       answers.set_export_place(names[i], places[i]);
     }
+    let symbol = found[i];
+    if !symbol.exists() {
+      continue;
+    }
+    let known = match sources.get(&symbol.index()) {
+      Option::Some(number) => {
+        *number
+      },
+      Option::None => {
+        0
+      }
+    };
+    let number = if known != 0 { known } else { one.add_source(&mut answers, symbol) };
+    sources.insert(symbol.index(), number);
+    answers.set_source(names[i], number);
   }
   for i in 0..hidden.len() {
     answers.add_hidden_name(hidden[i]);
   }
+  answers.set_enum_values(one.enum_values);
   return (one.bound, answers);
 }

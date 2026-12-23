@@ -1,0 +1,122 @@
+// Imports the helper functions from the module `tslib`, when the options ask for it.
+import core::cmp;
+import std::string;
+import std::vec;
+import tsvx::options::compiler_options;
+import tsvx::output::draft;
+import tsvx::output::file_format;
+import tsvx::output::generated_names;
+import tsvx::output::make;
+import tsvx::output::print_flags;
+import tsvx::output::rewrite;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::tree;
+import tsvx::text::names;
+
+/// The import of the helper functions that `file` needs, or none.
+pub fn new_helper_import(
+  d: &mut Draft,
+  options: CompilerOptions,
+  format: FileFormat,
+  file: Node
+) -> Node {
+  if !options.import_helpers || !format.is_any_module(options) || d.helpers.is_empty() {
+    return Node::none();
+  }
+  let imported = if format.is_es_module() {
+    new_import_by_name(d, file)
+  } else {
+    new_import_of_module(d)
+  };
+  d.add_print_flags(imported, ADDED_AT_START);
+  return imported;
+}
+
+/// `import tslib_1 = require("tslib")`
+fn new_import_of_module(d: &mut Draft) -> Node {
+  let usual = d.names.intern_all(&String::from_literal("tslib").to_bytes());
+  let name = new_numbered_name(d, usual);
+  d.helper_source = HelperSource::Module(name);
+  let module = new_string(d, usual);
+  let reference = new_around(d, SyntaxKind::ExternalModuleReference, module);
+  let imported = d.add(SyntaxKind::ImportEqualsDeclaration);
+  d.tree.attach(imported, Field::Name, name);
+  d.tree.attach(imported, Field::ModuleReference, reference);
+  return imported;
+}
+
+/// `import { __await, __rest as __rest_1 } from "tslib"`
+fn new_import_by_name(d: &mut Draft, file: Node) -> Node {
+  let mut order = Vec<i32>::new();
+  for i in 0..d.helpers.len() {
+    order.push(i);
+    let mut at = i;
+    while at > 0 && comes_before(&d.helpers[i].name().to_bytes(), &d.helpers[order[at - 1]].name().to_bytes()) {
+      order[at] = order[at - 1];
+      at -= 1;
+    }
+    order[at] = i;
+  }
+  let used = names_in_source(&d.tree, d.names.len(), d.first_original(file));
+  let mut specifiers = Vec<Node>::new();
+  for i in 0..order.len() {
+    let helper = d.helpers[order[i]];
+    let plain = new_identifier_of(d, helper.name());
+    let number = d.tree.text(plain).index();
+    let specifier = d.add(SyntaxKind::ImportSpecifier);
+    if number < used.len() && used[number] {
+      let name = new_helper_name(d, helper);
+      d.tree.attach(specifier, Field::PropertyName, plain);
+      d.tree.attach(specifier, Field::Name, name);
+    } else {
+      d.tree.attach(specifier, Field::Name, plain);
+    }
+    specifiers.push(specifier);
+  }
+  d.helper_source = HelperSource::Import;
+  let module = new_string_of(d, String::from_literal("tslib"));
+  return new_import_of(d, &specifiers, module);
+}
+
+fn comes_before(a: &Vec<u8>, b: &Vec<u8>) -> bool {
+  let mut at = 0;
+  while at < a.len() && at < b.len() && a[at] == b[at] {
+    at += 1;
+  }
+  return at < b.len() && (at == a.len() || a[at] < b[at]);
+}
+
+/// `import { a, b as c } from "module"`
+pub fn new_import_of(d: &mut Draft, specifiers: &Vec<Node>, module: Node) -> Node {
+  let bindings = d.add(SyntaxKind::NamedImports);
+  let list = d.add_list(specifiers);
+  d.tree.attach_list(bindings, Field::Elements, list);
+  let clause = d.add(SyntaxKind::ImportClause);
+  d.tree.attach(clause, Field::NamedBindings, bindings);
+  let imported = d.add(SyntaxKind::ImportDeclaration);
+  d.tree.attach(imported, Field::ImportClause, clause);
+  d.tree.attach(imported, Field::ModuleSpecifier, module);
+  return imported;
+}
+
+/// Puts statements after everything that was added at the start of the file.
+pub fn insert_after_start(d: &mut Draft, file: Node, added: &Vec<Node>) -> Node {
+  let old = d.tree.statements(file);
+  let statements = nodes_of(&d.tree, old);
+  let directives = count_directives(&d.tree, &statements);
+  let start = directives + count_added(d, &statements, directives);
+  let mut all = Vec<Node>::with_capacity(statements.len() + added.len());
+  push_nodes(&mut all, &statements, 0, start);
+  push_nodes(&mut all, added, 0, added.len());
+  push_nodes(&mut all, &statements, start, statements.len());
+  return with_file_statements(d, file, &all);
+}
+
+/// The file with other statements.
+pub fn with_file_statements(d: &mut Draft, file: Node, statements: &Vec<Node>) -> Node {
+  let list = d.add_list_at(statements, d.tree.statements(file));
+  let mut change = Change::of(file);
+  change.set_list(d, Field::Statements, list);
+  return change.result();
+}

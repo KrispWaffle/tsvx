@@ -1,0 +1,177 @@
+// The code for the imports and for `export .. from` of a CommonJS module.
+import core::cmp;
+import core::hash;
+import core::marker;
+import std::hash_set;
+import std::string;
+import std::vec;
+import tsvx::output::commonjs;
+import tsvx::output::commonjs_exports;
+import tsvx::output::declared_names;
+import tsvx::output::draft;
+import tsvx::output::helpers;
+import tsvx::output::make;
+import tsvx::output::module_contents;
+import tsvx::output::module_names;
+import tsvx::output::print_flags;
+import tsvx::output::rewrite;
+import tsvx::syntax::declarations;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::known_names;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::tree;
+
+/// `require("a")` for the module of an import or export.
+fn new_require(c: &mut CommonJs, declaration: Node) -> Node {
+  let function = new_identifier_of(&mut c.work.draft, String::from_literal("require"));
+  return new_require_call(&mut c.work.draft, c.options, function, declaration);
+}
+
+/// Gives a statement the comments and the place in the source map of the one that it replaces.
+fn in_place_of(d: &mut Draft, statement: Node, old: Node) -> Node {
+  d.set_original(statement, old);
+  d.take_places(statement, old);
+  return statement;
+}
+
+/// `const a = value;`
+fn new_constant(d: &mut Draft, name: Node, value: Node) -> Node {
+  return new_variable_statement(d, &one(new_variable(d, name, value)), NODE_CONST);
+}
+
+/// `import a, { b } from "c"` becomes `const c_1 = require("c");`.
+pub fn replace_import(c: &mut CommonJs, node: Node) -> Node {
+  let clause = c.work.draft.tree.import_clause(node);
+  let require = new_require(c, node);
+  if !clause.exists() {
+    let statement = new_around(&mut c.work.draft, SyntaxKind::ExpressionStatement, require);
+    return in_place_of(&mut c.work.draft, statement, node);
+  }
+  let value = match need_of_import(c.work.tree(), node) {
+    ImportNeed::Nothing => {
+      require
+    },
+    ImportNeed::Default => {
+      c.work.new_helper_call(Helper::ImportDefault, &one(require))
+    },
+    ImportNeed::Star => {
+      c.work.new_helper_call(Helper::ImportStar, &one(require))
+    }
+  };
+  let bindings = c.work.draft.tree.named_bindings(clause);
+  let has_star = c.work.draft.tree.is(bindings, SyntaxKind::NamespaceImport);
+  let has_default = c.work.draft.tree.name(clause).exists();
+  let d = &mut c.work.draft;
+  let mut variables = Vec<Node>::new();
+  if has_star && !has_default {
+    let name = new_copy(d, d.tree.name(bindings));
+    variables.push(new_variable(d, name, value));
+  } else {
+    let module = new_name_of(d, node);
+    variables.push(new_variable(d, module, value));
+    if has_star {
+      let name = new_copy(d, d.tree.name(bindings));
+      let same_module = new_name_of(d, node);
+      variables.push(new_variable(d, name, same_module));
+    }
+  }
+  let statement = new_variable_statement(d, &variables, NODE_CONST);
+  let mut statements = one(in_place_of(d, statement, node));
+  push_exports_of_import(c, &mut statements, clause);
+  return new_replacement(&mut c.work.draft, &statements);
+}
+
+/// Adds the exports of what an import brings, as for `import { a } from "b"; export { a }`.
+fn push_exports_of_import(c: &mut CommonJs, statements: &mut Vec<Node>, clause: Node) -> void {
+  let mut seen = HashSet<i32>::new();
+  if c.work.draft.tree.name(clause).exists() {
+    push_exports_of(c, statements, &mut seen, clause, false);
+  }
+  let bindings = c.work.draft.tree.named_bindings(clause);
+  if c.work.draft.tree.is(bindings, SyntaxKind::NamespaceImport) {
+    push_exports_of(c, statements, &mut seen, bindings, false);
+    return;
+  }
+  let specifiers = c.work.draft.tree.elements(bindings);
+  for i in 0..c.work.draft.tree.count(specifiers) {
+    let specifier = c.work.draft.tree.item(specifiers, i);
+    push_exports_of(c, statements, &mut seen, specifier, true);
+  }
+}
+
+/// `import a = require("b")` becomes `const a = require("b");`.
+pub fn replace_import_equals(c: &mut CommonJs, node: Node) -> Node {
+  let require = new_require(c, node);
+  let is_exported = has_modifier(c.work.tree(), node, MODIFIER_EXPORT);
+  let d = &mut c.work.draft;
+  let name = d.tree.name(node);
+  let statement = if is_exported {
+    let export = new_export(d, name, require, false);
+    d.set_comment_place(export, d.place(node));
+    new_around(d, SyntaxKind::ExpressionStatement, export)
+  } else {
+    let copy = new_copy(d, name);
+    new_constant(d, copy, require)
+  };
+  let mut statements = one(in_place_of(d, statement, node));
+  push_exports_of(c, &mut statements, &mut HashSet<i32>::new(), node, false);
+  return new_replacement(&mut c.work.draft, &statements);
+}
+
+/// The code for `export { a } from "b"`, `export * as a from "b"` and `export * from "b"`. What
+/// `export { a }` does is at the place where `a` gets its value.
+pub fn replace_export(c: &mut CommonJs, node: Node) -> Node {
+  if !c.work.draft.tree.module_specifier(node).exists() {
+    return Node::none();
+  }
+  let clause = c.work.draft.tree.export_clause(node);
+  if c.work.draft.tree.is(clause, SyntaxKind::NamedExports) {
+    return replace_named_exports(c, node, clause);
+  }
+  let require = new_require(c, node);
+  let expression = if clause.exists() {
+    let value = c.work.new_helper_call(Helper::ImportStar, &one(require));
+    new_export(&mut c.work.draft, c.work.draft.tree.name(clause), value, false)
+  } else {
+    let exports = new_identifier_of(&mut c.work.draft, String::from_literal("exports"));
+    c.work.new_helper_call(Helper::ExportStar, &two(require, exports))
+  };
+  let statement = new_around(&mut c.work.draft, SyntaxKind::ExpressionStatement, expression);
+  return in_place_of(&mut c.work.draft, statement, node);
+}
+
+fn replace_named_exports(c: &mut CommonJs, node: Node, clause: Node) -> Node {
+  let require = new_require(c, node);
+  let module = new_name_of(&mut c.work.draft, node);
+  let variable = new_variable(&mut c.work.draft, module, require);
+  let statement = new_variable_statement(&mut c.work.draft, &one(variable), NODE_NONE);
+  let mut statements = one(in_place_of(&mut c.work.draft, statement, node));
+  let specifiers = c.work.draft.tree.elements(clause);
+  for i in 0..c.work.draft.tree.count(specifiers) {
+    let specifier = c.work.draft.tree.item(specifiers, i);
+    let name = source_name(c.work.tree(), specifier);
+    let owner = if c.work.draft.tree.text(name).index() == NAME_DEFAULT {
+      c.work.new_helper_call(Helper::ImportDefault, &one(module))
+    } else {
+      module
+    };
+    let d = &mut c.work.draft;
+    let value = if d.tree.is(name, SyntaxKind::StringLiteral) {
+      new_element_access(d, owner, name)
+    } else {
+      new_access(d, owner, name)
+    };
+    let exported = d.tree.name(specifier);
+    let export_name = if d.tree.is(exported, SyntaxKind::StringLiteral) {
+      new_string_from(d, exported)
+    } else {
+      new_declared_name(d, specifier, EXPORT_NAME | NO_COMMENTS | NOT_IN_MAP)
+    };
+    let export = new_export(d, export_name, value, true);
+    let export_statement = new_around(d, SyntaxKind::ExpressionStatement, export);
+    statements.push(in_place_of(d, export_statement, specifier));
+  }
+  return new_replacement(&mut c.work.draft, &statements);
+}

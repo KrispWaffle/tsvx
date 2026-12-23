@@ -4,6 +4,7 @@ import core::option;
 import std::hash_map;
 import std::string;
 import std::vec;
+import tsvx::files::path;
 import tsvx::output::draft;
 import tsvx::output::print_flags;
 import tsvx::output::printer;
@@ -118,6 +119,8 @@ pub struct MadeUpNames {
   private_scopes: Scopes,
   // Names that are in use everywhere.
   taken: Vec<Name>,
+  // The names of the imported helper functions, by their usual names.
+  helpers: HashMap<i32, Name>,
   // Which names of the table are in the source, or nothing when that is not known yet.
   is_in_source: Vec<bool>,
 }
@@ -131,6 +134,7 @@ impl MadeUpNames {
       scopes: Scopes::new(),
       private_scopes: Scopes::new(),
       taken: Vec<Name>::new(),
+      helpers: HashMap<i32, Name>::new(),
       is_in_source: Vec<bool>::new()
     };
   }
@@ -313,6 +317,21 @@ fn new_name_of_node(p: &mut Printer, node: Node, is_private: bool, info: MadeUpN
   return short_name(p, short, false, is_private);
 }
 
+/// The name of an imported helper function. It has a number when the file has something else with the
+/// name.
+pkg fn name_of_helper(p: &mut Printer, usual: Name) -> Name {
+  let known = copied(p.made_up.helpers.get(&usual.index()));
+  if known != Name::empty() {
+    return known;
+  }
+  let mut info = MadeUpName::new(NameStyle::Numbered);
+  info.can_be_plain = true;
+  info.is_for_file = true;
+  let name = numbered_name(p, usual, info, false);
+  p.made_up.helpers.insert(usual.index(), name);
+  return name;
+}
+
 /// The text of an identifier or `#name` as the output has it.
 pkg fn text_of_name(p: &mut Printer, node: Node) -> Name {
   if p.draft.has_made_up_name(node) {
@@ -327,21 +346,14 @@ pkg fn text_of_name(p: &mut Printer, node: Node) -> Name {
 }
 
 fn identifier_from_path(path: &Vec<u8>) -> Vec<u8> {
-  let mut end = path.len();
-  if end > 1 && i32::from(path[end - 1]) == SLASH {
-    end -= 1;
-  }
-  let mut start = end;
-  while start > 0 && i32::from(path[start - 1]) != SLASH {
-    start -= 1;
-  }
+  let name = base_name(path);
   let mut out = Vec<u8>::new();
-  for i in start..end {
-    let code = i32::from(path[i]);
-    if i == start && is_digit(code) {
+  for i in 0..name.len() {
+    let code = i32::from(name[i]);
+    if i == 0 && is_digit(code) {
       out.push(UNDERSCORE as u8);
     }
-    out.push(if is_ascii_letter(code) || is_digit(code) { path[i] } else { UNDERSCORE as u8 });
+    out.push(if is_ascii_letter(code) || is_digit(code) { name[i] } else { UNDERSCORE as u8 });
   }
   return out;
 }
@@ -367,33 +379,37 @@ fn join(p: &mut Printer, info: MadeUpName, base: &Vec<u8>, is_private: bool) -> 
   return p.draft.names.intern_all(&text);
 }
 
+/// For each of the first `count` names, whether something in the file has it.
+pub fn names_in_source(tree: &Tree, count: i32, file: Node) -> Vec<bool> {
+  let mut found = Vec<bool>::with_capacity(count);
+  for _i in 0..count {
+    found.push(false);
+  }
+  let mut waiting = Vec<Node>::new();
+  waiting.push(file);
+  while waiting.len() > 0 {
+    let node = waiting.pop().expect("the list is not empty");
+    let kind = tree.kind(node);
+    if kind == SyntaxKind::Identifier || kind == SyntaxKind::PrivateIdentifier || is_string_or_number(kind) || kind == SyntaxKind::BigIntLiteral || kind == SyntaxKind::NoSubstitutionTemplateLiteral {
+      found[tree.text(node).index()] = true;
+    }
+    let mut walk = tree.walk(node);
+    let mut child = tree.next_child(&mut walk);
+    while child.exists() {
+      waiting.push(child);
+      child = tree.next_child(&mut walk);
+    }
+  }
+  return found;
+}
+
 // Whether a name is in the source.
 fn is_in_source(p: &mut Printer, name: Name) -> bool {
   if !p.has_source {
     return false;
   }
   if p.made_up.is_in_source.len() == 0 {
-    let mut found = Vec<bool>::with_capacity(p.draft.names.len());
-    for _i in 0..p.draft.names.len() {
-      found.push(false);
-    }
-    let tree = p.tree();
-    let mut waiting = Vec<Node>::new();
-    waiting.push(p.root);
-    while waiting.len() > 0 {
-      let node = waiting.pop().expect("the list is not empty");
-      let kind = tree.kind(node);
-      if kind == SyntaxKind::Identifier || kind == SyntaxKind::PrivateIdentifier || is_string_or_number(kind) || kind == SyntaxKind::BigIntLiteral || kind == SyntaxKind::NoSubstitutionTemplateLiteral {
-        found[tree.text(node).index()] = true;
-      }
-      let mut walk = tree.walk(node);
-      let mut child = tree.next_child(&mut walk);
-      while child.exists() {
-        waiting.push(child);
-        child = tree.next_child(&mut walk);
-      }
-    }
-    p.made_up.is_in_source = found;
+    p.made_up.is_in_source = names_in_source(p.tree(), p.draft.names.len(), p.root);
   }
   return name.index() < p.made_up.is_in_source.len() && p.made_up.is_in_source[name.index()];
 }

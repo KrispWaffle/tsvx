@@ -1,0 +1,269 @@
+// Finishes a file that keeps its `import` and `export`. Most of them stay as they are. What
+// JavaScript does not have, such as `import a = require("b")`, becomes something that does the same.
+import core::marker;
+import std::string;
+import std::vec;
+import tsvx::options::compiler_options;
+import tsvx::output::commonjs_assignments;
+import tsvx::output::commonjs_exports;
+import tsvx::output::draft;
+import tsvx::output::file_format;
+import tsvx::output::helper_imports;
+import tsvx::output::make;
+import tsvx::output::module_names;
+import tsvx::output::print_flags;
+import tsvx::output::rewrite;
+import tsvx::output::visit;
+import tsvx::syntax::declarations;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::known_names;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+
+pub struct EsModule {
+  pkg work: Rewrite,
+  options: CompilerOptions,
+  // The `require` that the file makes for `import a = require("b")`, or none when it has no need.
+  require: Node,
+  // The statements that make it.
+  require_statements: Vec<Node>,
+}
+
+/// Finishes `file` as a module of JavaScript, and gives the new file.
+pub fn finish_es_module(
+  work: Rewrite,
+  options: CompilerOptions,
+  format: FileFormat,
+  file: Node
+) -> (Rewrite, Node) {
+  if format.is_declaration || !format.is_module && !options.has_isolated_modules() {
+    return (work, file);
+  }
+  let mut m = EsModule {
+    work: work,
+    options: options,
+    require: Node::none(),
+    require_statements: Vec<Node>::new()
+  };
+  let mut changed = visit_children(&mut m, file);
+  let mut added = Vec<Node>::new();
+  let imported = new_helper_import(&mut m.work.draft, options, format, changed);
+  if imported.exists() {
+    let visited = visit_node(&mut m, imported);
+    push_visited(&m.work.draft.tree, &mut added, visited);
+  }
+  push_nodes(&mut added, &m.require_statements, 0, m.require_statements.len());
+  if !added.is_empty() {
+    changed = insert_after_start(&mut m.work.draft, changed, &added);
+  }
+  if format.is_module && options.module_kind() != MODULE_PRESERVE && !has_module_statement(&m.work.draft.tree, changed) {
+    // Without this the file would be a script.
+    let mut statements = nodes_of(&m.work.draft.tree, m.work.draft.tree.statements(changed));
+    statements.push(new_export_of(&mut m.work.draft, &Vec<Node>::new()));
+    changed = with_file_statements(&mut m.work.draft, changed, &statements);
+  }
+  return (m.work, changed);
+}
+
+/// Whether one of the statements makes the file a module.
+fn has_module_statement(tree: &Tree, file: Node) -> bool {
+  for statement in tree.items(tree.statements(file)) {
+    let kind = tree.kind(statement);
+    let is_import = kind == SyntaxKind::ImportDeclaration || kind == SyntaxKind::ImportEqualsDeclaration;
+    let is_export = kind == SyntaxKind::ExportDeclaration || kind == SyntaxKind::ExportAssignment;
+    if is_import || is_export || has_modifier(tree, statement, MODIFIER_EXPORT) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// `export { a, b as c };`
+fn new_export_of(d: &mut Draft, specifiers: &Vec<Node>) -> Node {
+  let clause = d.add(SyntaxKind::NamedExports);
+  let list = d.add_list(specifiers);
+  d.tree.attach_list(clause, Field::Elements, list);
+  let export = d.add(SyntaxKind::ExportDeclaration);
+  d.tree.attach(export, Field::ExportClause, clause);
+  return export;
+}
+
+/// `name as other`, of an import or export. `name` can be none.
+fn new_specifier(d: &mut Draft, kind: SyntaxKind, name: Node, other: Node) -> Node {
+  let node = d.add(kind);
+  d.tree.attach(node, Field::PropertyName, name);
+  d.tree.attach(node, Field::Name, other);
+  return node;
+}
+
+impl Transform for EsModule {
+  fn visit(self: &mut EsModule, node: Node) -> Node {
+    return match self.work.draft.tree.kind(node) {
+      SyntaxKind::ImportDeclaration => {
+        self.replace_import(node)
+      },
+      SyntaxKind::ImportEqualsDeclaration => {
+        self.replace_import_equals(node)
+      },
+      SyntaxKind::ExportAssignment => {
+        self.replace_export_assignment(node)
+      },
+      SyntaxKind::ExportDeclaration => {
+        self.replace_export(node)
+      },
+      SyntaxKind::CallExpression => {
+        self.replace_call(node)
+      },
+      _ => {
+        visit_children(self, node)
+      }
+    };
+  }
+}
+
+impl EsModule {
+  fn replace_import(self: &mut EsModule, node: Node) -> Node {
+    if !self.options.rewrite_relative_import_extensions {
+      return node;
+    }
+    let mut change = Change::of(node);
+    let name = rewrite_module_name(&mut self.work.draft, self.options, self.work.draft.tree.module_specifier(node));
+    change.set(&mut self.work.draft, Field::ModuleSpecifier, name);
+    return change.result();
+  }
+
+  /// `import a = require("b")` becomes `const a = require("b");`, where `require` is one that the
+  /// file makes. There is no such thing before Node.js had modules.
+  fn replace_import_equals(self: &mut EsModule, node: Node) -> Node {
+    if self.options.module_kind() < MODULE_NODE16 {
+      return Node::none();
+    }
+    let function = self.require_function();
+    let require = new_require_call(&mut self.work.draft, self.options, function, node);
+    let d = &mut self.work.draft;
+    let name = d.tree.name(node);
+    let copy = new_copy(d, name);
+    let variable = new_variable(d, copy, require);
+    let statement = new_variable_statement(d, &one(variable), NODE_CONST);
+    d.set_original(statement, node);
+    d.take_places(statement, node);
+    if !has_modifier(&d.tree, node, MODIFIER_EXPORT) {
+      return statement;
+    }
+    let exported = new_copy(d, name);
+    let specifier = new_specifier(d, SyntaxKind::ExportSpecifier, Node::none(), exported);
+    let export = new_export_of(d, &one(specifier));
+    return new_group(d, &two(statement, export));
+  }
+
+  /// The function that gives a module by its name.
+  fn require_function(self: &mut EsModule) -> Node {
+    let d = &mut self.work.draft;
+    if self.options.module_kind() == MODULE_PRESERVE {
+      return new_identifier_of(d, String::from_literal("require"));
+    }
+    if self.require.exists() {
+      return new_copy(d, self.require);
+    }
+    // `import { createRequire as _createRequire } from "module";`
+    let maker = new_name_for_file(d, String::from_literal("_createRequire"));
+    let usual = new_identifier_of(d, String::from_literal("createRequire"));
+    let specifier = new_specifier(d, SyntaxKind::ImportSpecifier, usual, maker);
+    let module = new_string_of(d, String::from_literal("module"));
+    let imported = new_import_of(d, &one(specifier), module);
+    // `const __require = _createRequire(import.meta.url);`
+    let require = new_name_for_file(d, String::from_literal("__require"));
+    let meta = d.add(SyntaxKind::MetaProperty);
+    d.tree.set_token(meta, SyntaxKind::ImportKeyword);
+    let meta_name = new_identifier_of(d, String::from_literal("meta"));
+    d.tree.attach(meta, Field::Name, meta_name);
+    let url = new_member_of(d, meta, String::from_literal("url"));
+    let maker_copy = new_copy(d, maker);
+    let made = new_call(d, maker_copy, &one(url));
+    let constant = new_variable_statement(d, &one(new_variable(d, require, made)), NODE_CONST);
+    d.add_print_flags(imported, ADDED_AT_START);
+    d.add_print_flags(constant, ADDED_AT_START);
+    self.require_statements = two(imported, constant);
+    self.require = require;
+    return new_copy(d, require);
+  }
+
+  /// `export = a` is only possible where the output can be CommonJS too.
+  fn replace_export_assignment(self: &mut EsModule, node: Node) -> Node {
+    if !self.work.draft.tree.has_detail(node, EXPORT_EQUALS) {
+      return visit_children(self, node);
+    }
+    if self.options.module_kind() != MODULE_PRESERVE {
+      return Node::none();
+    }
+    let value = visit_node(self, self.work.draft.tree.expression(node));
+    let statement = new_module_exports(&mut self.work.draft, value);
+    self.work.draft.set_original(statement, node);
+    return statement;
+  }
+
+  /// In the first version of modules, `export * as a from "b"` has to be an import and an export.
+  fn replace_export(self: &mut EsModule, node: Node) -> Node {
+    let specifier = self.work.draft.tree.module_specifier(node);
+    if !specifier.exists() {
+      return node;
+    }
+    let d = &mut self.work.draft;
+    let module = rewrite_module_name(d, self.options, specifier);
+    let clause = d.tree.export_clause(node);
+    if self.options.module > MODULE_ES2015 || !d.tree.is(clause, SyntaxKind::NamespaceExport) {
+      let mut change = Change::of(node);
+      change.set(d, Field::ModuleSpecifier, module);
+      return change.result();
+    }
+    let name = d.tree.name(clause);
+    let local = new_name_of(d, name);
+    let star = d.add(SyntaxKind::NamespaceImport);
+    d.tree.attach(star, Field::Name, local);
+    let import_clause = d.add(SyntaxKind::ImportClause);
+    d.tree.attach(import_clause, Field::NamedBindings, star);
+    let imported = d.add(SyntaxKind::ImportDeclaration);
+    d.tree.attach(imported, Field::ImportClause, import_clause);
+    d.tree.attach(imported, Field::ModuleSpecifier, module);
+    d.tree.attach(imported, Field::Attributes, d.tree.attributes(node));
+    d.set_original(imported, clause);
+    let export = if d.tree.text(name).index() == NAME_DEFAULT {
+      new_around(d, SyntaxKind::ExportAssignment, local)
+    } else {
+      let exported = new_specifier(d, SyntaxKind::ExportSpecifier, local, name);
+      new_export_of(d, &one(exported))
+    };
+    d.set_original(export, node);
+    return new_group(d, &two(imported, export));
+  }
+
+  fn replace_call(self: &mut EsModule, node: Node) -> Node {
+    if !rewrites_import_call(&self.work.draft.tree, self.options, node) {
+      return visit_children(self, node);
+    }
+    let arguments = self.work.draft.tree.arguments(node);
+    let first = self.work.draft.tree.item(arguments, 0);
+    let mut nodes = one(new_module_argument(&mut self.work, self.options, first));
+    for i in 1..self.work.draft.tree.count(arguments) {
+      let argument = visit_node(self, self.work.draft.tree.item(arguments, i));
+      nodes.push(argument);
+    }
+    let list = self.work.draft.add_list_at(&nodes, arguments);
+    let mut change = Change::of(node);
+    change.set_list(&mut self.work.draft, Field::Arguments, list);
+    return change.result();
+  }
+}
+
+/// A name for something at the start of the file.
+fn new_name_for_file(d: &mut Draft, text: String) -> Node {
+  let mut info = MadeUpName::new(NameStyle::Numbered);
+  info.can_be_plain = true;
+  info.is_for_file = true;
+  let name = new_identifier_of(d, text);
+  d.make_up_name(name, info);
+  return name;
+}

@@ -1,0 +1,100 @@
+// The names of modules, such as `"./a.js"`, in the output.
+import core::convert;
+import core::marker;
+import std::string;
+import std::vec;
+import tsvx::files::kinds;
+import tsvx::options::compiler_options;
+import tsvx::output::draft;
+import tsvx::output::make;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::text::characters;
+import tsvx::text::names;
+
+/// `"a"` or `` `a` ``.
+pub fn is_plain_text(tree: &Tree, node: Node) -> bool {
+  return tree.is(node, SyntaxKind::StringLiteral) || tree.is(node, SyntaxKind::NoSubstitutionTemplateLiteral);
+}
+
+/// Whether the name starts with `./` or `../`, or is only the dots.
+fn is_relative(name: &Vec<u8>) -> bool {
+  let mut at = 0;
+  while at < name.len() && at < 2 && i32::from(name[at]) == DOT {
+    at += 1;
+  }
+  return at > 0 && (at == name.len() || i32::from(name[at]) == SLASH || i32::from(name[at]) == BACKSLASH);
+}
+
+fn has_typescript_ending(name: &Vec<u8>) -> bool {
+  return has_ending(name, String::from_literal(".ts")) || has_ending(name, String::from_literal(".tsx")) || has_ending(name, String::from_literal(".mts")) || has_ending(name, String::from_literal(".cts"));
+}
+
+/// The extension of the output for the file with this name.
+pub fn output_extension(name: &Vec<u8>, options: CompilerOptions) -> String {
+  if has_ending(name, String::from_literal(".json")) {
+    return String::from_literal(".json");
+  }
+  let is_jsx = has_ending(name, String::from_literal(".tsx")) || has_ending(name, String::from_literal(".jsx"));
+  if is_jsx && options.keeps_jsx() {
+    return String::from_literal(".jsx");
+  }
+  if has_ending(name, String::from_literal(".mts")) || has_ending(name, String::from_literal(".mjs")) {
+    return String::from_literal(".mjs");
+  }
+  let is_commonjs = has_ending(name, String::from_literal(".cts")) || has_ending(name, String::from_literal(".cjs"));
+  return if is_commonjs { String::from_literal(".cjs") } else { String::from_literal(".js") };
+}
+
+/// The name of a module as the output has it. When the options ask for it, `"./a.ts"` becomes
+/// `"./a.js"`.
+pub fn rewrite_module_name(d: &mut Draft, options: CompilerOptions, node: Node) -> Node {
+  if !options.rewrite_relative_import_extensions || !is_plain_text(&d.tree, node) {
+    return node;
+  }
+  let name = d.names.bytes(d.tree.text(node));
+  if !is_relative(&name) || is_declaration_file(&name) || !has_typescript_ending(&name) {
+    return node;
+  }
+  let mut new_name = Vec<u8>::new();
+  push_range(&mut new_name, &name, 0, stem_length(&name));
+  push_text(&mut new_name, &output_extension(&name, options));
+  let text = d.names.intern_all(&new_name);
+  let updated = d.add(d.tree.kind(node));
+  d.tree.set_text(updated, text);
+  d.tree.set_details(updated, d.tree.details(node));
+  d.take_places(updated, node);
+  return updated;
+}
+
+/// `require("name")` for the module of an import or export.
+pub fn new_require_call(
+  d: &mut Draft,
+  options: CompilerOptions,
+  function: Node,
+  declaration: Node
+) -> Node {
+  let reference = d.tree.module_reference(declaration);
+  let name = if reference.exists() {
+    d.tree.expression(reference)
+  } else {
+    d.tree.module_specifier(declaration)
+  };
+  let mut arguments = Vec<Node>::new();
+  if d.tree.is(name, SyntaxKind::StringLiteral) {
+    let text = new_string(d, d.tree.text(name));
+    arguments.push(rewrite_module_name(d, options, text));
+  }
+  return new_call(d, function, &arguments);
+}
+
+/// Whether the name of the module in `import(..)` has to change.
+pub fn rewrites_import_call(tree: &Tree, options: CompilerOptions, call: Node) -> bool {
+  if !options.rewrite_relative_import_extensions || !is_import_call(tree, call) {
+    return false;
+  }
+  let name = tree.first(tree.arguments(call));
+  return name.exists() && (is_plain_text(tree, name) || !options.disable_dynamic_import_extension_rewriting);
+}

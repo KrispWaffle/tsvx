@@ -1,0 +1,110 @@
+// The parts of a path, which can also be the address of a file.
+import core::convert;
+import std::string;
+import std::vec;
+import tsvx::text::characters;
+
+fn is_slash(code: i32) -> bool {
+  return code == SLASH || code == BACKSLASH;
+}
+
+fn code_at(path: &Vec<u8>, at: i32) -> i32 {
+  return if at >= 0 && at < path.len() { i32::from(path[at]) } else { -1 };
+}
+
+/// Where `code` is next in a path, or -1.
+fn find_code(path: &Vec<u8>, start: i32, code: i32) -> i32 {
+  for i in start..path.len() {
+    if i32::from(path[i]) == code {
+      return i;
+    }
+  }
+  return -1;
+}
+
+/// The bytes before the root ends: `/`, `//server/`, `c:/`, `http://server/` and `file:///c:/` are
+/// roots.
+pub fn root_length(path: &Vec<u8>) -> i32 {
+  let first = code_at(path, 0);
+  let second = code_at(path, 1);
+  if is_slash(first) {
+    if second != first {
+      return 1;
+    }
+    let end = find_code(path, 2, first);
+    return if end < 0 { path.len() } else { end + 1 };
+  }
+  if is_ascii_letter(first) && second == COLON {
+    if path.len() == 2 {
+      return 2;
+    }
+    if is_slash(code_at(path, 2)) {
+      return 3;
+    }
+  }
+  if first == CARET && second == SLASH {
+    return 2;
+  }
+  return address_root_length(path);
+}
+
+fn address_root_length(path: &Vec<u8>) -> i32 {
+  let mark = String::from_literal("://");
+  let mut scheme_end = 0;
+  while scheme_end < path.len() && !starts_with(path, scheme_end, &mark) {
+    scheme_end += 1;
+  }
+  if scheme_end >= path.len() {
+    return 0;
+  }
+  let server = scheme_end + mark.len();
+  let server_end = find_code(path, server, SLASH);
+  if server_end < 0 {
+    return path.len();
+  }
+  let is_local = server_end == server || server_end - server == 9 && starts_with(path, server, &String::from_literal("localhost"));
+  let is_file = scheme_end == 4 && starts_with(path, 0, &String::from_literal("file"));
+  if is_file && is_local && is_ascii_letter(code_at(path, server_end + 1)) {
+    let end = drive_end(path, server_end + 2);
+    if end == path.len() {
+      return end;
+    }
+    if code_at(path, end) == SLASH {
+      return end + 1;
+    }
+  }
+  return server_end + 1;
+}
+
+/// The end of the `:` after the letter of a drive, which can also be `%3a`. -1 when there is none.
+fn drive_end(path: &Vec<u8>, at: i32) -> i32 {
+  if code_at(path, at) == COLON {
+    return at + 1;
+  }
+  let is_coded = starts_with(path, at, &String::from_literal("%3a")) || starts_with(path, at, &String::from_literal("%3A"));
+  return if is_coded { at + 3 } else { -1 };
+}
+
+/// The last part of a path. It is empty for a root.
+pub fn base_name(path: &Vec<u8>) -> Vec<u8> {
+  let mut out = Vec<u8>::new();
+  let root = root_length(path);
+  if root == path.len() {
+    return out;
+  }
+  let mut end = path.len();
+  if end > 1 && is_slash(code_at(path, end - 1)) {
+    end -= 1;
+  }
+  let mut start = end;
+  while start > 0 && !is_slash(code_at(path, start - 1)) {
+    start -= 1;
+  }
+  if start < root {
+    start = root;
+  }
+  for i in start..end {
+    out.push(path[i]);
+  }
+  return out;
+}

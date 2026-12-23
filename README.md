@@ -8,7 +8,7 @@ TypeScript 7.1.2. Work in progress: it does not compile a program yet.
 | Scanner | Done. It gives the same tokens and errors as TypeScript on every test file |
 | Parser | Done for TypeScript, TSX and JSON, with the same trees and errors as TypeScript. JavaScript files still need the types in their JSDoc comments |
 | Binder | Done for the same files, with the same symbols, scopes, code flow and errors as TypeScript |
-| JavaScript output | The printer, the removal of types, and the code for enums, namespaces and parameter properties are done, with the same text and source maps as TypeScript. Next: module formats |
+| JavaScript output | The printer, the removal of types, the code for enums, namespaces and parameter properties, and the CommonJS and ES module formats are done, with the same text and source maps as TypeScript. Next: unused imports, older versions of JavaScript, JSX and decorators |
 | Modules, options, declaration files, checker | Not started |
 
 ## Folders
@@ -20,7 +20,7 @@ TypeScript 7.1.2. Work in progress: it does not compile a program yet.
 - `src/options/`: the options of `tsconfig.json`
 - `src/checking/`: what each name stands for, and the values of constants. The type checker will be here
 - `src/output/`: the changes that turn TypeScript into JavaScript, and the text of the result with its comments and source map
-- `src/files/`: reading files
+- `src/files/`: reading files, and the parts of their paths
 - `tests/`: programs that print what one part of the compiler does
 - `tools/check/`: compares those programs, and the whole compiler, with Microsoft's
 - `tools/tables.py`: writes the tables of kinds, messages and characters from TypeScript's source.

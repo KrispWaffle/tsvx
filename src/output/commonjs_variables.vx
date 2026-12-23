@@ -1,0 +1,228 @@
+// The code for variables of a CommonJS module, and for the loops that declare some.
+import core::marker;
+import std::string;
+import std::vec;
+import tsvx::output::commonjs;
+import tsvx::output::commonjs_assignments;
+import tsvx::output::commonjs_exports;
+import tsvx::output::draft;
+import tsvx::output::make;
+import tsvx::output::pattern_values;
+import tsvx::output::print_flags;
+import tsvx::output::rewrite;
+import tsvx::output::visit;
+import tsvx::syntax::declarations;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+
+/// The parts that a statement with several variables becomes. Variables that follow each other stay
+/// together, and so do assignments.
+struct Parts {
+  node: Node,
+  modifiers: NodeList,
+  statements: Vec<Node>,
+  // What waits for the next statement: some variables, or some assignments.
+  variables: Vec<Node>,
+  assignments: Vec<Node>,
+}
+
+impl Parts {
+  fn add(self: &mut Parts, d: &mut Draft, statement: Node) -> void {
+    if !self.statements.is_empty() {
+      d.add_print_flags(statement, NO_COMMENTS);
+    }
+    self.statements.push(statement);
+  }
+
+  fn end_variables(self: &mut Parts, d: &mut Draft) -> void {
+    if self.variables.is_empty() {
+      return;
+    }
+    let mut list = Change::of(d.tree.declaration_list(self.node));
+    let variables = d.add_list(&self.variables);
+    list.set_list(d, Field::Declarations, variables);
+    let mut change = Change::of(self.node);
+    change.set_list(d, Field::Modifiers, self.modifiers);
+    change.set(d, Field::DeclarationList, list.result());
+    self.add(d, change.result());
+    self.variables.clear();
+  }
+
+  fn end_assignments(self: &mut Parts, d: &mut Draft) -> void {
+    if self.assignments.is_empty() {
+      return;
+    }
+    let all = new_sequence(d, &self.assignments);
+    let statement = new_around(d, SyntaxKind::ExpressionStatement, all);
+    d.take_places(statement, self.node);
+    self.add(d, statement);
+    self.assignments.clear();
+  }
+
+  fn push_variable(self: &mut Parts, d: &mut Draft, variable: Node) -> void {
+    self.end_assignments(d);
+    self.variables.push(variable);
+  }
+
+  fn push_assignment(self: &mut Parts, d: &mut Draft, assignment: Node) -> void {
+    self.end_variables(d);
+    self.assignments.push(assignment);
+  }
+}
+
+/// `export let a = 1;` becomes `exports.a = 1;`. Other variables stay, and get exports after them
+/// when `export { a }` asks for that.
+pub fn replace_variables(c: &mut CommonJs, node: Node) -> Node {
+  let variables = c.work.draft.tree.declarations(c.work.draft.tree.declaration_list(node));
+  let mut statements = Vec<Node>::new();
+  if has_modifier(c.work.tree(), node, MODIFIER_EXPORT) {
+    let mut parts = Parts {
+      node: node,
+      modifiers: NodeList::none(),
+      statements: Vec<Node>::new(),
+      variables: Vec<Node>::new(),
+      assignments: Vec<Node>::new()
+    };
+    for i in 0..c.work.draft.tree.count(variables) {
+      let variable = c.work.draft.tree.item(variables, i);
+      push_exported_variable(c, &mut parts, variable);
+    }
+    parts.end_variables(&mut c.work.draft);
+    parts.end_assignments(&mut c.work.draft);
+    statements = parts.statements;
+  } else {
+    statements.push(visit_children(c, node));
+  }
+  push_exports_of_variables(c, &mut statements, variables, false);
+  return new_replacement(&mut c.work.draft, &statements);
+}
+
+fn push_exported_variable(c: &mut CommonJs, parts: &mut Parts, variable: Node) -> void {
+  let name = c.work.draft.tree.name(variable);
+  let value = c.work.draft.tree.initializer(variable);
+  if c.work.draft.tree.is(name, SyntaxKind::Identifier) && c.work.draft.has_print_flag(name, LOCAL_NAME) {
+    // A class or function that a transform made a variable of. The code uses it by its own name.
+    if !parts.modifiers.exists() {
+      parts.modifiers = c.work.modifiers_without(parts.node, MODIFIER_EXPORT_DEFAULT);
+    }
+    let mut change = Change::of(variable);
+    if value.exists() {
+      let visited = visit_node(c, value);
+      let export = new_export(&mut c.work.draft, name, visited, false);
+      change.set(&mut c.work.draft, Field::Initializer, export);
+    }
+    parts.push_variable(&mut c.work.draft, change.result());
+    return;
+  }
+  if !value.exists() {
+    return;
+  }
+  if is_binding_pattern(c.work.draft.tree.kind(name)) {
+    let assignment = new_assignment_of(&mut c.work.draft, variable);
+    let visited = replace_pattern_of_variable(c, assignment);
+    parts.push_assignment(&mut c.work.draft, visited);
+    return;
+  }
+  if takes_name(c.work.draft.tree.kind(value)) {
+    // A function gets its name from the variable, so that one has to stay.
+    let visited = visit_node(c, value);
+    let kept = new_variable(&mut c.work.draft, name, visited);
+    parts.push_variable(&mut c.work.draft, kept);
+    let target = new_exported_variable(&mut c.work.draft, name);
+    let copy = new_copy(&mut c.work.draft, name);
+    let assignment = new_assignment(&mut c.work.draft, target, copy);
+    parts.push_assignment(&mut c.work.draft, assignment);
+    return;
+  }
+  let target = new_exported_variable(&mut c.work.draft, name);
+  let assignment = new_assignment(&mut c.work.draft, target, value);
+  let visited = visit_node(c, assignment);
+  parts.push_assignment(&mut c.work.draft, visited);
+}
+
+fn takes_name(kind: SyntaxKind) -> bool {
+  return is_function_value(kind) || kind == SyntaxKind::ClassExpression;
+}
+
+/// `exports.name`, at the place of the name in the source map.
+fn new_exported_variable(d: &mut Draft, name: Node) -> Node {
+  let access = new_export_access(d, name);
+  d.take_places(access, name);
+  return access;
+}
+
+/// Whether a loop declares variables with `var`, which are variables of the file.
+fn declares_for_file(tree: &Tree, declaration: Node) -> bool {
+  return tree.is(declaration, SyntaxKind::VariableDeclarationList) && !tree.has_flag(declaration, NODE_BLOCK_SCOPED);
+}
+
+/// The exports of the variables that a loop declares for the file.
+fn exports_of_loop(c: &mut CommonJs, node: Node, is_over_values: bool) -> Vec<Node> {
+  let mut exports = Vec<Node>::new();
+  let declaration = c.work.draft.tree.initializer(node);
+  if declares_for_file(c.work.tree(), declaration) {
+    let variables = c.work.draft.tree.declarations(declaration);
+    push_exports_of_variables(c, &mut exports, variables, is_over_values);
+  }
+  return exports;
+}
+
+/// `for (var a = 0;;) {}` becomes `var a = 0; exports.a = a; for (;;) {}` when `a` is exported.
+pub fn replace_for(c: &mut CommonJs, node: Node) -> Node {
+  let exports = exports_of_loop(c, node, false);
+  let mut statements = Vec<Node>::new();
+  let mut change = Change::of(node);
+  if exports.is_empty() {
+    c.visit_discarded_field(&mut change, Field::Initializer);
+  } else {
+    let declaration = c.visit_as(c.work.draft.tree.initializer(node), Use::Discarded);
+    let statement = c.work.draft.add(SyntaxKind::VariableStatement);
+    c.work.draft.tree.attach(statement, Field::DeclarationList, declaration);
+    statements.push(statement);
+    push_nodes(&mut statements, &exports, 0, exports.len());
+    change.set(&mut c.work.draft, Field::Initializer, Node::none());
+  }
+  visit_field(c, &mut change, Field::Condition);
+  c.visit_discarded_field(&mut change, Field::Incrementor);
+  let body = c.visit_nested_body(c.work.draft.tree.statement(node));
+  change.set(&mut c.work.draft, Field::Statement, body);
+  statements.push(change.result());
+  return new_replacement(&mut c.work.draft, &statements);
+}
+
+/// `for (var a in b) {}` becomes `for (var a in b) { exports.a = a; }` when `a` is exported.
+pub fn replace_for_in(c: &mut CommonJs, node: Node) -> Node {
+  let exports = exports_of_loop(c, node, true);
+  let mut change = Change::of(node);
+  c.visit_discarded_field(&mut change, Field::Initializer);
+  visit_field(c, &mut change, Field::Expression);
+  let mut body = c.visit_nested_body(c.work.draft.tree.statement(node));
+  if !exports.is_empty() {
+    body = with_first_statements(&mut c.work.draft, body, &exports);
+  }
+  change.set(&mut c.work.draft, Field::Statement, body);
+  return change.result();
+}
+
+/// The body of a loop with other statements before those that it has.
+fn with_first_statements(d: &mut Draft, body: Node, first: &Vec<Node>) -> Node {
+  let mut statements = Vec<Node>::new();
+  push_nodes(&mut statements, first, 0, first.len());
+  if !d.tree.is(body, SyntaxKind::Block) {
+    statements.push(body);
+    let list = d.add_list(&statements);
+    return new_block(d, list, true);
+  }
+  let old = d.tree.statements(body);
+  for statement in d.tree.items(old) {
+    statements.push(statement);
+  }
+  let list = d.add_list_at(&statements, old);
+  let mut change = Change::of(body);
+  change.set_list(d, Field::Statements, list);
+  return change.result();
+}

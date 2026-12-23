@@ -21,10 +21,27 @@ pub struct ExportPlace {
 
 impl Copy for ExportPlace {}
 
+/// What the value of a name comes from.
+pub struct ValueSource {
+  // The part of an `import` that brings the name into the file, or none when it is declared here.
+  pub imported: Node,
+  // The declaration that gives the value.
+  pub declaration: Node,
+  // All declarations of the name that can have a value, as for merged namespaces: a part of a list.
+  first: i32,
+  count: i32,
+}
+
+impl Copy for ValueSource {}
+
 pub struct Answers {
   // For each node that is a name: its number in `places`, or 0.
   place_of: Vec<i32>,
   places: Vec<ExportPlace>,
+  // The same for `sources`.
+  source_of: Vec<i32>,
+  sources: Vec<ValueSource>,
+  declarations: Vec<Node>,
   enum_values: EnumValues,
   // The namespaces and enums that have something in them with their own name.
   hidden_names: HashSet<i32>,
@@ -32,20 +49,32 @@ pub struct Answers {
 
 impl Answers {
   /// No answers yet, for a file with `count` nodes.
-  pub fn new(count: i32, enum_values: EnumValues) -> Answers {
+  pub fn new(count: i32) -> Answers {
     let mut place_of = Vec<i32>::with_capacity(count);
+    let mut source_of = Vec<i32>::with_capacity(count);
     for _i in 0..count {
       place_of.push(0);
+      source_of.push(0);
     }
     let mut places = Vec<ExportPlace>::new();
     places.push(ExportPlace {
       container: Node::none(),
       has_local: false
     });
+    let mut sources = Vec<ValueSource>::new();
+    sources.push(ValueSource {
+      imported: Node::none(),
+      declaration: Node::none(),
+      first: 0,
+      count: 0
+    });
     return Answers {
       place_of: place_of,
       places: places,
-      enum_values: enum_values,
+      source_of: source_of,
+      sources: sources,
+      declarations: Vec<Node>::new(),
+      enum_values: EnumValues::new(),
       hidden_names: HashSet<i32>::new()
     };
   }
@@ -63,6 +92,46 @@ impl Answers {
     return self.places[self.place_of[name.index()]];
   }
 
+  /// Adds what values can come from, and gives its number for `set_source`.
+  pub fn add_source(
+    self: &mut Answers,
+    imported: Node,
+    declaration: Node,
+    declarations: &Vec<Node>
+  ) -> i32 {
+    let first = self.declarations.len();
+    for i in 0..declarations.len() {
+      self.declarations.push(declarations[i]);
+    }
+    self.sources.push(ValueSource {
+      imported: imported,
+      declaration: declaration,
+      first: first,
+      count: declarations.len()
+    });
+    return self.sources.len() - 1;
+  }
+
+  pub fn set_source(self: &mut Answers, name: Node, number: i32) -> void {
+    self.source_of[name.index()] = number;
+  }
+
+  /// What the value of a name comes from. For a name that the compiler made there is no answer.
+  pub fn source(self: &Answers, name: Node) -> ValueSource {
+    if name.index() >= self.source_of.len() {
+      return self.sources[0];
+    }
+    return self.sources[self.source_of[name.index()]];
+  }
+
+  pub fn declaration_count(self: &Answers, source: ValueSource) -> i32 {
+    return source.count;
+  }
+
+  pub fn declaration(self: &Answers, source: ValueSource, number: i32) -> Node {
+    return self.declarations[source.first + number];
+  }
+
   pub fn add_hidden_name(self: &mut Answers, declaration: Node) -> void {
     self.hidden_names.insert(declaration.index());
   }
@@ -71,6 +140,10 @@ impl Answers {
   /// has the same name.
   pub fn has_name_inside(self: &Answers, declaration: Node) -> bool {
     return !self.hidden_names.contains(&declaration.index());
+  }
+
+  pub fn set_enum_values(self: &mut Answers, values: EnumValues) -> void {
+    self.enum_values = values;
   }
 
   /// The value of a member of an enum of the source.

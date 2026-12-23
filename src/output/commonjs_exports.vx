@@ -1,0 +1,311 @@
+// The statements that give values to `exports`.
+import core::cmp;
+import core::hash;
+import core::marker;
+import std::hash_set;
+import std::string;
+import std::vec;
+import tsvx::output::commonjs;
+import tsvx::output::declared_names;
+import tsvx::output::draft;
+import tsvx::output::make;
+import tsvx::output::module_contents;
+import tsvx::output::print_flags;
+import tsvx::output::rewrite;
+import tsvx::output::visit;
+import tsvx::syntax::declarations;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::known_names;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+
+/// How many names one statement sets to `undefined` at most, so that expressions are not too deep.
+const NAMES_IN_STATEMENT : i32 = 50;
+
+/// What happens to the comments around an export.
+pub enum ExportComments {
+  Keep,
+  Drop,
+}
+
+impl Copy for ExportComments {}
+
+/// `exports.name = value`. For an import that can change later it is a property with a getter.
+pub fn new_export(d: &mut Draft, name: Node, value: Node, can_change: bool) -> Node {
+  if can_change {
+    return new_export_getter(d, name, value);
+  }
+  let exports = new_identifier_of(d, String::from_literal("exports"));
+  let target = if d.tree.is(name, SyntaxKind::StringLiteral) {
+    let key = new_string_from(d, name);
+    new_element_access(d, exports, key)
+  } else {
+    let member = new_copy(d, name);
+    new_access(d, exports, member)
+  };
+  return new_assignment(d, target, value);
+}
+
+/// `Object.defineProperty(exports, "name", properties)`
+fn new_defined_export(d: &mut Draft, name: Node, properties: &Vec<Node>) -> Node {
+  let object = new_identifier_of(d, String::from_literal("Object"));
+  let function = new_member_of(d, object, String::from_literal("defineProperty"));
+  let mut arguments = one(new_identifier_of(d, String::from_literal("exports")));
+  arguments.push(name);
+  arguments.push(new_object(d, properties));
+  return new_call(d, function, &arguments);
+}
+
+/// `name: true`
+fn new_true_property(d: &mut Draft, name: String) -> Node {
+  let key = new_identifier_of(d, name);
+  let yes = d.add(SyntaxKind::TrueKeyword);
+  return new_property(d, key, yes);
+}
+
+/// `Object.defineProperty(exports, "name", { enumerable: true, get: function () { return value; } })`
+fn new_export_getter(d: &mut Draft, name: Node, value: Node) -> Node {
+  let function = d.add(SyntaxKind::FunctionExpression);
+  let parameters = d.add_list(&Vec<Node>::new());
+  let statement = new_around(d, SyntaxKind::ReturnStatement, value);
+  let statements = d.add_list(&one(statement));
+  let body = new_block(d, statements, false);
+  d.tree.attach_list(function, Field::Parameters, parameters);
+  d.tree.attach(function, Field::Body, body);
+  let get = new_identifier_of(d, String::from_literal("get"));
+  let getter = new_property(d, get, function);
+  let enumerable = new_true_property(d, String::from_literal("enumerable"));
+  let key = new_string_from(d, name);
+  return new_defined_export(d, key, &two(enumerable, getter));
+}
+
+/// `exports.name = value;` The comments of the statement are those of `place`.
+fn new_export_statement(
+  d: &mut Draft,
+  name: Node,
+  value: Node,
+  place: Place,
+  comments: ExportComments,
+  can_change: bool
+) -> Node {
+  let export = new_export(d, name, value, can_change);
+  let statement = new_around(d, SyntaxKind::ExpressionStatement, export);
+  d.set_comment_place(statement, place);
+  let flags = match comments {
+    ExportComments::Keep => {
+      PRINT_ON_NEW_LINE
+    },
+    ExportComments::Drop => {
+      PRINT_ON_NEW_LINE | NO_COMMENTS
+    }
+  };
+  d.add_print_flags(statement, flags);
+  return statement;
+}
+
+/// Adds an export, unless `seen` has its name.
+fn push_export(
+  c: &mut CommonJs,
+  statements: &mut Vec<Node>,
+  seen: &mut HashSet<i32>,
+  name: Node,
+  value: Node,
+  place: Place,
+  can_change: bool
+) -> void {
+  let d = &mut c.work.draft;
+  if !d.tree.is(name, SyntaxKind::StringLiteral) {
+    let text = d.tree.text(name).index();
+    if seen.contains(&text) {
+      return;
+    }
+    seen.insert(text);
+  }
+  statements.push(new_export_statement(d, name, value, place, ExportComments::Drop, can_change));
+}
+
+/// Adds the exports of a declaration that parts of `export { .. }` ask for.
+pub fn push_exports_of(
+  c: &mut CommonJs,
+  statements: &mut Vec<Node>,
+  seen: &mut HashSet<i32>,
+  declaration: Node,
+  can_change: bool
+) -> void {
+  let name = c.work.draft.tree.name(declaration);
+  let is_named = c.work.draft.tree.is(name, SyntaxKind::Identifier);
+  if c.contents.export_equals.exists() || !c.contents.has_specifiers() || !is_named {
+    return;
+  }
+  let specifiers = c.contents.specifiers_of(c.work.draft.tree.text(name));
+  if specifiers.is_empty() {
+    return;
+  }
+  let declared = new_declared_name(&mut c.work.draft, declaration, NO_COMMENTS | NOT_IN_MAP);
+  let value = c.replace_name(declared);
+  for i in 0..specifiers.len() {
+    let exported = c.work.draft.tree.name(specifiers[i]);
+    let place = c.work.draft.place(exported);
+    push_export(c, statements, seen, exported, value, place, can_change);
+  }
+}
+
+/// Adds the exports of the variables in a list. In a loop over values, a variable without a value of
+/// its own counts too.
+pub fn push_exports_of_variables(
+  c: &mut CommonJs,
+  statements: &mut Vec<Node>,
+  variables: NodeList,
+  is_in_loop: bool
+) -> void {
+  if c.contents.export_equals.exists() || !c.contents.has_specifiers() {
+    return;
+  }
+  for i in 0..c.work.draft.tree.count(variables) {
+    let variable = c.work.draft.tree.item(variables, i);
+    let name = c.work.draft.tree.name(variable);
+    if is_binding_pattern(c.work.draft.tree.kind(name)) {
+      let elements = c.work.draft.tree.elements(name);
+      push_exports_of_variables(c, statements, elements, is_in_loop);
+      continue;
+    }
+    let is_element = !c.work.draft.tree.is(variable, SyntaxKind::VariableDeclaration);
+    let has_value = is_in_loop || is_element || c.work.draft.tree.initializer(variable).exists();
+    if name.exists() && has_value && !c.work.draft.has_made_up_name(name) {
+      push_exports_of(c, statements, &mut HashSet<i32>::new(), variable, false);
+    }
+  }
+}
+
+/// Adds the exports of a function or class.
+fn push_exports_of_function(c: &mut CommonJs, statements: &mut Vec<Node>, node: Node) -> void {
+  if c.contents.export_equals.exists() {
+    return;
+  }
+  let mut seen = HashSet<i32>::new();
+  let flags = modifiers_of(c.work.tree(), node);
+  if flags & MODIFIER_EXPORT != 0 {
+    let d = &mut c.work.draft;
+    let name = if flags & MODIFIER_DEFAULT != 0 {
+      new_identifier_of(d, String::from_literal("default"))
+    } else {
+      new_declared_name(d, node, NO_COMMENTS | NOT_IN_MAP)
+    };
+    let value = new_declared_name(d, node, LOCAL_NAME | NO_COMMENTS | NOT_IN_MAP);
+    let place = d.place(node);
+    push_export(c, statements, &mut seen, name, value, place, false);
+  }
+  if c.work.draft.tree.name(node).exists() {
+    push_exports_of(c, statements, &mut seen, node, false);
+  }
+}
+
+/// Adds what comes before all code of the file: the mark of a module, names without a value yet, and
+/// functions, which can be used before the place where they are.
+pub fn push_start_of_exports(c: &mut CommonJs, statements: &mut Vec<Node>) -> void {
+  let first = statements.len();
+  if c.format.is_module && !c.format.has_only_commonjs && !c.contents.export_equals.exists() {
+    let d = &mut c.work.draft;
+    let key = new_string_of(d, String::from_literal("__esModule"));
+    let value = new_true_property(d, String::from_literal("value"));
+    let mark = new_defined_export(d, key, &one(value));
+    statements.push(new_around(d, SyntaxKind::ExpressionStatement, mark));
+  }
+  let mut start = 0;
+  while start < c.contents.names.len() {
+    let end = if start + NAMES_IN_STATEMENT < c.contents.names.len() {
+      start + NAMES_IN_STATEMENT
+    } else {
+      c.contents.names.len()
+    };
+    let mut value = new_void_zero(&mut c.work.draft);
+    for i in start..end {
+      let exports = new_identifier_of(&mut c.work.draft, String::from_literal("exports"));
+      let target = new_member_access(&mut c.work.draft, exports, c.contents.names[i]);
+      value = new_assignment(&mut c.work.draft, target, value);
+    }
+    statements.push(new_around(&mut c.work.draft, SyntaxKind::ExpressionStatement, value));
+    start = end;
+  }
+  for i in 0..c.contents.functions.len() {
+    let function = c.contents.functions[i];
+    push_exports_of_function(c, statements, function);
+  }
+  for i in first..statements.len() {
+    c.work.draft.add_print_flags(statements[i], ADDED_AT_START);
+  }
+}
+
+/// Adds `module.exports = a;` for `export = a`.
+pub fn push_export_equals(c: &mut CommonJs, statements: &mut Vec<Node>) -> void {
+  let export = c.contents.export_equals;
+  if !export.exists() {
+    return;
+  }
+  let value = c.visit_expression_of(export, c.work.draft.tree.expression(export));
+  if !value.exists() {
+    return;
+  }
+  let d = &mut c.work.draft;
+  let statement = new_module_exports(d, value);
+  d.take_places(statement, export);
+  d.add_print_flags(statement, NO_COMMENTS);
+  statements.push(statement);
+}
+
+/// `module.exports = value;`
+pub fn new_module_exports(d: &mut Draft, value: Node) -> Node {
+  let module = new_identifier_of(d, String::from_literal("module"));
+  let target = new_member_of(d, module, String::from_literal("exports"));
+  let assignment = new_assignment(d, target, value);
+  return new_around(d, SyntaxKind::ExpressionStatement, assignment);
+}
+
+/// `export default a` becomes `exports.default = a`.
+pub fn replace_export_assignment(c: &mut CommonJs, node: Node) -> Node {
+  if c.work.draft.tree.has_detail(node, EXPORT_EQUALS) {
+    return Node::none();
+  }
+  let value = visit_node(c, c.work.draft.tree.expression(node));
+  let d = &mut c.work.draft;
+  let name = new_identifier_of(d, String::from_literal("default"));
+  let place = d.place(node);
+  return new_export_statement(d, name, value, place, ExportComments::Keep, false);
+}
+
+/// `export function f() {}` becomes `function f() {}`. Its export is at the start of the file.
+pub fn replace_exported_function(c: &mut CommonJs, node: Node) -> Node {
+  if !has_modifier(c.work.tree(), node, MODIFIER_EXPORT) {
+    return visit_children(c, node);
+  }
+  let mut change = Change::of(node);
+  let modifiers = c.work.modifiers_without(node, MODIFIER_EXPORT_DEFAULT);
+  change.set_list(&mut c.work.draft, Field::Modifiers, modifiers);
+  let name = new_declared_name(&mut c.work.draft, node, NO_COMMENTS | NOT_IN_MAP);
+  change.set(&mut c.work.draft, Field::Name, name);
+  visit_field(c, &mut change, Field::Parameters);
+  visit_field(c, &mut change, Field::Body);
+  return change.result();
+}
+
+/// `export class C {}` becomes `class C {}` and `exports.C = C;`.
+pub fn replace_exported_class(c: &mut CommonJs, node: Node) -> Node {
+  let mut statements = Vec<Node>::new();
+  if has_modifier(c.work.tree(), node, MODIFIER_EXPORT) {
+    let mut change = Change::of(node);
+    let modifiers = c.work.modifiers_without(node, MODIFIER_EXPORT_DEFAULT);
+    let kept = visit_list(c, modifiers);
+    change.set_list(&mut c.work.draft, Field::Modifiers, kept);
+    let name = new_declared_name(&mut c.work.draft, node, NO_COMMENTS | NOT_IN_MAP);
+    change.set(&mut c.work.draft, Field::Name, name);
+    visit_field(c, &mut change, Field::HeritageClauses);
+    visit_field(c, &mut change, Field::Members);
+    statements.push(change.result());
+  } else {
+    statements.push(visit_children(c, node));
+  }
+  push_exports_of_function(c, &mut statements, node);
+  return new_replacement(&mut c.work.draft, &statements);
+}
