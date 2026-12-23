@@ -1,0 +1,65 @@
+// Leaves out declarations that a comment with `@internal` marks as private to their project, when the settings
+// ask for it.
+import std::vec;
+import tsvx::checking::checker;
+import tsvx::declaring::declarer;
+import tsvx::syntax::comments;
+import tsvx::syntax::kind;
+import tsvx::syntax::tree;
+import tsvx::text::bytes;
+import tsvx::text::characters;
+
+/// Whether the declaration file must not have this declaration.
+pub fn is_internal(c: &Checker, d: &Declarer, node: Node) -> bool {
+  if !d.strips_internal || !node.exists() || c.tree.start(node) < 0 {
+    return false;
+  }
+  let text = &c.program.files.get_ref(d.file).text;
+  let start = c.tree.start(node);
+  if !c.tree.is(node, SyntaxKind::Parameter) {
+    let before = comments_before(text, start);
+    for i in 0..before.len() {
+      if says_internal(text, before[i]) {
+        return true;
+      }
+    }
+    return false;
+  }
+  // Only the last comment before a parameter counts. It can be on the line of the parameter before it.
+  let mut last = Node::none();
+  for parameter in c.tree.items(c.tree.parameters(c.tree.parent(node))) {
+    if parameter == node {
+      break;
+    }
+    last = parameter;
+  }
+  let mut found = Vec<Comment>::new();
+  if last.exists() {
+    found = comments_after(text, after_white_space(text, c.tree.end(last) + 1));
+    let before = comments_before(text, start);
+    for i in 0..before.len() {
+      found.push(before[i]);
+    }
+  } else {
+    found = comments_after(text, after_white_space(text, start));
+  }
+  return found.len() > 0 && says_internal(text, found[found.len() - 1]);
+}
+
+fn says_internal(text: &Vec<u8>, comment: Comment) -> bool {
+  let words = part_of(text, comment.start, comment.end);
+  return find_text(&words, &bytes_of("@internal"), 0) >= 0;
+}
+
+fn after_white_space(text: &Vec<u8>, start: i32) -> i32 {
+  let mut at = start;
+  while at < text.len() {
+    let code = code_at(text, at);
+    let is_blank = code == SPACE || code == TAB || code == LINE_FEED || code == CARRIAGE_RETURN || code == VERTICAL_TAB || code == FORM_FEED;
+    if !is_blank {
+      break;
+    }
+    at += 1;
+  }
+  return at;
+}

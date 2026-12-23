@@ -1,0 +1,277 @@
+// The types in declarations: those of members, variables and parameters, and what functions give back.
+import core::option;
+import std::vec;
+import tsvx::checking::checker;
+import tsvx::checking::declaration_types;
+import tsvx::checking::declared_to_node;
+import tsvx::checking::expressions;
+import tsvx::checking::late_members;
+import tsvx::checking::literals;
+import tsvx::checking::reused_types;
+import tsvx::checking::signature_to_node;
+import tsvx::checking::signatures;
+import tsvx::checking::symbol_to_node;
+import tsvx::checking::symbol_types;
+import tsvx::checking::type_to_node;
+import tsvx::checking::type_writer;
+import tsvx::checking::widening;
+import tsvx::checking::writer_scopes;
+import tsvx::declaring::declarer;
+import tsvx::declaring::members;
+import tsvx::declaring::problems;
+import tsvx::output::draft;
+import tsvx::output::enums_and_namespaces;
+import tsvx::output::make_types;
+import tsvx::output::rewrite;
+import tsvx::syntax::declarations;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+import tsvx::types::types;
+
+/// The type that the declaration has in the file. None if it has no type there: the type of a private member
+/// is not written, except when `shows_private` is set.
+pub fn type_for(c: &mut Checker, d: &mut Declarer, node: Node, shows_private: bool) -> Node {
+  if !shows_private && is_private(c, node) || has_literal_value(c, d, node) {
+    return Node::none();
+  }
+  let kind = c.tree.kind(node);
+  let written = c.tree.type_node(node);
+  let can_reuse = written.exists() && kind != SyntaxKind::ExportAssignment && kind != SyntaxKind::BindingElement;
+  if can_reuse && (kind != SyntaxKind::Parameter || !takes_undefined(c, node, d.place)) {
+    if !d.is_javascript {
+      return visit(c, d, written);
+    }
+    // Comments have types that a declaration file cannot have like that.
+    d.start_writing();
+    let copy = reused_node(c, &mut d.w, written);
+    let found = finish_writing(c, d, copy);
+    if found.exists() {
+      return found;
+    }
+  }
+  let mark = enter_type_of(c, d, node);
+  d.start_writing();
+  let made = if is_function_like(kind) {
+    result_type_to_node(c, d, node)
+  } else {
+    declared_type_to_node(c, &mut d.w, node, true)
+  };
+  let found = finish_writing(c, d, made);
+  leave_subject(d, mark);
+  return if found.exists() { found } else { new_keyword(&mut d.w.draft, SyntaxKind::AnyKeyword) };
+}
+
+/// Makes the declaration the one that errors about its type are about.
+fn enter_type_of(c: &Checker, d: &mut Declarer, node: Node) -> SubjectMark {
+  let mark = enter_subject(c, d, node);
+  d.named = c.tree.child(node, Field::Name);
+  return mark;
+}
+
+fn result_type_to_node(c: &mut Checker, d: &mut Declarer, node: Node) -> Node {
+  let signature = signature_of_declaration(c, node);
+  let record = c.types.signature(signature);
+  let type_parameters = c.lists.elements(record.type_parameters);
+  let shown = parameters_to_show(c, record);
+  let own_parameters = c.symbol_lists.elements(record.parameters);
+  let scope = enter_scope(c, &mut d.w, record.declaration, &shown, &own_parameters, &type_parameters, record.mapper);
+  let result = result_to_node(c, &mut d.w, signature, true);
+  leave_scope(c, &mut d.w, scope);
+  return result;
+}
+
+/// The type of an expression, or `any` if there is no way to write it.
+pub fn type_of_value_to_node(c: &mut Checker, d: &mut Declarer, expression: Node) -> Node {
+  d.start_writing();
+  let found = type_of_expression(c, expression);
+  let regular = regular_type(c, found);
+  let t = widened_type(c, regular);
+  let made = type_to_node(c, &mut d.w, t);
+  return finish_writing(c, d, made);
+}
+
+/// Whether the declaration has its value in the file instead of a type: `const a = 1`.
+pub fn has_literal_value(c: &mut Checker, d: &Declarer, node: Node) -> bool {
+  let kind = c.tree.kind(node);
+  let is_property = kind == SyntaxKind::PropertyDeclaration || kind == SyntaxKind::PropertySignature;
+  if !is_property && kind != SyntaxKind::Parameter && kind != SyntaxKind::VariableDeclaration {
+    return false;
+  }
+  if is_property && is_private(c, node) || !c.tree.child(node, Field::Initializer).exists() {
+    return false;
+  }
+  let is_readonly = all_modifiers_of(&c.tree, node) & MODIFIER_READONLY != 0 && !is_parameter_property(&c.tree, node);
+  let is_constant = kind == SyntaxKind::VariableDeclaration && all_flags_of(&c.tree, node) & NODE_BLOCK_SCOPED == NODE_CONST;
+  if !is_readonly && !is_constant {
+    return false;
+  }
+  let symbol = symbol_of(c, node);
+  if !symbol.exists() {
+    return false;
+  }
+  let t = type_of_symbol(c, symbol);
+  return is_fresh(c, t);
+}
+
+/// The value of the declaration if it is written instead of the type, or none.
+pub fn literal_value_for(c: &mut Checker, d: &mut Declarer, node: Node) -> Node {
+  if !has_literal_value(c, d, node) {
+    return Node::none();
+  }
+  let value = skip_parentheses(&c.tree, c.tree.initializer(node));
+  if !is_plain_value(&c.tree, value) {
+    report_guess(c, d, node);
+  }
+  return literal_value_of(c, d, node);
+}
+
+/// Whether an expression is a string, a number, `true` or `false`.
+pub fn is_plain_value(tree: &Tree, node: Node) -> bool {
+  let kind = tree.kind(node);
+  if kind == SyntaxKind::PrefixUnaryExpression {
+    let operand = tree.kind(tree.operand(node));
+    let is_minus = tree.token(node) == SyntaxKind::MinusToken;
+    let is_plus = tree.token(node) == SyntaxKind::PlusToken;
+    return (is_minus || is_plus) && operand == SyntaxKind::NumericLiteral || is_minus && operand == SyntaxKind::BigIntLiteral;
+  }
+  return is_boolean_literal(kind) || is_string_or_number(kind) || kind == SyntaxKind::NoSubstitutionTemplateLiteral || kind == SyntaxKind::BigIntLiteral;
+}
+
+/// The value of a declaration whose type has only one value, or none.
+pub fn literal_value_of(c: &mut Checker, d: &mut Declarer, node: Node) -> Node {
+  let symbol = symbol_of(c, node);
+  let t = type_of_symbol(c, symbol);
+  if c.types.is(t, TYPE_ENUM_LIKE) {
+    d.start_writing();
+    d.w.place = node;
+    let member = c.types.symbol(t);
+    let made = symbol_to_expression(c, &mut d.w, member, SYMBOL_VALUE);
+    return finish_writing(c, d, made);
+  }
+  if !c.types.is(t, TYPE_LITERAL) {
+    return Node::none();
+  }
+  let draft = &mut d.w.draft;
+  return match c.types.literal(t).value {
+    LiteralValue::Text(text) => {
+      new_text_literal(draft, SyntaxKind::StringLiteral, &c.names.bytes(text))
+    },
+    LiteralValue::Number(number) => {
+      new_number_expression(draft, number)
+    },
+    LiteralValue::Bigint(digits) => {
+      let mut text = c.names.bytes(digits);
+      push_all(&mut text, &bytes_of("n"));
+      new_text_literal(draft, SyntaxKind::BigIntLiteral, &text)
+    },
+    LiteralValue::Flag(is_true) => {
+      draft.add(if is_true { SyntaxKind::TrueKeyword } else { SyntaxKind::FalseKeyword })
+    },
+    LiteralValue::Computed => {
+      Node::none()
+    }
+  };
+}
+
+/// The type parameters of a declaration. A private member shows none.
+pub fn type_parameters_for(c: &mut Checker, d: &mut Declarer, node: Node) -> NodeList {
+  if is_private(c, node) {
+    return NodeList::none();
+  }
+  let written = c.tree.type_parameters(node);
+  if written.exists() {
+    let own = d.w.draft.tree.type_parameters(d.own(node));
+    return visit_list(c, d, written, own);
+  }
+  if !c.tree.child(node, Field::FullSignature).exists() {
+    return written;
+  }
+  let mark = enter_type_of(c, d, node);
+  d.start_writing();
+  let parameters = type_parameters_of_declaration(c, node);
+  let mut nodes = Vec<Node>::new();
+  for t in c.lists.elements(parameters).iter() {
+    nodes.push(type_parameter_to_node(c, &mut d.w, *t));
+  }
+  finish_writing(c, d, Node::none());
+  leave_subject(d, mark);
+  return if nodes.is_empty() { NodeList::none() } else { d.w.draft.add_list(&nodes) };
+}
+
+/// The parameters of a function or signature. A private member shows none.
+pub fn parameters_for(c: &mut Checker, d: &mut Declarer, node: Node) -> NodeList {
+  let mut parameters = Vec<Node>::new();
+  if !is_private(c, node) {
+    for parameter in c.tree.nodes_of(c.tree.parameters(node)).iter() {
+      parameters.push(parameter_for(c, d, *parameter));
+    }
+  }
+  return d.w.draft.add_list(&parameters);
+}
+
+pub fn parameter_for(c: &mut Checker, d: &mut Declarer, node: Node) -> Node {
+  let mark = enter_subject(c, d, node);
+  let own = d.own(node);
+  let mut question = Node::none();
+  if is_optional_parameter(c, node) {
+    question = d.w.draft.tree.child(own, Field::QuestionToken);
+    if !question.exists() {
+      question = d.w.draft.add(SyntaxKind::QuestionToken);
+    }
+  }
+  let mut change = Change::of(own);
+  change.set_list(&mut d.w.draft, Field::Modifiers, NodeList::none());
+  let name = visit_name(c, d, c.tree.name(node));
+  change.set(&mut d.w.draft, Field::Name, name);
+  change.set(&mut d.w.draft, Field::QuestionToken, question);
+  let type_node = type_for(c, d, node, true);
+  change.set(&mut d.w.draft, Field::Type, type_node);
+  let value = literal_value_for(c, d, node);
+  change.set(&mut d.w.draft, Field::Initializer, value);
+  leave_subject(d, mark);
+  return change.result();
+}
+
+/// The name of a parameter or a variable. A pattern keeps its names, but not its default values.
+pub fn visit_name(c: &mut Checker, d: &mut Declarer, node: Node) -> Node {
+  let kind = c.tree.kind(node);
+  if kind == SyntaxKind::BindingElement {
+    let key = c.tree.property_name(node);
+    if c.tree.is(key, SyntaxKind::ComputedPropertyName) && is_entity_name(&c.tree, c.tree.expression(key)) {
+      check_name(c, d, c.tree.expression(key));
+    }
+    let mut change = Change::of(d.own(node));
+    let name = c.tree.name(node);
+    if name.exists() {
+      let changed = visit_name(c, d, name);
+      change.set(&mut d.w.draft, Field::Name, changed);
+    }
+    change.set(&mut d.w.draft, Field::Initializer, Node::none());
+    return change.result();
+  }
+  if !is_binding_pattern(kind) {
+    return d.own(node);
+  }
+  let elements = c.tree.elements(node);
+  let own_list = d.w.draft.tree.elements(d.own(node));
+  let mut is_changed = false;
+  let mut changed = Vec<Node>::new();
+  for element in c.tree.nodes_of(elements).iter() {
+    let found = visit_name(c, d, *element);
+    is_changed = is_changed || found != d.own(*element);
+    changed.push(found);
+  }
+  if !is_changed {
+    return d.own(node);
+  }
+  let list = d.w.draft.add_list_at(&changed, own_list);
+  let mut change = Change::of(d.own(node));
+  change.set_list(&mut d.w.draft, Field::Elements, list);
+  return change.result();
+}

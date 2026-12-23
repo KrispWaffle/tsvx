@@ -1,0 +1,198 @@
+// The members that a class of a JavaScript file gets by assignments such as `this.name = value`.
+import core::marker;
+import core::option;
+import std::vec;
+import tsvx::checking::aliases;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::class_bases;
+import tsvx::checking::declared_types;
+import tsvx::checking::flow_types;
+import tsvx::checking::identifiers;
+import tsvx::checking::late_members;
+import tsvx::checking::merge_symbols;
+import tsvx::checking::properties;
+import tsvx::checking::relations;
+import tsvx::checking::symbol_types;
+import tsvx::declaring::declared_types;
+import tsvx::declaring::declarer;
+import tsvx::declaring::members;
+import tsvx::declaring::modifiers;
+import tsvx::declaring::problems;
+import tsvx::output::draft;
+import tsvx::output::make;
+import tsvx::output::make_types;
+import tsvx::syntax::assigned_members;
+import tsvx::syntax::declarations;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::text::characters;
+import tsvx::text::names;
+
+/// A member that the class has already.
+struct KnownMember {
+  // The name, or the node that declares the member when the name is computed.
+  name: Name,
+  node: Node,
+  is_static: bool,
+  is_private: bool,
+}
+
+impl Copy for KnownMember {}
+
+struct Search {
+  class: Node,
+  known: Vec<KnownMember>,
+  members: Vec<Node>,
+}
+
+impl Search {
+  /// Notes the member, and says whether it is new.
+  fn is_first(self: &mut Search, member: KnownMember) -> bool {
+    for i in 0..self.known.len() {
+      let old = self.known[i];
+      if old.name == member.name && old.node == member.node && old.is_static == member.is_static && old.is_private == member.is_private {
+        return false;
+      }
+    }
+    self.known.push(member);
+    return true;
+  }
+}
+
+fn known_member(c: &mut Checker, name: Node, node: Node, is_static_member: bool) -> KnownMember {
+  let is_private_name = c.tree.is(name, SyntaxKind::PrivateIdentifier);
+  let is_plain = name.exists() && !is_computed_name(&c.tree, name);
+  let text = if is_plain { text_of_property_name(c, name) } else { Name::empty() };
+  return KnownMember {
+    name: text,
+    node: if is_plain { Node::none() } else { node },
+    is_static: is_static_member,
+    is_private: is_private_name
+  };
+}
+
+/// Makes the members that assignments in the class declare.
+pub fn members_from_this(c: &mut Checker, d: &mut Declarer, class: Node) -> Vec<Node> {
+  let mut search = Search { class: class, known: Vec<KnownMember>::new(), members: Vec<Node>::new() };
+  let written = c.tree.nodes_of(c.tree.members(class));
+  for member in written.iter() {
+    let name = c.tree.child(*member, Field::Name);
+    if name.exists() {
+      let is_static_member = is_static(&c.tree, *member);
+      let known = known_member(c, name, *member, is_static_member);
+      search.is_first(known);
+    }
+  }
+  for member in written.iter() {
+    for child in child_nodes(&c.tree, *member).iter() {
+      find_members(c, d, &mut search, *child);
+    }
+  }
+  return search.members;
+}
+
+fn find_members(c: &mut Checker, d: &mut Declarer, search: &mut Search, node: Node) -> void {
+  let container = this_container(&c.tree, node, false, false);
+  if c.tree.parent(container) != search.class {
+    // `this` is something else in here.
+    return;
+  }
+  if c.tree.is(node, SyntaxKind::BinaryExpression) && assigned_member(&c.tree, node) == AssignedMember::OfThis {
+    let is_static_member = has_modifier(&c.tree, container, MODIFIER_STATIC) || c.tree.is(container, SyntaxKind::ClassStaticBlockDeclaration);
+    add_member(c, d, search, node, is_static_member);
+  }
+  for child in child_nodes(&c.tree, node).iter() {
+    find_members(c, d, search, *child);
+  }
+}
+
+fn add_member(
+  c: &mut Checker,
+  d: &mut Declarer,
+  search: &mut Search,
+  node: Node,
+  is_static_member: bool
+) -> void {
+  let name = name_of_declaration(&c.tree, node);
+  let known = known_member(c, name, node, is_static_member);
+  if !declares_member(c, node) || !search.is_first(known) {
+    return;
+  }
+  let clauses = c.tree.heritage_clauses(search.class);
+  if !c.tree.is_empty(clauses) && !extends_only_null(&c.tree, search.class) {
+    // The member can be from the base class, which only the checker knows.
+    report_guess(c, d, search.class);
+    if is_from_base(c, node) {
+      return;
+    }
+  }
+  // An assignment to a computed name makes an index signature.
+  if is_computed_name(&c.tree, name) || is_computed_name(&c.tree, c.tree.left(node)) {
+    return;
+  }
+  let text = c.names.bytes(known.name);
+  if is_text(&text, "constructor") {
+    return;
+  }
+  let mut flags = modifier_flags_for(c, d, node);
+  if is_static_member {
+    flags |= MODIFIER_STATIC;
+  }
+  let words = new_modifiers(d, flags);
+  let mut own_name = d.own(name);
+  if c.tree.is(name, SyntaxKind::Identifier) && !is_identifier_text(&text) {
+    own_name = new_string_from(&mut d.w.draft, own_name);
+  }
+  let type_node = type_for(c, d, node, false);
+  let made = new_member(d, false, words, own_name, Node::none(), type_node);
+  let statement = c.tree.parent(node);
+  if c.tree.is(statement, SyntaxKind::ExpressionStatement) {
+    d.take_comments(made, statement);
+  }
+  search.members.push(made);
+}
+
+/// Whether the assignment declares its member. Some only change one.
+fn declares_member(c: &mut Checker, node: Node) -> bool {
+  let mut symbol = c.node_links.get(node).symbol;
+  if !symbol.exists() && c.nodes.symbol(node).exists() {
+    symbol = merged_symbol(c, c.nodes.symbol(node));
+  }
+  return symbol.exists() && c.symbols.value_declaration(exported_symbol(&c.symbols, symbol)).exists();
+}
+
+fn extends_only_null(tree: &Tree, class: Node) -> bool {
+  let bases = extended_nodes(tree, class);
+  return bases.len() == 1 && tree.is(bases[0], SyntaxKind::ExpressionWithTypeArguments) && tree.is(tree.expression(bases[0]), SyntaxKind::NullKeyword);
+}
+
+/// Whether a base class has the member already, so that the class does not need it.
+fn is_from_base(c: &mut Checker, node: Node) -> bool {
+  let symbol = symbol_of(c, node);
+  let class = if symbol.exists() { c.symbols.parent(symbol) } else { symbol };
+  if !class.exists() {
+    return false;
+  }
+  let name = c.symbols.name(symbol);
+  let t = declared_type_of_symbol(c, class);
+  for base in base_types_of(c, t).iter() {
+    let property = property_of_type(c, *base, name);
+    if !property.exists() {
+      continue;
+    }
+    if c.symbols.has_flag(property, SYMBOL_ACCESSOR | SYMBOL_METHOD | SYMBOL_FUNCTION) {
+      return true;
+    }
+    let is_alike = is_readonly_symbol(c, property) == is_readonly_symbol(c, symbol) && c.symbols.has_flag(symbol, SYMBOL_OPTIONAL) == c.symbols.has_flag(property, SYMBOL_OPTIONAL);
+    let own_type = type_of_symbol(c, symbol);
+    let base_type = type_of_symbol(c, property);
+    if is_alike && is_type_identical_to(c, own_type, base_type) {
+      return true;
+    }
+  }
+  return false;
+}

@@ -1,0 +1,414 @@
+// Changes `export default`, `export =`, and the exports of CommonJS files. A value that is no declaration becomes
+// one: a constant, a function or a class with a name.
+import core::marker;
+import core::option;
+import std::string;
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::checker;
+import tsvx::checking::resolve_name;
+import tsvx::checking::visibility;
+import tsvx::checking::writer_notes;
+import tsvx::declaring::added_members;
+import tsvx::declaring::classes;
+import tsvx::declaring::declared_types;
+import tsvx::declaring::declarer;
+import tsvx::declaring::members;
+import tsvx::declaring::modifiers;
+import tsvx::declaring::problems;
+import tsvx::output::draft;
+import tsvx::output::es_module;
+import tsvx::output::make;
+import tsvx::output::make_types;
+import tsvx::output::print_flags;
+import tsvx::output::visit;
+import tsvx::syntax::assigned_members;
+import tsvx::syntax::fields;
+import tsvx::syntax::keywords;
+import tsvx::syntax::kind;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::text::bytes;
+import tsvx::text::characters;
+
+fn plain_name_of(d: &mut Declarer, text: &Vec<u8>) -> Node {
+  let name = d.w.draft.names.intern_all(text);
+  return new_plain_name_from(&mut d.w.draft, name);
+}
+
+/// `export = value` or `export default value`
+pub fn new_export_assignment(d: &mut Declarer, value: Node, is_equals: bool) -> Node {
+  let made = new_around(&mut d.w.draft, SyntaxKind::ExportAssignment, value);
+  if is_equals {
+    d.w.draft.tree.set_details(made, EXPORT_EQUALS);
+  }
+  return made;
+}
+
+fn new_export_assignment_at(d: &mut Declarer, value: Node, is_equals: bool, original: Node) -> Node {
+  let made = new_export_assignment(d, value, is_equals);
+  let place = d.w.draft.map_place(d.own(original));
+  d.w.draft.set_map_place(made, place);
+  return made;
+}
+
+/// `a` in `(a)`, `b = a` and `b, a`.
+fn passed_value(tree: &Tree, node: Node) -> Node {
+  let mut value = node;
+  loop {
+    let operator = binary_operator(tree, value);
+    if tree.is(value, SyntaxKind::ParenthesizedExpression) {
+      value = tree.expression(value);
+    } else if operator == SyntaxKind::EqualsToken || operator == SyntaxKind::CommaToken {
+      value = tree.right(value);
+    } else {
+      return value;
+    }
+  }
+}
+
+/// A name for the exported value: its own if it has one.
+fn name_for_value(c: &mut Checker, d: &mut Declarer, value: Node, is_equals: bool) -> Node {
+  let mut named = value;
+  if !c.tree.is(value, SyntaxKind::Identifier) {
+    let is_member = c.tree.is(value, SyntaxKind::PropertyAccessExpression);
+    named = if is_member { Node::none() } else { c.tree.child(value, Field::Name) };
+  }
+  let text = if named.exists() { c.tree.text(named) } else { Name::empty() };
+  let bytes = c.names.bytes(text);
+  if text == Name::empty() || is_text(&bytes, "default") {
+    let usual = if is_equals && d.is_javascript { bytes_of("_exports") } else { bytes_of("_default") };
+    return plain_name_of(d, &usual);
+  }
+  let meaning = SYMBOL_VALUE | SYMBOL_TYPE | SYMBOL_NAMESPACE;
+  if resolve_name(c, d.place, text, meaning).symbol.exists() {
+    return plain_name_of(d, &bytes);
+  }
+  return new_name_of_text(&mut d.w.draft, &bytes);
+}
+
+/// Changes the export of a whole value. `statement` is the statement, and `assignment` the node that has the
+/// type: the statement too, or `module.exports = value`.
+pub fn change_export_assignment(
+  c: &mut Checker,
+  d: &mut Declarer,
+  statement: Node,
+  assignment: Node,
+  expression: Node,
+  is_equals: bool
+) -> Node {
+  let around = c.tree.kind(c.tree.parent(statement));
+  if around == SyntaxKind::SourceFile {
+    d.has_module_mark = true;
+  }
+  d.has_scope_mark = true;
+  let is_direct = around == SyntaxKind::SourceFile || around == SyntaxKind::ModuleBlock;
+  if c.tree.is(expression, SyntaxKind::Identifier) && is_direct {
+    let made = new_export_assignment_at(d, d.own(expression), is_equals, statement);
+    d.take_comments(made, statement);
+    return made;
+  }
+  d.subject = Subject::DefaultExport(statement);
+  d.fallbacks.push(assignment);
+  let value = passed_value(&c.tree, expression);
+  let name = name_for_value(c, d, value, is_equals);
+  d.whole_export_name = name;
+  let is_class_value = c.tree.is(value, SyntaxKind::ClassExpression);
+  if is_class_value || is_function_like(c.tree.kind(value)) {
+    let word_nodes = d.declare_word();
+    let words = d.w.draft.add_list(&word_nodes);
+    let made = if is_class_value {
+      declaration_of_class_value(c, d, value, name, words)
+    } else {
+      declaration_of_function(c, d, value, name, words, c.tree.type_node(assignment))
+    };
+    d.fallbacks.pop();
+    d.take_comments(made, statement);
+    let export = new_export_assignment_at(d, name, is_equals, statement);
+    d.w.draft.add_print_flags(export, NO_COMMENTS);
+    return new_group(&mut d.w.draft, &two(export, made));
+  }
+  let mut constant = Node::none();
+  if is_plain_value(&c.tree, skip_parentheses(&c.tree, expression)) {
+    constant = literal_value_of(c, d, assignment);
+  }
+  let type_node = if constant.exists() { Node::none() } else { type_for(c, d, assignment, false) };
+  d.fallbacks.pop();
+  let made = new_typed_constant(d, name, type_node, constant);
+  d.take_comments(made, statement);
+  let export = new_export_assignment_at(d, name, is_equals, statement);
+  return new_group(&mut d.w.draft, &two(made, export));
+}
+
+fn declaration_of_function(
+  c: &mut Checker,
+  d: &mut Declarer,
+  function: Node,
+  name: Node,
+  words: NodeList,
+  type_node: Node
+) -> Node {
+  let own = c.tree.child(function, Field::FullSignature);
+  let full = if own.exists() { own } else { type_node };
+  if !full.exists() {
+    return new_function_of(c, d, function, name, words);
+  }
+  let changed = visit(c, d, full);
+  return new_typed_variable(d, words, name, changed, Node::none(), NODE_CONST);
+}
+
+/// `export { a as name }` for the assignment `f.name = a`.
+pub fn export_of_name(
+  c: &mut Checker,
+  d: &mut Declarer,
+  node: Node,
+  name: Node,
+  text: &Vec<u8>
+) -> Node {
+  let value = c.tree.right(node);
+  check_name(c, d, value);
+  let is_same = d.w.draft.tree.is(name, SyntaxKind::Identifier) && c.names.bytes(c.tree.text(value)) == *text;
+  let source = if is_same { Node::none() } else { d.own(value) };
+  let specifier = new_specifier(&mut d.w.draft, SyntaxKind::ExportSpecifier, source, name);
+  return new_export_of(&mut d.w.draft, &one(specifier));
+}
+
+// The exports of CommonJS files.
+
+/// The name of an export.
+struct ExportName {
+  // The name in the program, and the node for it in the draft.
+  source: Node,
+  node: Node,
+  text: Vec<u8>,
+  is_identifier: bool,
+}
+
+fn export_name(c: &Checker, d: &mut Declarer, source: Node) -> ExportName {
+  let kind = c.tree.kind(source);
+  let text = c.names.bytes(c.tree.text(source));
+  let mut node = d.own(source);
+  let is_string = kind == SyntaxKind::StringLiteral || kind == SyntaxKind::NoSubstitutionTemplateLiteral || kind == SyntaxKind::NumericLiteral;
+  let mut is_identifier = kind == SyntaxKind::Identifier;
+  if is_string && is_identifier_text(&text) {
+    let word = kind_of_name(c.tree.text(source));
+    is_identifier = word == SyntaxKind::Identifier || word == SyntaxKind::Unknown || word == SyntaxKind::DefaultKeyword;
+  }
+  if is_string && is_identifier {
+    node = new_name_of_text(&mut d.w.draft, &text);
+  } else if is_string && kind != SyntaxKind::StringLiteral {
+    node = new_text_literal(&mut d.w.draft, SyntaxKind::StringLiteral, &text);
+  }
+  return ExportName { source: source, node: node, text: text, is_identifier: is_identifier };
+}
+
+/// Looks for `module.exports = value` in the whole file.
+pub fn find_whole_export(c: &mut Checker, d: &mut Declarer, node: Node) -> void {
+  if c.tree.is(node, SyntaxKind::BinaryExpression) && assigned_member(&c.tree, node) == AssignedMember::ModuleExports {
+    let mark = enter_subject(c, d, node);
+    let found = change_export_assignment(c, d, c.tree.parent(node), node, c.tree.right(node), true);
+    leave_subject(d, mark);
+    if found.exists() {
+      d.whole_export = found;
+      d.has_scope_mark = true;
+      d.has_module_mark = true;
+    }
+  }
+  for child in child_nodes(&c.tree, node).iter() {
+    find_whole_export(c, d, *child);
+  }
+}
+
+/// Looks for assignments that declare something: `exports.a = 1` and `f.a = 1`.
+pub fn find_assigned_members(c: &mut Checker, d: &mut Declarer, node: Node) -> void {
+  let kind = c.tree.kind(node);
+  if kind == SyntaxKind::BinaryExpression || kind == SyntaxKind::CallExpression {
+    let member = assigned_member(&c.tree, node);
+    let mark = enter_subject(c, d, node);
+    if member == AssignedMember::OfObject {
+      add_member_of_host(c, d, node);
+    } else if d.is_commonjs && member == AssignedMember::Export {
+      add_export(c, d, node, name_of_target(&c.tree, c.tree.left(node)));
+    } else if d.is_commonjs && member == AssignedMember::DefinedExport {
+      add_export(c, d, node, c.tree.item(c.tree.arguments(node), 1));
+    }
+    leave_subject(d, mark);
+  }
+  for child in child_nodes(&c.tree, node).iter() {
+    find_assigned_members(c, d, *child);
+  }
+}
+
+/// `a` in `exports.a` or `exports["a"]`.
+fn name_of_target(tree: &Tree, target: Node) -> Node {
+  return if tree.is(target, SyntaxKind::PropertyAccessExpression) {
+    tree.name(target)
+  } else {
+    skip_parentheses(tree, tree.argument_expression(target))
+  };
+}
+
+fn add_export(c: &mut Checker, d: &mut Declarer, node: Node, source: Node) -> void {
+  let name = export_name(c, d, source);
+  if !name.text.is_empty() {
+    for i in 0..d.export_names.len() {
+      if d.export_names[i] == name.text {
+        return;
+      }
+    }
+  }
+  d.export_names.push(copy_bytes(&name.text));
+  d.has_module_mark = true;
+  d.has_scope_mark = true;
+  let found = change_export(c, d, node, &name);
+  let mut members = Vec<Node>::new();
+  push_visited(&d.w.draft.tree, &mut members, found);
+  if !d.whole_export_name.exists() {
+    for i in 0..members.len() {
+      d.export_members.push(members[i]);
+    }
+    return;
+  }
+  // The exports besides `module.exports = value` are in a namespace with the name of the value.
+  for i in 0..members.len() {
+    let flags = own_modifiers(d, members[i]);
+    if flags & MODIFIER_AMBIENT != 0 {
+      set_modifiers(d, members[i], flags & !MODIFIER_AMBIENT);
+    }
+  }
+  let word_nodes = d.declare_word();
+  let words = d.w.draft.add_list(&word_nodes);
+  let namespace = new_namespace(d, words, d.whole_export_name, &members);
+  d.export_members.push(namespace);
+}
+
+/// Whether the assignment is `exports.a = b` at the top of the file, and the only one for `a`.
+fn is_export_of_name(c: &Checker, node: Node) -> bool {
+  if !c.tree.is(node, SyntaxKind::BinaryExpression) || !c.tree.is(c.tree.right(node), SyntaxKind::Identifier) {
+    return false;
+  }
+  let symbol = c.nodes.symbol(node);
+  let statement = c.tree.parent(node);
+  let is_at_top = c.tree.is(statement, SyntaxKind::ExpressionStatement) && c.tree.is(c.tree.parent(statement), SyntaxKind::SourceFile);
+  return is_at_top && symbol.exists() && c.symbols.all_declarations(symbol).len() == 1;
+}
+
+fn change_export(c: &mut Checker, d: &mut Declarer, node: Node, name: &ExportName) -> Node {
+  if is_export_of_name(c, node) {
+    return export_of_name(c, d, node, name.node, &name.text);
+  }
+  if c.tree.is(node, SyntaxKind::BinaryExpression) {
+    let value = skip_parentheses(&c.tree, c.tree.right(node));
+    if c.tree.is(value, SyntaxKind::ClassExpression) {
+      return export_of_class(c, d, node, value, name);
+    }
+  }
+  let is_default = name.is_identifier && is_text(&name.text, "default");
+  if name.is_identifier && !is_default && is_free_for_export(c, node, name) {
+    // `export declare let name: T;`
+    d.fallbacks.push(node);
+    let type_node = type_for(c, d, node, false);
+    d.fallbacks.pop();
+    let words = new_modifiers(d, export_flags(d));
+    return new_typed_variable(d, words, name.node, type_node, Node::none(), NODE_NONE);
+  }
+  let made_name = plain_name_of(d, &if is_default { bytes_of("_default") } else { bytes_of("_exported") });
+  d.subject = Subject::DefaultExport(node);
+  d.fallbacks.push(node);
+  let type_node = type_for(c, d, node, false);
+  d.fallbacks.pop();
+  let constant = new_typed_constant(d, made_name, type_node, Node::none());
+  d.take_comments(constant, node);
+  let export = if is_default {
+    new_export_assignment(d, made_name, false)
+  } else {
+    let specifier = new_specifier(&mut d.w.draft, SyntaxKind::ExportSpecifier, made_name, name.node);
+    new_export_of(&mut d.w.draft, &one(specifier))
+  };
+  d.w.draft.add_print_flags(export, NO_COMMENTS);
+  return new_group(&mut d.w.draft, &two(constant, export));
+}
+
+fn export_flags(d: &Declarer) -> i32 {
+  return if d.needs_declare { MODIFIER_EXPORT | MODIFIER_AMBIENT } else { MODIFIER_EXPORT };
+}
+
+/// Whether the name of the export means nothing else at the top of the file.
+fn is_free_for_export(c: &mut Checker, node: Node, name: &ExportName) -> bool {
+  let source = name.source;
+  let mut declaration = Node::none();
+  if c.tree.is(source, SyntaxKind::Identifier) {
+    declaration = declaration_of_value(c, source);
+  } else {
+    let meaning = SYMBOL_EXPORT_VALUE | SYMBOL_VALUE | SYMBOL_ALIAS;
+    let symbol = resolve_name(c, c.tree.parent(source), c.tree.text(source), meaning).symbol;
+    if symbol.exists() {
+      declaration = c.symbols.value_declaration(exported_symbol(&c.symbols, symbol));
+    }
+  }
+  return !declaration.exists() || declaration == node;
+}
+
+/// `exports.name = class { }`
+fn export_of_class(
+  c: &mut Checker,
+  d: &mut Declarer,
+  node: Node,
+  class: Node,
+  name: &ExportName
+) -> Node {
+  let own_name = c.tree.name(class);
+  let own_text = if own_name.exists() { c.names.bytes(c.tree.text(own_name)) } else { Vec<u8>::new() };
+  if own_text.is_empty() {
+    let words = new_modifiers(d, export_flags(d));
+    let class_name = if name.is_identifier { name.node } else { plain_name_of(d, &bytes_of("_class")) };
+    let made = declaration_of_class_value(c, d, class, class_name, words);
+    d.take_comments(made, node);
+    if name.is_identifier {
+      return made;
+    }
+    let specifier = new_specifier(&mut d.w.draft, SyntaxKind::ExportSpecifier, class_name, name.node);
+    let export = new_export_of(&mut d.w.draft, &one(specifier));
+    d.w.draft.add_print_flags(export, NO_COMMENTS);
+    return new_group(&mut d.w.draft, &two(made, export));
+  }
+  // The class can name itself in its members.
+  d.w.watched_class = c.nodes.symbol(class);
+  d.w.is_watched_class_used = false;
+  let class_name = new_name_of_text(&mut d.w.draft, &own_text);
+  let words = new_modifiers(d, MODIFIER_EXPORT);
+  let made = declaration_of_class_value(c, d, class, class_name, words);
+  d.take_comments(made, node);
+  let needs_own_scope = !name.is_identifier || own_text != name.text || d.w.is_watched_class_used;
+  d.w.watched_class = Symbol::none();
+  d.w.is_watched_class_used = false;
+  if !needs_own_scope {
+    let flags = export_flags(d);
+    set_modifiers(d, made, flags);
+    return made;
+  }
+  // The name of the class is only known in a namespace. An import gives it the name of the export.
+  let namespace_name = plain_name_of(d, &bytes_of("_ns"));
+  let word_nodes = d.declare_word();
+  let namespace_words = d.w.draft.add_list(&word_nodes);
+  let namespace = new_namespace(d, namespace_words, namespace_name, &one(made));
+  let mut alias_text = bytes_of("_");
+  push_all(&mut alias_text, &name.text);
+  if !name.is_identifier || !is_identifier_text(&alias_text) {
+    alias_text = bytes_of("_exported");
+  }
+  let alias = plain_name_of(d, &alias_text);
+  let imported = d.w.draft.add(SyntaxKind::ImportEqualsDeclaration);
+  let target = new_qualified_name(&mut d.w.draft, namespace_name, class_name);
+  d.w.draft.tree.attach(imported, Field::Name, alias);
+  d.w.draft.tree.attach(imported, Field::ModuleReference, target);
+  let specifier = new_specifier(&mut d.w.draft, SyntaxKind::ExportSpecifier, alias, name.node);
+  let export = new_export_of(&mut d.w.draft, &one(specifier));
+  d.w.draft.add_print_flags(export, NO_COMMENTS);
+  let mut nodes = two(namespace, imported);
+  nodes.push(export);
+  return new_group(&mut d.w.draft, &nodes);
+}

@@ -1,0 +1,225 @@
+// What the parts share that turn a source file into its declarations.
+//
+// The checker has one tree for all files, and the draft of a declaration file starts as the tree of its
+// source file alone. So a node of the file has two numbers. The functions here take the nodes of the checker,
+// because most questions are for the checker, and give nodes of the draft.
+import core::marker;
+import std::hash_map;
+import std::vec;
+import tsvx::checking::checker;
+import tsvx::checking::type_writer;
+import tsvx::diagnostics::diagnostic;
+import tsvx::options::option_table;
+import tsvx::options::settings;
+import tsvx::output::draft;
+import tsvx::syntax::declarations;
+import tsvx::syntax::kind;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::text::lines;
+
+/// The declaration that an error about a name in its type is about.
+pub enum Subject {
+  None,
+  Whole(Node),
+  // The computed name of a member.
+  NameOf(Node),
+  // `export default value`
+  DefaultExport(Node),
+  // The class whose base class is an expression.
+  BaseOf(Node),
+}
+
+impl Copy for Subject {}
+
+/// Something that is assigned to a function or class, such as `f.member = 1`. It is a part of the namespace
+/// `f` in the declarations.
+pub struct AddedMember {
+  pub host: Node,
+  pub node: Node,
+}
+
+impl Copy for AddedMember {}
+
+pub struct Declarer {
+  pub w: TypeWriter,
+  pub file: i32,
+  // How many nodes the files before this one have.
+  first: i32,
+  pub root: Node,
+  pub lines: Lines,
+  pub is_javascript: bool,
+  pub is_commonjs: bool,
+  // Whether the types must be clear without the checker.
+  pub is_isolated: bool,
+  pub strips_internal: bool,
+  // Whether a declaration here needs the word `declare`.
+  pub needs_declare: bool,
+  // The innermost declaration around the part that is being changed. The names must mean the same there.
+  pub place: Node,
+  // Whether some statement is not exported, so that the file must say that it exports nothing else.
+  pub needs_scope_mark: bool,
+  // Whether there is a statement such as `export { }`, which says so.
+  pub has_scope_mark: bool,
+  // Whether there is a statement that makes the file a module.
+  pub has_module_mark: bool,
+  pub subject: Subject,
+  // Whether the parts of the declaration are not a subject of their own.
+  pub keeps_subject: bool,
+  // The name to which errors about a type point, or none. Then they point to the last of `fallbacks`.
+  pub named: Node,
+  pub fallbacks: Vec<Node>,
+  pub errors: Vec<Diagnostic>,
+  // Statements that became visible because something names them, and wait to be changed.
+  pub waiting: Vec<Node>,
+  // What the statements become. A statement can be visited more than once, so its place is filled last.
+  pub changed: HashMap<i32, Node>,
+  // Whether these are the members of a class expression that becomes a declaration.
+  pub is_class_value: bool,
+  // Functions and classes with members that are assigned to them.
+  pub hosts: HashMap<i32, Node>,
+  pub added_members: Vec<AddedMember>,
+  // The assignments to hosts that are not visible so far.
+  pub hidden_members: Vec<AddedMember>,
+  // For CommonJS: `module.exports = a`, the name that this gets, the other exports, and their names.
+  pub whole_export: Node,
+  pub whole_export_name: Node,
+  pub export_members: Vec<Node>,
+  pub export_names: Vec<Vec<u8>>,
+}
+
+impl Declarer {
+  pub fn new(c: &Checker, file: i32) -> Declarer {
+    let source = c.program.files.get_ref(file);
+    let whole = c.files.get_ref(file);
+    let root = whole.root;
+    let settings = &c.program.settings;
+    let mut writer = TypeWriter::new(DECLARATION_FLAGS, root);
+    writer.draft = Draft::of_file(&source.bound.file);
+    writer.file = file;
+    return Declarer {
+      w: writer,
+      file: file,
+      first: whole.start.nodes,
+      root: root,
+      lines: Lines::new(&source.text),
+      is_javascript: c.tree.has_flag(root, NODE_JAVASCRIPT_FILE),
+      is_commonjs: whole.commonjs_mark.exists(),
+      is_isolated: settings.is_on(OPTION_ISOLATED_DECLARATIONS),
+      strips_internal: settings.is_on(OPTION_STRIP_INTERNAL),
+      needs_declare: true,
+      place: root,
+      needs_scope_mark: false,
+      has_scope_mark: false,
+      has_module_mark: false,
+      subject: Subject::None,
+      keeps_subject: false,
+      named: Node::none(),
+      fallbacks: Vec<Node>::new(),
+      errors: Vec<Diagnostic>::new(),
+      waiting: Vec<Node>::new(),
+      changed: HashMap<i32, Node>::new(),
+      is_class_value: false,
+      hosts: HashMap<i32, Node>::new(),
+      added_members: Vec<AddedMember>::new(),
+      hidden_members: Vec<AddedMember>::new(),
+      whole_export: Node::none(),
+      whole_export_name: Node::none(),
+      export_members: Vec<Node>::new(),
+      export_names: Vec<Vec<u8>>::new()
+    };
+  }
+
+  /// The node of the draft for one of the checker.
+  pub fn own(self: &Declarer, node: Node) -> Node {
+    return if node.exists() { Node::at(node.index() - self.first) } else { node };
+  }
+
+  /// The node of the checker for one of the draft that the parser made.
+  pub fn whole(self: &Declarer, node: Node) -> Node {
+    return Node::at(node.index() + self.first);
+  }
+
+  /// Gives `node` the comments of `original`, which is a node of the checker.
+  pub fn take_comments(self: &mut Declarer, node: Node, original: Node) -> void {
+    if node.exists() {
+      let place = self.w.draft.comment_place(self.own(original));
+      self.w.draft.set_comment_place(node, place);
+    }
+  }
+
+  /// The word `declare` if a declaration needs it here.
+  pub fn declare_word(self: &mut Declarer) -> Vec<Node> {
+    let mut words = Vec<Node>::new();
+    if self.needs_declare {
+      words.push(self.w.draft.add(SyntaxKind::DeclareKeyword));
+    }
+    return words;
+  }
+
+  /// Prepares the writer for the next type.
+  pub fn start_writing(self: &mut Declarer) -> void {
+    let flags = if self.is_class_value { DECLARATION_FLAGS - WRITE_CLASS_MEMBERS } else { DECLARATION_FLAGS };
+    self.w.start_again(flags, self.place);
+  }
+}
+
+/// `WRITE_DECLARATION`, `WRITE_CLASS_MEMBERS` and `WRITE_ALL`.
+const DECLARATION_FLAGS : i32 = 1537;
+
+/// What changes with each declaration, to put it back after it.
+pub struct SubjectMark {
+  subject: Subject,
+  named: Node,
+  keeps_subject: bool,
+}
+
+impl Copy for SubjectMark {}
+
+/// Makes a declaration the subject of the errors, if it can be that and is no part of another subject.
+pub fn enter_subject(c: &Checker, d: &mut Declarer, node: Node) -> SubjectMark {
+  let subject = d.subject;
+  let mark = SubjectMark { subject: subject, named: d.named, keeps_subject: d.keeps_subject };
+  if !d.keeps_subject && can_be_subject(&c.tree, node) {
+    d.subject = Subject::Whole(node);
+  }
+  let kind = c.tree.kind(node);
+  if kind == SyntaxKind::TypeLiteral || kind == SyntaxKind::MappedType {
+    let around = c.tree.kind(c.tree.parent(node));
+    let is_alias = around == SyntaxKind::TypeAliasDeclaration || around == SyntaxKind::JSTypeAliasDeclaration;
+    d.keeps_subject = d.keeps_subject || !is_alias;
+  }
+  return mark;
+}
+
+pub fn leave_subject(d: &mut Declarer, mark: SubjectMark) -> void {
+  let subject = mark.subject;
+  d.subject = subject;
+  d.named = mark.named;
+  d.keeps_subject = mark.keeps_subject;
+}
+
+/// Whether there are messages for the names in a node of this kind.
+pub fn can_be_subject(tree: &Tree, node: Node) -> bool {
+  let kind = tree.kind(node);
+  let is_variable = kind == SyntaxKind::VariableDeclaration || kind == SyntaxKind::BindingElement || kind == SyntaxKind::Parameter || kind == SyntaxKind::TypeParameter;
+  let is_member = kind == SyntaxKind::PropertyDeclaration || kind == SyntaxKind::PropertySignature || is_method_or_accessor(kind) || kind == SyntaxKind::MethodSignature;
+  let is_signature = kind == SyntaxKind::Constructor || kind == SyntaxKind::ConstructSignature || kind == SyntaxKind::CallSignature || kind == SyntaxKind::IndexSignature;
+  let is_statement = kind == SyntaxKind::FunctionDeclaration || kind == SyntaxKind::ImportEqualsDeclaration || kind == SyntaxKind::TypeAliasDeclaration || kind == SyntaxKind::JSTypeAliasDeclaration;
+  let is_value = is_access(kind) || kind == SyntaxKind::BinaryExpression || kind == SyntaxKind::CallExpression;
+  return is_variable || is_member || is_signature || is_statement || is_value || is_named_base(tree, node);
+}
+
+/// Whether this is what a class or an interface extends or implements.
+pub fn is_named_base(tree: &Tree, node: Node) -> bool {
+  let parent = tree.parent(node);
+  let is_type = tree.is(node, SyntaxKind::TypeReference) && tree.is(parent, SyntaxKind::HeritageClause) && !tree.is(tree.parent(parent), SyntaxKind::ClassExpression);
+  return is_type || tree.is(node, SyntaxKind::ExpressionWithTypeArguments);
+}
+
+/// Whether the declaration is `private`, so that its type is not written.
+pub fn is_private(c: &Checker, node: Node) -> bool {
+  return all_modifiers_of(&c.tree, node) & MODIFIER_PRIVATE != 0;
+}
