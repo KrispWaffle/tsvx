@@ -1,0 +1,233 @@
+// Checks interfaces and enums.
+import std::hash_map;
+import std::vec;
+
+pub fn check_interface(c: &mut Checker, node: Node) -> void {
+  if !check_modifiers_grammar(c, node) {
+    check_interface_grammar(c, node);
+  }
+  if !allows_block_scoped(&c.tree, c.tree.parent(node)) {
+    grammar_error_with(c, node, Message::X_0_declarations_can_only_be_declared_inside_a_block, texts1(bytes_of("interface")));
+  }
+  check_type_parameters(c, c.tree.type_parameters(node));
+  check_type_name(c, c.tree.name(node), Message::Interface_name_cannot_be_0);
+  check_merged_exports(c, node);
+  let symbol = symbol_of(c, node);
+  check_same_type_parameters(c, symbol);
+  if c.cache.is_first(key1(CHECKED_DECLARATIONS, symbol.index())) {
+    let first = declaration_of_kind(c, symbol, SyntaxKind::InterfaceDeclaration);
+    check_bases_of_interface(c, symbol, c.tree.name(first));
+  }
+  check_duplicate_members(c, node, false);
+  for base in extended_nodes(&c.tree, node).iter() {
+    let expression = c.tree.expression(*base);
+    if !is_entity_name(&c.tree, expression) || is_optional_chain(&c.tree, expression) {
+      error(c, expression, Message::An_interface_can_only_extend_an_identifier_Slashqualified_name_with_optional_type_arguments);
+    }
+    check_used_type(c, *base);
+  }
+  check_elements(c, c.tree.members(node));
+  check_duplicate_index_signatures(c, node);
+  note_names_to_check(c, node);
+}
+
+fn check_bases_of_interface(c: &mut Checker, symbol: Symbol, name: Node) -> void {
+  let t = declared_type_of_symbol(c, symbol);
+  let own = with_this_type(c, t, Type::none(), false);
+  if !check_same_inherited(c, t, name) {
+    return;
+  }
+  let bases = base_types_of(c, t);
+  for base in c.lists.elements(bases).iter() {
+    let message = if c.types.is(*base, TYPE_TYPE_PARAMETER) {
+      Message::Interface_0_cannot_extend_type_parameter_1
+    } else {
+      Message::Interface_0_incorrectly_extends_interface_1
+    };
+    let wanted = with_this_type(c, *base, c.types.interface(t).this_type, false);
+    check_assignable_with(c, own, wanted, name, message);
+  }
+  check_index_constraints(c, t, symbol, false);
+}
+
+/// A property of an interface, and the type that has it.
+struct Inherited {
+  property: Symbol,
+  owner: Type,
+}
+
+impl Copy for Inherited {}
+
+// Checks that the interface does not get different properties with one name from several bases.
+fn check_same_inherited(c: &mut Checker, t: Type, name: Node) -> bool {
+  let base_list = base_types_of(c, t);
+  let bases = c.lists.elements(base_list);
+  if bases.len() < 2 {
+    return true;
+  }
+  let mut seen = HashMap<Name, Inherited>::new();
+  for property in declared_properties(c, t).iter() {
+    seen.insert(c.symbols.name(*property), Inherited { property: *property, owner: t });
+  }
+  let mut are_same = true;
+  for base in bases.iter() {
+    let whole = with_this_type(c, *base, c.types.interface(t).this_type, false);
+    let list = properties_of_type(c, whole);
+    for property in c.symbol_lists.elements(list).iter() {
+      let key = c.symbols.name(*property);
+      let mut other = Inherited { property: Symbol::none(), owner: t };
+      match seen.get(&key) {
+        Option::Some(found) => {
+          other = *found;
+        },
+        Option::None => {
+          seen.insert(key, Inherited { property: *property, owner: *base });
+        }
+      }
+      if other.owner == t || are_same_properties(c, other.property, *property) {
+        continue;
+      }
+      are_same = false;
+      let first = type_text(c, other.owner);
+      let second = type_text(c, *base);
+      let text = symbol_text(c, *property);
+      let own = type_text(c, t);
+      let detail = message_at(c, name, Message::Named_property_0_of_types_1_and_2_are_not_identical, texts3(text, copy_bytes(&first), copy_bytes(&second)));
+      add_error(c, detail.under(Message::Interface_0_cannot_simultaneously_extend_types_1_and_2, texts3(own, first, second)));
+    }
+  }
+  return are_same;
+}
+
+// Enums.
+
+pub fn check_enum(c: &mut Checker, node: Node) -> void {
+  check_modifiers_grammar(c, node);
+  check_name_collisions(c, node, c.tree.name(node));
+  check_merged_exports(c, node);
+  check_elements(c, c.tree.members(node));
+  if checks_erasable_syntax(c, node) && !c.tree.has_flag(node, NODE_AMBIENT) {
+    error(c, node, Message::This_syntax_is_not_allowed_when_erasableSyntaxOnly_is_enabled);
+  }
+  check_values_of_members(c, node);
+  let symbol = symbol_of(c, node);
+  if c.cache.is_first(key1(CHECKED_DECLARATIONS, symbol.index())) {
+    check_enum_declarations(c, symbol, declaration_of_kind(c, symbol, SyntaxKind::EnumDeclaration));
+  }
+}
+
+// Checks that all declarations of an enum are of one kind, and that only one counts from zero.
+fn check_enum_declarations(c: &mut Checker, symbol: Symbol, first: Node) -> void {
+  let is_const = is_const_enum(&c.tree, first);
+  let mut has_start = false;
+  for declaration in c.symbols.all_declarations(symbol).iter() {
+    let node = *declaration;
+    if !c.tree.is(node, SyntaxKind::EnumDeclaration) {
+      continue;
+    }
+    if is_const_enum(&c.tree, node) != is_const {
+      error(c, c.tree.name(node), Message::Enum_declarations_must_all_be_const_or_non_const);
+    }
+    let members = c.tree.members(node);
+    if c.tree.is_empty(members) || c.tree.initializer(c.tree.first(members)).exists() {
+      continue;
+    }
+    if has_start {
+      error(c, c.tree.name(c.tree.first(members)), Message::In_an_enum_with_multiple_declarations_only_one_declaration_can_omit_an_initializer_for_its_first_enum_element);
+    }
+    has_start = true;
+  }
+}
+
+pub fn check_enum_member(c: &mut Checker, node: Node) -> void {
+  let name = c.tree.name(node);
+  if c.tree.is(name, SyntaxKind::PrivateIdentifier) {
+    error(c, node, Message::An_enum_member_cannot_be_named_with_a_private_identifier);
+  }
+  if c.tree.is(name, SyntaxKind::ComputedPropertyName) {
+    check_expression(c, c.tree.expression(name));
+  }
+  if c.tree.initializer(node).exists() {
+    check_expression(c, c.tree.initializer(node));
+  }
+}
+
+fn check_values_of_members(c: &mut Checker, node: Node) -> void {
+  let is_const = is_const_enum(&c.tree, node);
+  let is_ambient = c.tree.has_flag(node, NODE_AMBIENT);
+  let mut previous = Node::none();
+  // Whether the member before has a number, so that this one can count on.
+  let mut can_count = true;
+  for member in c.tree.nodes_of(c.tree.members(node)) {
+    check_name_of_member(c, c.tree.name(member));
+    let constant = value_of_member(c, member);
+    let has_value = c.tree.initializer(member).exists();
+    if has_value {
+      check_value_of_member(c, node, member, constant);
+    } else if !is_ambient || is_const {
+      if !can_count {
+        error(c, c.tree.name(member), Message::Enum_member_must_have_initializer);
+      } else if c.options.has_isolated_modules() && previous.exists() && c.tree.initializer(previous).exists() && c.enum_values.value_of(previous).is_from_other_file {
+        error(c, c.tree.name(member), Message::Enum_member_following_a_non_literal_numeric_member_must_have_an_initializer_when_isolatedModules_is_enabled);
+      }
+    }
+    can_count = is_number_value(constant.value);
+    previous = member;
+  }
+}
+
+fn is_number_value(value: ConstantValue) -> bool {
+  return match value {
+    ConstantValue::Number(_number) => {
+      true
+    },
+    _ => {
+      false
+    }
+  };
+}
+
+fn check_name_of_member(c: &mut Checker, name: Node) -> void {
+  if is_computed_name(&c.tree, name) {
+    error(c, name, Message::Computed_property_names_are_not_allowed_in_enums);
+    return;
+  }
+  let text = text_of_property_name(c, name);
+  let is_word = text.is(NAME_INFINITY) || text.is(NAME_NAN) || is_text(&c.names.bytes(text), "-Infinity");
+  if c.tree.is(name, SyntaxKind::BigIntLiteral) || is_number_name(&c.names.bytes(text)) && !is_word {
+    error(c, name, Message::An_enum_member_cannot_have_a_numeric_name);
+  }
+}
+
+fn check_value_of_member(c: &mut Checker, node: Node, member: Node, constant: Constant) -> void {
+  let is_const = is_const_enum(&c.tree, node);
+  let value = c.tree.initializer(member);
+  match constant.value {
+    ConstantValue::Number(number) => {
+      if is_const && number != number {
+        error(c, value, Message::X_const_enum_member_initializer_was_evaluated_to_disallowed_value_NaN);
+      } else if is_const && number - number != 0.0 {
+        error(c, value, Message::X_const_enum_member_initializer_was_evaluated_to_a_non_finite_value);
+      }
+    },
+    ConstantValue::Text(_text) => {
+      if c.options.has_isolated_modules() && !constant.is_text_syntax {
+        let mut name = text_of(c, c.tree.text(c.tree.name(node)));
+        name.push(DOT as u8);
+        push_all(&mut name, &text_of(c, c.tree.text(c.tree.name(member))));
+        error1(c, value, Message::X_0_has_a_string_type_but_must_have_syntactically_recognizable_string_syntax_when_isolatedModules_is_enabled, name);
+      }
+    },
+    ConstantValue::Unknown => {
+      if is_const {
+        error(c, value, Message::X_const_enum_member_initializers_must_be_constant_expressions);
+      } else if c.tree.has_flag(node, NODE_AMBIENT) {
+        error(c, value, Message::In_ambient_enum_declarations_member_initializer_must_be_constant_expression);
+      } else {
+        let t = check_expression(c, value);
+        let number = c.number_type;
+        check_assignable_with(c, t, number, value, Message::Type_0_is_not_assignable_to_type_1_as_required_for_computed_enum_member_values);
+      }
+    },
+  }
+}

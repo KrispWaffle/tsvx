@@ -1,0 +1,248 @@
+// Reports names that the output needs for itself, and declarations of one name of which only some are
+// exported.
+import std::vec;
+
+/// Checks the name of a declaration.
+pub fn check_name_collisions(c: &mut Checker, node: Node, name: Node) -> void {
+  if !name.exists() {
+    return;
+  }
+  let is_of_class = is_class(c.tree.kind(node));
+  if c.tree.is(name, SyntaxKind::Identifier) {
+    let word = c.names.bytes(c.tree.text(name));
+    if is_one_of(&word, "require exports Object Promise") {
+      check_name_in_module(c, node, name, &word);
+    } else if is_one_of(&word, "WeakMap WeakSet Reflect") && c.target <= TARGET_ES2021 && can_collide(&c.tree, node) {
+      c.names_of_helpers.push(node);
+    }
+  }
+  if is_of_class {
+    check_type_name(c, name, Message::Class_name_cannot_be_0);
+    if !c.tree.has_flag(node, NODE_AMBIENT) && is_text(&c.names.bytes(c.tree.text(name)), "Object") && output_format(c, node).module < MODULE_ES2015 {
+      error1(c, name, Message::Class_name_cannot_be_Object_when_targeting_ES5_and_above_with_module_0, module_kind_text(c.module_kind));
+    }
+  } else if c.tree.is(node, SyntaxKind::EnumDeclaration) {
+    check_type_name(c, name, Message::Enum_name_cannot_be_0);
+  }
+}
+
+// Whether the declaration makes a variable in the output.
+fn can_collide(tree: &Tree, node: Node) -> bool {
+  let kind = tree.kind(node);
+  if is_method_or_accessor(kind) || kind == SyntaxKind::MethodSignature || kind == SyntaxKind::PropertyDeclaration || kind == SyntaxKind::PropertySignature || kind == SyntaxKind::PropertyAssignment || tree.has_flag(node, NODE_AMBIENT) {
+    return false;
+  }
+  let is_import = kind == SyntaxKind::ImportClause || kind == SyntaxKind::ImportEqualsDeclaration || kind == SyntaxKind::ImportSpecifier;
+  if is_import && is_type_only_declaration(tree, node) {
+    return false;
+  }
+  return !is_of_type_only(tree, node);
+}
+
+// Reports a name at the top of a module that the output of the module uses.
+fn check_name_in_module(c: &mut Checker, node: Node, name: Node, word: &Vec<u8>) -> void {
+  let format = output_format(c, node);
+  let is_at_top = c.tree.is(declaration_container(&c.tree, node), SyntaxKind::SourceFile);
+  if !is_at_top || !(format.is_module || format.is_commonjs) || !can_collide(&c.tree, node) {
+    return;
+  }
+  if c.tree.is(node, SyntaxKind::ModuleDeclaration) && contents_of_namespace(&c.tree, node) != NamespaceContents::Values {
+    return;
+  }
+  let mut message = Message::Duplicate_identifier_0_Compiler_reserves_name_1_in_top_level_scope_of_a_module;
+  if is_text(word, "Promise") {
+    if c.target >= TARGET_ES2017 || !c.tree.has_flag(nearest(&c.tree, node, SyntaxKind::SourceFile), NODE_HAS_ASYNC_FUNCTIONS) {
+      return;
+    }
+    message = Message::Duplicate_identifier_0_Compiler_reserves_name_1_in_top_level_scope_of_a_module_containing_async_functions;
+  } else if is_text(word, "Object") {
+    if is_class(c.tree.kind(node)) || format.module != MODULE_COMMONJS {
+      return;
+    }
+  } else if format.module >= MODULE_ES2015 {
+    return;
+  }
+  report_unless_no_output(c, name, message, texts2(copy_bytes(word), copy_bytes(word)));
+}
+
+// Reports something that is only wrong in the output.
+fn report_unless_no_output(c: &mut Checker, node: Node, message: Message, arguments: Vec<Vec<u8>>) -> void {
+  if !c.options.no_emit {
+    error_with(c, node, message, arguments);
+  }
+}
+
+// What the declaration is directly in, without the statement that it is part of.
+fn declaration_container(tree: &Tree, node: Node) -> Node {
+  let mut at = root_declaration(tree, node);
+  loop {
+    let kind = tree.kind(at);
+    let is_part = kind == SyntaxKind::VariableDeclaration || kind == SyntaxKind::VariableDeclarationList || kind == SyntaxKind::ImportSpecifier || kind == SyntaxKind::NamedImports || kind == SyntaxKind::NamespaceImport || kind == SyntaxKind::ImportClause;
+    if !is_part {
+      return tree.parent(at);
+    }
+    at = tree.parent(at);
+  }
+  return at;
+}
+
+/// Checks the names that helpers for older versions of JavaScript use, after everything in the file.
+pub fn check_names_of_helpers(c: &mut Checker) -> void {
+  for i in 0..c.names_of_helpers.len() {
+    let node = c.names_of_helpers[i];
+    let name = c.tree.name(node);
+    let text = c.names.bytes(c.tree.text(name));
+    if is_text(&text, "Reflect") {
+      if has_static_super(c, node) {
+        report_unless_no_output(c, node, Message::Duplicate_identifier_0_Compiler_reserves_name_1_when_emitting_super_references_in_static_initializers, texts2(copy_bytes(&text), text));
+      }
+    } else if c.node_links.get(block_scope_around(&c.tree, node)).flags & NODE_CHECK_CONTAINS_CLASS_WITH_PRIVATE_IDENTIFIERS != 0 {
+      report_unless_no_output(c, node, Message::Compiler_reserves_name_0_when_emitting_private_identifier_downlevel, texts1(text));
+    }
+  }
+  c.names_of_helpers.clear();
+}
+
+// Whether a static field or block near the declaration uses `super`.
+fn has_static_super(c: &Checker, node: Node) -> bool {
+  let flag = NODE_CHECK_CONTAINS_SUPER_PROPERTY_IN_STATIC_INITIALIZER;
+  if c.tree.is(node, SyntaxKind::ClassExpression) {
+    for member in c.tree.items(c.tree.members(node)) {
+      if c.node_links.get(member).flags & flag != 0 {
+        return true;
+      }
+    }
+    return false;
+  }
+  let place = if c.tree.is(node, SyntaxKind::FunctionExpression) { node } else { block_scope_around(&c.tree, node) };
+  return c.node_links.get(place).flags & flag != 0;
+}
+
+/// The nearest scope for `let` and `const` around the node, or none.
+pub fn block_scope_around(tree: &Tree, node: Node) -> Node {
+  let mut at = tree.parent(node);
+  while at.exists() && !is_block_scope(tree, at) {
+    at = tree.parent(at);
+  }
+  return at;
+}
+
+/// Notes that the output of a class with a member such as `#a` needs helpers.
+pub fn note_private_member(c: &mut Checker, node: Node) -> void {
+  let needs_helpers = c.target < TARGET_NEXT || !c.emit_standard_class_fields;
+  if !needs_helpers || !c.tree.is(c.tree.name(node), SyntaxKind::PrivateIdentifier) {
+    return;
+  }
+  note_in_scopes(c, node, NODE_CHECK_CONTAINS_CLASS_WITH_PRIVATE_IDENTIFIERS);
+}
+
+fn note_in_scopes(c: &mut Checker, node: Node, flag: i32) -> void {
+  let mut scope = block_scope_around(&c.tree, node);
+  while scope.exists() {
+    c.node_links.edit(scope).add_flags(flag);
+    scope = block_scope_around(&c.tree, scope);
+  }
+}
+
+/// Notes `super.a` in a static field or block.
+pub fn note_static_super(c: &mut Checker, node: Node) -> void {
+  let is_module = output_format(c, node).is_module || output_format(c, node).is_commonjs;
+  let mut scope = block_scope_around(&c.tree, c.tree.parent(node));
+  while scope.exists() {
+    if is_module || !c.tree.is(scope, SyntaxKind::SourceFile) {
+      c.node_links.edit(scope).add_flags(NODE_CHECK_CONTAINS_SUPER_PROPERTY_IN_STATIC_INITIALIZER);
+    }
+    scope = block_scope_around(&c.tree, scope);
+  }
+}
+
+// Exported and other declarations.
+
+// What a declaration declares.
+const DECLARES_VALUE : i32 = 1;
+const DECLARES_TYPE : i32 = 2;
+const DECLARES_NAMESPACE : i32 = 4;
+
+/// Checks that all declarations of a name are exported, or none of them.
+pub fn check_merged_exports(c: &mut Checker, node: Node) -> void {
+  let mut symbol = c.nodes.local_symbol(node);
+  if !symbol.exists() {
+    symbol = symbol_of(c, node);
+    if !c.symbols.export_symbol(symbol).exists() {
+      return;
+    }
+  }
+  if !c.symbols.has_many_declarations(symbol) || !c.cache.is_first(key1(CHECKED_EXPORTS, symbol.index())) {
+    return;
+  }
+  let nodes = c.symbols.all_declarations(symbol);
+  let mut kinds = Vec<i32>::new();
+  let mut exported = 0;
+  let mut local = 0;
+  let mut default = 0;
+  for i in 0..nodes.len() {
+    let kind = declared_kinds(c, nodes[i]);
+    kinds.push(kind);
+    let modifiers = modifiers_in_place(c, nodes[i]);
+    if modifiers & MODIFIER_EXPORT == 0 {
+      local |= kind;
+    } else if modifiers & MODIFIER_DEFAULT != 0 {
+      default |= kind;
+    } else {
+      exported |= kind;
+    }
+  }
+  let in_both = exported & local;
+  let with_default = default & (exported | local);
+  for i in 0..nodes.len() {
+    if kinds[i] & (in_both | with_default) == 0 {
+      continue;
+    }
+    let name = name_of_declaration(&c.tree, nodes[i]);
+    let text = written_name(c, name);
+    let message = if kinds[i] & with_default != 0 {
+      Message::Merged_declaration_0_cannot_include_a_default_export_declaration_Consider_adding_a_separate_export_default_0_declaration_instead
+    } else {
+      Message::Individual_declarations_in_merged_declaration_0_must_be_all_exported_or_all_local
+    };
+    error1(c, name, message, text);
+  }
+}
+
+fn declared_kinds(c: &mut Checker, node: Node) -> i32 {
+  let kind = c.tree.kind(node);
+  if kind == SyntaxKind::ModuleDeclaration {
+    let has_values = is_ambient_module(&c.tree, node) || contents_of_namespace(&c.tree, node) != NamespaceContents::Types;
+    return if has_values { DECLARES_NAMESPACE | DECLARES_VALUE } else { DECLARES_NAMESPACE };
+  }
+  if kind == SyntaxKind::ClassDeclaration || kind == SyntaxKind::EnumDeclaration || kind == SyntaxKind::EnumMember {
+    return DECLARES_TYPE | DECLARES_VALUE;
+  }
+  if kind == SyntaxKind::SourceFile {
+    return DECLARES_TYPE | DECLARES_VALUE | DECLARES_NAMESPACE;
+  }
+  let is_assignment = kind == SyntaxKind::BinaryExpression;
+  if is_assignment || kind == SyntaxKind::ExportAssignment {
+    let value = if is_assignment { c.tree.right(node) } else { c.tree.expression(node) };
+    let own = symbol_of(c, node);
+    if !is_entity_name(&c.tree, value) || !c.symbols.has_flag(own, SYMBOL_ALIAS) {
+      return DECLARES_VALUE;
+    }
+    return kinds_of_target(c, own);
+  }
+  if kind == SyntaxKind::ImportEqualsDeclaration || kind == SyntaxKind::NamespaceImport || kind == SyntaxKind::ImportClause {
+    let own = symbol_of(c, node);
+    return kinds_of_target(c, own);
+  }
+  let is_value = kind == SyntaxKind::VariableDeclaration || kind == SyntaxKind::BindingElement || kind == SyntaxKind::FunctionDeclaration || kind == SyntaxKind::ImportSpecifier;
+  return if is_value { DECLARES_VALUE } else { DECLARES_TYPE };
+}
+
+fn kinds_of_target(c: &mut Checker, alias: Symbol) -> i32 {
+  let target = resolve_alias(c, alias);
+  let mut kinds = 0;
+  for declaration in c.symbols.all_declarations(target).iter() {
+    kinds |= declared_kinds(c, *declaration);
+  }
+  return kinds;
+}

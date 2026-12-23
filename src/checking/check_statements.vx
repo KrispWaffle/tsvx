@@ -1,0 +1,314 @@
+// Checks statements.
+import core::option;
+import std::vec;
+
+pub fn check_block(c: &mut Checker, node: Node) -> void {
+  if c.tree.is(node, SyntaxKind::Block) {
+    check_ambient_statement(c, node);
+  }
+  check_elements(c, c.tree.statements(node));
+  note_scope_to_check(c, node);
+}
+
+// Notes that the names in the scope of the statement have to be used.
+fn note_scope_to_check(c: &mut Checker, node: Node) -> void {
+  let locals = c.nodes.locals(node);
+  if locals.exists() && c.symbols.count(locals) != 0 {
+    note_names_to_check(c, node);
+  }
+}
+
+// Branches and loops.
+
+fn check_condition(c: &mut Checker, node: Node) -> Type {
+  return check_truth(c, node, MODE_NORMAL);
+}
+
+pub fn check_if(c: &mut Checker, node: Node) -> void {
+  check_ambient_statement(c, node);
+  let condition = c.tree.expression(node);
+  let t = check_condition(c, condition);
+  let first = c.tree.then_statement(node);
+  check_tested_function(c, condition, t, first);
+  check_element(c, first);
+  if c.tree.is(first, SyntaxKind::EmptyStatement) {
+    error(c, first, Message::The_body_of_an_if_statement_cannot_be_the_empty_statement);
+  }
+  check_element(c, c.tree.else_statement(node));
+}
+
+/// Checks `do .. while (a)`.
+pub fn check_do(c: &mut Checker, node: Node) -> void {
+  check_ambient_statement(c, node);
+  check_element(c, c.tree.statement(node));
+  check_condition(c, c.tree.expression(node));
+}
+
+pub fn check_while(c: &mut Checker, node: Node) -> void {
+  check_ambient_statement(c, node);
+  check_condition(c, c.tree.expression(node));
+  check_element(c, c.tree.statement(node));
+}
+
+pub fn check_for(c: &mut Checker, node: Node) -> void {
+  let start = c.tree.initializer(node);
+  let has_variables = c.tree.is(start, SyntaxKind::VariableDeclarationList);
+  if !check_ambient_statement(c, node) && has_variables {
+    check_variable_list_grammar(c, start);
+  }
+  if has_variables {
+    check_variable_list(c, start);
+  } else if start.exists() {
+    check_expression(c, start);
+  }
+  if c.tree.condition(node).exists() {
+    check_condition(c, c.tree.condition(node));
+  }
+  if c.tree.incrementor(node).exists() {
+    check_expression(c, c.tree.incrementor(node));
+  }
+  check_element(c, c.tree.statement(node));
+  note_scope_to_check(c, node);
+}
+
+pub fn check_for_in(c: &mut Checker, node: Node) -> void {
+  check_for_in_or_of_grammar(c, node);
+  let object = c.tree.expression(node);
+  let own = check_expression(c, object);
+  let t = without_null_if_there(c, own);
+  let target = c.tree.initializer(node);
+  if c.tree.is(target, SyntaxKind::VariableDeclarationList) {
+    let name = c.tree.name(c.tree.first(c.tree.declarations(target)));
+    if is_binding_pattern(c.tree.kind(name)) {
+      error(c, name, Message::The_left_hand_side_of_a_for_in_statement_cannot_be_a_destructuring_pattern);
+    }
+    check_variable_list(c, target);
+  } else {
+    let target_type = check_expression(c, target);
+    let kind = c.tree.kind(target);
+    if kind == SyntaxKind::ArrayLiteralExpression || kind == SyntaxKind::ObjectLiteralExpression {
+      error(c, target, Message::The_left_hand_side_of_a_for_in_statement_cannot_be_a_destructuring_pattern);
+    } else if !fits_keys_of(c, t, target_type) {
+      error(c, target, Message::The_left_hand_side_of_a_for_in_statement_must_be_of_type_string_or_any);
+    } else {
+      check_reference(c, target, Message::The_left_hand_side_of_a_for_in_statement_must_be_a_variable_or_a_property_access, Message::The_left_hand_side_of_a_for_in_statement_may_not_be_an_optional_property_access);
+    }
+  }
+  if t == c.never_type || !fits_to_kind(c, t, TYPE_NON_PRIMITIVE | TYPE_INSTANTIABLE_NON_PRIMITIVE) {
+    let text = type_text(c, t);
+    error1(c, object, Message::The_right_hand_side_of_a_for_in_statement_must_be_of_type_any_an_object_type_or_a_type_parameter_but_here_has_type_0, text);
+  }
+  check_element(c, c.tree.statement(node));
+  note_scope_to_check(c, node);
+}
+
+// Whether the names of the properties of `t` can be assigned to the target.
+fn fits_keys_of(c: &mut Checker, t: Type, target: Type) -> bool {
+  let keys = index_type(c, t);
+  let own = only_text_keys(c, keys);
+  let source = if c.types.is(own, TYPE_NEVER) { c.string_type } else { own };
+  return is_type_assignable_to(c, source, target);
+}
+
+pub fn check_for_of(c: &mut Checker, node: Node) -> void {
+  check_for_in_or_of_grammar(c, node);
+  let await_word = c.tree.await_modifier(node);
+  if await_word.exists() {
+    let function = function_or_static_block(&c.tree, node);
+    if c.tree.is(function, SyntaxKind::ClassStaticBlockDeclaration) {
+      grammar_error(c, await_word, Message::X_for_await_loops_cannot_be_used_inside_a_class_static_block);
+    } else if function.exists() && has_async_word(&c.tree, function) && !is_generator(&c.tree, function) && c.target < TARGET_ES2018 {
+      check_helpers(c, node, HELPER_ASYNC_VALUES);
+    }
+  }
+  let target = c.tree.initializer(node);
+  if c.tree.is(target, SyntaxKind::VariableDeclarationList) {
+    check_variable_list(c, target);
+  } else {
+    let t = check_values_of_for_of(c, node);
+    let kind = c.tree.kind(target);
+    if kind == SyntaxKind::ArrayLiteralExpression || kind == SyntaxKind::ObjectLiteralExpression {
+      check_assigned_pattern(c, target, t, MODE_NORMAL, false);
+    } else {
+      let target_type = check_expression(c, target);
+      check_reference(c, target, Message::The_left_hand_side_of_a_for_of_statement_must_be_a_variable_or_a_property_access, Message::The_left_hand_side_of_a_for_of_statement_may_not_be_an_optional_property_access);
+      check_value_assignable(c, t, target_type, target, c.tree.expression(node), Option<Message>::None);
+    }
+  }
+  check_element(c, c.tree.statement(node));
+  note_scope_to_check(c, node);
+}
+
+/// The nearest function, or `static { .. }` in a class, around the node, or none.
+pub fn function_or_static_block(tree: &Tree, node: Node) -> Node {
+  let mut at = tree.parent(node);
+  while at.exists() && !is_function_like(tree.kind(at)) && !tree.is(at, SyntaxKind::ClassStaticBlockDeclaration) {
+    at = tree.parent(at);
+  }
+  return at;
+}
+
+// Jumps.
+
+pub fn check_jump(c: &mut Checker, node: Node) -> void {
+  if !check_ambient_statement(c, node) {
+    check_jump_grammar(c, node);
+  }
+}
+
+pub fn check_return(c: &mut Checker, node: Node) -> void {
+  let value = c.tree.expression(node);
+  let t = if value.exists() { check_expression_cached(c, value) } else { c.undefined_type };
+  if check_ambient_statement(c, node) {
+    return;
+  }
+  let function = function_or_static_block(&c.tree, node);
+  if !function.exists() {
+    grammar_error_at_token(c, node, Message::A_return_statement_can_only_be_used_within_a_function_body);
+    return;
+  }
+  let kind = c.tree.kind(function);
+  if kind == SyntaxKind::ClassStaticBlockDeclaration {
+    grammar_error_at_token(c, node, Message::A_return_statement_cannot_be_used_inside_a_class_static_block);
+    return;
+  }
+  let signature = signature_of_declaration(c, function);
+  let wanted = return_type_of(c, signature);
+  if !c.strict_null_checks && !value.exists() && !c.types.is(wanted, TYPE_NEVER) {
+    let must_return = kind != SyntaxKind::Constructor && c.program.settings.is_on(OPTION_NO_IMPLICIT_RETURNS);
+    if must_return && !can_return_nothing(c, function, wanted) {
+      error(c, node, Message::Not_all_code_paths_return_a_value);
+    }
+    return;
+  }
+  if kind == SyntaxKind::SetAccessor {
+    if value.exists() {
+      error(c, node, Message::Setters_cannot_return_a_value);
+    }
+  } else if kind == SyntaxKind::Constructor {
+    if value.exists() && !check_value_assignable(c, t, wanted, node, value, Option<Message>::None) {
+      error(c, node, Message::Return_type_of_constructor_signature_must_be_assignable_to_the_instance_type_of_the_class);
+    }
+  } else if written_return_type(c, function).exists() {
+    let result = unwrapped_result(c, function, wanted);
+    check_returned_value(c, function, result, node, value, t, false);
+  }
+}
+
+pub fn check_throw(c: &mut Checker, node: Node) -> void {
+  let value = c.tree.expression(node);
+  if !check_ambient_statement(c, node) && c.tree.is(value, SyntaxKind::Identifier) && c.tree.text(value) == Name::empty() {
+    if !has_syntax_errors(c, node) {
+      let mut found = Diagnostic::with(Message::Line_break_not_permitted_here, c.tree.start(value), 0, Vec<Vec<u8>>::new());
+      found.file = file_of(c, node);
+      add_error(c, found);
+    }
+  }
+  check_expression(c, value);
+}
+
+// Others.
+
+pub fn check_with(c: &mut Checker, node: Node) -> void {
+  if !check_ambient_statement(c, node) && c.tree.has_flag(node, NODE_AWAIT_CONTEXT) {
+    grammar_error_at_token(c, node, Message::X_with_statements_are_not_allowed_in_an_async_function_block);
+  }
+  check_expression(c, c.tree.expression(node));
+  let start = c.tree.start(node);
+  let end = c.tree.start(c.tree.statement(node));
+  grammar_error_in(c, node, start, end, Message::The_with_statement_is_not_supported_All_symbols_in_a_with_block_will_have_type_any);
+}
+
+pub fn check_switch(c: &mut Checker, node: Node) -> void {
+  check_ambient_statement(c, node);
+  let t = check_expression(c, c.tree.expression(node));
+  let block = c.tree.case_block(node);
+  let checks_ends = c.program.settings.is_on(OPTION_NO_FALLTHROUGH_CASES_IN_SWITCH);
+  let mut default_count = 0;
+  for clause in c.tree.nodes_of(c.tree.clauses(block)) {
+    if c.tree.is(clause, SyntaxKind::DefaultClause) {
+      default_count += 1;
+      if default_count == 2 {
+        grammar_error(c, clause, Message::A_default_clause_cannot_appear_more_than_once_in_a_switch_statement);
+      }
+    } else {
+      let value = c.tree.expression(clause);
+      let own = check_expression(c, value);
+      if !can_be_equal(c, t, own) {
+        check_related_with(c, own, t, Relation::Comparable, value, Option<Message>::None);
+      }
+    }
+    check_elements(c, c.tree.statements(clause));
+    let end = c.nodes.end_flow(clause);
+    if checks_ends && end.exists() && is_reachable(c, end) {
+      error(c, clause, Message::Fallthrough_case_in_switch);
+    }
+  }
+  note_scope_to_check(c, block);
+}
+
+pub fn check_labeled(c: &mut Checker, node: Node) -> void {
+  let label = c.tree.label(node);
+  if !check_ambient_statement(c, node) {
+    let mut around = c.tree.parent(node);
+    while around.exists() && !is_function_like(c.tree.kind(around)) {
+      if c.tree.is(around, SyntaxKind::LabeledStatement) && c.tree.text(c.tree.label(around)) == c.tree.text(label) {
+        grammar_error1(c, label, Message::Duplicate_label_0);
+        break;
+      }
+      around = c.tree.parent(around);
+    }
+  }
+  if c.tree.has_flag(label, NODE_UNREACHABLE) && c.program.settings.is_off(OPTION_ALLOW_UNUSED_LABELS) {
+    error(c, label, Message::Unused_label);
+  }
+  check_element(c, c.tree.statement(node));
+}
+
+pub fn check_try(c: &mut Checker, node: Node) -> void {
+  check_ambient_statement(c, node);
+  check_block(c, c.tree.try_block(node));
+  let clause = c.tree.catch_clause(node);
+  if clause.exists() {
+    check_catch(c, clause);
+  }
+  if c.tree.finally_block(node).exists() {
+    check_block(c, c.tree.finally_block(node));
+  }
+}
+
+fn check_catch(c: &mut Checker, node: Node) -> void {
+  let variable = c.tree.variable_declaration(node);
+  let block = c.tree.block(node);
+  if variable.exists() {
+    check_variable(c, variable);
+    let written = c.tree.type_node(variable);
+    if written.exists() {
+      let t = type_from_node(c, written);
+      if !c.types.is(t, TYPE_ANY_OR_UNKNOWN) {
+        grammar_error_at_token(c, written, Message::Catch_clause_variable_type_annotation_must_be_any_or_unknown_if_specified);
+      }
+    } else if c.tree.initializer(variable).exists() {
+      grammar_error_at_token(c, c.tree.initializer(variable), Message::Catch_clause_variable_cannot_have_an_initializer);
+    } else {
+      check_names_in_catch(c, node, block);
+    }
+  }
+  check_block(c, block);
+}
+
+// Reports `let e` in `catch (e) { let e; }`.
+fn check_names_in_catch(c: &mut Checker, node: Node, block: Node) -> void {
+  let inside = c.nodes.locals(block);
+  let caught = c.nodes.locals(node);
+  if !inside.exists() || !caught.exists() {
+    return;
+  }
+  for binding in c.symbols.bindings(caught).iter() {
+    let other = c.symbols.find(inside, binding.name);
+    let declaration = c.symbols.value_declaration(other);
+    if declaration.exists() && c.symbols.has_flag(other, SYMBOL_BLOCK_SCOPED_VARIABLE) {
+      grammar_error_with(c, declaration, Message::Cannot_redeclare_identifier_0_in_catch_clause, texts1(c.names.bytes(binding.name)));
+    }
+  }
+}

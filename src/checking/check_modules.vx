@@ -1,0 +1,721 @@
+// Checks namespaces, modules, imports and exports.
+import core::option;
+import std::vec;
+
+// Whether the statement is where a module or a namespace can have it.
+fn check_module_place(c: &mut Checker, node: Node, message: Message) -> bool {
+  let kind = c.tree.kind(c.tree.parent(node));
+  let is_fine = kind == SyntaxKind::SourceFile || kind == SyntaxKind::ModuleBlock || kind == SyntaxKind::ModuleDeclaration;
+  if !is_fine {
+    grammar_error_at_token(c, node, message);
+  }
+  return is_fine;
+}
+
+/// The option that asks for files that can be compiled one by one.
+pub fn name_of_isolation(c: &Checker) -> Vec<u8> {
+  return bytes_of(if c.options.verbatim_module_syntax { "verbatimModuleSyntax" } else { "isolatedModules" });
+}
+
+fn is_module_file(c: &Checker, node: Node) -> bool {
+  let format = output_format(c, node);
+  return format.is_module || format.is_commonjs;
+}
+
+/// Whether the output of the file uses `require`.
+pub fn is_commonjs_output(c: &Checker, node: Node) -> bool {
+  return output_format(c, node).module == MODULE_COMMONJS;
+}
+
+// Namespaces and `declare module`.
+
+pub fn check_module(c: &mut Checker, node: Node) -> void {
+  let body = c.tree.body(node);
+  let is_global = is_global_augmentation(&c.tree, node);
+  if body.exists() {
+    check_element(c, body);
+    if !is_global {
+      note_names_to_check(c, node);
+    }
+  }
+  let is_ambient = c.tree.has_flag(node, NODE_AMBIENT);
+  let name = c.tree.name(node);
+  if is_global && !is_ambient {
+    error(c, name, Message::Augmentations_for_the_global_scope_should_have_declare_modifier_unless_they_appear_in_already_ambient_context);
+  }
+  let attributes = c.tree.attributes(node);
+  if attributes.exists() {
+    check_type_of_attributes(c, attributes);
+  }
+  let is_module = is_ambient_module(&c.tree, node);
+  let message = if is_module {
+    Message::An_ambient_module_declaration_is_only_allowed_at_the_top_level_in_a_file
+  } else {
+    Message::A_namespace_declaration_is_only_allowed_at_the_top_level_of_a_namespace_or_module
+  };
+  if !check_module_place(c, node, message) {
+    return;
+  }
+  if !check_modifiers_grammar(c, node) && !is_ambient && c.tree.is(name, SyntaxKind::StringLiteral) {
+    grammar_error(c, name, Message::Only_ambient_modules_can_use_quoted_names);
+  }
+  if c.tree.is(name, SyntaxKind::Identifier) {
+    check_name_collisions(c, node, name);
+    if c.tree.token(node) == SyntaxKind::ModuleKeyword {
+      error(c, name, Message::A_namespace_declaration_should_not_be_declared_using_the_module_keyword_Please_use_the_namespace_keyword_instead);
+    }
+  }
+  check_merged_exports(c, node);
+  let symbol = symbol_of(c, node);
+  if c.symbols.has_flag(symbol, SYMBOL_VALUE_MODULE) && !is_ambient && has_output(c, node) {
+    check_namespace_with_output(c, node, symbol);
+  }
+  if is_module {
+    check_ambient_module(c, node, attributes);
+  }
+}
+
+/// Whether there is something of the namespace in the output.
+pub fn has_output(c: &Checker, node: Node) -> bool {
+  let contents = contents_of_namespace(&c.tree, node);
+  return contents == NamespaceContents::Values || contents == NamespaceContents::ConstEnums && c.options.keeps_const_enums();
+}
+
+fn check_namespace_with_output(c: &mut Checker, node: Node, symbol: Symbol) -> void {
+  let name = c.tree.name(node);
+  if checks_erasable_syntax(c, node) {
+    error(c, node, Message::This_syntax_is_not_allowed_when_erasableSyntaxOnly_is_enabled);
+  }
+  if c.options.has_isolated_modules() && !output_format(c, node).is_module {
+    let option = name_of_isolation(c);
+    error1(c, name, Message::Namespaces_are_not_allowed_in_global_script_files_when_0_is_enabled_If_this_file_is_not_intended_to_be_a_global_script_set_moduleDetection_to_force_or_add_an_empty_export_statement, option);
+  }
+  let first = merged_class_or_function(c, symbol);
+  if first.exists() && file_of(c, node) != file_of(c, first) {
+    error(c, name, Message::A_namespace_declaration_cannot_be_in_a_different_file_from_a_class_or_function_with_which_it_is_merged);
+  } else if first.exists() && c.tree.start(node) < c.tree.start(first) {
+    error(c, name, Message::A_namespace_declaration_cannot_be_located_prior_to_a_class_or_function_with_which_it_is_merged);
+  }
+  let is_at_top = c.tree.is(c.tree.parent(node), SyntaxKind::SourceFile);
+  if c.options.verbatim_module_syntax && is_at_top && is_commonjs_output(c, node) {
+    for modifier in c.tree.nodes_of(c.tree.modifiers(node)) {
+      if c.tree.is(modifier, SyntaxKind::ExportKeyword) {
+        error(c, modifier, Message::A_top_level_export_modifier_cannot_be_used_on_value_declarations_in_a_CommonJS_module_when_verbatimModuleSyntax_is_enabled);
+        return;
+      }
+    }
+  }
+}
+
+// The class or function with code that the namespace adds to, or none.
+fn merged_class_or_function(c: &Checker, symbol: Symbol) -> Node {
+  for declaration in c.symbols.all_declarations(symbol).iter() {
+    let is_function = c.tree.is(*declaration, SyntaxKind::FunctionDeclaration) && has_body(&c.tree, *declaration);
+    if (is_function || c.tree.is(*declaration, SyntaxKind::ClassDeclaration)) && !c.tree.has_flag(*declaration, NODE_AMBIENT) {
+      return *declaration;
+    }
+  }
+  return Node::none();
+}
+
+/// Whether the `declare module` or `declare global` adds to something that is declared elsewhere.
+pub fn is_module_augmentation(c: &Checker, node: Node) -> bool {
+  if !is_ambient_module(&c.tree, node) {
+    return false;
+  }
+  let parent = c.tree.parent(node);
+  if c.tree.is(parent, SyntaxKind::SourceFile) {
+    return output_format(c, node).is_module;
+  }
+  let around = c.tree.parent(parent);
+  return c.tree.is(parent, SyntaxKind::ModuleBlock) && is_ambient_module(&c.tree, around) && c.tree.is(c.tree.parent(around), SyntaxKind::SourceFile) && !output_format(c, node).is_module;
+}
+
+fn check_ambient_module(c: &mut Checker, node: Node, attributes: Node) -> void {
+  let is_global = is_global_augmentation(&c.tree, node);
+  let name = c.tree.name(node);
+  if is_module_augmentation(c, node) {
+    if attributes.exists() {
+      error(c, attributes, Message::Import_attributes_are_not_allowed_on_a_module_augmentation);
+    }
+    let symbol = symbol_of(c, node);
+    let body = c.tree.body(node);
+    if body.exists() && (is_global || c.symbols.has_flag(symbol, SYMBOL_TRANSIENT)) {
+      for statement in c.tree.nodes_of(c.tree.statements(body)) {
+        check_augmenting_statement(c, statement);
+      }
+    }
+    return;
+  }
+  if is_global {
+    error(c, name, Message::Augmentations_for_the_global_scope_can_only_be_directly_nested_in_external_modules_or_ambient_module_declarations);
+  } else if c.tree.is(c.tree.parent(node), SyntaxKind::SourceFile) && !is_module_file(c, node) {
+    if is_relative_name(&c.names.bytes(c.tree.text(name))) {
+      error(c, name, Message::Ambient_module_declaration_cannot_specify_relative_module_name);
+    }
+  } else {
+    error(c, name, Message::Ambient_modules_cannot_be_nested_in_other_modules_or_namespaces);
+  }
+}
+
+fn check_augmenting_statement(c: &mut Checker, node: Node) -> void {
+  let kind = c.tree.kind(node);
+  if kind == SyntaxKind::ExportAssignment || kind == SyntaxKind::ExportDeclaration {
+    grammar_error_at_token(c, node, Message::Exports_and_export_assignments_are_not_permitted_in_module_augmentations);
+    return;
+  }
+  let is_plain_import = kind == SyntaxKind::ImportDeclaration || kind == SyntaxKind::JSImportDeclaration;
+  let is_required = kind == SyntaxKind::ImportEqualsDeclaration && c.tree.is(c.tree.module_reference(node), SyntaxKind::ExternalModuleReference);
+  if is_plain_import || is_required {
+    grammar_error_at_token(c, node, Message::Imports_are_not_permitted_in_module_augmentations_Consider_moving_them_to_the_enclosing_external_module);
+  }
+}
+
+// Checks `with { .. }` after the name of a `declare module`.
+fn check_type_of_attributes(c: &mut Checker, node: Node) -> void {
+  check_attributes_type_grammar(c, node);
+  check_element(c, node);
+  let wanted = library_type(c, "ImportAttributes");
+  let own = type_from_node(c, node);
+  if wanted != c.empty_object_type {
+    check_assignable_to(c, own, wanted, node);
+  }
+}
+
+// Imports.
+
+fn message_for_import(c: &Checker, node: Node) -> Message {
+  return if c.tree.has_flag(node, NODE_JAVASCRIPT_FILE) {
+    Message::An_import_declaration_can_only_be_used_at_the_top_level_of_a_module
+  } else {
+    Message::An_import_declaration_can_only_be_used_at_the_top_level_of_a_namespace_or_module
+  };
+}
+
+pub fn check_import(c: &mut Checker, node: Node) -> void {
+  let message = message_for_import(c, node);
+  if !check_module_place(c, node, message) {
+    check_misplaced_module_name(c, node);
+    return;
+  }
+  if !check_modifiers_grammar(c, node) && !c.tree.is_empty(c.tree.modifiers(node)) {
+    grammar_error_at_token(c, node, Message::An_import_declaration_cannot_have_modifiers);
+  }
+  if check_module_name(c, node) {
+    let clause = c.tree.import_clause(node);
+    let specifier = c.tree.module_specifier(node);
+    if !clause.exists() {
+      if !c.program.settings.is_off(OPTION_NO_UNCHECKED_SIDE_EFFECT_IMPORTS) {
+        let attributes = type_of_import_attributes(c, c.tree.attributes(node));
+        module_with_effects(c, node, specifier, attributes);
+      }
+    } else if !check_import_clause_grammar(c, clause) {
+      check_import_clause(c, node, clause, specifier);
+    }
+  }
+  check_import_attributes(c, node);
+}
+
+fn check_import_clause(c: &mut Checker, node: Node, clause: Node, specifier: Node) -> void {
+  let name = c.tree.name(clause);
+  if name.exists() {
+    check_import_binding(c, clause);
+  }
+  let is_commonjs = is_commonjs_output(c, node);
+  let bindings = c.tree.named_bindings(clause);
+  let is_namespace = c.tree.is(bindings, SyntaxKind::NamespaceImport);
+  let mut module = Symbol::none();
+  let attributes = type_of_import_attributes(c, c.tree.attributes(node));
+  if is_namespace {
+    check_import_binding(c, bindings);
+    if is_commonjs {
+      check_helpers(c, node, HELPER_IMPORT_STAR);
+    }
+  } else if bindings.exists() {
+    module = module_named(c, node, specifier, false, attributes);
+    if module.exists() {
+      check_each_binding(c, bindings);
+    }
+  }
+  if name.exists() && is_commonjs && !is_namespace {
+    check_helpers(c, node, HELPER_IMPORT_DEFAULT);
+  }
+  let is_checked = !is_type_only_import(&c.tree, node) && c.module_kind >= MODULE_NODE18 && c.module_kind <= MODULE_NODE_NEXT;
+  if is_checked && is_only_default(c, specifier, module, attributes) && !has_json_attribute(c, node) {
+    let kind = module_kind_text(c.module_kind);
+    error1(c, specifier, Message::Importing_a_JSON_file_into_an_ECMAScript_module_requires_a_type_Colon_json_import_attribute_when_module_is_set_to_0, kind);
+  }
+}
+
+fn check_each_binding(c: &mut Checker, bindings: Node) -> void {
+  for binding in c.tree.nodes_of(c.tree.elements(bindings)) {
+    check_import_binding(c, binding);
+  }
+}
+
+// Whether the import has `with { type: "json" }`.
+fn has_json_attribute(c: &Checker, node: Node) -> bool {
+  let attributes = c.tree.attributes(node);
+  if !attributes.exists() {
+    return false;
+  }
+  for attribute in c.tree.items(c.tree.attribute_list(attributes)) {
+    let value = c.tree.value(attribute);
+    let is_type = is_text(&c.names.bytes(c.tree.text(c.tree.name(attribute))), "type");
+    if is_type && is_string_literal(c.tree.kind(value)) && is_text(&c.names.bytes(c.tree.text(value)), "json") {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Looks for a module whose name is where no import can be, to report when there is none.
+fn check_misplaced_module_name(c: &mut Checker, node: Node) -> void {
+  let is_import = c.tree.is(node, SyntaxKind::ImportDeclaration) || c.tree.is(node, SyntaxKind::JSImportDeclaration);
+  let is_in_file = c.tree.is(container_of(&c.tree, node), SyntaxKind::SourceFile);
+  if !is_in_file || is_import && !c.tree.import_clause(node).exists() {
+    return;
+  }
+  let name = module_name_of(&c.tree, node);
+  if name.exists() {
+    let attributes = attributes_of_statement(c, node);
+    module_named(c, node, name, false, attributes);
+  }
+}
+
+fn attributes_of_statement(c: &mut Checker, node: Node) -> Type {
+  if c.tree.is(node, SyntaxKind::ImportEqualsDeclaration) {
+    return Type::none();
+  }
+  return type_of_import_attributes(c, c.tree.attributes(node));
+}
+
+// The name of the module in an import or export, or none.
+fn module_name_of(tree: &Tree, node: Node) -> Node {
+  if !tree.is(node, SyntaxKind::ImportEqualsDeclaration) {
+    return tree.module_specifier(node);
+  }
+  let reference = tree.module_reference(node);
+  return if tree.is(reference, SyntaxKind::ExternalModuleReference) { tree.expression(reference) } else { Node::none() };
+}
+
+// Whether the import or export has a name of a module that can be there.
+fn check_module_name(c: &mut Checker, node: Node) -> bool {
+  let name = module_name_of(&c.tree, node);
+  if !name.exists() || c.tree.is_missing(name) {
+    return false;
+  }
+  if !c.tree.is(name, SyntaxKind::StringLiteral) {
+    error(c, name, Message::String_literal_expected);
+    return false;
+  }
+  let parent = c.tree.parent(node);
+  let around = c.tree.parent(parent);
+  let is_in_module = c.tree.is(parent, SyntaxKind::ModuleBlock) && is_ambient_module(&c.tree, around);
+  if !is_in_module && !c.tree.is(parent, SyntaxKind::SourceFile) {
+    let message = if c.tree.is(node, SyntaxKind::ExportDeclaration) {
+      Message::Export_declarations_are_not_permitted_in_a_namespace
+    } else {
+      Message::Import_declarations_in_a_namespace_cannot_reference_a_module
+    };
+    error(c, name, message);
+    return false;
+  }
+  if is_in_module && is_relative_name(&c.names.bytes(c.tree.text(name))) && !is_module_augmentation(c, around) {
+    error(c, node, Message::Import_or_export_declaration_in_an_ambient_module_declaration_cannot_reference_module_through_relative_module_name);
+    return false;
+  }
+  if c.tree.is(node, SyntaxKind::ImportEqualsDeclaration) || !c.tree.attributes(node).exists() {
+    return true;
+  }
+  return !check_attribute_values_grammar(c, c.tree.attributes(node));
+}
+
+fn check_import_binding(c: &mut Checker, node: Node) -> void {
+  check_name_collisions(c, node, c.tree.name(node));
+  check_alias(c, node);
+  if !c.tree.is(node, SyntaxKind::ImportSpecifier) {
+    return;
+  }
+  check_exported_name(c, c.tree.property_name(node), true);
+  if is_default_name(c, node) && is_commonjs_output(c, node) {
+    check_helpers(c, node, HELPER_IMPORT_DEFAULT);
+  }
+}
+
+// Whether `{ a as b }` in an import or export names the default export.
+fn is_default_name(c: &Checker, node: Node) -> bool {
+  let name = property_name_or_name(&c.tree, node);
+  return c.tree.text(name).is(NAME_DEFAULT);
+}
+
+fn check_exported_name(c: &mut Checker, name: Node, allows_text: bool) -> void {
+  if !c.tree.is(name, SyntaxKind::StringLiteral) {
+    return;
+  }
+  if !allows_text {
+    grammar_error(c, name, Message::Identifier_expected);
+  } else if (c.module_kind == MODULE_ES2015 || c.module_kind == MODULE_ES2020) && !output_format(c, name).is_declaration {
+    grammar_error(c, name, Message::String_literal_import_and_export_names_are_not_supported_when_the_module_flag_is_set_to_es2015_or_es2020);
+  }
+}
+
+/// Checks `with { .. }` in an import or export.
+pub fn check_import_attributes(c: &mut Checker, node: Node) -> void {
+  let attributes = c.tree.attributes(node);
+  if !attributes.exists() {
+    return;
+  }
+  let wanted = library_type(c, "ImportAttributes");
+  if wanted != c.empty_object_type {
+    let own = type_of_import_attributes(c, attributes);
+    let optional = nullable_type(c, wanted, TYPE_UNDEFINED);
+    check_assignable_to(c, own, optional, attributes);
+  }
+  let has_mode = has_resolution_mode(c, node);
+  if c.tree.is(node, SyntaxKind::ImportType) || is_type_only_statement(&c.tree, node) {
+    check_resolution_mode(c, attributes);
+    return;
+  }
+  let has_support = c.module_kind >= MODULE_NODE18 && c.module_kind <= MODULE_NODE_NEXT || c.module_kind == MODULE_ESNEXT || c.module_kind == MODULE_PRESERVE;
+  if !has_support {
+    grammar_error(c, attributes, Message::Import_attributes_are_only_supported_when_the_module_option_is_set_to_esnext_node18_node20_nodenext_or_preserve);
+    return;
+  }
+  let specifier = module_name_of(&c.tree, node);
+  if specifier.exists() && emit_mode(c, specifier).is_commonjs() {
+    grammar_error(c, attributes, Message::Import_attributes_are_not_allowed_on_statements_that_compile_to_CommonJS_require_calls);
+  } else if has_mode {
+    grammar_error(c, attributes, Message::X_resolution_mode_can_only_be_set_for_type_only_imports);
+  }
+}
+
+// Whether it is `import type` or `export type`.
+fn is_type_only_statement(tree: &Tree, node: Node) -> bool {
+  return if tree.is(node, SyntaxKind::ExportDeclaration) { tree.is_type_only(node) } else { is_type_only_import(tree, node) };
+}
+
+/// Checks `import a = ..`.
+pub fn check_import_equals(c: &mut Checker, node: Node) -> void {
+  let message = message_for_import(c, node);
+  if !check_module_place(c, node, message) {
+    check_misplaced_module_name(c, node);
+    return;
+  }
+  check_modifiers_grammar(c, node);
+  let is_ambient = c.tree.has_flag(node, NODE_AMBIENT);
+  if checks_erasable_syntax(c, node) && !is_ambient {
+    error(c, node, Message::This_syntax_is_not_allowed_when_erasableSyntaxOnly_is_enabled);
+  }
+  let reference = c.tree.module_reference(node);
+  let is_required = c.tree.is(reference, SyntaxKind::ExternalModuleReference);
+  if is_required && !check_module_name(c, node) {
+    return;
+  }
+  check_import_binding(c, node);
+  let is_type_only = c.tree.is_type_only(node);
+  if is_required {
+    if c.module_kind >= MODULE_ES2015 && c.module_kind <= MODULE_ESNEXT && !is_type_only && !is_ambient {
+      grammar_error(c, node, Message::Import_assignment_cannot_be_used_when_targeting_ECMAScript_modules_Consider_using_import_Asterisk_as_ns_from_mod_import_a_from_mod_import_d_from_mod_or_another_module_format_instead);
+    }
+    return;
+  }
+  let own = symbol_of(c, node);
+  let target = resolve_alias(c, own);
+  if target != c.unknown_symbol {
+    let flags = symbol_flags(c, target);
+    if flags & SYMBOL_VALUE != 0 {
+      let first = first_name(&c.tree, reference);
+      let found = resolve_entity(c, first, SYMBOL_VALUE | SYMBOL_NAMESPACE, false, Node::none());
+      if !c.symbols.has_flag(found, SYMBOL_NAMESPACE) {
+        let text = text_of(c, c.tree.text(first));
+        error1(c, first, Message::Module_0_is_hidden_by_a_local_declaration_with_the_same_name, text);
+      }
+    }
+    if flags & SYMBOL_TYPE != 0 {
+      check_type_name(c, c.tree.name(node), Message::Import_name_cannot_be_0);
+    }
+  }
+  if is_type_only {
+    grammar_error(c, node, Message::An_import_alias_cannot_use_import_type);
+  }
+}
+
+// Exports.
+
+pub fn check_export(c: &mut Checker, node: Node) -> void {
+  let message = if c.tree.has_flag(node, NODE_JAVASCRIPT_FILE) {
+    Message::An_export_declaration_can_only_be_used_at_the_top_level_of_a_module
+  } else {
+    Message::An_export_declaration_can_only_be_used_at_the_top_level_of_a_namespace_or_module
+  };
+  if !check_module_place(c, node, message) {
+    check_misplaced_module_name(c, node);
+    return;
+  }
+  if !check_modifiers_grammar(c, node) && !c.tree.is_empty(c.tree.modifiers(node)) {
+    grammar_error_at_token(c, node, Message::An_export_declaration_cannot_have_modifiers);
+  }
+  let clause = c.tree.export_clause(node);
+  let specifier = c.tree.module_specifier(node);
+  let has_names = c.tree.is(clause, SyntaxKind::NamedExports);
+  if has_names && c.tree.is_type_only(node) {
+    check_type_only_names_grammar(c, clause);
+  }
+  if !specifier.exists() || check_module_name(c, node) {
+    if has_names {
+      check_exported_names(c, node, clause, specifier);
+    } else {
+      check_export_of_all(c, node, clause, specifier);
+    }
+  }
+  check_import_attributes(c, node);
+}
+
+fn check_exported_names(c: &mut Checker, node: Node, clause: Node, specifier: Node) -> void {
+  for binding in c.tree.nodes_of(c.tree.elements(clause)) {
+    check_export_specifier(c, binding, specifier.exists());
+  }
+  let parent = c.tree.parent(node);
+  if c.tree.is(parent, SyntaxKind::SourceFile) {
+    return;
+  }
+  let is_in_block = c.tree.is(parent, SyntaxKind::ModuleBlock);
+  let is_in_module = is_in_block && is_ambient_module(&c.tree, c.tree.parent(parent));
+  let is_in_ambient = is_in_block && !specifier.exists() && c.tree.has_flag(node, NODE_AMBIENT);
+  if !is_in_module && !is_in_ambient {
+    error(c, node, Message::Export_declarations_are_not_permitted_in_a_namespace);
+  }
+}
+
+fn check_export_of_all(c: &mut Checker, node: Node, clause: Node, specifier: Node) -> void {
+  let attributes = type_of_import_attributes(c, c.tree.attributes(node));
+  let module = module_named(c, node, specifier, false, attributes);
+  if module.exists() && own_export(c, module, NAME_FOR_EXPORT_EQUALS).exists() {
+    let text = symbol_text(c, module);
+    error1(c, specifier, Message::Module_0_uses_export_and_cannot_be_used_with_export_Asterisk, text);
+  } else if clause.exists() {
+    check_alias(c, clause);
+    check_exported_name(c, c.tree.name(clause), true);
+  }
+  if is_commonjs_output(c, node) {
+    check_helpers(c, node, if clause.exists() { HELPER_IMPORT_STAR } else { HELPER_EXPORT_STAR });
+  }
+}
+
+fn check_export_specifier(c: &mut Checker, node: Node, is_from_module: bool) -> void {
+  check_alias(c, node);
+  check_exported_name(c, c.tree.property_name(node), is_from_module);
+  check_exported_name(c, c.tree.name(node), true);
+  if is_from_module {
+    if is_default_name(c, node) && is_commonjs_output(c, node) {
+      check_helpers(c, node, HELPER_IMPORT_DEFAULT);
+    }
+    return;
+  }
+  let name = property_name_or_name(&c.tree, node);
+  if c.tree.is(name, SyntaxKind::StringLiteral) {
+    return;
+  }
+  let word = c.tree.text(name);
+  let found = find_name(c, name, word, SYMBOL_VALUE | SYMBOL_TYPE | SYMBOL_NAMESPACE | SYMBOL_ALIAS);
+  if !found.exists() {
+    return;
+  }
+  let first = c.symbols.first_declaration(found);
+  let is_global = first.exists() && c.tree.is(declaration_container(&c.tree, first), SyntaxKind::SourceFile) && !is_module_file(c, first);
+  if found == c.undefined_symbol || found == c.global_this_symbol || is_global {
+    let text = text_of(c, word);
+    error1(c, name, Message::Cannot_export_0_Only_local_declarations_can_be_exported_from_a_module, text);
+  }
+}
+
+/// Checks `export default a` and `export = a`.
+pub fn check_export_assignment(c: &mut Checker, node: Node) -> void {
+  let is_equals = c.tree.is_export_equals(node);
+  let value = c.tree.expression(node);
+  let t = check_expression_cached(c, value);
+  let message = if is_equals {
+    Message::An_export_assignment_must_be_at_the_top_level_of_a_file_or_module_declaration
+  } else {
+    Message::A_default_export_must_be_at_the_top_level_of_a_file_or_module_declaration
+  };
+  if !check_module_place(c, node, message) {
+    return;
+  }
+  let is_ambient = c.tree.has_flag(node, NODE_AMBIENT);
+  if is_equals && !is_ambient && checks_erasable_syntax(c, node) {
+    error(c, node, Message::This_syntax_is_not_allowed_when_erasableSyntaxOnly_is_enabled);
+  }
+  let parent = c.tree.parent(node);
+  let container = if c.tree.is(parent, SyntaxKind::SourceFile) { parent } else { c.tree.parent(parent) };
+  if c.tree.is(container, SyntaxKind::ModuleDeclaration) && !is_ambient_module(&c.tree, container) {
+    error(c, node, if is_equals { Message::An_export_assignment_cannot_be_used_in_a_namespace } else { Message::A_default_export_can_only_be_used_in_an_ECMAScript_style_module });
+    return;
+  }
+  if !check_modifiers_grammar(c, node) && c.tree.is(node, SyntaxKind::ExportAssignment) && !c.tree.is_empty(c.tree.modifiers(node)) {
+    grammar_error_at_token(c, node, Message::An_export_assignment_cannot_have_modifiers);
+  }
+  let is_wrong_default = !is_equals && !is_ambient && c.options.verbatim_module_syntax && is_commonjs_output(c, node);
+  if is_wrong_default {
+    error(c, node, message_for_module_syntax(c, node));
+  } else if c.tree.is(value, SyntaxKind::Identifier) && !is_ambient {
+    check_exported_value(c, node, value, is_equals);
+  }
+  check_module_exports(c, container);
+  let written = c.tree.type_node(node);
+  if written.exists() && c.tree.is(node, SyntaxKind::ExportAssignment) {
+    let wanted = type_from_node(c, written);
+    check_value_assignable(c, t, wanted, value, value, Option<Message>::None);
+  }
+  if is_ambient && !is_entity_name(&c.tree, value) {
+    grammar_error(c, value, Message::The_expression_of_an_export_assignment_must_be_an_identifier_or_qualified_name_in_an_ambient_context);
+  }
+  if is_equals {
+    check_export_equals_format(c, node, is_ambient);
+  }
+}
+
+fn check_export_equals_format(c: &mut Checker, node: Node, is_ambient: bool) -> void {
+  let format = format_of_file(c, file_of(c, node));
+  let is_wrong = if is_ambient { format == MODULE_ESNEXT } else { format != MODULE_COMMONJS };
+  if c.module_kind >= MODULE_ES2015 && c.module_kind != MODULE_PRESERVE && is_wrong {
+    grammar_error(c, node, Message::Export_assignment_cannot_be_used_when_targeting_ECMAScript_modules_Consider_using_export_default_or_another_module_format_instead);
+  } else if c.module_kind == MODULE_SYSTEM && !is_ambient {
+    grammar_error(c, node, Message::Export_assignment_is_not_supported_when_module_flag_is_system);
+  }
+}
+
+/// What to say about `import` and `export` in a CommonJS file with `verbatimModuleSyntax`.
+pub fn message_for_module_syntax(c: &Checker, node: Node) -> Message {
+  let path = &c.program.files.get_ref(file_of(c, node)).path;
+  let is_always_commonjs = has_ending(path, String::from_literal(".cts")) || has_ending(path, String::from_literal(".cjs"));
+  return if is_always_commonjs {
+    Message::ECMAScript_imports_and_exports_cannot_be_written_in_a_CommonJS_file_under_verbatimModuleSyntax
+  } else {
+    Message::ECMAScript_imports_and_exports_cannot_be_written_in_a_CommonJS_file_under_verbatimModuleSyntax_Adjust_the_type_field_in_the_nearest_package_json_to_make_this_file_an_ECMAScript_module_or_adjust_your_verbatimModuleSyntax_module_and_moduleResolution_settings_in_TypeScript
+  };
+}
+
+// Reports `export default T` for a type when each file is compiled alone.
+fn check_exported_value(c: &mut Checker, node: Node, value: Node, is_equals: bool) -> void {
+  let found = look_up_entity(c, value, SYMBOL_ALL, true, node);
+  if !found.exists() {
+    return;
+  }
+  let symbol = exported_value(c, found);
+  let text = text_of(c, c.tree.text(value));
+  let alias = type_only_alias_of(c, symbol, SYMBOL_VALUE);
+  let is_value = symbol_flags(c, symbol) & SYMBOL_VALUE != 0;
+  if c.options.verbatim_module_syntax && (!is_value || alias.exists()) {
+    let message = if is_value {
+      if is_equals {
+        Message::An_export_declaration_must_reference_a_real_value_when_verbatimModuleSyntax_is_enabled_but_0_resolves_to_a_type_only_declaration
+      } else {
+        Message::An_export_default_must_reference_a_real_value_when_verbatimModuleSyntax_is_enabled_but_0_resolves_to_a_type_only_declaration
+      }
+    } else if is_equals {
+      Message::An_export_declaration_must_reference_a_value_when_verbatimModuleSyntax_is_enabled_but_0_only_refers_to_a_type
+    } else {
+      Message::An_export_default_must_reference_a_value_when_verbatimModuleSyntax_is_enabled_but_0_only_refers_to_a_type
+    };
+    error1(c, value, message, copy_bytes(&text));
+  }
+  if !c.options.has_isolated_modules() || c.symbols.has_flag(symbol, SYMBOL_VALUE) {
+    return;
+  }
+  let is_from_elsewhere = !alias.exists() || file_of(c, alias) != file_of(c, node);
+  let meanings = symbol_flags_with(c, symbol, false, true);
+  let option = name_of_isolation(c);
+  if c.symbols.has_flag(symbol, SYMBOL_ALIAS) && meanings & SYMBOL_TYPE != 0 && meanings & SYMBOL_VALUE == 0 && is_from_elsewhere {
+    let message = if is_equals {
+      Message::X_0_resolves_to_a_type_and_must_be_marked_type_only_in_this_file_before_re_exporting_when_1_is_enabled_Consider_using_import_type_where_0_is_imported
+    } else {
+      Message::X_0_resolves_to_a_type_and_must_be_marked_type_only_in_this_file_before_re_exporting_when_1_is_enabled_Consider_using_export_type_0_as_default
+    };
+    error2(c, value, message, text, option);
+  } else if alias.exists() && is_from_elsewhere {
+    let message = if is_equals {
+      Message::X_0_resolves_to_a_type_only_declaration_and_must_be_marked_type_only_in_this_file_before_re_exporting_when_1_is_enabled_Consider_using_import_type_where_0_is_imported
+    } else {
+      Message::X_0_resolves_to_a_type_only_declaration_and_must_be_marked_type_only_in_this_file_before_re_exporting_when_1_is_enabled_Consider_using_export_type_0_as_default
+    };
+    let number = error2(c, value, message, copy_bytes(&text), option);
+    relate_type_only(c, number, alias, text);
+  }
+}
+
+// All exports of a module.
+
+/// Checks that a module exports no name twice, and nothing else next to `export =`.
+pub fn check_module_exports(c: &mut Checker, node: Node) -> void {
+  let module = symbol_of(c, node);
+  if !module.exists() || !c.cache.is_first(key1(CHECKED_DECLARATIONS, module.index())) {
+    return;
+  }
+  let equals = own_export(c, module, NAME_FOR_EXPORT_EQUALS);
+  if equals.exists() && (has_exports_of_kind(c, module, SYMBOL_VALUE) || hides_namespace(c, equals)) {
+    let mut declaration = declaration_of_alias(c, equals);
+    if !declaration.exists() {
+      declaration = c.symbols.value_declaration(equals);
+    }
+    let parent = c.tree.parent(declaration);
+    let is_added = c.tree.is(parent, SyntaxKind::ModuleBlock) && is_module_augmentation(c, c.tree.parent(parent));
+    if declaration.exists() && !is_added {
+      error(c, declaration, Message::An_export_assignment_cannot_be_used_in_a_module_with_other_exported_elements);
+    }
+  }
+  let exports = exports_of_module(c, module);
+  for binding in c.symbols.bindings(exports).iter() {
+    if !binding.name.is(NAME_FOR_EXPORT_STAR) && !c.symbols.has_flag(binding.symbol, SYMBOL_NAMESPACE | SYMBOL_ENUM) {
+      check_one_export(c, binding.name, binding.symbol);
+    }
+  }
+}
+
+fn check_one_export(c: &mut Checker, name: Name, symbol: Symbol) -> void {
+  if !c.symbols.has_many_declarations(symbol) {
+    return;
+  }
+  let nodes = c.symbols.all_declarations(symbol);
+  let mut count = 0;
+  let mut are_assignments = true;
+  for node in nodes.iter() {
+    let kind = c.tree.kind(*node);
+    if is_not_overload(&c.tree, *node) && !is_accessor(kind) && kind != SyntaxKind::InterfaceDeclaration {
+      count += 1;
+    }
+    are_assignments = are_assignments && assigned_member(&c.tree, *node) == AssignedMember::Export;
+  }
+  if count <= 1 || are_assignments || c.symbols.has_flag(symbol, SYMBOL_TYPE_ALIAS) && count <= 2 {
+    return;
+  }
+  for node in nodes.iter() {
+    if is_not_overload(&c.tree, *node) {
+      error1(c, *node, Message::Cannot_redeclare_exported_variable_0, text_of(c, name));
+    }
+  }
+}
+
+fn is_not_overload(tree: &Tree, node: Node) -> bool {
+  let is_function = tree.is(node, SyntaxKind::FunctionDeclaration) || tree.is(node, SyntaxKind::MethodDeclaration);
+  return !is_function || tree.body(node).exists();
+}
+
+fn has_exports_of_kind(c: &mut Checker, module: Symbol, flags: i32) -> bool {
+  for binding in c.symbols.bindings(c.symbols.exports(module)).iter() {
+    if !binding.name.is(NAME_FOR_EXPORT_EQUALS) && symbol_flags(c, binding.symbol) & flags != 0 {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Whether `export = a` stands for a namespace with types, and the module declares a namespace too.
+fn hides_namespace(c: &mut Checker, symbol: Symbol) -> bool {
+  if !c.symbols.has_flag(symbol, SYMBOL_NAMESPACE_MODULE) || !c.symbols.has_flag(symbol, SYMBOL_ALIAS) {
+    return false;
+  }
+  let target = resolve_alias(c, symbol);
+  return c.symbols.has_flag(target, SYMBOL_NAMESPACE) && has_exports_of_kind(c, target, SYMBOL_TYPE | SYMBOL_NAMESPACE);
+}

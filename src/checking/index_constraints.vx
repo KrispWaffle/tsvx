@@ -1,0 +1,143 @@
+// Checks that the properties and the index signatures of a type fit to its index signatures.
+import std::vec;
+
+/// Checks the type `t` that the class or interface `symbol` declares. `is_static` is for a class as a value.
+pub fn check_index_constraints(c: &mut Checker, t: Type, symbol: Symbol, is_static_side: bool) -> void {
+  let list = infos_of_type(c, t);
+  let infos = c.info_lists.elements(list);
+  if infos.is_empty() {
+    return;
+  }
+  let properties = properties_of_object(c, t);
+  for property in c.symbol_lists.elements(properties).iter() {
+    if is_static_side && c.symbols.has_flag(*property, SYMBOL_PROTOTYPE) {
+      continue;
+    }
+    let key = key_of_property(c, *property, TYPE_STRING_OR_NUMBER_LITERAL_OR_UNIQUE, true);
+    check_property_fits(c, t, *property, key, &infos);
+  }
+  let declaration = c.symbols.value_declaration(symbol);
+  if declaration.exists() && is_class(c.tree.kind(declaration)) {
+    for member in c.tree.nodes_of(c.tree.members(declaration)) {
+      if is_static(&c.tree, member) == is_static_side && !has_bindable_name(c, member) {
+        let property = symbol_of(c, member);
+        let key = check_expression_cached(c, c.tree.expression(c.tree.name(member)));
+        check_property_fits(c, t, property, key, &infos);
+      }
+    }
+  }
+  if infos.len() > 1 {
+    for info in infos.iter() {
+      check_info_fits(c, t, *info, &infos);
+    }
+  }
+}
+
+fn interface_of(c: &Checker, t: Type) -> Node {
+  if !c.types.has(t, OBJECT_INTERFACE) {
+    return Node::none();
+  }
+  return declaration_of_kind(c, c.types.symbol(t), SyntaxKind::InterfaceDeclaration);
+}
+
+// The declaration of the index signature if it is in the type itself, or none.
+fn own_declaration(c: &mut Checker, t: Type, info: IndexInfo) -> Node {
+  let declaration = c.types.info(info).declaration;
+  if !declaration.exists() {
+    return declaration;
+  }
+  let symbol = symbol_of(c, declaration);
+  return if parent_symbol(c, symbol) == c.types.symbol(t) { declaration } else { Node::none() };
+}
+
+fn check_property_fits(c: &mut Checker, t: Type, property: Symbol, key: Type, infos: &Vec<IndexInfo>) -> void {
+  let declaration = c.symbols.value_declaration(property);
+  let name = name_of_declaration(&c.tree, declaration);
+  if c.tree.is(name, SyntaxKind::PrivateIdentifier) {
+    return;
+  }
+  let is_own = parent_symbol(c, property) == c.types.symbol(t);
+  let own = if is_own { declaration } else { Node::none() };
+  let whole = interface_of(c, t);
+  for info in infos.iter() {
+    let record = c.types.info(*info);
+    if !fits_index_key(c, key, record.key) {
+      continue;
+    }
+    let mut place = own;
+    if !place.exists() {
+      place = own_declaration(c, t, *info);
+    }
+    if !place.exists() && whole.exists() && !has_base_with_both(c, t, property, record.key) {
+      place = whole;
+    }
+    let written = type_of_symbol(c, property);
+    let value = remove_missing_type(c, written, c.symbols.has_flag(property, SYMBOL_OPTIONAL));
+    if !place.exists() || is_type_assignable_to(c, value, record.value) {
+      continue;
+    }
+    let texts = texts_of_conflict(c, symbol_text(c, property), value, record);
+    let number = error_with(c, place, Message::Property_0_of_type_1_is_not_assignable_to_2_index_type_3, texts);
+    let shows_name = c.tree.is(declaration, SyntaxKind::BinaryExpression) || c.tree.is(name, SyntaxKind::ComputedPropertyName);
+    if shows_name && place != declaration {
+      let text = symbol_text(c, property);
+      relate1(c, number, declaration, Message::X_0_is_declared_here, text);
+    }
+  }
+}
+
+// The name of what does not fit, its type, and the key and the type of the index signature.
+fn texts_of_conflict(c: &mut Checker, name: Vec<u8>, value: Type, info: IndexInfoRecord) -> Vec<Vec<u8>> {
+  let own = type_text(c, value);
+  let key = type_text(c, info.key);
+  let mut texts = texts3(name, own, key);
+  texts.push(type_text(c, info.value));
+  return texts;
+}
+
+// Whether one base of the interface has the property as well as the index signature, so that the check of
+// that base reports what is wrong.
+fn has_base_with_both(c: &mut Checker, t: Type, property: Symbol, key: Type) -> bool {
+  let bases = base_types_of(c, t);
+  for base in c.lists.elements(bases).iter() {
+    let has_property = property_of_object(c, *base, c.symbols.name(property)).exists();
+    if has_property && type_of_index(c, *base, key).exists() {
+      return true;
+    }
+  }
+  return false;
+}
+
+fn check_info_fits(c: &mut Checker, t: Type, checked: IndexInfo, infos: &Vec<IndexInfo>) -> void {
+  let own = own_declaration(c, t, checked);
+  let whole = interface_of(c, t);
+  let source = c.types.info(checked);
+  for info in infos.iter() {
+    let record = c.types.info(*info);
+    if *info == checked || !fits_index_key(c, source.key, record.key) {
+      continue;
+    }
+    let mut place = own;
+    if !place.exists() {
+      place = own_declaration(c, t, *info);
+    }
+    if !place.exists() && whole.exists() && !has_base_with_infos(c, t, source.key, record.key) {
+      place = whole;
+    }
+    if place.exists() && !is_type_assignable_to(c, source.value, record.value) {
+      let own_key = type_text(c, source.key);
+      let texts = texts_of_conflict(c, own_key, source.value, record);
+      error_with(c, place, Message::X_0_index_type_1_is_not_assignable_to_2_index_type_3, texts);
+    }
+  }
+}
+
+fn has_base_with_infos(c: &mut Checker, t: Type, first: Type, second: Type) -> bool {
+  let bases = base_types_of(c, t);
+  for base in c.lists.elements(bases).iter() {
+    if info_of_type(c, *base, first).exists() && type_of_index(c, *base, second).exists() {
+      return true;
+    }
+  }
+  return false;
+}

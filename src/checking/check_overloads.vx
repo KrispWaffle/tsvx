@@ -196,8 +196,8 @@ fn is_plain_name(kind: SyntaxKind) -> bool {
   return kind == SyntaxKind::Identifier || is_string_or_number(kind);
 }
 
-// The modifiers of a declaration, with those that it has because of where it is.
-fn modifiers_to_compare(c: &Checker, node: Node) -> i32 {
+/// The modifiers of a declaration, with those that it has because of where it is.
+pub fn modifiers_in_place(c: &Checker, node: Node) -> i32 {
   let mut modifiers = all_modifiers_of(&c.tree, node);
   let parent = c.tree.parent(node);
   let kind = c.tree.kind(parent);
@@ -210,7 +210,11 @@ fn modifiers_to_compare(c: &Checker, node: Node) -> i32 {
     }
     modifiers |= MODIFIER_AMBIENT;
   }
-  return modifiers & (MODIFIER_EXPORT | MODIFIER_AMBIENT | MODIFIER_PRIVATE | MODIFIER_PROTECTED | MODIFIER_ABSTRACT);
+  return modifiers;
+}
+
+fn compared_modifiers(c: &Checker, node: Node) -> i32 {
+  return modifiers_in_place(c, node) & (MODIFIER_EXPORT | MODIFIER_AMBIENT | MODIFIER_PRIVATE | MODIFIER_PROTECTED | MODIFIER_ABSTRACT);
 }
 
 // The declaration that the others are compared with.
@@ -223,14 +227,14 @@ fn check_same_modifiers(c: &mut Checker, found: &Overloads) -> void {
   let mut some = 0;
   let mut are_same = true;
   for node in found.functions.iter() {
-    let own = modifiers_to_compare(c, *node);
+    let own = compared_modifiers(c, *node);
     are_same = are_same && (*node == found.functions[0] || own == some);
     some = own;
   }
   if are_same {
     return;
   }
-  let wanted = modifiers_to_compare(c, leading_overload(&c.tree, &found.all, found.implementation));
+  let wanted = compared_modifiers(c, leading_overload(&c.tree, &found.all, found.implementation));
   for node in found.all.iter() {
     // `export` and `declare` only have to be the same in one file.
     let mut in_file = Vec<Node>::new();
@@ -240,8 +244,8 @@ fn check_same_modifiers(c: &mut Checker, found: &Overloads) -> void {
         in_file.push(*other);
       }
     }
-    let wanted_in_file = modifiers_to_compare(c, leading_overload(&c.tree, &in_file, found.implementation));
-    let own = modifiers_to_compare(c, *node);
+    let wanted_in_file = compared_modifiers(c, leading_overload(&c.tree, &in_file, found.implementation));
+    let own = compared_modifiers(c, *node);
     let other = own ^ wanted;
     let other_in_file = own ^ wanted_in_file;
     let place = name_or_node(&c.tree, *node);
@@ -305,11 +309,9 @@ fn fits_to_overload(c: &mut Checker, implementation: Signature, overload: Signat
 
 /// Checks whether all declarations of a class or an interface have the same type parameters.
 pub fn check_same_type_parameters(c: &mut Checker, symbol: Symbol) -> void {
-  let key = key1(CHECKED_TYPE_PARAMETERS, symbol.index());
-  if !c.symbols.has_many_declarations(symbol) || c.cache.has(key) {
+  if !c.symbols.has_many_declarations(symbol) || !c.cache.is_first(key1(CHECKED_TYPE_PARAMETERS, symbol.index())) {
     return;
   }
-  c.cache.put_number(key, 1);
   let mut nodes = Vec<Node>::new();
   for node in c.symbols.all_declarations(symbol).iter() {
     let kind = c.tree.kind(*node);
@@ -367,8 +369,9 @@ fn is_same_written_type(c: &mut Checker, node: Node, wanted: Type) -> bool {
 
 /// Reports index signatures for the same type of key.
 pub fn check_duplicate_index_signatures(c: &mut Checker, node: Node) -> void {
-  let symbol = index_symbol(c, symbol_of(c, node));
-  if !symbol.exists() || !c.symbols.has_many_declarations(symbol) {
+  let owner = symbol_of(c, node);
+  let symbol = index_symbol(c, owner);
+  if !symbol.exists() || !c.cache.is_first(key1(CHECKED_INDEX_SIGNATURES, symbol.index())) || !c.symbols.has_many_declarations(symbol) {
     return;
   }
   let mut keys = Vec<Type>::new();
