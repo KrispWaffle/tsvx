@@ -1,0 +1,79 @@
+// Looks up values in JSON files, such as `tsconfig.json` and `package.json`.
+import std::vec;
+import tsvx::syntax::kind;
+import tsvx::syntax::script;
+import tsvx::syntax::source_file;
+import tsvx::syntax::tree;
+import tsvx::text::bytes;
+
+pub fn parse_json_file(text: &Vec<u8>) -> SourceFile {
+  return parse_source_file(text, ParseOptions {
+    script: ScriptKind::Json,
+    is_declaration: false,
+    is_always_module: false,
+    is_module_with_jsx: false
+  });
+}
+
+/// The value of the whole file, or none when the file is empty.
+pub fn json_root(file: &SourceFile) -> Node {
+  let statement = file.tree.first(file.tree.statements(file.root));
+  return file.tree.expression(statement);
+}
+
+/// The name before the `:` of a property, or nothing when it is not a plain one.
+pub fn json_key(file: &SourceFile, property: Node) -> Vec<u8> {
+  let name = file.tree.name(property);
+  let kind = file.tree.kind(name);
+  let is_plain = kind == SyntaxKind::StringLiteral || kind == SyntaxKind::Identifier || kind == SyntaxKind::NumericLiteral || kind == SyntaxKind::NoSubstitutionTemplateLiteral;
+  return if is_plain { json_text(file, name) } else { Vec<u8>::new() };
+}
+
+/// The characters of a string.
+pub fn json_text(file: &SourceFile, value: Node) -> Vec<u8> {
+  return file.names.bytes(file.tree.text(value));
+}
+
+pub fn is_json_text(file: &SourceFile, value: Node) -> bool {
+  return file.tree.is(value, SyntaxKind::StringLiteral);
+}
+
+pub fn is_json_object(file: &SourceFile, value: Node) -> bool {
+  return file.tree.is(value, SyntaxKind::ObjectLiteralExpression);
+}
+
+pub fn is_json_array(file: &SourceFile, value: Node) -> bool {
+  return file.tree.is(value, SyntaxKind::ArrayLiteralExpression);
+}
+
+/// The value of the property with a name, or none. The last one counts when there are several.
+pub fn json_property(file: &SourceFile, object: Node, name: &Vec<u8>) -> Node {
+  let mut found = Node::none();
+  if !is_json_object(file, object) {
+    return found;
+  }
+  for property in file.tree.items(file.tree.properties(object)) {
+    if file.tree.is(property, SyntaxKind::PropertyAssignment) && &json_key(file, property) == name {
+      found = file.tree.initializer(property);
+    }
+  }
+  return found;
+}
+
+/// The value of the property with a name that the compiler knows, or none.
+pub fn json_field(file: &SourceFile, object: Node, name: *const i8) -> Node {
+  return json_property(file, object, &bytes_of(name));
+}
+
+/// The strings in an array.
+pub fn json_texts(file: &SourceFile, array: Node) -> Vec<Vec<u8>> {
+  let mut texts = Vec<Vec<u8>>::new();
+  if is_json_array(file, array) {
+    for element in file.tree.items(file.tree.elements(array)) {
+      if is_json_text(file, element) {
+        texts.push(json_text(file, element));
+      }
+    }
+  }
+  return texts;
+}

@@ -9,7 +9,8 @@ TypeScript 7.1.2. Work in progress: it does not compile a program yet.
 | Parser | Done, with the same trees and errors as TypeScript. In JavaScript files it also reads the types in JSDoc comments |
 | Binder | Done, with the same symbols, scopes, code flow and errors as TypeScript |
 | JavaScript output | The printer, the removal of types, the code for enums, namespaces and parameter properties, the CommonJS and ES module formats, and the removal of unused imports are done, with the same text and source maps as TypeScript. So is newer syntax for older versions of JavaScript, down to ES2015: `using`, `async`, `for await`, object rest and spread, `?.`, `??`, class fields, private names, static blocks, `accessor`, decorators and more. `experimentalDecorators`, `emitDecoratorMetadata`, JSX and the values of `const enum` members are done too, and all of it works for JavaScript files |
-| Modules, options, declaration files, checker | Not started |
+| Options | The command line and `tsconfig.json` are done, with the same values, files and errors as TypeScript |
+| Finding modules, declaration files, checker | Not started |
 
 ## Where the output is not the same
 
@@ -29,9 +30,15 @@ TypeScript 7.1.2 has a few bugs in its JavaScript output. For these the output h
 - `<a {...{}} />`, for targets before ES2018. TypeScript writes `Object.assign()`, which throws an error
 - `E.A` where `E` is a variable or parameter of the type `any`, in a file that also has a `const enum E`.
   TypeScript writes the value of the member of the enum
-
 - A name that is missing in a JavaScript file, as in `a = , b`. TypeScript writes `exports.` for it
-- `export { T }` in a JavaScript file where a comment declares the type `T`. TypeScript does not stop
+- `export { T }` in a JavaScript file where a comment declares the type `T`. TypeScript never
+  finishes
+
+In `tsconfig.json`, an error about an element of a list that also has a `null` points to the element
+itself. TypeScript points to one that comes before it.
+
+File systems that do not tell `a.ts` and `A.ts` apart, and the content mappers of TypeScript 7, are not
+supported.
 
 ## Folders
 
@@ -39,10 +46,10 @@ TypeScript 7.1.2 has a few bugs in its JavaScript output. For these the output h
 - `src/diagnostics/`: the messages of the compiler, and lists of errors
 - `src/syntax/`: from text to a syntax tree
 - `src/binding/`: which declaration each name belongs to, and the ways through the code
-- `src/options/`: the options of `tsconfig.json`
+- `src/options/`: the options, from the command line and `tsconfig.json`
 - `src/checking/`: what each name stands for, and the values of constants. The type checker will be here
 - `src/output/`: the changes that turn TypeScript into JavaScript, and the text of the result with its comments and source map
-- `src/files/`: reading files, and the parts of their paths
+- `src/files/`: reading files and folders, the parts of their paths, and patterns such as `src/**/*.ts`
 - `tests/`: programs that print what one part of the compiler does
 - `tools/check/`: compares those programs, and the whole compiler, with Microsoft's
 - `tools/tables.py`: writes the tables of kinds, messages and characters from TypeScript's source.

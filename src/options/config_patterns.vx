@@ -1,0 +1,380 @@
+// The lists `files`, `include` and `exclude` of `tsconfig.json`, and the files that they mean.
+import core::convert;
+import std::fs;
+import std::hash_map;
+import std::vec;
+import tsvx::diagnostics::messages;
+import tsvx::files::disk;
+import tsvx::files::kinds;
+import tsvx::files::path;
+import tsvx::files::pattern;
+import tsvx::options::compiler_options;
+import tsvx::options::option_table;
+import tsvx::options::settings;
+import tsvx::text::bytes;
+import tsvx::text::characters;
+
+pub struct PatternList {
+  // Whether the property is there. It can have a value that is not a list.
+  pub is_given: bool,
+  pub is_list: bool,
+  pub texts: Vec<Vec<u8>>,
+}
+
+pub struct ConfigPatterns {
+  pub files: PatternList,
+  pub include: PatternList,
+  pub exclude: PatternList,
+}
+
+/// A pattern that cannot mean any files.
+pub struct WrongPattern {
+  pub message: Message,
+  // The name of the property that has it.
+  pub list: Vec<u8>,
+  pub pattern: Vec<u8>,
+}
+
+impl PatternList {
+  pub fn new() -> PatternList {
+    return PatternList {
+      is_given: false,
+      is_list: false,
+      texts: Vec<Vec<u8>>::new()
+    };
+  }
+
+  fn set(self: &mut PatternList, texts: Vec<Vec<u8>>) -> void {
+    self.is_given = true;
+    self.is_list = true;
+    self.texts = texts;
+  }
+
+  /// Takes the list from an extended file, unless there is one. `way` leads to the folder of that file.
+  fn extend(self: &mut PatternList, other: &PatternList, way: &Vec<u8>) -> void {
+    if self.is_given || !other.is_list {
+      return;
+    }
+    let mut texts = Vec<Vec<u8>>::new();
+    for i in 0..other.texts.len() {
+      let text = other.texts.get_ref(i);
+      texts.push(if starts_with_folder(text) || is_rooted(text) {
+        copy_bytes(text)
+      } else {
+        joined(way, text)
+      });
+    }
+    self.set(texts);
+  }
+
+  /// The list as JSON.
+  pub fn as_json(self: &PatternList) -> Vec<u8> {
+    let mut out = bytes_of("[");
+    for i in 0..self.texts.len() {
+      if i > 0 {
+        out.push(COMMA as u8);
+      }
+      out.push(DOUBLE_QUOTE as u8);
+      let text = self.texts.get_ref(i);
+      for j in 0..text.len() {
+        let code = i32::from(text[j]);
+        if code == DOUBLE_QUOTE || code == BACKSLASH {
+          out.push(BACKSLASH as u8);
+        }
+        out.push(text[j]);
+      }
+      out.push(DOUBLE_QUOTE as u8);
+    }
+    push_all(&mut out, &bytes_of("]"));
+    return out;
+  }
+
+  /// Takes the patterns out that cannot be right.
+  fn take_out_wrong(
+    self: &mut PatternList,
+    name: *const i8,
+    folder: &Vec<u8>,
+    wrong: &mut Vec<WrongPattern>
+  ) -> void {
+    let mut right = Vec<Vec<u8>>::new();
+    let name = bytes_of(name);
+    for i in 0..self.texts.len() {
+      let text = self.texts.get_ref(i);
+      match problem_of(&name, text, folder) {
+        Option::Some(message) => {
+          wrong.push(WrongPattern {
+            message: message,
+            list: copy_bytes(&name),
+            pattern: copy_bytes(text)
+          });
+        },
+        Option::None => {
+          right.push(copy_bytes(text));
+        }
+      }
+    }
+    self.texts = with_folder(&right, folder);
+  }
+}
+
+impl ConfigPatterns {
+  pub fn new() -> ConfigPatterns {
+    return ConfigPatterns {
+      files: PatternList::new(),
+      include: PatternList::new(),
+      exclude: PatternList::new()
+    };
+  }
+
+  /// Takes over the lists of an extended file in `from`, for a file in `folder`.
+  pub fn extend(
+    self: &mut ConfigPatterns,
+    other: &ConfigPatterns,
+    from: &Vec<u8>,
+    folder: &Vec<u8>
+  ) -> void {
+    let way = relative_path(from, folder);
+    self.files.extend(&other.files, &way);
+    self.include.extend(&other.include, &way);
+    self.exclude.extend(&other.exclude, &way);
+  }
+
+  /// Without `exclude`, the folders of the output are left out. Without `include` and `files`,
+  /// everything in the folder is in the project.
+  pub fn set_defaults(self: &mut ConfigPatterns, settings: &Settings) -> void {
+    if !self.exclude.is_given && (settings.has_text(OPTION_OUT_DIR) || settings.has_text(OPTION_DECLARATION_DIR)) {
+      let mut texts = Vec<Vec<u8>>::new();
+      if settings.has_text(OPTION_OUT_DIR) {
+        texts.push(settings.text(OPTION_OUT_DIR));
+      }
+      if settings.has_text(OPTION_DECLARATION_DIR) {
+        texts.push(settings.text(OPTION_DECLARATION_DIR));
+      }
+      self.exclude.set(texts);
+    }
+    if !self.files.is_list && !self.include.is_list {
+      let mut texts = Vec<Vec<u8>>::new();
+      texts.push(bytes_of("**/*"));
+      self.include.set(texts);
+    }
+  }
+
+  /// Takes the patterns out that cannot be right, and puts `folder` where one has `${configDir}`.
+  pub fn take_out_wrong(self: &mut ConfigPatterns, folder: &Vec<u8>) -> Vec<WrongPattern> {
+    let mut wrong = Vec<WrongPattern>::new();
+    self.include.take_out_wrong("include", folder, &mut wrong);
+    self.exclude.take_out_wrong("exclude", folder, &mut wrong);
+    self.files.take_out_wrong("files", folder, &mut wrong);
+    return wrong;
+  }
+}
+
+fn problem_of(list: &Vec<u8>, pattern: &Vec<u8>, folder: &Vec<u8>) -> Option<Message> {
+  let path = absolute(pattern, folder);
+  if is_text(list, "files") {
+    return if is_network_path(&path) {
+      Option<Message>::Some(Message::Network_path_0_is_not_supported)
+    } else {
+      Option<Message>::None
+    };
+  }
+  if starts_with(&path, 0, &String::from_literal("//")) {
+    return Option<Message>::Some(Message::Network_path_0_is_not_supported);
+  }
+  let parts = split_at_code(pattern, SLASH);
+  let mut last = parts.len() - 1;
+  if last > 0 && parts.get_ref(last).len() == 0 {
+    last -= 1;
+  }
+  if is_text(list, "include") && is_text(parts.get_ref(last), "**") {
+    return Option<Message>::Some(Message::File_specification_cannot_end_in_a_recursive_directory_wildcard_Asterisk_Asterisk_Colon_0);
+  }
+  let mut has_stars = false;
+  for i in 0..parts.len() {
+    if has_stars && is_text(parts.get_ref(i), "..") {
+      return Option<Message>::Some(Message::File_specification_cannot_contain_a_parent_directory_that_appears_after_a_recursive_directory_wildcard_Asterisk_Asterisk_Colon_0);
+    }
+    has_stars = has_stars || is_text(parts.get_ref(i), "**") && i < parts.len() - 1;
+  }
+  return Option<Message>::None;
+}
+
+/// The files of a project, each once.
+struct FoundFiles {
+  paths: Vec<Vec<u8>>,
+  // Whether a file with a better extension took the place of the one with this number.
+  is_gone: Vec<bool>,
+  numbers: HashMap<Vec<u8>, i32>,
+}
+
+impl FoundFiles {
+  fn new() -> FoundFiles {
+    return FoundFiles {
+      paths: Vec<Vec<u8>>::new(),
+      is_gone: Vec<bool>::new(),
+      numbers: HashMap<Vec<u8>, i32>::new()
+    };
+  }
+
+  fn has(self: &FoundFiles, path: &Vec<u8>) -> bool {
+    return match self.numbers.get(path) {
+      Option::Some(number) => {
+        !self.is_gone[*number]
+      },
+      Option::None => {
+        false
+      }
+    };
+  }
+
+  fn add(self: &mut FoundFiles, path: &Vec<u8>) -> void {
+    if !self.has(path) {
+      let _old = self.numbers.insert(copy_bytes(path), self.paths.len());
+      self.paths.push(copy_bytes(path));
+      self.is_gone.push(false);
+    }
+  }
+
+  fn remove(self: &mut FoundFiles, path: &Vec<u8>) -> void {
+    let number = match self.numbers.get(path) {
+      Option::Some(number) => {
+        *number
+      },
+      Option::None => {
+        return;
+      }
+    };
+    self.is_gone[number] = true;
+  }
+
+  fn push_to(self: &FoundFiles, out: &mut Vec<Vec<u8>>) -> void {
+    for i in 0..self.paths.len() {
+      if !self.is_gone[i] {
+        out.push(copy_bytes(self.paths.get_ref(i)));
+      }
+    }
+  }
+}
+
+/// The extensions that stand for the same module, the best one first.
+fn extension_groups(has_javascript: bool) -> Vec<Vec<Vec<u8>>> {
+  let groups = if has_javascript {
+    bytes_of(".ts .tsx .d.ts .js .jsx,.cts .d.cts .cjs,.mts .d.mts .mjs")
+  } else {
+    bytes_of(".ts .tsx .d.ts,.cts .d.cts,.mts .d.mts")
+  };
+  let mut result = Vec<Vec<Vec<u8>>>::new();
+  let parts = split_at_code(&groups, COMMA);
+  for i in 0..parts.len() {
+    result.push(split_at_code(parts.get_ref(i), SPACE));
+  }
+  return result;
+}
+
+fn has_extension(path: &Vec<u8>, extension: &Vec<u8>) -> bool {
+  // `a.d.ts` has its own place, and is not `a.d` with `.ts`.
+  let stem = stem_length(path);
+  return part_of(path, stem, path.len()) == *extension;
+}
+
+fn with_extension(path: &Vec<u8>, extension: &Vec<u8>) -> Vec<u8> {
+  let mut changed = part_of(path, 0, stem_length(path));
+  push_all(&mut changed, extension);
+  return changed;
+}
+
+/// Adds a file that a pattern means, if there is not a better one for the same module. `a.js` is left
+/// out when there is an `a.ts`, because it is then mostly the output for it.
+fn add_matched(
+  path: &Vec<u8>,
+  group: &Vec<Vec<u8>>,
+  listed: &FoundFiles,
+  matched: &mut FoundFiles
+) -> void {
+  let mut own = 0;
+  while !has_extension(path, group.get_ref(own)) {
+    own += 1;
+  }
+  let is_javascript = has_extension(path, &bytes_of(".js")) || has_extension(path, &bytes_of(".jsx"));
+  // TypeScript also takes `a.d.mts` next to `a.mts`, but not `a.d.ts` next to `a.ts`.
+  let is_always_taken = has_extension(path, &bytes_of(".d.mts")) || has_extension(path, &bytes_of(".d.cts"));
+  for i in 0..if is_always_taken {
+    0
+  } else {
+    own
+  } {
+    // TypeScript takes `a.js` next to `a.d.ts`, and programs count on it.
+    let is_harmless = is_javascript && is_text(group.get_ref(i), ".d.ts");
+    let better = with_extension(path, group.get_ref(i));
+    if !is_harmless && (listed.has(&better) || matched.has(&better)) {
+      return;
+    }
+  }
+  for i in own + 1..group.len() {
+    matched.remove(&with_extension(path, group.get_ref(i)));
+  }
+  if !listed.has(path) {
+    matched.add(path);
+  }
+}
+
+/// The source files of a project in `folder`.
+pub fn find_project_files(
+  files: &Files,
+  patterns: &ConfigPatterns,
+  settings: &Settings,
+  folder: &Vec<u8>
+) -> Vec<Vec<u8>> {
+  let options = CompilerOptions::of(settings);
+  let mut listed = FoundFiles::new();
+  let mut matched = FoundFiles::new();
+  let mut json = FoundFiles::new();
+  for i in 0..patterns.files.texts.len() {
+    listed.add(&absolute(patterns.files.texts.get_ref(i), folder));
+  }
+  if patterns.include.texts.len() > 0 {
+    let groups = extension_groups(options.allow_js);
+    let mut wanted = Vec<Vec<u8>>::new();
+    for i in 0..groups.len() {
+      let group = groups.get_ref(i);
+      for j in 0..group.len() {
+        wanted.push(copy_bytes(group.get_ref(j)));
+      }
+    }
+    if options.resolve_json {
+      wanted.push(bytes_of(".json"));
+    }
+    let found = find_matching_files(files, folder, &patterns.include.texts, &patterns.exclude.texts, &wanted);
+    // A pattern has to say `.json` to mean such files.
+    let json_patterns = FilePatterns::new(&patterns_for_json(&patterns.include.texts), folder);
+    for i in 0..found.len() {
+      let path = found.get_ref(i);
+      if has_extension(path, &bytes_of(".json")) {
+        if json_patterns.has(path) && !listed.has(path) {
+          json.add(path);
+        }
+        continue;
+      }
+      for j in 0..groups.len() {
+        if has_text(groups.get_ref(j), &part_of(path, stem_length(path), path.len())) {
+          add_matched(path, groups.get_ref(j), &listed, &mut matched);
+        }
+      }
+    }
+  }
+  let mut all = Vec<Vec<u8>>::new();
+  listed.push_to(&mut all);
+  matched.push_to(&mut all);
+  json.push_to(&mut all);
+  return all;
+}
+
+fn patterns_for_json(patterns: &Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+  let mut wanted = Vec<Vec<u8>>::new();
+  for i in 0..patterns.len() {
+    if has_ending(patterns.get_ref(i), String::from_literal(".json")) {
+      wanted.push(copy_bytes(patterns.get_ref(i)));
+    }
+  }
+  return wanted;
+}

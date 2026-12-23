@@ -1,7 +1,11 @@
 // What the user can choose about the compiler, by the names of `tsconfig.json`.
 import core::marker;
 import std::vec;
+import tsvx::options::option_table;
+import tsvx::options::settings;
 
+/// An old version that TypeScript has no output for any more.
+pub const TARGET_ES5 : i32 = 2009;
 /// The first version of JavaScript that the output can be for.
 pub const TARGET_ES2015 : i32 = 2015;
 pub const TARGET_ES2016 : i32 = 2016;
@@ -11,6 +15,10 @@ pub const TARGET_ES2019 : i32 = 2019;
 pub const TARGET_ES2020 : i32 = 2020;
 pub const TARGET_ES2021 : i32 = 2021;
 pub const TARGET_ES2022 : i32 = 2022;
+pub const TARGET_ES2023 : i32 = 2023;
+pub const TARGET_ES2024 : i32 = 2024;
+pub const TARGET_ES2025 : i32 = 2025;
+pub const TARGET_ES2026 : i32 = 2026;
 /// The newest version that is finished.
 pub const TARGET_NEWEST : i32 = 2026;
 /// What the next version may have.
@@ -19,6 +27,10 @@ pub const TARGET_NEXT : i32 = 9999;
 /// How the output imports and exports. The numbers grow with what a format can do.
 pub const MODULE_UNSET : i32 = 0;
 pub const MODULE_COMMONJS : i32 = 1;
+/// Three formats that TypeScript has no output for any more.
+pub const MODULE_AMD : i32 = 2;
+pub const MODULE_UMD : i32 = 3;
+pub const MODULE_SYSTEM : i32 = 4;
 pub const MODULE_ES2015 : i32 = 5;
 pub const MODULE_ES2020 : i32 = 6;
 pub const MODULE_ES2022 : i32 = 7;
@@ -30,6 +42,39 @@ pub const MODULE_NODE20 : i32 = 102;
 pub const MODULE_NODE_NEXT : i32 = 199;
 /// Each import and export stays as it is written.
 pub const MODULE_PRESERVE : i32 = 200;
+
+/// How the compiler finds the file of an import.
+pub const RESOLUTION_UNSET : i32 = 0;
+/// Two old ways that TypeScript does not have any more.
+pub const RESOLUTION_CLASSIC : i32 = 1;
+pub const RESOLUTION_NODE10 : i32 = 2;
+/// As a version of Node.js does.
+pub const RESOLUTION_NODE16 : i32 = 3;
+pub const RESOLUTION_NODE_NEXT : i32 = 99;
+/// As programs do that join the files of a web site.
+pub const RESOLUTION_BUNDLER : i32 = 100;
+
+/// What makes a file a module.
+pub const DETECTION_UNSET : i32 = 0;
+/// `import` or `export`, or what its package and the options say.
+pub const DETECTION_AUTO : i32 = 1;
+/// Only `import` or `export`.
+pub const DETECTION_LEGACY : i32 = 2;
+/// Every file is one, but not the files with only declarations.
+pub const DETECTION_FORCE : i32 = 3;
+
+/// How lines end in the output.
+pub const NEW_LINE_UNSET : i32 = 0;
+pub const NEW_LINE_CRLF : i32 = 1;
+pub const NEW_LINE_LF : i32 = 2;
+
+/// The numbers for `JsxOutput`.
+pub const JSX_OFF : i32 = 0;
+pub const JSX_PRESERVE : i32 = 1;
+pub const JSX_REACT : i32 = 2;
+pub const JSX_REACT_NATIVE : i32 = 3;
+pub const JSX_REACT_JSX : i32 = 4;
+pub const JSX_REACT_JSX_DEV : i32 = 5;
 
 /// What becomes of JSX.
 pub enum JsxOutput {
@@ -84,6 +129,11 @@ pub struct CompilerOptions {
   pub rewrite_relative_import_extensions: bool,
   // Leaves `import(a)` alone, where `a` is only known when the program runs.
   pub disable_dynamic_import_extension_rewriting: bool,
+  // JavaScript files belong to the program, and they are checked.
+  pub allow_js: bool,
+  pub check_js: Choice,
+  // `import "./a.json"`
+  pub resolve_json: bool,
 }
 
 impl Copy for CompilerOptions {}
@@ -112,6 +162,39 @@ impl JsxNames {
   }
 }
 
+fn jsx_output(number: i32) -> JsxOutput {
+  if number == JSX_PRESERVE {
+    return JsxOutput::Preserve;
+  }
+  if number == JSX_REACT_NATIVE {
+    return JsxOutput::ReactNative;
+  }
+  if number == JSX_REACT {
+    return JsxOutput::React;
+  }
+  if number == JSX_REACT_JSX {
+    return JsxOutput::ReactJsx;
+  }
+  return if number == JSX_REACT_JSX_DEV { JsxOutput::ReactJsxDev } else { JsxOutput::Off };
+}
+
+/// How the files of imports are found. It follows from the format of the output when the user does not
+/// choose a way that there still is.
+pub fn resolution_kind(settings: &Settings, module: i32) -> i32 {
+  let chosen = settings.number(OPTION_MODULE_RESOLUTION);
+  if chosen > RESOLUTION_NODE10 {
+    return chosen;
+  }
+  if module == MODULE_NODE_NEXT {
+    return RESOLUTION_NODE_NEXT;
+  }
+  return if module >= MODULE_NODE16 && module <= MODULE_NODE20 {
+    RESOLUTION_NODE16
+  } else {
+    RESOLUTION_BUNDLER
+  };
+}
+
 impl CompilerOptions {
   pub fn new() -> CompilerOptions {
     return CompilerOptions {
@@ -128,8 +211,47 @@ impl CompilerOptions {
       jsx: JsxOutput::Off,
       import_helpers: false,
       rewrite_relative_import_extensions: false,
-      disable_dynamic_import_extension_rewriting: false
+      disable_dynamic_import_extension_rewriting: false,
+      allow_js: false,
+      check_js: Choice::Unset,
+      resolve_json: false
     };
+  }
+
+  /// The options as the compiler uses them, where some depend on others.
+  pub fn of(settings: &Settings) -> CompilerOptions {
+    let mut options = CompilerOptions {
+      target: if settings.has(OPTION_TARGET) {
+        settings.number(OPTION_TARGET)
+      } else {
+        TARGET_NEWEST
+      },
+      experimental_decorators: settings.is_on(OPTION_EXPERIMENTAL_DECORATORS),
+      emit_decorator_metadata: settings.is_on(OPTION_EMIT_DECORATOR_METADATA),
+      strict: settings.choice(OPTION_STRICT),
+      strict_null_checks: settings.choice(OPTION_STRICT_NULL_CHECKS),
+      isolated_modules: settings.is_on(OPTION_ISOLATED_MODULES),
+      preserve_const_enums: settings.is_on(OPTION_PRESERVE_CONST_ENUMS),
+      use_define_for_class_fields: settings.choice(OPTION_USE_DEFINE_FOR_CLASS_FIELDS),
+      verbatim_module_syntax: settings.is_on(OPTION_VERBATIM_MODULE_SYNTAX),
+      module: settings.number(OPTION_MODULE),
+      jsx: jsx_output(settings.number(OPTION_JSX)),
+      import_helpers: settings.is_on(OPTION_IMPORT_HELPERS),
+      rewrite_relative_import_extensions: settings.is_on(OPTION_REWRITE_RELATIVE_IMPORT_EXTENSIONS),
+      disable_dynamic_import_extension_rewriting: settings.is_on(OPTION_DISABLE_DYNAMIC_IMPORT_EXTENSION_REWRITING),
+      allow_js: if settings.has(OPTION_ALLOW_JS) {
+        settings.is_on(OPTION_ALLOW_JS)
+      } else {
+        settings.is_on(OPTION_CHECK_JS)
+      },
+      check_js: settings.choice(OPTION_CHECK_JS),
+      resolve_json: settings.is_on(OPTION_RESOLVE_JSON_MODULE)
+    };
+    if !settings.has(OPTION_RESOLVE_JSON_MODULE) {
+      let module = options.module_kind();
+      options.resolve_json = module == MODULE_NODE20 || module == MODULE_NODE_NEXT || resolution_kind(settings, module) == RESOLUTION_BUNDLER;
+    }
+    return options;
   }
 
   /// The format of the output. It follows from the target when the user does not choose one.

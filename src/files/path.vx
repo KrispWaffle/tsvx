@@ -2,6 +2,7 @@
 import core::convert;
 import std::string;
 import std::vec;
+import tsvx::text::bytes;
 import tsvx::text::characters;
 
 fn is_slash(code: i32) -> bool {
@@ -10,16 +11,6 @@ fn is_slash(code: i32) -> bool {
 
 fn code_at(path: &Vec<u8>, at: i32) -> i32 {
   return if at >= 0 && at < path.len() { i32::from(path[at]) } else { -1 };
-}
-
-/// Where `code` is next in a path, or -1.
-fn find_code(path: &Vec<u8>, start: i32, code: i32) -> i32 {
-  for i in start..path.len() {
-    if i32::from(path[i]) == code {
-      return i;
-    }
-  }
-  return -1;
 }
 
 /// The bytes before the root ends: `/`, `//server/`, `c:/`, `http://server/` and `file:///c:/` are
@@ -83,6 +74,165 @@ fn drive_end(path: &Vec<u8>, at: i32) -> i32 {
   }
   let is_coded = starts_with(path, at, &String::from_literal("%3a")) || starts_with(path, at, &String::from_literal("%3A"));
   return if is_coded { at + 3 } else { -1 };
+}
+
+/// Whether a path starts at a root on the disk, and not in some folder.
+pub fn is_rooted(path: &Vec<u8>) -> bool {
+  let start = code_at(path, 0);
+  return is_slash(start) || is_ascii_letter(start) && code_at(path, 1) == COLON;
+}
+
+/// Whether a path starts with `./` or `../`, or is only the dots.
+pub fn is_dotted(path: &Vec<u8>) -> bool {
+  let mut dots = 0;
+  while dots < 2 && code_at(path, dots) == DOT {
+    dots += 1;
+  }
+  return dots > 0 && (dots == path.len() || is_slash(code_at(path, dots)));
+}
+
+/// Whether a path leads to another computer. The compiler never reads such a file.
+pub fn is_network_path(path: &Vec<u8>) -> bool {
+  if !is_slash(code_at(path, 0)) {
+    return false;
+  }
+  let is_object = code_at(path, 1) == QUESTION && code_at(path, 2) == QUESTION;
+  return is_slash(code_at(path, 1)) || is_object && (path.len() == 3 || is_slash(code_at(path, 3)));
+}
+
+/// The path of `path` when it is seen from `folder`. A path with a root stays.
+pub fn joined(folder: &Vec<u8>, path: &Vec<u8>) -> Vec<u8> {
+  let mut out = Vec<u8>::with_capacity(folder.len() + path.len() + 1);
+  if root_length(path) == 0 {
+    push_with_slashes(&mut out, folder, 0, folder.len());
+    if out.len() > 0 && path.len() > 0 && code_at(&out, out.len() - 1) != SLASH {
+      out.push(SLASH as u8);
+    }
+  }
+  push_with_slashes(&mut out, path, 0, path.len());
+  return out;
+}
+
+fn push_with_slashes(out: &mut Vec<u8>, path: &Vec<u8>, from: i32, to: i32) -> void {
+  for i in from..to {
+    out.push(if i32::from(path[i]) == BACKSLASH { SLASH as u8 } else { path[i] });
+  }
+}
+
+/// The same path without `.`, without `..` where there is a folder before it, and with single
+/// slashes, but none at the end.
+pub fn plain_path(path: &Vec<u8>) -> Vec<u8> {
+  let root = root_length(path);
+  let mut out = Vec<u8>::with_capacity(path.len());
+  push_with_slashes(&mut out, path, 0, root);
+  let mut start = root;
+  while start < path.len() {
+    let mut end = start;
+    while end < path.len() && !is_slash(i32::from(path[end])) {
+      end += 1;
+    }
+    push_part(&mut out, path, start, end, root);
+    start = end + 1;
+  }
+  return out;
+}
+
+/// Goes to the part of `path` between `start` and `end`, from the path `out`.
+fn push_part(out: &mut Vec<u8>, path: &Vec<u8>, start: i32, end: i32, root: i32) -> void {
+  let size = end - start;
+  let is_dot = size == 1 && code_at(path, start) == DOT;
+  if size == 0 || is_dot {
+    return;
+  }
+  if size == 2 && code_at(path, start) == DOT && code_at(path, start + 1) == DOT {
+    let last = last_part_start(out, root);
+    let is_at_dots = out.len() - last == 2 && code_at(out, last) == DOT && code_at(out, last + 1) == DOT;
+    if out.len() > root && !is_at_dots {
+      out.truncate(if last > root { last - 1 } else { root });
+      return;
+    }
+    if root > 0 {
+      return;
+    }
+  }
+  if out.len() > root {
+    out.push(SLASH as u8);
+  }
+  push_range(out, path, start, end);
+}
+
+fn last_part_start(path: &Vec<u8>, root: i32) -> i32 {
+  let after_slash = find_last_code(path, path.len(), SLASH) + 1;
+  return if after_slash > root { after_slash } else { root };
+}
+
+/// The whole path of `path`, which can be seen from `folder`.
+pub fn absolute(path: &Vec<u8>, folder: &Vec<u8>) -> Vec<u8> {
+  return plain_path(&joined(folder, path));
+}
+
+/// The folder that a path is in. A root is in itself.
+pub fn folder_of(path: &Vec<u8>) -> Vec<u8> {
+  let root = root_length(path);
+  let mut end = path.len();
+  if end > root && is_slash(code_at(path, end - 1)) {
+    end -= 1;
+  }
+  while end > root && !is_slash(code_at(path, end - 1)) {
+    end -= 1;
+  }
+  if end > root {
+    end -= 1;
+  }
+  return part_of(path, 0, end);
+}
+
+/// Whether `path` is `folder` or somewhere in it. Both are plain paths.
+pub fn is_in_folder(path: &Vec<u8>, folder: &Vec<u8>) -> bool {
+  return common_length(path, folder) == folder.len();
+}
+
+/// How long the folder is that has both paths in it, or that is one of them.
+fn common_length(a: &Vec<u8>, b: &Vec<u8>) -> i32 {
+  let root = root_length(a);
+  let mut common = 0;
+  let mut at = 0;
+  while at < a.len() && at < b.len() && a[at] == b[at] {
+    at += 1;
+    if at == root {
+      common = root;
+    } else if at > root && (code_at(a, at) == SLASH || at == a.len()) && (code_at(b, at) == SLASH || at == b.len()) {
+      common = at;
+    }
+  }
+  return common;
+}
+
+/// The way from `folder` to `path`, such as `../a/b.ts`. It is the whole path when they have
+/// different roots. Both are plain paths.
+pub fn relative_path(path: &Vec<u8>, folder: &Vec<u8>) -> Vec<u8> {
+  let common = common_length(path, folder);
+  if common == 0 {
+    return copy_bytes(path);
+  }
+  let mut out = Vec<u8>::new();
+  let mut at = common;
+  while at < folder.len() {
+    let is_part_start = !is_slash(code_at(folder, at)) && (at == common || is_slash(code_at(folder, at - 1)));
+    if is_part_start {
+      if out.len() > 0 {
+        out.push(SLASH as u8);
+      }
+      push_text(&mut out, &String::from_literal(".."));
+    }
+    at += 1;
+  }
+  let rest = if code_at(path, common) == SLASH { common + 1 } else { common };
+  if out.len() > 0 && rest < path.len() {
+    out.push(SLASH as u8);
+  }
+  push_range(&mut out, path, rest, path.len());
+  return out;
 }
 
 /// The last part of a path. It is empty for a root.

@@ -1,0 +1,349 @@
+// Patterns for the paths of files, such as `src/**/*.ts`. A `*` stands for any part of a name, `?`
+// for one character, and `**` for any folders.
+import core::convert;
+import core::marker;
+import std::fs;
+import std::hash_set;
+import std::string;
+import std::vec;
+import tsvx::files::disk;
+import tsvx::files::path;
+import tsvx::text::bytes;
+import tsvx::text::characters;
+
+/// What a pattern is used for. The rules are not the same.
+enum PatternUse {
+  // Hidden files, packages and `.min.js` need a pattern that names them.
+  Include,
+  // The same for a folder, of which only the start of the pattern has to fit.
+  IncludeFolder,
+  // A pattern for a folder also means what is in it.
+  Exclude,
+}
+
+impl Copy for PatternUse {}
+
+pub struct FilePatterns {
+  // The parts of each pattern between the slashes.
+  patterns: Vec<Vec<Vec<u8>>>,
+}
+
+fn has_wildcard(part: &Vec<u8>) -> bool {
+  return find_code(part, 0, ASTERISK) >= 0 || find_code(part, 0, QUESTION) >= 0;
+}
+
+/// Whether a pattern names a folder, and not files.
+fn is_folder_name(part: &Vec<u8>) -> bool {
+  return !has_wildcard(part) && find_code(part, 0, DOT) < 0;
+}
+
+fn is_hidden(name: &Vec<u8>) -> bool {
+  return name.len() > 0 && i32::from(name[0]) == DOT;
+}
+
+/// Whether a folder has packages that other people wrote.
+fn is_package_folder(name: &Vec<u8>) -> bool {
+  let name = lower_case(name);
+  return is_text(&name, "node_modules") || is_text(&name, "jspm_packages") || is_text(&name, "bower_components");
+}
+
+/// Whether `text` from `at` on is like `pattern` from `pattern_at` on.
+fn fits_name(pattern: &Vec<u8>, pattern_at: i32, text: &Vec<u8>, at: i32) -> bool {
+  let mut pattern_at = pattern_at;
+  let mut at = at;
+  // The last star, and where the text after what it stands for starts.
+  let mut star = -1;
+  let mut after_star = 0;
+  while at < text.len() {
+    let code = if pattern_at < pattern.len() { i32::from(pattern[pattern_at]) } else { -1 };
+    if code == ASTERISK {
+      star = pattern_at;
+      after_star = at;
+      pattern_at += 1;
+    } else if code == QUESTION {
+      at += character_at(text, at).size;
+      pattern_at += 1;
+    } else if code == i32::from(text[at]) {
+      at += 1;
+      pattern_at += 1;
+    } else if star >= 0 {
+      after_star += character_at(text, after_star).size;
+      at = after_star;
+      pattern_at = star + 1;
+    } else {
+      return false;
+    }
+  }
+  while pattern_at < pattern.len() && i32::from(pattern[pattern_at]) == ASTERISK {
+    pattern_at += 1;
+  }
+  return pattern_at == pattern.len();
+}
+
+fn has_text_in(text: &Vec<u8>, word: String) -> bool {
+  for i in 0..text.len() {
+    if starts_with(text, i, &word) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// Whether one part of a path is like the part of a pattern, which has a wildcard.
+fn fits_part(pattern: &Vec<u8>, name: &Vec<u8>, how: PatternUse) -> bool {
+  match how {
+    PatternUse::Exclude => {},
+    _ => {
+      let first = i32::from(pattern[0]);
+      let starts_with_wildcard = first == ASTERISK || first == QUESTION;
+      if is_package_folder(name) || starts_with_wildcard && is_hidden(name) {
+        return false;
+      }
+    }
+  }
+  let is_file = match how {
+    PatternUse::Include => {
+      true
+    },
+    _ => {
+      false
+    }
+  };
+  let min = String::from_literal(".min.");
+  if is_file && name.len() >= 7 && starts_with(name, name.len() - 7, &String::from_literal(".min.js")) && !has_text_in(pattern, min) {
+    return false;
+  }
+  return fits_name(pattern, 0, name, 0);
+}
+
+fn fits(
+  pattern: &Vec<Vec<u8>>,
+  pattern_at: i32,
+  path: &Vec<Vec<u8>>,
+  at: i32,
+  how: PatternUse
+) -> bool {
+  let mut pattern_at = pattern_at;
+  let mut at = at;
+  let is_exclude = match how {
+    PatternUse::Exclude => {
+      true
+    },
+    _ => {
+      false
+    }
+  };
+  while at < path.len() {
+    if pattern_at == pattern.len() {
+      return is_exclude;
+    }
+    let part = pattern.get_ref(pattern_at);
+    let name = path.get_ref(at);
+    if is_text(part, "**") {
+      if fits(pattern, pattern_at + 1, path, at, how) {
+        return true;
+      }
+      if !is_exclude && (is_hidden(name) || is_package_folder(name)) {
+        return false;
+      }
+      at += 1;
+      continue;
+    }
+    let is_same = if has_wildcard(part) { fits_part(part, name, how) } else { part == name };
+    if !is_same {
+      return false;
+    }
+    at += 1;
+    pattern_at += 1;
+  }
+  match how {
+    PatternUse::IncludeFolder => {
+      return true;
+    },
+    _ => {}
+  }
+  while pattern_at < pattern.len() && is_text(pattern.get_ref(pattern_at), "**") {
+    pattern_at += 1;
+  }
+  return pattern_at == pattern.len();
+}
+
+impl FilePatterns {
+  /// Patterns that are seen from `folder`.
+  pub fn new(texts: &Vec<Vec<u8>>, folder: &Vec<u8>) -> FilePatterns {
+    return FilePatterns::of(texts, folder, PatternUse::Include);
+  }
+
+  fn of(texts: &Vec<Vec<u8>>, folder: &Vec<u8>, how: PatternUse) -> FilePatterns {
+    let mut patterns = Vec<Vec<Vec<u8>>>::new();
+    for i in 0..texts.len() {
+      let mut parts = split_at_code(&absolute(texts.get_ref(i), folder), SLASH);
+      let last = copy_bytes(parts.get_ref(parts.len() - 1));
+      if is_folder_name(&last) {
+        // A root ends with an empty part.
+        if last.len() == 0 {
+          let _part = parts.pop();
+        }
+        parts.push(bytes_of("**"));
+        parts.push(bytes_of("*"));
+      }
+      let is_for_files = match how {
+        PatternUse::Exclude => {
+          true
+        },
+        _ => {
+          !is_text(&last, "**")
+        }
+      };
+      if is_for_files {
+        patterns.push(parts);
+      }
+    }
+    return FilePatterns { patterns: patterns };
+  }
+
+  /// The number of the first pattern that fits, or -1.
+  fn find(self: &FilePatterns, path: &Vec<Vec<u8>>, how: PatternUse) -> i32 {
+    for i in 0..self.patterns.len() {
+      if fits(self.patterns.get_ref(i), 0, path, 0, how) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  /// Whether one of the patterns means the file.
+  pub fn has(self: &FilePatterns, path: &Vec<u8>) -> bool {
+    return self.find(&split_at_code(path, SLASH), PatternUse::Include) >= 0;
+  }
+}
+
+struct Search {
+  include: FilePatterns,
+  exclude: FilePatterns,
+  extensions: Vec<Vec<u8>>,
+  // The real paths of the folders that were visited. Links can lead in a circle.
+  visited: HashSet<Vec<u8>>,
+  // The files for each pattern.
+  found: Vec<Vec<Vec<u8>>>,
+}
+
+/// The files in `folder`, and in the folders that patterns name, that are like one of the patterns in
+/// `include` and none of those in `exclude`. Those for the first pattern come first.
+pub fn find_matching_files(
+  files: &Files,
+  folder: &Vec<u8>,
+  include: &Vec<Vec<u8>>,
+  exclude: &Vec<Vec<u8>>,
+  extensions: &Vec<Vec<u8>>
+) -> Vec<Vec<u8>> {
+  let include_patterns = FilePatterns::of(include, folder, PatternUse::Include);
+  let mut search = Search {
+    include: include_patterns,
+    exclude: FilePatterns::of(exclude, folder, PatternUse::Exclude),
+    extensions: copy_texts(extensions),
+    visited: HashSet<Vec<u8>>::new(),
+    found: Vec<Vec<Vec<u8>>>::new()
+  };
+  for _i in 0..search.include.patterns.len() {
+    search.found.push(Vec<Vec<u8>>::new());
+  }
+  let starts = folders_to_search(folder, include);
+  for i in 0..starts.len() {
+    let real = real_path(files, starts.get_ref(i));
+    search.visit(files, starts.get_ref(i), real);
+  }
+  let mut all = Vec<Vec<u8>>::new();
+  for i in 0..search.found.len() {
+    let list = search.found.get_ref(i);
+    for j in 0..list.len() {
+      all.push(copy_bytes(list.get_ref(j)));
+    }
+  }
+  return all;
+}
+
+/// The folder of the project, and the folders outside it that patterns start with.
+fn folders_to_search(folder: &Vec<u8>, include: &Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+  let mut bases = Vec<Vec<u8>>::new();
+  for i in 0..include.len() {
+    bases.push(folder_of_pattern(&absolute(include.get_ref(i), folder)));
+  }
+  sort_texts(&mut bases);
+  let mut starts = Vec<Vec<u8>>::new();
+  starts.push(copy_bytes(folder));
+  for i in 0..bases.len() {
+    let base = bases.get_ref(i);
+    let mut is_new = true;
+    for j in 0..starts.len() {
+      is_new = is_new && !is_in_folder(base, starts.get_ref(j));
+    }
+    if is_new {
+      starts.push(copy_bytes(base));
+    }
+  }
+  return starts;
+}
+
+/// The folder before the first wildcard.
+fn folder_of_pattern(pattern: &Vec<u8>) -> Vec<u8> {
+  let star = find_code(pattern, 0, ASTERISK);
+  let question = find_code(pattern, 0, QUESTION);
+  let wildcard = if star < 0 || question >= 0 && question < star { question } else { star };
+  if wildcard < 0 {
+    return if find_code(&base_name(pattern), 0, DOT) >= 0 {
+      folder_of(pattern)
+    } else {
+      copy_bytes(pattern)
+    };
+  }
+  return folder_of(&part_of(pattern, 0, find_last_code(pattern, wildcard, SLASH) + 2));
+}
+
+impl Search {
+  fn visit(self: &mut Search, files: &Files, folder: &Vec<u8>, real: Vec<u8>) -> void {
+    if self.visited.contains(&real) {
+      return;
+    }
+    let _is_new = self.visited.insert(real);
+    let listing = list_folder(files, folder);
+    let mut parts = split_at_code(folder, SLASH);
+    if parts.get_ref(parts.len() - 1).len() == 0 {
+      let _part = parts.pop();
+    }
+    for i in 0..listing.files.len() {
+      let name = listing.files.get_ref(i);
+      if !self.has_wanted_extension(name) {
+        continue;
+      }
+      parts.push(copy_bytes(name));
+      let number = self.include.find(&parts, PatternUse::Include);
+      if number >= 0 && self.exclude.find(&parts, PatternUse::Exclude) < 0 {
+        self.found[number].push(joined(folder, name));
+      }
+      let _name = parts.pop();
+    }
+    for i in 0..listing.folders.len() {
+      let name = listing.folders.get_ref(i);
+      parts.push(copy_bytes(name));
+      let is_wanted = self.exclude.find(&parts, PatternUse::Exclude) < 0 && self.include.find(&parts, PatternUse::IncludeFolder) >= 0;
+      if is_wanted {
+        let path = joined(folder, name);
+        let real = real_path(files, &path);
+        self.visit(files, &path, real);
+      }
+      let _name = parts.pop();
+    }
+  }
+
+  fn has_wanted_extension(self: &Search, name: &Vec<u8>) -> bool {
+    for i in 0..self.extensions.len() {
+      let extension = self.extensions.get_ref(i);
+      let start = name.len() - extension.len();
+      if start >= 0 && part_of(name, start, name.len()) == *extension {
+        return true;
+      }
+    }
+    return false;
+  }
+}

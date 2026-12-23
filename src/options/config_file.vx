@@ -1,0 +1,923 @@
+// Reads `tsconfig.json`, together with the files that it extends.
+import core::convert;
+import core::result;
+import std::fs;
+import std::string;
+import std::vec;
+import tsvx::diagnostics::diagnostic;
+import tsvx::diagnostics::messages;
+import tsvx::diagnostics::sources;
+import tsvx::files::disk;
+import tsvx::files::kinds;
+import tsvx::files::path;
+import tsvx::files::read;
+import tsvx::options::config_folder;
+import tsvx::options::config_patterns;
+import tsvx::options::library_names;
+import tsvx::options::option_table;
+import tsvx::options::option_values;
+import tsvx::options::settings;
+import tsvx::syntax::json_file;
+import tsvx::syntax::kind;
+import tsvx::syntax::source_file;
+import tsvx::syntax::tree;
+import tsvx::syntax::trivia;
+import tsvx::text::bytes;
+import tsvx::text::characters;
+import tsvx::text::number;
+
+/// Another project that a project needs.
+pub struct Reference {
+  pub path: Vec<u8>,
+  // The path as the user wrote it.
+  pub written: Vec<u8>,
+  pub is_circular: bool,
+}
+
+/// What `tsconfig.json` says.
+pub struct ConfigFile {
+  pub path: Vec<u8>,
+  pub settings: Settings,
+  pub patterns: ConfigPatterns,
+  pub references: Vec<Reference>,
+  // The source files of the project.
+  pub files: Vec<Vec<u8>>,
+}
+
+struct ConfigReader {
+  table: Vec<OptionInfo>,
+  libraries: Vec<LibraryName>,
+  errors: Vec<Diagnostic>,
+  // The files that are being read, each extended by the one before it.
+  open: Vec<Vec<u8>>,
+}
+
+/// One of the files, when it is being read.
+struct OpenConfig {
+  json: SourceFile,
+  // Its number among the sources.
+  number: i32,
+  text: Vec<u8>,
+  path: Vec<u8>,
+  folder: Vec<u8>,
+  extended: Vec<Vec<u8>>,
+}
+
+/// What an option of `tsconfig.json` belongs to.
+enum Section {
+  CompilerOptions,
+  TypeAcquisition,
+}
+
+impl Copy for Section {}
+
+/// Reads the file at `path`. The options of the command line count more than those of the file. Gives
+/// none when the file cannot be read.
+pub fn read_config_file(
+  files: &Files,
+  path: &Vec<u8>,
+  command_line: &Settings,
+  sources: &mut Sources,
+  errors: &mut Vec<Diagnostic>
+) -> Option<ConfigFile> {
+  let mut reader = ConfigReader {
+    table: all_options(),
+    libraries: library_names(),
+    errors: Vec<Diagnostic>::new(),
+    open: Vec<Vec<u8>>::new()
+  };
+  let text = match read_source(files, path) {
+    Result::Ok(text) => {
+      text
+    },
+    Result::Err(_) => {
+      errors.push(Diagnostic::about(Message::Cannot_read_file_0, 0, 0, copy_bytes(path)));
+      return Option<ConfigFile>::None;
+    }
+  };
+  let open = open_config(path, text, sources);
+  reader.take_syntax_errors(&open);
+  let mut config = reader.read(files, &open, sources);
+  config.settings.take_from(command_line);
+  config.settings.config_file = copy_bytes(path);
+  let folder = &open.folder;
+  fill_in_folder(&mut config.settings, &reader.table, folder);
+  config.references = reader.read_references(&open);
+  reader.finish_patterns(files, &mut config, &open);
+  for i in 0..reader.errors.len() {
+    errors.push(reader.errors.get_ref(i).copy());
+  }
+  return Option<ConfigFile>::Some(config);
+}
+
+fn open_config(path: &Vec<u8>, text: Vec<u8>, sources: &mut Sources) -> OpenConfig {
+  let json = parse_json_file(&text);
+  return OpenConfig {
+    json: json,
+    number: sources.add(copy_bytes(path), copy_bytes(&text)),
+    text: text,
+    path: copy_bytes(path),
+    folder: folder_of(path),
+    extended: Vec<Vec<u8>>::new()
+  };
+}
+
+/// What the options are before the file says something.
+fn first_settings(path: &Vec<u8>) -> Settings {
+  let mut settings = Settings::new();
+  if is_text(&base_name(path), "jsconfig.json") {
+    settings.set_flag(OPTION_ALLOW_JS, true);
+    settings.set_flag(OPTION_NO_EMIT, true);
+    settings.set_flag(OPTION_SKIP_LIB_CHECK, true);
+    settings.set_number(OPTION_MAX_NODE_MODULE_JS_DEPTH, 2);
+  }
+  return settings;
+}
+
+/// The paths that start with `${configDir}` are seen from the folder of the first file.
+fn fill_in_folder(settings: &mut Settings, table: &Vec<OptionInfo>, folder: &Vec<u8>) -> void {
+  for option in 0..OPTION_COUNT {
+    let is_path = match table.get_ref(option).kind {
+      OptionKind::Path => {
+        true
+      },
+      OptionKind::Paths => {
+        true
+      },
+      _ => {
+        false
+      }
+    };
+    if is_path && settings.has(option) {
+      let filled = with_folder(settings.texts(option), folder);
+      settings.set_texts(option, filled);
+    }
+  }
+  settings.fill_in_paths(folder);
+}
+
+/// Whether the value of an option has the right type.
+fn has_kind(json: &SourceFile, value: Node, kind: OptionKind) -> bool {
+  let found = json.tree.kind(value);
+  return match kind {
+    OptionKind::Flag => {
+      found == SyntaxKind::TrueKeyword || found == SyntaxKind::FalseKeyword
+    },
+    OptionKind::Number => {
+      found == SyntaxKind::NumericLiteral || found == SyntaxKind::PrefixUnaryExpression
+    },
+    OptionKind::Text => {
+      found == SyntaxKind::StringLiteral
+    },
+    OptionKind::Path => {
+      found == SyntaxKind::StringLiteral
+    },
+    OptionKind::Choice => {
+      found == SyntaxKind::StringLiteral
+    },
+    OptionKind::Object => {
+      found == SyntaxKind::ObjectLiteralExpression
+    },
+    _ => {
+      found == SyntaxKind::ArrayLiteralExpression
+    }
+  };
+}
+
+/// The whole part of a number.
+fn number_of(json: &SourceFile, value: Node) -> i32 {
+  let is_negative = json.tree.is(value, SyntaxKind::PrefixUnaryExpression);
+  let digits = json_text(json, if is_negative { json.tree.operand(value) } else { value });
+  let number = number_from_text(&digits, 0, digits.len()) as i32;
+  return if is_negative { -number } else { number };
+}
+
+fn is_null_value(json: &SourceFile, value: Node) -> bool {
+  return json.tree.is(value, SyntaxKind::NullKeyword);
+}
+
+/// Whether a value is one that JSON has, and not some other expression.
+fn is_json_value(json: &SourceFile, value: Node) -> bool {
+  let kind = json.tree.kind(value);
+  if kind == SyntaxKind::PrefixUnaryExpression {
+    return json.tree.token(value) == SyntaxKind::MinusToken && json.tree.is(json.tree.operand(value), SyntaxKind::NumericLiteral);
+  }
+  let is_word = kind == SyntaxKind::NullKeyword || kind == SyntaxKind::TrueKeyword || kind == SyntaxKind::FalseKeyword;
+  let is_literal = kind == SyntaxKind::NumericLiteral || kind == SyntaxKind::StringLiteral;
+  return is_word || is_literal || kind == SyntaxKind::ArrayLiteralExpression || kind == SyntaxKind::ObjectLiteralExpression;
+}
+
+/// Whether something in a list is a value other than `null`. An empty list counts too.
+fn has_values(json: &SourceFile, array: Node) -> bool {
+  let elements = json.tree.elements(array);
+  for element in json.tree.items(elements) {
+    if is_json_value(json, element) && !is_null_value(json, element) {
+      return true;
+    }
+  }
+  return json.tree.count(elements) == 0;
+}
+
+fn two(first: Vec<u8>, second: Vec<u8>) -> Vec<Vec<u8>> {
+  let mut arguments = Vec<Vec<u8>>::new();
+  arguments.push(first);
+  arguments.push(second);
+  return arguments;
+}
+
+fn one(argument: Vec<u8>) -> Vec<Vec<u8>> {
+  let mut arguments = Vec<Vec<u8>>::new();
+  arguments.push(argument);
+  return arguments;
+}
+
+impl ConfigReader {
+  /// Adds an error about a node of the file, or about no place when there is no node.
+  fn report(
+    self: &mut ConfigReader,
+    open: &OpenConfig,
+    node: Node,
+    message: Message,
+    arguments: Vec<Vec<u8>>
+  ) -> void {
+    self.report_all(open, node, Diagnostic::general(message, arguments));
+  }
+
+  fn report_all(self: &mut ConfigReader, open: &OpenConfig, node: Node, error: Diagnostic) -> void {
+    if !node.exists() {
+      self.errors.push(error);
+      return;
+    }
+    let end = open.json.tree.end(node);
+    // The parser makes up what is missing, and that has no characters.
+    let is_missing = open.json.tree.start(node) == end;
+    let start = if is_missing { end } else { skip_trivia(&open.text, open.json.tree.start(node)) };
+    let mut placed = Diagnostic::with(error.message, start, end - start, copy_texts(&error.arguments));
+    placed.file = open.number;
+    self.errors.push(placed);
+  }
+
+  /// Adds an error about something that JSON does not have.
+  fn report_code(
+    self: &mut ConfigReader,
+    open: &OpenConfig,
+    node: Node,
+    message: Message,
+    arguments: Vec<Vec<u8>>
+  ) -> void {
+    let start = open.json.tree.start(node);
+    let mut placed = Diagnostic::with(message, start, open.json.tree.end(node) - start, arguments);
+    placed.file = open.number;
+    self.errors.push(placed);
+  }
+
+  fn report_type(
+    self: &mut ConfigReader,
+    open: &OpenConfig,
+    value: Node,
+    name: Vec<u8>,
+    type_text: Vec<u8>
+  ) -> void {
+    let message = Message::Compiler_option_0_requires_a_value_of_type_1;
+    if is_json_value(&open.json, value) {
+      self.report(open, value, message, two(name, type_text));
+    } else {
+      self.report_code(open, value, message, two(name, type_text));
+    }
+  }
+
+  fn take_syntax_errors(self: &mut ConfigReader, open: &OpenConfig) -> void {
+    for i in 0..open.json.errors.len() {
+      let mut error = open.json.errors.get(i).copy();
+      error.file = open.number;
+      self.errors.push(error);
+    }
+  }
+
+  /// Reads one file, and the files that it extends.
+  fn read(
+    self: &mut ConfigReader,
+    files: &Files,
+    open: &OpenConfig,
+    sources: &mut Sources
+  ) -> ConfigFile {
+    let mut config = ConfigFile {
+      path: copy_bytes(&open.path),
+      settings: first_settings(&open.path),
+      patterns: ConfigPatterns::new(),
+      references: Vec<Reference>::new(),
+      files: Vec<Vec<u8>>::new()
+    };
+    let mut extended = Vec<Vec<u8>>::new();
+    let root = self.root_object(open);
+    if root.exists() {
+      let first_loose = self.read_root(files, open, root, &mut config, &mut extended);
+      if first_loose.exists() && !json_field(&open.json, root, "compilerOptions").exists() {
+        let name = json_text(&open.json, first_loose);
+        self.report(open, first_loose, Message::X_0_should_be_set_inside_the_compilerOptions_object_of_the_config_json_file, one(name));
+      }
+    }
+    if extended.is_empty() {
+      return config;
+    }
+    self.open.push(copy_bytes(&open.path));
+    let mut settings = Settings::new();
+    for i in 0..extended.len() {
+      self.extend(files, extended.get_ref(i), &open.folder, &mut settings, &mut config.patterns, sources);
+    }
+    let _path = self.open.pop();
+    settings.take_from(&config.settings);
+    config.settings = settings;
+    return config;
+  }
+
+  /// The object that the file has to be. After an error it can be in an array.
+  fn root_object(self: &mut ConfigReader, open: &OpenConfig) -> Node {
+    let json = &open.json;
+    let root = json_root(json);
+    if !root.exists() || is_json_object(json, root) {
+      return root;
+    }
+    if is_json_array(json, root) {
+      let elements = json.tree.elements(root);
+      for i in 0..json.tree.count(elements) {
+        if is_json_object(json, json.tree.item(elements, i)) {
+          return json.tree.item(elements, i);
+        }
+      }
+    }
+    let is_for_javascript = is_text(&base_name(&open.path), "jsconfig.json");
+    let name = if is_for_javascript {
+      bytes_of("jsconfig.json")
+    } else {
+      bytes_of("tsconfig.json")
+    };
+    self.report(open, root, Message::The_root_value_of_a_0_file_must_be_an_object, one(name));
+    return Node::none();
+  }
+
+  /// Reads the properties of the whole file. Gives the name of the first one that belongs into
+  /// `compilerOptions`.
+  fn read_root(
+    self: &mut ConfigReader,
+    files: &Files,
+    open: &OpenConfig,
+    root: Node,
+    config: &mut ConfigFile,
+    extended: &mut Vec<Vec<u8>>
+  ) -> Node {
+    let json = &open.json;
+    let mut first_loose = Node::none();
+    let properties = json.tree.properties(root);
+    for i in 0..json.tree.count(properties) {
+      let property = json.tree.item(properties, i);
+      if !json.tree.is(property, SyntaxKind::PropertyAssignment) {
+        self.report_code(open, property, Message::Property_assignment_expected, Vec<Vec<u8>>::new());
+        continue;
+      }
+      let key = json_key(json, property);
+      let value = json.tree.initializer(property);
+      if is_text(&key, "compilerOptions") {
+        self.read_section(open, value, Section::CompilerOptions, &mut config.settings);
+      } else if is_text(&key, "typeAcquisition") {
+        self.read_section(open, value, Section::TypeAcquisition, &mut config.settings);
+      } else if is_text(&key, "extends") {
+        self.read_extends(files, open, value, extended);
+      } else if is_text(&key, "files") {
+        self.read_patterns(open, value, key, &mut config.patterns.files);
+      } else if is_text(&key, "include") {
+        self.read_patterns(open, value, key, &mut config.patterns.include);
+      } else if is_text(&key, "exclude") {
+        self.read_patterns(open, value, key, &mut config.patterns.exclude);
+      } else if is_text(&key, "references") || is_text(&key, "contentMappers") {
+        self.check_objects(open, value, key);
+      } else if is_text(&key, "compileOnSave") {
+        if !is_null_value(json, value) && !has_kind(json, value, OptionKind::Flag) {
+          self.report_type(open, value, key, bytes_of("boolean"));
+        }
+      } else if is_text(&key, "excludes") {
+        self.report(open, json.tree.name(property), Message::Unknown_option_excludes_Did_you_mean_exclude, Vec<Vec<u8>>::new());
+      } else if !first_loose.exists() && self.is_loose_option(&key) {
+        first_loose = json.tree.name(property);
+      }
+    }
+    return first_loose;
+  }
+
+  /// Whether the name is that of an option of the compiler that is not only for the command line.
+  fn is_loose_option(self: &ConfigReader, key: &Vec<u8>) -> bool {
+    let option = find_option(&self.table, key);
+    return option >= OPTION_ALL && &self.table.get_ref(option).name == key;
+  }
+
+  fn read_section(
+    self: &mut ConfigReader,
+    open: &OpenConfig,
+    value: Node,
+    section: Section,
+    settings: &mut Settings
+  ) -> void {
+    let json = &open.json;
+    if is_null_value(json, value) {
+      return;
+    }
+    if !is_json_object(json, value) {
+      let name = match section {
+        Section::CompilerOptions => {
+          bytes_of("compilerOptions")
+        },
+        Section::TypeAcquisition => {
+          bytes_of("typeAcquisition")
+        }
+      };
+      self.report_type(open, value, name, bytes_of("object"));
+      return;
+    }
+    let properties = json.tree.properties(value);
+    for i in 0..json.tree.count(properties) {
+      let property = json.tree.item(properties, i);
+      if !json.tree.is(property, SyntaxKind::PropertyAssignment) {
+        self.report_code(open, property, Message::Property_assignment_expected, Vec<Vec<u8>>::new());
+        continue;
+      }
+      match section {
+        Section::CompilerOptions => {
+          self.read_option(open, property, settings);
+        },
+        Section::TypeAcquisition => {
+          self.check_type_acquisition(open, property);
+        }
+      }
+    }
+  }
+
+  /// Only editors use this section. The compiler checks that it has no mistakes.
+  fn check_type_acquisition(self: &mut ConfigReader, open: &OpenConfig, property: Node) -> void {
+    let json = &open.json;
+    let key = json_key(json, property);
+    let value = json.tree.initializer(property);
+    if is_null_value(json, value) {
+      return;
+    }
+    if is_text(&key, "enable") || is_text(&key, "disableFilenameBasedTypeAcquisition") {
+      if !has_kind(json, value, OptionKind::Flag) {
+        self.report_type(open, value, key, bytes_of("boolean"));
+      }
+    } else if is_text(&key, "include") || is_text(&key, "exclude") {
+      let mut list = PatternList::new();
+      self.read_patterns(open, value, key, &mut list);
+    } else {
+      self.report(open, json.tree.name(property), Message::Unknown_type_acquisition_option_0, one(key));
+    }
+  }
+
+  /// Reads one of the options of the compiler.
+  fn read_option(
+    self: &mut ConfigReader,
+    open: &OpenConfig,
+    property: Node,
+    settings: &mut Settings
+  ) -> void {
+    let json = &open.json;
+    let key = json_key(json, property);
+    let value = json.tree.initializer(property);
+    let found = find_option(&self.table, &key);
+    if key.len() == 0 {
+      // The parser has said that this cannot be a name.
+      return;
+    }
+    if found < 0 || self.table.get_ref(found).name != key {
+      if is_json_value(json, value) && !is_null_value(json, value) {
+        self.report_unknown(open, json.tree.name(property), key, found);
+      }
+      return;
+    }
+    let kind = kind_of(&self.table, found);
+    let place = place_of(&self.table, found);
+    match place {
+      OptionPlace::CommandLine => {
+        self.report(open, json.tree.name(property), Message::Option_0_can_only_be_specified_on_command_line, one(key));
+        return;
+      },
+      _ => {}
+    }
+    if is_null_value(json, value) {
+      settings.set_null(found);
+      return;
+    }
+    if !is_json_value(json, value) || !has_kind(json, value, kind) {
+      self.report_type(open, value, key, kind_text(kind));
+      return;
+    }
+    self.read_value(open, value, found, kind, settings);
+  }
+
+  fn report_unknown(
+    self: &mut ConfigReader,
+    open: &OpenConfig,
+    name: Node,
+    key: Vec<u8>,
+    found: i32
+  ) -> void {
+    let guess = if found >= 0 { found } else { guess_option(&self.table, &key) };
+    if guess >= 0 {
+      let better = copy_bytes(&self.table.get_ref(guess).name);
+      self.report(open, name, Message::Unknown_compiler_option_0_Did_you_mean_1, two(key, better));
+    } else {
+      self.report(open, name, Message::Unknown_compiler_option_0, one(key));
+    }
+  }
+
+  fn read_value(
+    self: &mut ConfigReader,
+    open: &OpenConfig,
+    value: Node,
+    option: i32,
+    kind: OptionKind,
+    settings: &mut Settings
+  ) -> void {
+    let json = &open.json;
+    match kind {
+      OptionKind::Flag => {
+        settings.set_flag(option, json.tree.is(value, SyntaxKind::TrueKeyword));
+      },
+      OptionKind::Number => {
+        settings.set_number(option, number_of(json, value));
+      },
+      OptionKind::Text => {
+        settings.set_text(option, json_text(json, value));
+      },
+      OptionKind::Path => {
+        let path = json_text(json, value);
+        if is_network_path(&absolute(&path, &open.folder)) {
+          self.report(open, value, Message::Network_path_0_is_not_supported, one(path));
+        } else {
+          settings.set_text(option, seen_from(&path, &open.folder));
+        }
+      },
+      OptionKind::Choice => {
+        let word = json_text(json, value);
+        let number = find_choice(option, &word);
+        if number >= 0 {
+          settings.set_number(option, number);
+        } else if word.len() > 0 {
+          self.report_all(open, value, wrong_choice(&self.table, option));
+        }
+      },
+      OptionKind::Object => {
+        settings.set_paths(read_mappings(json, value), copy_bytes(&open.folder));
+      },
+      _ => {
+        self.read_list(open, value, option, kind, settings);
+      }
+    }
+  }
+
+  fn read_list(
+    self: &mut ConfigReader,
+    open: &OpenConfig,
+    value: Node,
+    option: i32,
+    kind: OptionKind,
+    settings: &mut Settings
+  ) -> void {
+    let json = &open.json;
+    let mut texts = Vec<Vec<u8>>::new();
+    let elements = json.tree.elements(value);
+    for i in 0..json.tree.count(elements) {
+      let element = json.tree.item(elements, i);
+      if is_null_value(json, element) {
+        continue;
+      }
+      let is_right = match kind {
+        OptionKind::Objects => {
+          is_json_object(json, element)
+        },
+        _ => {
+          is_json_text(json, element)
+        }
+      };
+      if !is_json_value(json, element) {
+        self.report_type(open, element, copy_bytes(&self.table.get_ref(option).name), kind_text(kind));
+        continue;
+      }
+      if !is_right {
+        self.report_type(open, element, name_of_element(&self.table, option), type_of_element(kind));
+        continue;
+      }
+      let text = json_text(json, element);
+      match kind {
+        OptionKind::Libraries => {
+          let file = find_library(&self.libraries, &trim(&text));
+          if file.len() > 0 {
+            texts.push(file);
+          } else if text.len() > 0 {
+            self.report_all(open, element, wrong_library(&self.libraries));
+          }
+        },
+        OptionKind::Paths => {
+          if is_network_path(&absolute(&text, &open.folder)) {
+            self.report(open, element, Message::Network_path_0_is_not_supported, one(text));
+          } else {
+            texts.push(seen_from(&text, &open.folder));
+          }
+        },
+        _ => {
+          // Only in this list an empty text means something.
+          if text.len() > 0 || option == OPTION_MODULE_SUFFIXES {
+            texts.push(text);
+          }
+        }
+      }
+    }
+    if has_values(json, value) {
+      settings.set_texts(option, texts);
+    }
+  }
+
+  /// Reads `files`, `include` or `exclude`.
+  fn read_patterns(
+    self: &mut ConfigReader,
+    open: &OpenConfig,
+    value: Node,
+    name: Vec<u8>,
+    list: &mut PatternList
+  ) -> void {
+    let json = &open.json;
+    if is_null_value(json, value) {
+      list.is_given = true;
+      return;
+    }
+    if !is_json_array(json, value) {
+      list.is_given = true;
+      self.report_type(open, value, name, bytes_of("Array"));
+      return;
+    }
+    list.is_given = true;
+    list.is_list = has_values(json, value);
+    let elements = json.tree.elements(value);
+    for i in 0..json.tree.count(elements) {
+      let element = json.tree.item(elements, i);
+      if is_json_text(json, element) {
+        list.texts.push(json_text(json, element));
+      } else if !is_null_value(json, element) {
+        let is_other = !is_json_value(json, element);
+        self.report_type(open, element, copy_bytes(&name), if is_other {
+          bytes_of("Array")
+        } else {
+          bytes_of("string")
+        });
+      }
+    }
+  }
+
+  fn check_objects(self: &mut ConfigReader, open: &OpenConfig, value: Node, name: Vec<u8>) -> void {
+    let json = &open.json;
+    if is_null_value(json, value) {
+      return;
+    }
+    if !is_json_array(json, value) {
+      self.report_type(open, value, name, bytes_of("Array"));
+      return;
+    }
+    let elements = json.tree.elements(value);
+    for i in 0..json.tree.count(elements) {
+      let element = json.tree.item(elements, i);
+      if !is_json_object(json, element) && !is_null_value(json, element) {
+        self.report_type(open, element, copy_bytes(&name), bytes_of("object"));
+      }
+    }
+  }
+
+  /// Reads `extends`, and finds the files that it names.
+  fn read_extends(
+    self: &mut ConfigReader,
+    files: &Files,
+    open: &OpenConfig,
+    value: Node,
+    extended: &mut Vec<Vec<u8>>
+  ) -> void {
+    let json = &open.json;
+    if is_json_text(json, value) {
+      self.find_extended(files, open, value, extended);
+      return;
+    }
+    if !is_json_array(json, value) {
+      self.report_type(open, value, bytes_of("extends"), bytes_of("string or Array"));
+      return;
+    }
+    let elements = json.tree.elements(value);
+    for i in 0..json.tree.count(elements) {
+      let element = json.tree.item(elements, i);
+      if is_json_text(json, element) {
+        self.find_extended(files, open, element, extended);
+      } else if !is_null_value(json, element) {
+        self.report_type(open, element, bytes_of("extends"), bytes_of("string"));
+      }
+    }
+  }
+
+  fn find_extended(
+    self: &mut ConfigReader,
+    files: &Files,
+    open: &OpenConfig,
+    value: Node,
+    extended: &mut Vec<Vec<u8>>
+  ) -> void {
+    let written = json_text(&open.json, value);
+    let mut path = absolute(&written, &open.folder);
+    if is_network_path(&path) {
+      self.report(open, value, Message::Network_path_0_is_not_supported, one(written));
+      return;
+    }
+    if is_rooted(&written) || is_dotted(&written) && written.len() > 2 {
+      if !has_file(files, &path) && !has_ending(&path, String::from_literal(".json")) {
+        push_all(&mut path, &bytes_of(".json"));
+        if !has_file(files, &path) {
+          self.report(open, value, Message::File_0_not_found, one(written));
+          return;
+        }
+      }
+      extended.push(path);
+      return;
+    }
+    if written.len() == 0 {
+      self.report(open, value, Message::Compiler_option_0_cannot_be_given_an_empty_string, one(bytes_of("extends")));
+    } else {
+      self.report(open, value, Message::File_0_not_found, one(written));
+    }
+  }
+
+  /// Takes over what the file at `path` says, for a file in `folder`.
+  fn extend(
+    self: &mut ConfigReader,
+    files: &Files,
+    path: &Vec<u8>,
+    folder: &Vec<u8>,
+    settings: &mut Settings,
+    patterns: &mut ConfigPatterns,
+    sources: &mut Sources
+  ) -> void {
+    let text = match read_source(files, path) {
+      Result::Ok(text) => {
+        text
+      },
+      Result::Err(_) => {
+        self.errors.push(Diagnostic::about(Message::Cannot_read_file_0, 0, 0, copy_bytes(path)));
+        return;
+      }
+    };
+    let open = open_config(path, text, sources);
+    if open.json.errors.len() > 0 {
+      self.take_syntax_errors(&open);
+      return;
+    }
+    if has_text(&self.open, path) {
+      self.report_circle(path);
+      return;
+    }
+    let config = self.read(files, &open, sources);
+    settings.take_from(&config.settings);
+    patterns.extend(&config.patterns, &open.folder, folder);
+  }
+
+  fn report_circle(self: &mut ConfigReader, path: &Vec<u8>) -> void {
+    let mut way = Vec<u8>::new();
+    let mut is_in_circle = false;
+    for i in 0..self.open.len() {
+      is_in_circle = is_in_circle || self.open.get_ref(i) == path;
+      if is_in_circle {
+        push_all(&mut way, self.open.get_ref(i));
+        push_all(&mut way, &bytes_of(" -> "));
+      }
+    }
+    push_all(&mut way, path);
+    self.errors.push(Diagnostic::about(Message::Circularity_detected_while_resolving_configuration_Colon_0, 0, 0, way));
+  }
+
+  /// Reads the projects that the first file needs. They are not taken over from other files.
+  fn read_references(self: &mut ConfigReader, open: &OpenConfig) -> Vec<Reference> {
+    let json = &open.json;
+    let mut references = Vec<Reference>::new();
+    let list = json_field(json, json_root(json), "references");
+    if !is_json_array(json, list) {
+      return references;
+    }
+    let elements = json.tree.elements(list);
+    for i in 0..json.tree.count(elements) {
+      let element = json.tree.item(elements, i);
+      if !is_json_object(json, element) {
+        continue;
+      }
+      let path = json_field(json, element, "path");
+      let circular = json_field(json, element, "circular");
+      let place = if path.exists() { path } else { element };
+      let written = if is_json_text(json, path) { json_text(json, path) } else { Vec<u8>::new() };
+      if !is_json_text(json, path) {
+        self.report_type(open, place, bytes_of("reference.path"), bytes_of("string"));
+      } else if written.len() == 0 {
+        self.report(open, place, Message::Compiler_option_0_cannot_be_given_an_empty_string, one(bytes_of("reference.path")));
+      } else if is_network_path(&absolute(&written, &open.folder)) {
+        self.report(open, place, Message::Network_path_0_is_not_supported, one(written));
+      } else {
+        if circular.exists() && !has_kind(json, circular, OptionKind::Flag) {
+          self.report_type(open, circular, bytes_of("reference.circular"), bytes_of("boolean"));
+        }
+        references.push(Reference {
+          path: absolute(&written, &open.folder),
+          written: written,
+          is_circular: json.tree.is(circular, SyntaxKind::TrueKeyword)
+        });
+      }
+    }
+    return references;
+  }
+
+  /// Checks which files the project has, and finds them.
+  fn finish_patterns(
+    self: &mut ConfigReader,
+    files: &Files,
+    config: &mut ConfigFile,
+    open: &OpenConfig
+  ) -> void {
+    let json = &open.json;
+    let root = json_root(json);
+    let references = json_field(json, root, "references");
+    let has_references = is_json_array(json, references) && json.tree.count(json.tree.elements(references)) > 0;
+    let extends = json_field(json, root, "extends");
+    let extends_nothing = !extends.exists() || is_null_value(json, extends);
+    if config.patterns.files.is_list && config.patterns.files.texts.is_empty() && !has_references && extends_nothing {
+      self.report(open, json_field(json, root, "files"), Message::The_files_list_in_config_file_0_is_empty, one(copy_bytes(&open.path)));
+    }
+    config.patterns.set_defaults(&config.settings);
+    let include = config.patterns.include.as_json();
+    let exclude = config.patterns.exclude.as_json();
+    let wrong = config.patterns.take_out_wrong(&open.folder);
+    for i in 0..wrong.len() {
+      let error = wrong.get_ref(i);
+      let list = json_property(json, root, &error.list);
+      let place = find_text(json, list, &error.pattern);
+      self.report(open, place, error.message, one(copy_bytes(&error.pattern)));
+    }
+    config.files = find_project_files(files, &config.patterns, &config.settings, &open.folder);
+    let can_have_none = config.patterns.files.is_given || references.exists();
+    if config.files.is_empty() && !can_have_none {
+      let mut arguments = one(copy_bytes(&open.path));
+      arguments.push(include);
+      arguments.push(exclude);
+      self.errors.push(Diagnostic::general(Message::No_inputs_were_found_in_config_file_0_Specified_include_paths_were_1_and_exclude_paths_were_2, arguments));
+    }
+  }
+}
+
+/// The string in an array with these characters, or none.
+fn find_text(json: &SourceFile, array: Node, text: &Vec<u8>) -> Node {
+  if is_json_array(json, array) {
+    for element in json.tree.items(json.tree.elements(array)) {
+      if is_json_text(json, element) && &json_text(json, element) == text {
+        return element;
+      }
+    }
+  }
+  return Node::none();
+}
+
+/// Reads the option `paths`.
+fn read_mappings(json: &SourceFile, object: Node) -> Vec<PathMapping> {
+  let mut mappings = Vec<PathMapping>::new();
+  for property in json.tree.items(json.tree.properties(object)) {
+    if json.tree.is(property, SyntaxKind::PropertyAssignment) {
+      mappings.push(PathMapping {
+        pattern: json_key(json, property),
+        targets: json_texts(json, json.tree.initializer(property))
+      });
+    }
+  }
+  return mappings;
+}
+
+/// What messages call an element of a list.
+fn name_of_element(table: &Vec<OptionInfo>, option: i32) -> Vec<u8> {
+  if option == OPTION_CUSTOM_CONDITIONS {
+    return bytes_of("condition");
+  }
+  return if option == OPTION_PLUGINS {
+    bytes_of("plugin")
+  } else {
+    copy_bytes(&table.get_ref(option).name)
+  };
+}
+
+fn type_of_element(kind: OptionKind) -> Vec<u8> {
+  return match kind {
+    OptionKind::Libraries => {
+      bytes_of("enum")
+    },
+    OptionKind::Objects => {
+      bytes_of("object")
+    },
+    _ => {
+      bytes_of("string")
+    }
+  };
+}

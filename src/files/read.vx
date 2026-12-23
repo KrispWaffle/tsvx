@@ -1,9 +1,13 @@
 // Reading whole files.
+import core::convert;
 import core::result;
 import std::fs;
 import std::root;
 import std::string;
 import std::vec;
+import tsvx::files::disk;
+import tsvx::text::bytes;
+import tsvx::text::characters;
 
 /// All bytes of the file at `path`.
 pub fn read_file(files: &Files, path: &String) -> Result<Vec<u8>, FileError> {
@@ -18,4 +22,54 @@ pub fn read_file(files: &Files, path: &String) -> Result<Vec<u8>, FileError> {
     file.read(&mut bytes)?;
   }
   return Result<Vec<u8>, FileError>::Ok(bytes);
+}
+
+/// The text as UTF-8. Two bytes at its start can say that it is UTF-16, and in which order.
+fn decoded(bytes: Vec<u8>) -> Vec<u8> {
+  let first = if bytes.len() > 0 { i32::from(bytes[0]) } else { 0 };
+  let second = if bytes.len() > 1 { i32::from(bytes[1]) } else { 0 };
+  if first == 239 && second == 187 && bytes.len() > 2 && i32::from(bytes[2]) == 191 {
+    return part_of(&bytes, 3, bytes.len());
+  }
+  if first == 255 && second == 254 {
+    return from_utf16(&bytes, 1, 0);
+  }
+  return if first == 254 && second == 255 { from_utf16(&bytes, 0, 1) } else { bytes };
+}
+
+/// The text of pairs of bytes. `high` and `low` say which byte of a pair is which.
+fn from_utf16(bytes: &Vec<u8>, high: i32, low: i32) -> Vec<u8> {
+  let mut text = Vec<u8>::new();
+  let mut at = 2;
+  while at + 1 < bytes.len() {
+    let mut code = i32::from(bytes[at + high]) * 256 + i32::from(bytes[at + low]);
+    at += 2;
+    if is_high_surrogate(code) && at + 1 < bytes.len() {
+      let next = i32::from(bytes[at + high]) * 256 + i32::from(bytes[at + low]);
+      if is_low_surrogate(next) {
+        code = join_surrogates(code, next);
+        at += 2;
+      }
+    }
+    let is_half = is_high_surrogate(code) || is_low_surrogate(code);
+    push_character(&mut text, if is_half { 65533 } else { code });
+  }
+  return text;
+}
+
+/// The text of a source file as UTF-8, without the mark that some files start with.
+pub fn read_source(files: &Files, path: &Vec<u8>) -> Result<Vec<u8>, FileError> {
+  let text = match String::from_utf8(path) {
+    Result::Ok(text) => {
+      text
+    },
+    Result::Err(_) => {
+      return Result<Vec<u8>, FileError>::Err(FileError::BadPath);
+    }
+  };
+  // The system opens a folder like a file.
+  if !has_file(files, path) {
+    return Result<Vec<u8>, FileError>::Err(FileError::NotFound);
+  }
+  return Result<Vec<u8>, FileError>::Ok(decoded(read_file(files, &text)?));
 }

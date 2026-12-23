@@ -1,0 +1,386 @@
+// Reads the arguments of the compiler: `--strict --outDir out a.ts`.
+import core::convert;
+import core::result;
+import std::fs;
+import std::string;
+import std::vec;
+import tsvx::diagnostics::diagnostic;
+import tsvx::diagnostics::messages;
+import tsvx::files::path;
+import tsvx::files::read;
+import tsvx::options::library_names;
+import tsvx::options::locale;
+import tsvx::options::option_table;
+import tsvx::options::option_values;
+import tsvx::options::settings;
+import tsvx::text::bytes;
+import tsvx::text::characters;
+
+/// What the arguments say.
+pub struct CommandLine {
+  pub settings: Settings,
+  // The source files, as the user wrote them.
+  pub files: Vec<Vec<u8>>,
+  pub errors: Vec<Diagnostic>,
+}
+
+struct Reader {
+  table: Vec<OptionInfo>,
+  // The folder from which the paths are seen.
+  folder: Vec<u8>,
+  line: CommandLine,
+  // The files with more arguments that are being read.
+  open_files: Vec<Vec<u8>>,
+}
+
+/// Reads the arguments, whose paths are seen from `folder`.
+pub fn read_command_line(files: &Files, arguments: &Vec<Vec<u8>>, folder: Vec<u8>) -> CommandLine {
+  let mut reader = Reader {
+    table: all_options(),
+    folder: folder,
+    line: CommandLine {
+      settings: Settings::new(),
+      files: Vec<Vec<u8>>::new(),
+      errors: Vec<Diagnostic>::new()
+    },
+    open_files: Vec<Vec<u8>>::new()
+  };
+  reader.read_all(files, arguments);
+  return reader.line;
+}
+
+/// The number of the option with a short name, or -1.
+fn find_short(table: &Vec<OptionInfo>, name: &Vec<u8>) -> i32 {
+  if is_text(name, "?") {
+    return OPTION_HELP;
+  }
+  let lower = lower_case(name);
+  for i in 0..table.len() {
+    let short = &table.get_ref(i).short;
+    if short.len() > 0 && short == &lower {
+      return i;
+    }
+  }
+  return -1;
+}
+
+/// The option of `tsc --build` with this name, or nothing.
+fn is_build_option(name: &Vec<u8>) -> bool {
+  let name = lower_case(name);
+  return is_text(&name, "verbose") || is_text(&name, "dry") || is_text(&name, "force") || is_text(&name, "clean") || is_text(&name, "builders") || is_text(&name, "stopbuildonerrors");
+}
+
+/// The whole number that the text is, or none.
+fn whole_number(text: &Vec<u8>) -> Option<i32> {
+  let mut value : i64 = 0;
+  let is_negative = text.len() > 1 && i32::from(text[0]) == MINUS;
+  let start = if is_negative { 1 } else { 0 };
+  if start == text.len() || text.len() - start > 9 {
+    return Option<i32>::None;
+  }
+  for i in start..text.len() {
+    let code = i32::from(text[i]);
+    if !is_digit(code) {
+      return Option<i32>::None;
+    }
+    value = value * 10 + i64::from(code - DIGIT_0);
+  }
+  return Option<i32>::Some((if is_negative { -value } else { value }) as i32);
+}
+
+/// Splits the text of a file with arguments at its white space. A quoted argument can have some in it.
+fn arguments_in(text: &Vec<u8>, name: &Vec<u8>, errors: &mut Vec<Diagnostic>) -> Vec<Vec<u8>> {
+  let mut arguments = Vec<Vec<u8>>::new();
+  let mut at = 0;
+  while at < text.len() {
+    let code = i32::from(text[at]);
+    if code <= SPACE {
+      at += 1;
+      continue;
+    }
+    let start = at;
+    if code == DOUBLE_QUOTE {
+      at = find_code(text, start + 1, DOUBLE_QUOTE);
+      if at < 0 {
+        errors.push(Diagnostic::about(Message::Unterminated_quoted_string_in_response_file_0, 0, 0, copy_bytes(name)));
+        return arguments;
+      }
+      arguments.push(part_of(text, start + 1, at));
+      at += 1;
+    } else {
+      while at < text.len() && i32::from(text[at]) > SPACE {
+        at += 1;
+      }
+      arguments.push(part_of(text, start, at));
+    }
+  }
+  return arguments;
+}
+
+impl Reader {
+  fn read_all(self: &mut Reader, files: &Files, arguments: &Vec<Vec<u8>>) -> void {
+    let mut at = 0;
+    while at < arguments.len() {
+      let argument = arguments.get_ref(at);
+      at += 1;
+      if argument.len() == 0 {
+        continue;
+      }
+      let first = i32::from(argument[0]);
+      if first == AT {
+        self.read_file_with_arguments(files, part_of(argument, 1, argument.len()));
+      } else if first == MINUS {
+        at = self.read_option(arguments, at);
+      } else {
+        self.line.files.push(copy_bytes(argument));
+      }
+    }
+  }
+
+  /// `@file` stands for the arguments in a file.
+  fn read_file_with_arguments(self: &mut Reader, files: &Files, name: Vec<u8>) -> void {
+    let path = absolute(&name, &self.folder);
+    if has_text(&self.open_files, &path) {
+      return;
+    }
+    let text = match read_source(files, &path) {
+      Result::Ok(text) => {
+        text
+      },
+      Result::Err(_) => {
+        self.report(Message::Cannot_read_file_0, path);
+        return;
+      }
+    };
+    self.open_files.push(path);
+    let arguments = arguments_in(&text, &name, &mut self.line.errors);
+    self.read_all(files, &arguments);
+    let _path = self.open_files.pop();
+  }
+
+  fn report(self: &mut Reader, message: Message, argument: Vec<u8>) -> void {
+    self.line.errors.push(Diagnostic::about(message, 0, 0, argument));
+  }
+
+  fn report_two(self: &mut Reader, message: Message, first: Vec<u8>, second: Vec<u8>) -> void {
+    let mut arguments = Vec<Vec<u8>>::new();
+    arguments.push(first);
+    arguments.push(second);
+    self.line.errors.push(Diagnostic::general(message, arguments));
+  }
+
+  /// Reads the option before `at`, with its value. Gives where the next argument is.
+  fn read_option(self: &mut Reader, arguments: &Vec<Vec<u8>>, at: i32) -> i32 {
+    let argument = arguments.get_ref(at - 1);
+    let has_two_dashes = argument.len() > 1 && i32::from(argument[1]) == MINUS;
+    let name = part_of(argument, if has_two_dashes { 2 } else { 1 }, argument.len());
+    let mut option = find_short(&self.table, &name);
+    if option < 0 {
+      option = find_option(&self.table, &name);
+    }
+    if option < 0 {
+      self.report_unknown(name, argument);
+      return at;
+    }
+    let name = copy_bytes(&self.table.get_ref(option).name);
+    let kind = kind_of(&self.table, option);
+    let place = place_of(&self.table, option);
+    let is_for_config_file = match place {
+      OptionPlace::ConfigFile => {
+        true
+      },
+      _ => {
+        false
+      }
+    };
+    let has_value = at < arguments.len();
+    if option == OPTION_RUN_EXTERNAL_CODE && self.open_files.len() > 0 {
+      self.report(Message::Option_0_can_only_be_specified_on_command_line, name);
+      let is_flag = has_value && (is_flag_word(arguments.get_ref(at)) || is_text(arguments.get_ref(at), "null"));
+      return if is_flag { at + 1 } else { at };
+    }
+    if has_value && is_text(arguments.get_ref(at), "null") {
+      self.line.settings.set_null(option);
+      return at + 1;
+    }
+    if is_for_config_file {
+      return self.read_option_for_config_file(arguments, at, option, name);
+    }
+    if !has_value {
+      self.read_missing_value(option, name, kind);
+      return at;
+    }
+    return self.read_value(arguments.get_ref(at), at, option, kind);
+  }
+
+  fn report_unknown(self: &mut Reader, name: Vec<u8>, argument: &Vec<u8>) -> void {
+    if is_text(&lower_case(&name), "build") {
+      self.report(Message::Option_build_must_be_the_first_command_line_argument, name);
+      return;
+    }
+    if is_build_option(&name) {
+      self.report(Message::Compiler_option_0_may_only_be_used_with_build, name);
+      return;
+    }
+    let guess = guess_option(&self.table, &name);
+    if guess >= 0 {
+      let better = copy_bytes(&self.table.get_ref(guess).name);
+      self.report_two(Message::Unknown_compiler_option_0_Did_you_mean_1, copy_bytes(argument), better);
+    } else {
+      self.report(Message::Unknown_compiler_option_0, copy_bytes(argument));
+    }
+  }
+
+  /// Here such an option can only take back what the file says.
+  fn read_option_for_config_file(
+    self: &mut Reader,
+    arguments: &Vec<Vec<u8>>,
+    at: i32,
+    option: i32,
+    name: Vec<u8>
+  ) -> i32 {
+    let value = if at < arguments.len() {
+      copy_bytes(arguments.get_ref(at))
+    } else {
+      Vec<u8>::new()
+    };
+    let is_flag = match kind_of(&self.table, option) {
+      OptionKind::Flag => {
+        true
+      },
+      _ => {
+        false
+      }
+    };
+    if is_flag {
+      if is_text(&value, "false") {
+        self.line.settings.set_flag(option, false);
+        return at + 1;
+      }
+      self.report(Message::Option_0_can_only_be_specified_in_tsconfig_json_file_or_set_to_false_or_null_on_command_line, name);
+      return if is_text(&value, "true") { at + 1 } else { at };
+    }
+    self.report(Message::Option_0_can_only_be_specified_in_tsconfig_json_file_or_set_to_null_on_command_line, name);
+    return if value.len() > 0 && i32::from(value[0]) != MINUS { at + 1 } else { at };
+  }
+
+  /// The option is the last argument. Only a flag can be.
+  fn read_missing_value(self: &mut Reader, option: i32, name: Vec<u8>, kind: OptionKind) -> void {
+    match kind {
+      OptionKind::Flag => {
+        self.line.settings.set_flag(option, true);
+        return;
+      },
+      _ => {}
+    }
+    self.report_two(Message::Compiler_option_0_expects_an_argument, name, kind_text(kind));
+    match kind {
+      OptionKind::Choice => {
+        self.line.errors.push(wrong_choice(&self.table, option));
+      },
+      OptionKind::Number => {},
+      OptionKind::Text => {},
+      OptionKind::Path => {},
+      _ => {
+        self.line.settings.set_texts(option, Vec<Vec<u8>>::new());
+      }
+    }
+  }
+
+  fn read_value(self: &mut Reader, value: &Vec<u8>, at: i32, option: i32, kind: OptionKind) -> i32 {
+    match kind {
+      OptionKind::Flag => {
+        self.line.settings.set_flag(option, !is_text(value, "false"));
+        return if is_flag_word(value) { at + 1 } else { at };
+      },
+      OptionKind::Number => {
+        self.read_number(value, option);
+      },
+      OptionKind::Text => {
+        if option == OPTION_LOCALE && !is_locale(value) {
+          self.report_two(Message::Locale_must_be_an_IETF_BCP_47_language_tag_Examples_Colon_0_1, bytes_of("en"), bytes_of("ja-jp"));
+          return at + 1;
+        }
+        self.line.settings.set_text(option, copy_bytes(value));
+      },
+      OptionKind::Path => {
+        self.line.settings.set_text(option, absolute(value, &self.folder));
+      },
+      OptionKind::Choice => {
+        let number = find_choice(option, &trim(value));
+        if number < 0 {
+          self.line.errors.push(wrong_choice(&self.table, option));
+        } else {
+          self.line.settings.set_number(option, number);
+        }
+      },
+      _ => {
+        let count = self.line.errors.len();
+        self.read_list(value, option, kind);
+        let is_empty = self.line.settings.texts(option).len() == 0 && self.line.errors.len() == count;
+        return if is_empty { at } else { at + 1 };
+      }
+    }
+    return at + 1;
+  }
+
+  fn read_number(self: &mut Reader, value: &Vec<u8>, option: i32) -> void {
+    let name = copy_bytes(&self.table.get_ref(option).name);
+    match whole_number(value) {
+      Option::Some(number) => {
+        let minimum = if option == OPTION_CHECKERS { 1 } else { 0 };
+        if number < minimum {
+          let least = if minimum == 1 { bytes_of("1") } else { bytes_of("0") };
+          self.report_two(Message::Option_0_requires_value_to_be_greater_than_1, name, least);
+        } else {
+          self.line.settings.set_number(option, number);
+        }
+      },
+      Option::None => {
+        self.report_two(Message::Compiler_option_0_expects_an_argument, name, bytes_of("number"));
+      }
+    }
+  }
+
+  /// `--lib es2022,dom`
+  fn read_list(self: &mut Reader, value: &Vec<u8>, option: i32, kind: OptionKind) -> void {
+    let mut texts = Vec<Vec<u8>>::new();
+    let value = trim(value);
+    let has_value = value.len() > 0 && i32::from(value[0]) != MINUS;
+    if has_value {
+      let libraries = library_names();
+      let parts = split_at_code(&value, COMMA);
+      for i in 0..parts.len() {
+        let part = parts.get_ref(i);
+        match kind {
+          OptionKind::Libraries => {
+            let file = find_library(&libraries, &trim(part));
+            if file.len() > 0 {
+              texts.push(file);
+            } else if trim(part).len() > 0 {
+              self.line.errors.push(wrong_library(&libraries));
+            }
+          },
+          OptionKind::Paths => {
+            if part.len() > 0 {
+              texts.push(absolute(part, &self.folder));
+            }
+          },
+          _ => {
+            if part.len() > 0 {
+              texts.push(copy_bytes(part));
+            }
+          }
+        }
+      }
+    }
+    // A list where nothing is right is as if it was not there.
+    if !has_value || texts.len() > 0 {
+      self.line.settings.set_texts(option, texts);
+    }
+  }
+}
+
+fn is_flag_word(text: &Vec<u8>) -> bool {
+  return is_text(text, "true") || is_text(text, "false");
+}

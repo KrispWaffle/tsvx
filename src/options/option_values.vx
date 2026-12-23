@@ -1,0 +1,145 @@
+// Finds an option by its name, and reads the values that are only words.
+import core::convert;
+import std::vec;
+import tsvx::diagnostics::diagnostic;
+import tsvx::diagnostics::messages;
+import tsvx::options::library_names;
+import tsvx::options::option_table;
+import tsvx::text::bytes;
+import tsvx::text::characters;
+import tsvx::text::spelling;
+
+/// What the value of an option is.
+pub fn kind_of(table: &Vec<OptionInfo>, option: i32) -> OptionKind {
+  return table.get_ref(option).kind;
+}
+
+/// Where the user can set an option.
+pub fn place_of(table: &Vec<OptionInfo>, option: i32) -> OptionPlace {
+  return table.get_ref(option).place;
+}
+
+/// The number of the option with a name in any case, or -1.
+pub fn find_option(table: &Vec<OptionInfo>, name: &Vec<u8>) -> i32 {
+  let lower = lower_case(name);
+  for i in 0..table.len() {
+    if lower_case(&table.get_ref(i).name) == lower {
+      return i;
+    }
+  }
+  return -1;
+}
+
+/// The number of the option whose name looks most like `name`, or -1.
+pub fn guess_option(table: &Vec<OptionInfo>, name: &Vec<u8>) -> i32 {
+  let mut speller = Speller::new(name);
+  let mut best = -1;
+  for i in 0..table.len() {
+    let candidate = &table.get_ref(i).name;
+    let is_better = match speller.try_word(candidate) {
+      Fit::Better => {
+        true
+      },
+      Fit::Same => {
+        is_before(candidate, &table.get_ref(best).name)
+      },
+      Fit::Worse => {
+        false
+      }
+    };
+    if is_better {
+      best = i;
+    }
+  }
+  return best;
+}
+
+/// The words for the kind of value that an option has, as messages say it.
+pub fn kind_text(kind: OptionKind) -> Vec<u8> {
+  return match kind {
+    OptionKind::Flag => {
+      bytes_of("boolean")
+    },
+    OptionKind::Number => {
+      bytes_of("number")
+    },
+    OptionKind::Text => {
+      bytes_of("string")
+    },
+    OptionKind::Path => {
+      bytes_of("string")
+    },
+    OptionKind::Choice => {
+      bytes_of("enum")
+    },
+    OptionKind::Object => {
+      bytes_of("object")
+    },
+    _ => {
+      bytes_of("Array")
+    }
+  };
+}
+
+/// The number that stands for a word, or -1.
+pub fn find_choice(option: i32, word: &Vec<u8>) -> i32 {
+  let word = lower_case(word);
+  let choices = choices_of(option);
+  for i in 0..choices.len() {
+    if choices.get_ref(i).name == word {
+      return choices.get_ref(i).value;
+    }
+  }
+  return -1;
+}
+
+/// The file of a library, or nothing when there is no library with the name.
+pub fn find_library(libraries: &Vec<LibraryName>, name: &Vec<u8>) -> Vec<u8> {
+  let name = lower_case(name);
+  for i in 0..libraries.len() {
+    if libraries.get_ref(i).name == name {
+      return copy_bytes(&libraries.get_ref(i).file);
+    }
+  }
+  return Vec<u8>::new();
+}
+
+/// The arguments of the error about a wrong word: `--target` and `'es2015', 'es2016'`.
+fn arguments_about(option_name: &Vec<u8>, words: &Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+  let mut name = bytes_of("--");
+  push_all(&mut name, option_name);
+  let mut list = Vec<u8>::new();
+  for i in 0..words.len() {
+    if i > 0 {
+      push_all(&mut list, &bytes_of(", "));
+    }
+    list.push(SINGLE_QUOTE as u8);
+    push_all(&mut list, words.get_ref(i));
+    list.push(SINGLE_QUOTE as u8);
+  }
+  let mut arguments = Vec<Vec<u8>>::new();
+  arguments.push(name);
+  arguments.push(list);
+  return arguments;
+}
+
+/// The error for a word that an option cannot be.
+pub fn wrong_choice(table: &Vec<OptionInfo>, option: i32) -> Diagnostic {
+  let mut words = Vec<Vec<u8>>::new();
+  let choices = choices_of(option);
+  for i in 0..choices.len() {
+    if !choices.get_ref(i).is_old {
+      words.push(copy_bytes(&choices.get_ref(i).name));
+    }
+  }
+  return Diagnostic::general(Message::Argument_for_0_option_must_be_Colon_1, arguments_about(&table.get_ref(option).name, &words));
+}
+
+/// The error for a name that no library has.
+pub fn wrong_library(libraries: &Vec<LibraryName>) -> Diagnostic {
+  let mut words = Vec<Vec<u8>>::new();
+  for i in 0..libraries.len() {
+    words.push(copy_bytes(&libraries.get_ref(i).name));
+  }
+  return Diagnostic::general(Message::Argument_for_0_option_must_be_Colon_1, arguments_about(&bytes_of("lib"), &words));
+}

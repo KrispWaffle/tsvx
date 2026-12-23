@@ -1,0 +1,185 @@
+// What the user chose for each option of the compiler.
+import std::vec;
+import tsvx::options::compiler_options;
+import tsvx::options::config_folder;
+import tsvx::options::option_table;
+import tsvx::text::bytes;
+
+/// The choice for one option.
+pub struct Setting {
+  // Whether there is a choice. `null` is one too: it takes back what another file chose.
+  pub is_set: bool,
+  pub is_null: bool,
+  // The value of a number, 1 or 0 for a flag, or what stands for the word in `choices_of`.
+  pub number: i32,
+  // The value of a text, or those of a list.
+  pub texts: Vec<Vec<u8>>,
+}
+
+/// One line of the option `paths`: where the modules are whose names are like `pattern`.
+pub struct PathMapping {
+  pub pattern: Vec<u8>,
+  pub targets: Vec<Vec<u8>>,
+}
+
+pub struct Settings {
+  // By the number of the option.
+  values: Vec<Setting>,
+  // The option `paths`, and the folder of the file that set it.
+  pub get paths: Vec<PathMapping>,
+  pub get paths_folder: Vec<u8>,
+  // The path of `tsconfig.json`, or empty.
+  pub config_file: Vec<u8>,
+}
+
+fn unset() -> Setting {
+  return Setting {
+    is_set: false,
+    is_null: false,
+    number: 0,
+    texts: Vec<Vec<u8>>::new()
+  };
+}
+
+fn copy_paths(paths: &Vec<PathMapping>) -> Vec<PathMapping> {
+  let mut copy = Vec<PathMapping>::new();
+  for i in 0..paths.len() {
+    let path = paths.get_ref(i);
+    copy.push(PathMapping {
+      pattern: copy_bytes(&path.pattern),
+      targets: copy_texts(&path.targets)
+    });
+  }
+  return copy;
+}
+
+impl Settings {
+  pub fn new() -> Settings {
+    let mut values = Vec<Setting>::with_capacity(OPTION_COUNT);
+    for _i in 0..OPTION_COUNT {
+      values.push(unset());
+    }
+    return Settings {
+      values: values,
+      paths: Vec<PathMapping>::new(),
+      paths_folder: Vec<u8>::new(),
+      config_file: Vec<u8>::new()
+    };
+  }
+
+  /// Whether the user chose something other than `null`.
+  pub fn has(self: &Settings, option: i32) -> bool {
+    return self.values.get_ref(option).is_set && !self.values.get_ref(option).is_null;
+  }
+
+  pub fn is_on(self: &Settings, option: i32) -> bool {
+    return self.has(option) && self.number(option) != 0;
+  }
+
+  pub fn is_off(self: &Settings, option: i32) -> bool {
+    return self.has(option) && self.number(option) == 0;
+  }
+
+  pub fn choice(self: &Settings, option: i32) -> Choice {
+    return if self.is_on(option) {
+      Choice::On
+    } else if self.is_off(option) {
+      Choice::Off
+    } else {
+      Choice::Unset
+    };
+  }
+
+  /// The value of a number or of a word. 0 when it is not set.
+  pub fn number(self: &Settings, option: i32) -> i32 {
+    return self.values.get_ref(option).number;
+  }
+
+  /// Whether a text is there that is not empty.
+  pub fn has_text(self: &Settings, option: i32) -> bool {
+    let texts = &self.values.get_ref(option).texts;
+    return texts.len() > 0 && texts.get_ref(0).len() > 0;
+  }
+
+  /// The value of a text. It is empty when it is not set.
+  pub fn text(self: &Settings, option: i32) -> Vec<u8> {
+    return if self.has_text(option) {
+      copy_bytes(self.values.get_ref(option).texts.get_ref(0))
+    } else {
+      Vec<u8>::new()
+    };
+  }
+
+  pub fn texts(self: &Settings, option: i32) -> &Vec<Vec<u8>> {
+    return &self.values[option].texts;
+  }
+
+  pub fn set_number(self: &mut Settings, option: i32, number: i32) -> void {
+    let mut setting = unset();
+    setting.is_set = true;
+    setting.number = number;
+    self.values[option] = setting;
+  }
+
+  pub fn set_flag(self: &mut Settings, option: i32, is_on: bool) -> void {
+    self.set_number(option, if is_on { 1 } else { 0 });
+  }
+
+  pub fn set_texts(self: &mut Settings, option: i32, texts: Vec<Vec<u8>>) -> void {
+    let mut setting = unset();
+    setting.is_set = true;
+    setting.texts = texts;
+    self.values[option] = setting;
+  }
+
+  pub fn set_text(self: &mut Settings, option: i32, text: Vec<u8>) -> void {
+    let mut texts = Vec<Vec<u8>>::new();
+    texts.push(text);
+    self.set_texts(option, texts);
+  }
+
+  pub fn set_null(self: &mut Settings, option: i32) -> void {
+    let mut setting = unset();
+    setting.is_set = true;
+    setting.is_null = true;
+    self.values[option] = setting;
+    if option == OPTION_PATHS {
+      self.paths.clear();
+    }
+  }
+
+  /// Sets the option `paths`, whose targets are seen from `folder`.
+  pub fn set_paths(self: &mut Settings, paths: Vec<PathMapping>, folder: Vec<u8>) -> void {
+    self.set_number(OPTION_PATHS, 1);
+    self.paths = paths;
+    self.paths_folder = folder;
+  }
+
+  /// Puts `folder` where the option `paths` has `${configDir}`.
+  pub fn fill_in_paths(self: &mut Settings, folder: &Vec<u8>) -> void {
+    for i in 0..self.paths.len() {
+      let filled = with_folder(&self.paths.get_ref(i).targets, folder);
+      self.paths[i].targets = filled;
+    }
+  }
+
+  /// Takes over all that is set in `other`.
+  pub fn take_from(self: &mut Settings, other: &Settings) -> void {
+    for option in 0..OPTION_COUNT {
+      let setting = other.values.get_ref(option);
+      if !setting.is_set {
+        continue;
+      }
+      self.values[option] = Setting {
+        is_set: true,
+        is_null: setting.is_null,
+        number: setting.number,
+        texts: copy_texts(&setting.texts)
+      };
+      if option == OPTION_PATHS {
+        self.paths = copy_paths(&other.paths);
+        self.paths_folder = copy_bytes(&other.paths_folder);
+      }
+    }
+  }
+}

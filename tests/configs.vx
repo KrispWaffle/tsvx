@@ -1,0 +1,155 @@
+// Prints what the compiler reads from its arguments and from `tsconfig.json`.
+import core::convert;
+import std::fs;
+import std::root;
+import std::string;
+import std::vec;
+import tsvx::diagnostics::diagnostic;
+import tsvx::diagnostics::sources;
+import tsvx::files::disk;
+import tsvx::files::path;
+import tsvx::files::read;
+import tsvx::options::command_line;
+import tsvx::options::config_file;
+import tsvx::options::option_table;
+import tsvx::options::settings;
+import tsvx::text::bytes;
+import tsvx::text::characters;
+import tsvx::text::number;
+
+fn push_line(out: &mut Vec<u8>, name: *const i8, text: &Vec<u8>) -> void {
+  push_all(out, &bytes_of(name));
+  out.push(SPACE as u8);
+  push_all(out, text);
+  out.push(LINE_FEED as u8);
+}
+
+fn push_sorted(out: &mut Vec<u8>, lines: &mut Vec<Vec<u8>>) -> void {
+  sort_texts(lines);
+  for i in 0..lines.len() {
+    if i > 0 && lines.get_ref(i) == lines.get_ref(i - 1) {
+      continue;
+    }
+    push_all(out, lines.get_ref(i));
+    out.push(LINE_FEED as u8);
+  }
+}
+
+fn push_settings(out: &mut Vec<u8>, settings: &Settings) -> void {
+  let table = all_options();
+  let mut lines = Vec<Vec<u8>>::new();
+  for option in 0..table.len() {
+    let info = table.get_ref(option);
+    if !settings.has(option) || is_text(&info.name, "build") || is_text(&info.name, "paths") {
+      continue;
+    }
+    let mut line = bytes_of("  ");
+    push_all(&mut line, &info.name);
+    let texts = settings.texts(option);
+    let has_number = match info.kind {
+      OptionKind::Flag => {
+        true
+      },
+      OptionKind::Number => {
+        true
+      },
+      OptionKind::Choice => {
+        true
+      },
+      _ => {
+        false
+      }
+    };
+    if has_number {
+      line.push(SPACE as u8);
+      let number = settings.number(option);
+      if number < 0 {
+        line.push(MINUS as u8);
+      }
+      push_decimal(&mut line, if number < 0 { -number } else { number } as u64, 1);
+    }
+    for i in 0..texts.len() {
+      line.push(SPACE as u8);
+      push_all(&mut line, texts.get_ref(i));
+    }
+    lines.push(line);
+  }
+  push_sorted(out, &mut lines);
+  for i in 0..settings.paths.len() {
+    let mapping = settings.paths.get_ref(i);
+    push_all(out, &bytes_of("  path "));
+    push_all(out, &mapping.pattern);
+    for j in 0..mapping.targets.len() {
+      out.push(SPACE as u8);
+      push_all(out, mapping.targets.get_ref(j));
+    }
+    out.push(LINE_FEED as u8);
+  }
+}
+
+fn push_errors(out: &mut Vec<u8>, errors: &Vec<Diagnostic>, sources: &Sources) -> void {
+  let mut lines = Vec<Vec<u8>>::new();
+  for i in 0..errors.len() {
+    let error = errors.get_ref(i);
+    let mut line = bytes_of("error ");
+    push_decimal(&mut line, error.message.code() as u64, 1);
+    if error.file != NO_FILE {
+      line.push(SPACE as u8);
+      push_all(&mut line, sources.path(error.file));
+      line.push(SPACE as u8);
+      push_decimal(&mut line, error.start as u64, 1);
+      line.push(SPACE as u8);
+      push_decimal(&mut line, error.length as u64, 1);
+    }
+    for j in 0..error.arguments.len() {
+      push_all(&mut line, &bytes_of(" | "));
+      push_all(&mut line, error.arguments.get_ref(j));
+    }
+    lines.push(line);
+  }
+  push_sorted(out, &mut lines);
+}
+
+fn main(root: Root, args: Vec<String>) -> i32 {
+  if args.len() < 2 {
+    eprintln!("Use: configs <file with lines of arguments>");
+    return 2;
+  }
+  let list = read_file(&root.files, args.get_ref(1)).expect("cannot read the list");
+  let folder = current_folder(&root.files);
+  let lines = split_at_code(&list, LINE_FEED);
+  let mut output = root.stdout;
+  for i in 0..lines.len() {
+    if lines.get_ref(i).len() == 0 {
+      continue;
+    }
+    let mut out = Vec<u8>::new();
+    push_line(&mut out, "==", lines.get_ref(i));
+    let mut sources = Sources::new();
+    let line = read_command_line(&root.files, &split_at_code(lines.get_ref(i), TAB), copy_bytes(&folder));
+    push_settings(&mut out, &line.settings);
+    for j in 0..line.files.len() {
+      push_line(&mut out, "root", &absolute(line.files.get_ref(j), &folder));
+    }
+    push_errors(&mut out, &line.errors, &sources);
+    if line.settings.has_text(OPTION_PROJECT) {
+      let mut errors = Vec<Diagnostic>::new();
+      let project = line.settings.text(OPTION_PROJECT);
+      match read_config_file(&root.files, &project, &line.settings, &mut sources, &mut errors) {
+        Option::Some(config) => {
+          push_settings(&mut out, &config.settings);
+          for j in 0..config.files.len() {
+            push_line(&mut out, "file", config.files.get_ref(j));
+          }
+          for j in 0..config.references.len() {
+            push_line(&mut out, "reference", &config.references.get_ref(j).path);
+          }
+        },
+        Option::None => {}
+      }
+      push_errors(&mut out, &errors, &sources);
+    }
+    output.write_all(&out).expect("cannot write the output");
+  }
+  return 0;
+}
