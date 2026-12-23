@@ -1,90 +1,710 @@
 // Finds out what type parameters stand for from the types they are used with.
+//
+// An inference has a candidate for each type that was seen in the place of a type parameter. When
+// someone asks for the type parameter, the best type for all candidates is chosen.
+import core::marker;
 import std::vec;
+import tsvx::checking::arrays;
 import tsvx::checking::checker;
+import tsvx::checking::common_types;
 import tsvx::checking::comparison;
+import tsvx::checking::conditional_types;
+import tsvx::checking::constraints;
+import tsvx::checking::each_type;
+import tsvx::checking::generic_types;
+import tsvx::checking::infer_types;
+import tsvx::checking::instantiate;
+import tsvx::checking::intersections;
+import tsvx::checking::later;
+import tsvx::checking::literals;
+import tsvx::checking::mapped_types;
+import tsvx::checking::reduced_types;
+import tsvx::checking::relations;
+import tsvx::checking::signatures;
+import tsvx::checking::type_references;
+import tsvx::checking::unions;
+import tsvx::checking::variances;
+import tsvx::checking::widening;
+import tsvx::syntax::kind;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::numbered;
+import tsvx::syntax::tree;
+import tsvx::types::checker_flags;
 import tsvx::types::numbers;
+import tsvx::types::relation;
+import tsvx::types::type_flags;
+
+/// What is known about one type parameter.
+pub struct Inference {
+  pub parameter: Type,
+  // The types that were given for it, and those that it was given for.
+  pub candidates: TypeList,
+  pub contra_candidates: TypeList,
+  // The type that was chosen, or none.
+  pub inferred: Type,
+  // How the candidates were found, as `PRIORITY_..` flags. A lower number is better.
+  pub priority: i32,
+  // Whether all candidates were for the type parameter itself, and not for a part of a type.
+  pub is_top_level: bool,
+  // Whether someone knows the chosen type already, so that it can not change any more.
+  pub is_fixed: bool,
+  // How many elements the arguments have for a rest parameter of this type, or -1.
+  pub implied_count: i32,
+}
+
+impl Copy for Inference {}
+
+/// The type parameters that are looked for together.
+pub struct InferenceRecord {
+  // Where the inferences are in `c.inferences`.
+  pub first: i32,
+  pub count: i32,
+  // The signature whose type parameters they are, or none.
+  pub signature: Signature,
+  // `INFERENCE_..` flags
+  pub flags: i32,
+  // How types are compared with the constraints.
+  pub how: Comparison,
+  pub fixing: Mapper,
+  pub not_fixing: Mapper,
+  // What the expected result says about type parameters around the call.
+  pub returned: Mapper,
+  pub outer_returned: Mapper,
+  // The first and last part of an argument that inferences are made from only when they are needed.
+  pub first_site: i32,
+  pub last_site: i32,
+}
+
+impl Copy for InferenceRecord {}
+
+/// A part of an argument: a property of an object literal or an element of an array literal.
+pub struct InferenceSite {
+  node: Node,
+  t: Type,
+  next: i32,
+}
+
+impl Copy for InferenceSite {}
+
+/// The records before the first ones, so that number 0 stands for nothing.
+pub fn no_inference_record() -> InferenceRecord {
+  return InferenceRecord {
+    first: 0,
+    count: 0,
+    signature: Signature::none(),
+    flags: INFERENCE_NONE,
+    how: Comparison::by(Relation::Assignable),
+    fixing: Mapper::none(),
+    not_fixing: Mapper::none(),
+    returned: Mapper::none(),
+    outer_returned: Mapper::none(),
+    first_site: 0,
+    last_site: 0
+  };
+}
+
+pub fn no_inference_site() -> InferenceSite {
+  return InferenceSite {
+    node: Node::none(),
+    t: Type::none(),
+    next: 0
+  };
+}
+
+fn inference_of(parameter: Type) -> Inference {
+  return Inference {
+    parameter: parameter,
+    candidates: TypeList::none(),
+    contra_candidates: TypeList::none(),
+    inferred: Type::none(),
+    priority: PRIORITY_MAX_VALUE,
+    is_top_level: true,
+    is_fixed: false,
+    implied_count: -1
+  };
+}
+
+impl Inference {
+  pub fn has_candidates(self: &Inference) -> bool {
+    return self.candidates.exists() || self.contra_candidates.exists();
+  }
+}
 
 /// Starts to look for what `parameters` stand for.
-pub fn new_inference(_c: &mut Checker, _parameters: TypeList) -> InferenceContext {
-  return InferenceContext::none();
+pub fn new_inference(c: &mut Checker, parameters: TypeList) -> InferenceContext {
+  let how = Comparison::by(Relation::Assignable);
+  return new_inference_in(c, parameters, Signature::none(), how);
 }
 
 /// The same as a part of the comparison `how`. The type parameters may belong to `signature`.
 pub fn new_inference_in(
-  _c: &mut Checker,
-  _parameters: TypeList,
-  _signature: Signature,
-  _how: Comparison
+  c: &mut Checker,
+  parameters: TypeList,
+  signature: Signature,
+  how: Comparison
 ) -> InferenceContext {
-  return InferenceContext::none();
+  return new_inference_with(c, parameters, signature, INFERENCE_NONE, how);
 }
 
-/// Infers from the parameters of `source` to those of `target`.
-pub fn infer_from_parameters(
-  _c: &mut Checker,
-  _context: InferenceContext,
-  _source: Signature,
-  _target: Signature
+pub fn new_inference_with(
+  c: &mut Checker,
+  parameters: TypeList,
+  signature: Signature,
+  flags: i32,
+  how: Comparison
+) -> InferenceContext {
+  let mut record = no_inference_record();
+  record.first = c.inferences.len();
+  record.count = c.lists.count(parameters);
+  record.signature = signature;
+  record.flags = flags;
+  record.how = how;
+  for i in 0..record.count {
+    let parameter = c.lists.at(parameters, i);
+    c.inferences.push(inference_of(parameter));
+  }
+  return add_context(c, record);
+}
+
+fn add_context(c: &mut Checker, record: InferenceRecord) -> InferenceContext {
+  c.inference_contexts.push(record);
+  return InferenceContext::of_number(c.inference_contexts.len() - 1);
+}
+
+pub fn context_record(c: &Checker, context: InferenceContext) -> InferenceRecord {
+  return c.inference_contexts[context.number()];
+}
+
+/// What is known about the type parameter at a place.
+pub fn inference_at(c: &Checker, context: InferenceContext, place: i32) -> Inference {
+  return c.inferences[c.inference_contexts[context.number()].first + place];
+}
+
+pub fn set_inference(
+  c: &mut Checker,
+  context: InferenceContext,
+  place: i32,
+  inference: Inference
 ) -> void {
+  let first = c.inference_contexts[context.number()].first;
+  c.inferences[first + place] = inference;
 }
 
-/// Infers from what `source` returns to what `target` returns.
-pub fn infer_from_results(
-  _c: &mut Checker,
-  _context: InferenceContext,
-  _source: Signature,
-  _target: Signature
+/// The place of a type parameter that is looked for, or -1.
+pub fn place_of_inference(c: &Checker, context: InferenceContext, t: Type) -> i32 {
+  if !c.types.is(t, TYPE_TYPE_VARIABLE) {
+    return -1;
+  }
+  let parameter = plain_parameter(c, t);
+  let record = context_record(c, context);
+  for i in 0..record.count {
+    if c.inferences[record.first + i].parameter == parameter {
+      return i;
+    }
+  }
+  return -1;
+}
+
+// Copies.
+
+/// Another context that starts with what was found until now.
+pub fn clone_context(c: &mut Checker, context: InferenceContext, flags: i32) -> InferenceContext {
+  if !context.exists() {
+    return context;
+  }
+  return copy_of_context(c, context, flags, false);
+}
+
+/// The same with only those type parameters that something was found for, or none.
+pub fn clone_found_part(c: &mut Checker, context: InferenceContext) -> InferenceContext {
+  return copy_of_context(c, context, INFERENCE_NONE, true);
+}
+
+fn copy_of_context(
+  c: &mut Checker,
+  context: InferenceContext,
+  flags: i32,
+  is_only_found: bool
+) -> InferenceContext {
+  let old = context_record(c, context);
+  let mut record = no_inference_record();
+  record.first = c.inferences.len();
+  let signature = old.signature;
+  record.signature = signature;
+  record.flags = old.flags | flags;
+  let how = old.how;
+  record.how = how;
+  for i in 0..old.count {
+    let inference = c.inferences[old.first + i];
+    if !is_only_found || inference.has_candidates() {
+      c.inferences.push(inference);
+    }
+  }
+  record.count = c.inferences.len() - record.first;
+  if is_only_found && record.count == 0 {
+    return InferenceContext::none();
+  }
+  return add_context(c, record);
+}
+
+/// Takes what another context for the same type parameters found, for those that this one has nothing
+/// for.
+pub fn merge_inferences(
+  c: &mut Checker,
+  context: InferenceContext,
+  other: InferenceContext
 ) -> void {
+  for i in 0..context_record(c, context).count {
+    let found = inference_at(c, other, i);
+    if !inference_at(c, context, i).has_candidates() && found.has_candidates() {
+      set_inference(c, context, i, found);
+    }
+  }
 }
 
-/// What was found for all type parameters.
-pub fn inferred_types(_c: &mut Checker, _context: InferenceContext) -> Vec<Type> {
-  return Vec<Type>::new();
+/// Whether both contexts found something for the same type parameter.
+pub fn have_common_inferences(
+  c: &Checker,
+  context: InferenceContext,
+  other: InferenceContext
+) -> bool {
+  for i in 0..context_record(c, context).count {
+    if inference_at(c, context, i).has_candidates() && inference_at(c, other, i).has_candidates() {
+      return true;
+    }
+  }
+  return false;
 }
 
-/// Compares `source` with `target` and notes what the type parameters in `target` stand for.
-pub fn infer_types(
-  _c: &mut Checker,
-  _context: InferenceContext,
-  _source: Type,
-  _target: Type,
-  _priority: i32
-) -> void {
+// Mappers.
+
+/// The mapper that gives what was found and ends the search for it.
+pub fn fixing_mapper(c: &mut Checker, context: InferenceContext) -> Mapper {
+  let known = context_record(c, context).fixing;
+  if known.exists() || !context.exists() {
+    return known;
+  }
+  let mapper = c.types.map_inferred(context, true);
+  let place = context.number();
+  c.inference_contexts[place].fixing = mapper;
+  return mapper;
+}
+
+/// The mapper that gives what was found until now.
+pub fn not_fixing_mapper(c: &mut Checker, context: InferenceContext) -> Mapper {
+  let known = context_record(c, context).not_fixing;
+  if known.exists() || !context.exists() {
+    return known;
+  }
+  let mapper = c.types.map_inferred(context, false);
+  let place = context.number();
+  c.inference_contexts[place].not_fixing = mapper;
+  return mapper;
+}
+
+pub fn set_not_fixing_mapper(c: &mut Checker, context: InferenceContext, mapper: Mapper) -> void {
+  let place = context.number();
+  c.inference_contexts[place].not_fixing = mapper;
+}
+
+pub fn set_returned_mapper(c: &mut Checker, context: InferenceContext, mapper: Mapper) -> void {
+  let place = context.number();
+  c.inference_contexts[place].returned = mapper;
+}
+
+pub fn add_inference_flags(c: &mut Checker, context: InferenceContext, flags: i32) -> void {
+  let place = context.number();
+  c.inference_contexts[place].flags |= flags;
+}
+
+/// The mapper for the type that is expected of a call inside of the one that this context is for.
+pub fn outer_returned_mapper(c: &mut Checker, context: InferenceContext) -> Mapper {
+  let record = context_record(c, context);
+  if record.outer_returned.exists() {
+    return record.outer_returned;
+  }
+  let copy = clone_context(c, context, INFERENCE_NONE);
+  let found = fixing_mapper(c, copy);
+  let mapper = c.types.map_merged(record.returned, found);
+  let place = context.number();
+  c.inference_contexts[place].outer_returned = mapper;
+  return mapper;
 }
 
 /// What was found for a type parameter, or the type itself if the search is not about it.
 pub fn inferred_or_same(
-  _c: &mut Checker,
-  _context: InferenceContext,
+  c: &mut Checker,
+  context: InferenceContext,
   t: Type,
-  _is_fixing: bool
+  is_fixing: bool
 ) -> Type {
+  let record = context_record(c, context);
+  for i in 0..record.count {
+    let place = record.first + i;
+    if c.inferences[place].parameter != t {
+      continue;
+    }
+    if is_fixing && !c.inferences[place].is_fixed {
+      infer_from_sites(c, context);
+      forget_inferred(c, context);
+      c.inferences[place].is_fixed = true;
+    }
+    return inferred_type(c, context, i);
+  }
   return t;
 }
 
-/// The type whose mapped type with `constraint` as its keys would be `source`, or none.
-pub fn infer_reverse_mapped(
-  _c: &mut Checker,
-  _source: Type,
-  _mapped: Type,
-  _constraint: Type
+/// Forgets the types that were chosen, because there is a new candidate.
+pub fn forget_inferred(c: &mut Checker, context: InferenceContext) -> void {
+  let record = context_record(c, context);
+  let none = Type::none();
+  for i in record.first..record.first + record.count {
+    if !c.inferences[i].is_fixed {
+      c.inferences[i].inferred = none;
+    }
+  }
+}
+
+// Parts of arguments.
+
+/// Notes a part of an argument whose type is known, before the types of the other parts are.
+pub fn add_inference_site(c: &mut Checker, context: InferenceContext, node: Node, t: Type) -> void {
+  let number = c.inference_sites.len();
+  c.inference_sites.push(InferenceSite { node: node, t: t, next: 0 });
+  let place = context.number();
+  let last = c.inference_contexts[place].last_site;
+  if last == 0 {
+    c.inference_contexts[place].first_site = number;
+  } else {
+    c.inference_sites[last].next = number;
+  }
+  c.inference_contexts[place].last_site = number;
+}
+
+/// Infers from the parts that were noted.
+pub fn infer_from_sites(c: &mut Checker, context: InferenceContext) -> void {
+  let mut number = context_record(c, context).first_site;
+  while number != 0 {
+    let site = c.inference_sites[number];
+    let wanted = if c.tree.is(site.node, SyntaxKind::MethodDeclaration) {
+      contextual_type_of_method(c, site.node, CONTEXT_NO_CONSTRAINTS)
+    } else {
+      contextual_type(c, site.node, CONTEXT_NO_CONSTRAINTS)
+    };
+    if wanted.exists() {
+      infer_types(c, context, site.t, wanted, PRIORITY_NONE);
+    }
+    number = c.inference_sites[number].next;
+  }
+  let place = context.number();
+  c.inference_contexts[place].first_site = 0;
+  c.inference_contexts[place].last_site = 0;
+}
+
+// The choice.
+
+/// What was found for all type parameters.
+pub fn inferred_types(c: &mut Checker, context: InferenceContext) -> Vec<Type> {
+  let count = context_record(c, context).count;
+  let mut types = Vec<Type>::with_capacity(count);
+  for i in 0..count {
+    types.push(inferred_type(c, context, i));
+  }
+  return types;
+}
+
+/// What was found for the type parameter at a place.
+pub fn inferred_type(c: &mut Checker, context: InferenceContext, place: i32) -> Type {
+  let inference = inference_at(c, context, place);
+  if inference.inferred.exists() {
+    return inference.inferred;
+  }
+  if inference.parameter == c.error_type {
+    return inference.parameter;
+  }
+  let record = context_record(c, context);
+  let at = record.first + place;
+  let choice = choose_type(c, context, place);
+  let mut inferred = choice.best;
+  // Checking the constraint can ask for the type again.
+  let provisional = if inferred.exists() {
+    inferred
+  } else if record.flags & INFERENCE_ANY_DEFAULT != 0 {
+    c.any_type
+  } else {
+    c.unknown_type
+  };
+  c.inferences[at].inferred = provisional;
+  let constraint = constraint_of_type_parameter(c, inference.parameter);
+  if constraint.exists() {
+    let mapper = not_fixing_mapper(c, context);
+    let wanted = instantiate_type(c, constraint, mapper);
+    let is_result = inference.priority == PRIORITY_RETURN_TYPE;
+    if inferred.exists() && (record.flags & INFERENCE_NO_CONSTRAINT_CHECKS == 0 || is_result) {
+      inferred = fitting_type(c, record.how, inferred, wanted, is_result);
+    }
+    if !inferred.exists() {
+      let other = fitting_type(c, record.how, choice.other, wanted, false);
+      inferred = if other.exists() { other } else { wanted };
+    }
+    c.inferences[at].inferred = inferred;
+  }
+  forget_instances(c);
+  return c.inferences[at].inferred;
+}
+
+// The type if it fits to the constraint, or none. With `takes_parts`, the types of a union that fit are
+// enough.
+fn fitting_type(
+  c: &mut Checker,
+  how: Comparison,
+  t: Type,
+  constraint: Type,
+  takes_parts: bool
 ) -> Type {
+  if !t.exists() {
+    return t;
+  }
+  let wanted = with_this_type(c, constraint, t, false);
+  if compare_types_in(c, how, t, wanted, false).holds() {
+    return t;
+  }
+  if !takes_parts {
+    return Type::none();
+  }
+  let rest = filter_type(c, t, |k: &mut Checker, part: Type| compare_types_in(k, how, part, wanted, false).holds());
+  return if c.types.is(rest, TYPE_NEVER) { Type::none() } else { rest };
+}
+
+// The best type, and another one for when that does not fit to the constraint. Each can be none.
+struct Choice {
+  best: Type,
+  other: Type,
+}
+
+fn choose_type(c: &mut Checker, context: InferenceContext, place: i32) -> Choice {
+  let record = context_record(c, context);
+  let inference = inference_at(c, context, place);
+  let none = Type::none();
+  if !record.signature.exists() {
+    return Choice {
+      best: type_of_candidates(c, inference),
+      other: none
+    };
+  }
+  let given = if inference.candidates.exists() {
+    type_for_given(c, inference, record.signature)
+  } else {
+    none
+  };
+  let needed = if inference.contra_candidates.exists() {
+    type_for_needed(c, inference)
+  } else {
+    none
+  };
+  if given.exists() && (!needed.exists() || is_given_better(c, context, place, given)) {
+    return Choice { best: given, other: needed };
+  }
+  if needed.exists() {
+    return Choice { best: needed, other: given };
+  }
+  if record.flags & INFERENCE_NO_DEFAULT != 0 {
+    return Choice { best: c.silent_never_type, other: none };
+  }
+  let written = default_of_type_parameter(c, inference.parameter);
+  if !written.exists() {
+    return Choice { best: none, other: none };
+  }
+  // A default can only use the type parameters before this one.
+  let mut later = Vec<Type>::new();
+  for i in place..record.count {
+    later.push(c.inferences[record.first + i].parameter);
+  }
+  let list = c.lists.list(&later);
+  let back = c.types.map_all_to(list, c.unknown_type);
+  let known = not_fixing_mapper(c, context);
+  let mapper = c.types.map_merged(back, known);
+  return Choice {
+    best: instantiate_type(c, written, mapper),
+    other: none
+  };
+}
+
+// Whether a type for the given ones is better than one for those that need it: it must fit to one of
+// the latter, and no other type parameter may depend on it in a way that does not fit.
+fn is_given_better(c: &mut Checker, context: InferenceContext, place: i32, given: Type) -> bool {
+  if c.types.is(given, TYPE_NEVER | TYPE_ANY) {
+    return false;
+  }
+  let inference = inference_at(c, context, place);
+  let mut fits = false;
+  for t in c.lists.elements(inference.contra_candidates).iter() {
+    fits = fits || is_type_assignable_to(c, given, *t);
+  }
+  if !fits {
+    return false;
+  }
+  for i in 0..context_record(c, context).count {
+    let other = inference_at(c, context, i);
+    if i != place && constraint_of_type_parameter(c, other.parameter) != inference.parameter {
+      continue;
+    }
+    for t in c.lists.elements(other.candidates).iter() {
+      if !is_type_assignable_to(c, *t, given) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+/// The type for the candidates of an inference without a signature, or none.
+pub fn type_of_candidates(c: &mut Checker, inference: Inference) -> Type {
+  if inference.candidates.exists() {
+    let types = c.lists.elements(inference.candidates);
+    return union_with(c, &types, REDUCE_SUBTYPES, TypeAlias::none(), Type::none());
+  }
+  if inference.contra_candidates.exists() {
+    return intersection_type(c, &c.lists.elements(inference.contra_candidates));
+  }
   return Type::none();
 }
 
-/// The mapper that gives what was found and ends the search for it.
-pub fn fixing_mapper(_c: &mut Checker, _context: InferenceContext) -> Mapper {
-  return Mapper::none();
+fn type_for_given(c: &mut Checker, inference: Inference, signature: Signature) -> Type {
+  let parameter = inference.parameter;
+  let candidates = with_joined_literals(c, c.lists.elements(inference.candidates));
+  let keeps_literals = has_primitive_constraint(c, parameter) || is_const_variable(c, parameter, 0);
+  let widens = !keeps_literals && inference.is_top_level && (inference.is_fixed || !is_top_level_in_result(c, signature, parameter));
+  let mut types = Vec<Type>::with_capacity(candidates.len());
+  for t in candidates.iter() {
+    types.push(if keeps_literals {
+      regular_type(c, *t)
+    } else if widens {
+      widened_literal_type(c, *t)
+    } else {
+      *t
+    });
+  }
+  let t = if inference.priority & PRIORITY_PRIORITY_IMPLIES_COMBINATION != 0 {
+    union_with(c, &types, REDUCE_SUBTYPES, TypeAlias::none(), Type::none())
+  } else {
+    common_supertype(c, &types)
+  };
+  return widened_type(c, t);
 }
 
-/// The mapper that gives what was found until now.
-pub fn not_fixing_mapper(_c: &mut Checker, _context: InferenceContext) -> Mapper {
-  return Mapper::none();
+fn type_for_needed(c: &mut Checker, inference: Inference) -> Type {
+  let types = c.lists.elements(inference.contra_candidates);
+  if inference.priority & PRIORITY_PRIORITY_IMPLIES_COMBINATION != 0 {
+    return intersection_type(c, &types);
+  }
+  return common_subtype(c, &types);
 }
 
-pub fn set_not_fixing_mapper(
-  _c: &mut Checker,
-  _context: InferenceContext,
-  _mapper: Mapper
-) -> void {
+// Object and array literals are put together, so that each can lack properties that others have.
+fn with_joined_literals(c: &mut Checker, candidates: Vec<Type>) -> Vec<Type> {
+  let mut literals = Vec<Type>::new();
+  let mut others = Vec<Type>::new();
+  for t in candidates.iter() {
+    if c.types.is_object(*t, OBJECT_OBJECT_LITERAL | OBJECT_ARRAY_LITERAL) {
+      literals.push(*t);
+    } else {
+      others.push(*t);
+    }
+  }
+  if candidates.len() < 2 || literals.is_empty() {
+    return candidates;
+  }
+  others.push(union_with(c, &literals, REDUCE_SUBTYPES, TypeAlias::none(), Type::none()));
+  return others;
+}
+
+/// Whether the type parameter can stand for literal types, because its constraint has `string`, `number`
+/// or so in it.
+pub fn has_primitive_constraint(c: &mut Checker, t: Type) -> bool {
+  let mut constraint = constraint_of_type_parameter(c, t);
+  if c.types.is(constraint, TYPE_CONDITIONAL) {
+    constraint = default_constraint(c, constraint);
+  }
+  return constraint.exists() && may_be(c, constraint, TYPE_PRIMITIVE | TYPE_INDEX | TYPE_TEMPLATE_LITERAL | TYPE_STRING_MAPPING);
+}
+
+const DEEPEST_CONDITION : i32 = 3;
+
+/// Whether the type is the type parameter, or has it as a whole type in a union and the like.
+pub fn is_at_top_level(c: &mut Checker, t: Type, parameter: Type, depth: i32) -> bool {
+  if t == parameter {
+    return true;
+  }
+  if c.types.is(t, TYPE_UNION_OR_INTERSECTION) {
+    for part in members_of(c, t).iter() {
+      if is_at_top_level(c, *part, parameter, depth) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if depth >= DEEPEST_CONDITION || !c.types.is(t, TYPE_CONDITIONAL) {
+    return false;
+  }
+  let first = true_type_of(c, t);
+  if is_at_top_level(c, first, parameter, depth + 1) {
+    return true;
+  }
+  let second = false_type_of(c, t);
+  return is_at_top_level(c, second, parameter, depth + 1);
+}
+
+fn is_top_level_in_result(c: &mut Checker, signature: Signature, parameter: Type) -> bool {
+  let predicate = predicate_of(c, signature);
+  let result = if predicate.exists() {
+    c.types.predicate(predicate).is_type
+  } else {
+    return_type_of(c, signature)
+  };
+  return result.exists() && is_at_top_level(c, result, parameter, 0);
+}
+
+const DEEPEST_CONST : i32 = 5;
+
+/// Whether the type is a type parameter with `const`, or a type made with one that asks for the same.
+pub fn is_const_variable(c: &mut Checker, t: Type, depth: i32) -> bool {
+  if depth >= DEEPEST_CONST || !t.exists() {
+    return false;
+  }
+  if c.types.is(t, TYPE_TYPE_PARAMETER) {
+    return modifiers_of_parameter(c, t) & MODIFIER_CONST != 0;
+  }
+  if c.types.is(t, TYPE_UNION_OR_INTERSECTION) {
+    for part in members_of(c, t).iter() {
+      if is_const_variable(c, *part, depth) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if c.types.is(t, TYPE_INDEXED_ACCESS) {
+    return is_const_variable(c, c.types.access(t).object, depth + 1);
+  }
+  if c.types.is(t, TYPE_CONDITIONAL) {
+    let constraint = constraint_from_conditional_type(c, t);
+    return is_const_variable(c, constraint, depth + 1);
+  }
+  if c.types.is(t, TYPE_SUBSTITUTION) {
+    return is_const_variable(c, c.types.substitution(t).base, depth);
+  }
+  if c.types.is_object(t, OBJECT_MAPPED) {
+    let variable = homomorphic_variable(c, t);
+    return is_const_variable(c, variable, depth);
+  }
+  if is_generic_tuple_type(c, t) {
+    let types = element_types(c, t);
+    let elements = tuple_elements_of(c, t);
+    for i in 0..types.len() {
+      if elements[i].flags & ELEMENT_VARIADIC != 0 && is_const_variable(c, types[i], depth) {
+        return true;
+      }
+    }
+  }
+  return false;
 }

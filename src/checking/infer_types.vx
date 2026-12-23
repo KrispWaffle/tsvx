@@ -1,0 +1,932 @@
+// Compares a type with one that has type parameters in it, and notes what stands in their places.
+import core::marker;
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::arrays;
+import tsvx::checking::checker;
+import tsvx::checking::compare_types;
+import tsvx::checking::comparison;
+import tsvx::checking::conditional_types;
+import tsvx::checking::constraints;
+import tsvx::checking::each_type;
+import tsvx::checking::generic_types;
+import tsvx::checking::infer_members;
+import tsvx::checking::inference;
+import tsvx::checking::instantiate;
+import tsvx::checking::intersections;
+import tsvx::checking::literals;
+import tsvx::checking::mapped_members;
+import tsvx::checking::members;
+import tsvx::checking::merge_symbols;
+import tsvx::checking::outer_parameters;
+import tsvx::checking::recursion;
+import tsvx::checking::reduced_types;
+import tsvx::checking::related_structure;
+import tsvx::checking::relations;
+import tsvx::checking::simplified_types;
+import tsvx::checking::substitutions;
+import tsvx::checking::template_types;
+import tsvx::checking::type_references;
+import tsvx::checking::unions;
+import tsvx::checking::variances;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::tree;
+import tsvx::text::bytes;
+import tsvx::text::names;
+import tsvx::text::number;
+import tsvx::types::cache;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+import tsvx::types::relation;
+import tsvx::types::type_flags;
+
+/// One comparison, from a type of an argument to the type of a parameter.
+pub struct Inferring {
+  pub context: InferenceContext,
+  // The type of the parameter as a whole.
+  whole: Type,
+  // `PRIORITY_..` flags for how the types that are compared now were found.
+  pub priority: i32,
+  // The best priority with which something was found since this was set.
+  best: i32,
+  // Whether the types are those of a parameter of a function, so that the target must fit to the
+  // source, and whether both directions count.
+  pub is_contra: bool,
+  pub is_both: bool,
+  // `SIDE_..` flags for types that seem to go on for ever.
+  expanding: i32,
+  // The type that all type parameters get instead of what was found, or none.
+  propagated: Type,
+  // The priorities of the comparisons that were made, or are being made.
+  visited: Cache,
+  sources: Vec<Type>,
+  targets: Vec<Type>,
+}
+
+/// Compares `source` with `target` and notes what the type parameters in `target` stand for.
+pub fn infer_types(
+  c: &mut Checker,
+  context: InferenceContext,
+  source: Type,
+  target: Type,
+  priority: i32
+) -> void {
+  infer_types_with(c, context, source, target, priority, false);
+}
+
+/// The same for the types of parameters, for which the target must fit to the source.
+pub fn infer_types_with(
+  c: &mut Checker,
+  context: InferenceContext,
+  source: Type,
+  target: Type,
+  priority: i32,
+  is_contra: bool
+) -> void {
+  if !has_type_variables(c, target) {
+    return;
+  }
+  let mut n = Inferring {
+    context: context,
+    whole: target,
+    priority: priority,
+    best: PRIORITY_MAX_VALUE,
+    is_contra: is_contra,
+    is_both: false,
+    expanding: 0,
+    propagated: Type::none(),
+    visited: Cache::small(),
+    sources: Vec<Type>::new(),
+    targets: Vec<Type>::new()
+  };
+  infer_from(c, &mut n, source, target);
+}
+
+fn smaller(a: i32, b: i32) -> i32 {
+  return if a < b { a } else { b };
+}
+
+pkg fn infer_from(c: &mut Checker, n: &mut Inferring, first: Type, second: Type) -> void {
+  let mut source = first;
+  let mut target = second;
+  if !has_type_variables(c, target) || is_no_infer_type(c, target) {
+    return;
+  }
+  if source == c.wildcard_type || source == c.blocked_string_type {
+    let outer = n.propagated;
+    n.propagated = source;
+    infer_from(c, n, target, target);
+    n.propagated = outer;
+    return;
+  }
+  let own_alias = c.types.alias(source);
+  let alias = c.types.alias(target);
+  if own_alias.exists() && alias.exists() && c.types.alias_symbol(own_alias) == c.types.alias_symbol(alias) {
+    if !c.lists.is_empty(c.types.alias_arguments(own_alias)) || !c.lists.is_empty(c.types.alias_arguments(alias)) {
+      infer_once(c, n, source, target, Step::Aliases);
+    }
+    return;
+  }
+  if source == target && c.types.is(source, TYPE_UNION_OR_INTERSECTION) {
+    for part in members_of(c, source).iter() {
+      infer_from(c, n, *part, *part);
+    }
+    return;
+  }
+  if c.types.is(target, TYPE_UNION) {
+    // What is the same on both sides says nothing about the rest.
+    let mut sources = parts_of(c, source);
+    let mut targets = members_of(c, target);
+    infer_from_same(c, n, &mut sources, &mut targets, Match::BaseIsSame);
+    infer_from_same(c, n, &mut sources, &mut targets, Match::IsClose);
+    if targets.is_empty() {
+      return;
+    }
+    target = union_type(c, &targets);
+    if sources.is_empty() {
+      infer_with(c, n, source, target, PRIORITY_NAKED_TYPE_VARIABLE);
+      return;
+    }
+    source = union_type(c, &sources);
+  } else if c.types.is(target, TYPE_INTERSECTION) && !c.types.is(source, TYPE_UNION) && has_generic_part(c, target) {
+    let mut sources = if c.types.is(source, TYPE_INTERSECTION) {
+      members_of(c, source)
+    } else {
+      parts_of(c, source)
+    };
+    let mut targets = members_of(c, target);
+    infer_from_same(c, n, &mut sources, &mut targets, Match::IsSame);
+    if sources.is_empty() || targets.is_empty() {
+      return;
+    }
+    source = intersection_type(c, &sources);
+    target = intersection_type(c, &targets);
+  }
+  if c.types.is(target, TYPE_INDEXED_ACCESS | TYPE_SUBSTITUTION) {
+    if is_no_infer_type(c, target) {
+      return;
+    }
+    target = actual_type_variable(c, target);
+  }
+  if c.types.is(target, TYPE_TYPE_VARIABLE) && infer_to_variable(c, n, source, target) {
+    return;
+  }
+  infer_by_form(c, n, source, target);
+}
+
+fn has_generic_part(c: &mut Checker, t: Type) -> bool {
+  for part in members_of(c, t).iter() {
+    if !is_plain_object(c, *part) {
+      return true;
+    }
+  }
+  return false;
+}
+
+fn is_plain_object(c: &mut Checker, t: Type) -> bool {
+  return c.types.is(t, TYPE_OBJECT) && !is_generic_mapped_type(c, t);
+}
+
+// Notes a candidate for a type parameter. It gives true when nothing else can be found.
+fn infer_to_variable(c: &mut Checker, n: &mut Inferring, source: Type, target: Type) -> bool {
+  let place = place_of_inference(c, n.context, target);
+  if place < 0 {
+    infer_to_simplified(c, n, source, target);
+    return false;
+  }
+  if c.types.has(source, OBJECT_NON_INFERRABLE_TYPE) || source == c.non_inferrable_any_type {
+    return true;
+  }
+  if !inference_at(c, n.context, place).is_fixed {
+    let candidate = if n.propagated.exists() { n.propagated } else { source };
+    if candidate == c.blocked_string_type {
+      return true;
+    }
+    note_candidate(c, n, place, candidate);
+    let is_parameter = n.priority & PRIORITY_RETURN_TYPE == 0 && c.types.is(target, TYPE_TYPE_PARAMETER);
+    if is_parameter && inference_at(c, n.context, place).is_top_level && !is_at_top_level(c, n.whole, target, 0) {
+      let mut inference = inference_at(c, n.context, place);
+      inference.is_top_level = false;
+      set_inference(c, n.context, place, inference);
+      forget_inferred(c, n.context);
+    }
+  }
+  n.best = smaller(n.best, n.priority);
+  return true;
+}
+
+fn note_candidate(c: &mut Checker, n: &Inferring, place: i32, candidate: Type) -> void {
+  let mut inference = inference_at(c, n.context, place);
+  if n.priority > inference.priority {
+    return;
+  }
+  if n.priority < inference.priority {
+    inference.candidates = TypeList::none();
+    inference.contra_candidates = TypeList::none();
+    inference.is_top_level = true;
+    inference.priority = n.priority;
+  }
+  let is_contra = n.is_contra && !n.is_both;
+  let known = if is_contra { inference.contra_candidates } else { inference.candidates };
+  if !c.lists.has(known, candidate) {
+    let mut types = c.lists.elements(known);
+    types.push(candidate);
+    let list = c.lists.list(&types);
+    if is_contra {
+      inference.contra_candidates = list;
+    } else {
+      inference.candidates = list;
+    }
+    forget_inferred(c, n.context);
+    inference.inferred = Type::none();
+  }
+  set_inference(c, n.context, place, inference);
+}
+
+fn infer_to_simplified(c: &mut Checker, n: &mut Inferring, source: Type, target: Type) -> void {
+  let simplified = simplified_type(c, target, false);
+  if simplified != target {
+    infer_from(c, n, source, simplified);
+    return;
+  }
+  if !c.types.is(target, TYPE_INDEXED_ACCESS) {
+    return;
+  }
+  let access = c.types.access(target);
+  let index = simplified_type(c, access.index, false);
+  if c.types.is(index, TYPE_INSTANTIABLE) {
+    let object = simplified_type(c, access.object, false);
+    if can_be_split(c, object) {
+      let split = split_access(c, object, index, false);
+      if split != target {
+        infer_from(c, n, source, split);
+      }
+    }
+  }
+}
+
+fn infer_by_form(c: &mut Checker, n: &mut Inferring, source: Type, target: Type) -> void {
+  let s = c.types.flags(source);
+  let t = c.types.flags(target);
+  if are_same_references(c, source, target) && !(c.types.shape(source).node.exists() && c.types.shape(target).node.exists()) {
+    infer_once(c, n, source, target, Step::References);
+  } else if s & t & TYPE_INDEX != 0 {
+    infer_against(c, n, c.types.index(source).target, c.types.index(target).target);
+  } else if t & TYPE_INDEX != 0 && (s & TYPE_STRING != 0 || is_literal_type(c, source)) {
+    let object = object_with_keys(c, source);
+    let outer = n.priority;
+    n.priority |= PRIORITY_LITERAL_KEYOF;
+    infer_against(c, n, object, c.types.index(target).target);
+    n.priority = outer;
+  } else if s & t & TYPE_INDEXED_ACCESS != 0 {
+    let own = c.types.access(source);
+    let wanted = c.types.access(target);
+    infer_from(c, n, own.object, wanted.object);
+    infer_from(c, n, own.index, wanted.index);
+  } else if s & t & TYPE_STRING_MAPPING != 0 {
+    if c.types.symbol(source) == c.types.symbol(target) {
+      infer_from(c, n, c.types.target(source), c.types.target(target));
+    }
+  } else if s & TYPE_SUBSTITUTION != 0 {
+    infer_from(c, n, c.types.substitution(source).base, target);
+    let both = substitution_intersection(c, source);
+    infer_with(c, n, both, target, PRIORITY_SUBSTITUTE_SOURCE);
+  } else if t & TYPE_CONDITIONAL != 0 {
+    infer_once(c, n, source, target, Step::Condition);
+  } else if t & TYPE_UNION_OR_INTERSECTION != 0 {
+    let targets = members_of(c, target);
+    infer_to_several(c, n, source, &targets, t & TYPE_UNION != 0);
+  } else if s & TYPE_UNION != 0 {
+    for part in members_of(c, source).iter() {
+      infer_from(c, n, *part, target);
+    }
+  } else if t & TYPE_TEMPLATE_LITERAL != 0 {
+    infer_to_template(c, n, source, target);
+  } else {
+    infer_to_object(c, n, source, target);
+  }
+}
+
+fn infer_to_object(c: &mut Checker, n: &mut Inferring, whole: Type, target: Type) -> void {
+  let mut source = reduced_type(c, whole);
+  if is_generic_mapped_type(c, source) && is_generic_mapped_type(c, target) {
+    infer_once(c, n, source, target, Step::MappedTypes);
+  }
+  if n.priority & PRIORITY_NO_CONSTRAINTS == 0 || !c.types.is(source, TYPE_INTERSECTION | TYPE_INSTANTIABLE) {
+    let apparent = apparent_type(c, source);
+    // The constraint of a type parameter can be a union, for example.
+    if apparent != source && !c.types.is(apparent, TYPE_OBJECT | TYPE_INTERSECTION) {
+      infer_from(c, n, apparent, target);
+      return;
+    }
+    source = apparent;
+  }
+  if c.types.is(source, TYPE_OBJECT | TYPE_INTERSECTION) {
+    infer_once(c, n, source, target, Step::Objects);
+  }
+}
+
+// Other ways to compare.
+
+pkg fn infer_with(
+  c: &mut Checker,
+  n: &mut Inferring,
+  source: Type,
+  target: Type,
+  priority: i32
+) -> void {
+  let outer = n.priority;
+  n.priority |= priority;
+  infer_from(c, n, source, target);
+  n.priority = outer;
+}
+
+/// Compares types for which the target must fit to the source.
+fn infer_against(c: &mut Checker, n: &mut Inferring, source: Type, target: Type) -> void {
+  n.is_contra = !n.is_contra;
+  infer_from(c, n, source, target);
+  n.is_contra = !n.is_contra;
+}
+
+/// Compares the types of parameters.
+pkg fn infer_from_parameter(
+  c: &mut Checker,
+  n: &mut Inferring,
+  source: Type,
+  target: Type
+) -> void {
+  if c.strict_function_types || n.priority & PRIORITY_ALWAYS_STRICT != 0 {
+    infer_against(c, n, source, target);
+  } else {
+    infer_from(c, n, source, target);
+  }
+}
+
+// What is done with two types only once.
+enum Step {
+  Aliases,
+  References,
+  Condition,
+  MappedTypes,
+  Objects,
+}
+
+impl Copy for Step {}
+
+fn infer_once(c: &mut Checker, n: &mut Inferring, source: Type, target: Type, step: Step) -> void {
+  let directions = if n.is_contra { 2 } else { 0 } + if n.is_both {
+    1
+  } else {
+    0
+  };
+  let key = key2(n.priority * 4 + directions, source, target);
+  if n.visited.has(key) {
+    n.best = smaller(n.best, n.visited.number(key));
+    return;
+  }
+  n.visited.put_number(key, PRIORITY_CIRCULARITY);
+  let outer_best = n.best;
+  let outer_expanding = n.expanding;
+  n.best = PRIORITY_MAX_VALUE;
+  n.sources.push(source);
+  n.targets.push(target);
+  if is_nested_in(c, source, &n.sources, DEEP_INFERENCE) {
+    n.expanding |= SIDE_SOURCE;
+  }
+  if is_nested_in(c, target, &n.targets, DEEP_INFERENCE) {
+    n.expanding |= SIDE_TARGET;
+  }
+  if n.expanding == SIDE_BOTH {
+    n.best = PRIORITY_CIRCULARITY;
+  } else {
+    match step {
+      Step::Aliases => {
+        infer_from_alias(c, n, source, target);
+      },
+      Step::References => {
+        infer_from_reference(c, n, source, target);
+      },
+      Step::Condition => {
+        infer_to_condition(c, n, source, target);
+      },
+      Step::MappedTypes => {
+        infer_from_mapped_types(c, n, source, target);
+      },
+      Step::Objects => {
+        infer_from_objects(c, n, source, target);
+      }
+    }
+  }
+  n.sources.pop();
+  n.targets.pop();
+  n.expanding = outer_expanding;
+  n.visited.put_number(key, n.best);
+  n.best = smaller(n.best, outer_best);
+}
+
+pub const DEEP_INFERENCE : i32 = 2;
+
+// Type arguments.
+
+fn infer_from_alias(c: &mut Checker, n: &mut Inferring, source: Type, target: Type) -> void {
+  let own = c.types.alias(source);
+  let wanted = c.types.alias(target);
+  let symbol = c.types.alias_symbol(own);
+  let parameters = c.lists.elements(c.declared.get(symbol).parameters);
+  let is_javascript = c.tree.has_flag(c.symbols.value_declaration(symbol), NODE_JAVASCRIPT_FILE);
+  let own_arguments = c.lists.elements(c.types.alias_arguments(own));
+  let wanted_arguments = c.lists.elements(c.types.alias_arguments(wanted));
+  let sources = fill_type_arguments(c, &own_arguments, &parameters, is_javascript);
+  let targets = fill_type_arguments(c, &wanted_arguments, &parameters, is_javascript);
+  let variances = alias_variances(c, symbol);
+  infer_from_arguments(c, n, &sources, &targets, &variances);
+}
+
+pkg fn infer_from_reference(
+  c: &mut Checker,
+  n: &mut Inferring,
+  source: Type,
+  target: Type
+) -> void {
+  let own = type_arguments_of(c, source);
+  let wanted = type_arguments_of(c, target);
+  let variances = variances_of(c, reference_target(c, source));
+  infer_from_arguments(c, n, &c.lists.elements(own), &c.lists.elements(wanted), &variances);
+}
+
+fn infer_from_arguments(
+  c: &mut Checker,
+  n: &mut Inferring,
+  sources: &Vec<Type>,
+  targets: &Vec<Type>,
+  variances: &Vec<i32>
+) -> void {
+  for i in 0..smaller(sources.len(), targets.len()) {
+    if i < variances.len() && variances[i] & VARIANCE_VARIANCE_MASK == VARIANCE_CONTRAVARIANT {
+      infer_against(c, n, sources[i], targets[i]);
+    } else {
+      infer_from(c, n, sources[i], targets[i]);
+    }
+  }
+}
+
+// Unions.
+
+// When a type of the source and one of the target belong together.
+enum Match {
+  IsSame,
+  // `"a"` also belongs to `string`.
+  BaseIsSame,
+  // Instances of the same declaration.
+  IsClose,
+}
+
+impl Copy for Match {}
+
+impl Match {
+  fn is_close(self: Match) -> bool {
+    return match self {
+      Match::IsClose => {
+        true
+      },
+      _ => {
+        false
+      }
+    };
+  }
+}
+
+fn do_match(c: &mut Checker, source: Type, target: Type, how: Match) -> bool {
+  return match how {
+    Match::IsSame => {
+      is_type_identical_to(c, source, target)
+    },
+    Match::BaseIsSame => {
+      if target == c.missing_type {
+        source == target
+      } else {
+        let is_text = c.types.is(target, TYPE_STRING) && c.types.is(source, TYPE_STRING_LITERAL);
+        let is_number = c.types.is(target, TYPE_NUMBER) && c.types.is(source, TYPE_NUMBER_LITERAL);
+        is_text || is_number || is_type_identical_to(c, source, target)
+      }
+    },
+    Match::IsClose => {
+      are_close(c, source, target)
+    }
+  };
+}
+
+fn are_close(c: &Checker, source: Type, target: Type) -> bool {
+  let symbol = c.types.symbol(source);
+  if c.types.is(source, TYPE_OBJECT) && c.types.is(target, TYPE_OBJECT) && symbol.exists() && symbol == c.types.symbol(target) {
+    return true;
+  }
+  let own = c.types.alias(source);
+  let wanted = c.types.alias(target);
+  return own.exists() && wanted.exists() && !c.lists.is_empty(c.types.alias_arguments(own)) && c.types.alias_symbol(own) == c.types.alias_symbol(wanted);
+}
+
+// Compares the types that belong together, and takes them out of the lists.
+fn infer_from_same(
+  c: &mut Checker,
+  n: &mut Inferring,
+  sources: &mut Vec<Type>,
+  targets: &mut Vec<Type>,
+  how: Match
+) -> void {
+  let mut own = Vec<Type>::new();
+  let mut wanted = Vec<Type>::new();
+  for i in 0..targets.len() {
+    for j in 0..sources.len() {
+      let source = sources[j];
+      let target = targets[i];
+      if !do_match(c, source, target, how) {
+        continue;
+      }
+      if !how.is_close() {
+        infer_from(c, n, source, target);
+      }
+      if index_of(&own, source) < 0 {
+        own.push(source);
+      }
+      if index_of(&wanted, target) < 0 {
+        wanted.push(target);
+      }
+    }
+  }
+  if how.is_close() {
+    // Types with many levels say more than the others.
+    sort_by_depth(c, &mut wanted);
+    for i in 0..wanted.len() {
+      for j in 0..own.len() {
+        if do_match(c, own[j], wanted[i], how) {
+          infer_from(c, n, own[j], wanted[i]);
+        }
+      }
+    }
+  }
+  remove_all(sources, &own);
+  remove_all(targets, &wanted);
+}
+
+fn remove_all(types: &mut Vec<Type>, removed: &Vec<Type>) -> void {
+  if removed.is_empty() {
+    return;
+  }
+  let mut count = 0;
+  for i in 0..types.len() {
+    if index_of(removed, types[i]) < 0 {
+      types.set(count, types[i]);
+      count += 1;
+    }
+  }
+  types.truncate(count);
+}
+
+const DEEPEST_ARGUMENT : i32 = 3;
+
+fn sort_by_depth(c: &mut Checker, types: &mut Vec<Type>) -> void {
+  if types.len() < 2 {
+    return;
+  }
+  sort_types(c, types);
+  let mut sorted = Vec<Type>::with_capacity(types.len());
+  for i in 0..DEEPEST_ARGUMENT + 1 {
+    for t in types.iter() {
+      if depth_of_type(c, *t, DEEPEST_ARGUMENT) == DEEPEST_ARGUMENT - i {
+        sorted.push(*t);
+      }
+    }
+  }
+  types.clear();
+  push_all_types(types, &sorted);
+}
+
+// How many type arguments are inside of each other.
+fn depth_of_type(c: &mut Checker, t: Type, most: i32) -> i32 {
+  if most == 0 {
+    return 0;
+  }
+  let alias = c.types.alias(t);
+  if alias.exists() && !c.lists.is_empty(c.types.alias_arguments(alias)) {
+    return depth_of_list(c, c.types.alias_arguments(alias), most - 1) + 1;
+  }
+  if c.types.is_object(t, OBJECT_REFERENCE) {
+    let arguments = type_arguments_of(c, t);
+    if !c.lists.is_empty(arguments) {
+      return depth_of_list(c, arguments, most - 1) + 1;
+    }
+  }
+  if c.types.is(t, TYPE_UNION_OR_INTERSECTION) {
+    return depth_of_list(c, c.types.types_of(t), most);
+  }
+  return 0;
+}
+
+fn depth_of_list(c: &mut Checker, types: TypeList, most: i32) -> i32 {
+  let mut depth = 0;
+  for i in 0..c.lists.count(types) {
+    let t = c.lists.at(types, i);
+    let own = depth_of_type(c, t, most);
+    depth = if own > depth { own } else { depth };
+  }
+  return depth;
+}
+
+// Compares with all types of a union or an intersection. A type parameter that is one of them gets what
+// is left over.
+fn infer_to_several(
+  c: &mut Checker,
+  n: &mut Inferring,
+  source: Type,
+  targets: &Vec<Type>,
+  is_union: bool
+) -> void {
+  let mut variables = Vec<Type>::new();
+  if is_union {
+    let sources = parts_of(c, source);
+    let mut rest = Vec<Type>::new();
+    push_all_types(&mut rest, &sources);
+    let mut is_circular = false;
+    let mut matched = Vec<bool>::new();
+    for _i in 0..sources.len() {
+      matched.push(false);
+    }
+    for t in targets.iter() {
+      if place_of_inference(c, n.context, *t) >= 0 {
+        variables.push(*t);
+        continue;
+      }
+      for i in 0..sources.len() {
+        let outer = n.best;
+        n.best = PRIORITY_MAX_VALUE;
+        infer_from(c, n, sources[i], *t);
+        if n.best == n.priority {
+          matched.set(i, true);
+        }
+        is_circular = is_circular || n.best == PRIORITY_CIRCULARITY;
+        n.best = smaller(n.best, outer);
+      }
+    }
+    if variables.is_empty() {
+      let variable = variable_of_intersections(c, n.context, targets);
+      if variable.exists() {
+        infer_with(c, n, source, variable, PRIORITY_NAKED_TYPE_VARIABLE);
+      }
+      return;
+    }
+    if variables.len() == 1 && !is_circular {
+      rest.clear();
+      for i in 0..sources.len() {
+        if !matched[i] {
+          rest.push(sources[i]);
+        }
+      }
+      if !rest.is_empty() {
+        let left_over = union_type(c, &rest);
+        infer_from(c, n, left_over, variables[0]);
+        return;
+      }
+    }
+  } else {
+    for t in targets.iter() {
+      if place_of_inference(c, n.context, *t) >= 0 {
+        variables.push(*t);
+      } else {
+        infer_from(c, n, source, *t);
+      }
+    }
+    if variables.len() > 1 {
+      return;
+    }
+  }
+  for t in variables.iter() {
+    infer_with(c, n, source, *t, PRIORITY_NAKED_TYPE_VARIABLE);
+  }
+}
+
+// `T` for `T & A | T & B`.
+fn variable_of_intersections(c: &Checker, context: InferenceContext, types: &Vec<Type>) -> Type {
+  let mut variable = Type::none();
+  for t in types.iter() {
+    if !c.types.is(*t, TYPE_INTERSECTION) {
+      return Type::none();
+    }
+    let mut own = Type::none();
+    for part in members_of(c, *t).iter() {
+      if !own.exists() && place_of_inference(c, context, *part) >= 0 {
+        own = *part;
+      }
+    }
+    if !own.exists() || variable.exists() && own != variable {
+      return Type::none();
+    }
+    variable = own;
+  }
+  return variable;
+}
+
+/// `{ a: any }` for `"a"`, to find the type whose keys these are.
+fn object_with_keys(c: &mut Checker, keys: Type) -> Type {
+  let scope = c.symbols.add_scope();
+  for t in parts_of(c, keys).iter() {
+    if !c.types.is(*t, TYPE_STRING_LITERAL) {
+      continue;
+    }
+    let name = c.types.literal(*t).value.name();
+    let property = new_symbol_with(c, SYMBOL_PROPERTY, name, MADE_NONE);
+    let any = c.any_type;
+    c.values.edit(property).set_resolved(any);
+    let symbol = c.types.symbol(*t);
+    if symbol.exists() {
+      take_declarations(c, property, symbol);
+    }
+    c.symbols.put(scope, name, property);
+  }
+  let mut members = only_properties(scope);
+  if c.types.is(keys, TYPE_STRING) {
+    let mut infos = Vec<IndexInfo>::new();
+    infos.push(c.types.add_info(c.string_type, c.empty_object_type, false, Node::none()));
+    members.infos = info_list(c, &infos);
+  }
+  return anonymous_type(c, Symbol::none(), members);
+}
+
+// Conditional types.
+
+fn infer_to_condition(c: &mut Checker, n: &mut Inferring, whole: Type, target: Type) -> void {
+  let wanted_true = true_type_of(c, target);
+  let wanted_false = false_type_of(c, target);
+  if c.types.is(whole, TYPE_CONDITIONAL) {
+    let source = undistributed(c, whole);
+    let own = c.types.conditional(source);
+    let wanted = c.types.conditional(target);
+    infer_from(c, n, own.check, wanted.check);
+    infer_from(c, n, own.extended, wanted.extended);
+    let own_true = true_type_of(c, source);
+    infer_from(c, n, own_true, wanted_true);
+    let own_false = false_type_of(c, source);
+    infer_from(c, n, own_false, wanted_false);
+    return;
+  }
+  let outer = n.priority;
+  n.priority |= if n.is_contra {
+    PRIORITY_CONTRAVARIANT_CONDITIONAL
+  } else {
+    0
+  };
+  infer_to_results(c, n, whole, wanted_true, wanted_false);
+  n.priority = outer;
+}
+
+// The results count as neither a union nor an intersection: a result that is a type parameter gets the
+// source as a whole.
+fn infer_to_results(
+  c: &mut Checker,
+  n: &mut Inferring,
+  source: Type,
+  first: Type,
+  second: Type
+) -> void {
+  let is_first = place_of_inference(c, n.context, first) >= 0;
+  let is_second = place_of_inference(c, n.context, second) >= 0;
+  if !is_first {
+    infer_from(c, n, source, first);
+  }
+  if !is_second {
+    infer_from(c, n, source, second);
+  }
+  if is_first {
+    infer_with(c, n, source, first, PRIORITY_NAKED_TYPE_VARIABLE);
+  }
+  if is_second {
+    infer_with(c, n, source, second, PRIORITY_NAKED_TYPE_VARIABLE);
+  }
+}
+
+// Templates.
+
+fn infer_to_template(c: &mut Checker, n: &mut Inferring, source: Type, target: Type) -> void {
+  let how = Comparison::by(Relation::Assignable);
+  let found = parts_for_template(c, source, target, how);
+  let template = c.types.template(target);
+  let types = c.lists.elements(template.types);
+  if found.is_empty() {
+    for text in c.text_lists.elements(template.texts).iter() {
+      if *text != Name::empty() {
+        return;
+      }
+    }
+  }
+  for i in 0..types.len() {
+    let mut own = if found.is_empty() { c.never_type } else { found[i] };
+    if c.types.is(own, TYPE_STRING_LITERAL) && c.types.is(types[i], TYPE_TYPE_VARIABLE) {
+      let read = type_in_pattern(c, n.context, own, types[i]);
+      if read.exists() {
+        own = read;
+      }
+    }
+    infer_from(c, n, own, types[i]);
+  }
+}
+
+// If the constraint of the type parameter has no `string`, the type that the text stands for: `12` for
+// `"12"` and `T extends number`. None if there is no such type.
+fn type_in_pattern(c: &mut Checker, context: InferenceContext, source: Type, target: Type) -> Type {
+  let none = Type::none();
+  let place = place_of_inference(c, context, target);
+  if place < 0 {
+    return none;
+  }
+  let constraint = base_constraint_of(c, inference_at(c, context, place).parameter);
+  if !constraint.exists() || c.types.is(constraint, TYPE_ANY) {
+    return none;
+  }
+  let parts = parts_of(c, constraint);
+  let mut flags = 0;
+  for part in parts.iter() {
+    flags |= c.types.flags(*part);
+  }
+  if flags & TYPE_STRING != 0 {
+    return none;
+  }
+  let name = c.types.literal(source).value.name();
+  let text = c.names.bytes(name);
+  if !is_number_text(&text, true) {
+    flags &= !TYPE_NUMBER_LIKE;
+  }
+  if !is_bigint_text(&text, true) {
+    flags &= !TYPE_BIGINT_LIKE;
+  }
+  let mut best = none;
+  for part in parts.iter() {
+    if c.types.is(*part, flags) {
+      best = better_reading(c, best, *part, source, name);
+    }
+  }
+  return best;
+}
+
+// The kinds of types that a text can be read as, the best one first.
+fn readable_kinds() -> Vec<i32> {
+  let mut kinds = Vec<i32>::with_capacity(12);
+  kinds.push(TYPE_TEMPLATE_LITERAL);
+  kinds.push(TYPE_STRING_MAPPING);
+  kinds.push(TYPE_STRING_LITERAL);
+  kinds.push(TYPE_NUMBER);
+  kinds.push(TYPE_ENUM);
+  kinds.push(TYPE_NUMBER_LITERAL);
+  kinds.push(TYPE_BIGINT);
+  kinds.push(TYPE_BIGINT_LITERAL);
+  kinds.push(TYPE_BOOLEAN);
+  kinds.push(TYPE_BOOLEAN_LITERAL);
+  kinds.push(TYPE_UNDEFINED);
+  kinds.push(TYPE_NULL);
+  return kinds;
+}
+
+// The better one of the reading that is known and the one for the type `part`.
+fn better_reading(c: &mut Checker, known: Type, part: Type, source: Type, name: Name) -> Type {
+  if c.types.is(known, TYPE_STRING) {
+    return known;
+  }
+  for kind in readable_kinds().iter() {
+    if c.types.is(known, *kind) {
+      return known;
+    }
+    if c.types.is(part, *kind) {
+      let read = reading_of_kind(c, *kind, part, source, name);
+      if read.exists() {
+        return read;
+      }
+    }
+  }
+  return known;
+}
+
+fn reading_of_kind(c: &mut Checker, kind: i32, part: Type, source: Type, name: Name) -> Type {
+  let none = Type::none();
+  let text = c.names.bytes(name);
+  if kind == TYPE_TEMPLATE_LITERAL {
+    let how = Comparison::by(Relation::Assignable);
+    return if matches_template(c, source, part, how) { source } else { none };
+  }
+  if kind == TYPE_STRING_MAPPING {
+    let symbol = c.types.symbol(part);
+    return if changed_case(c, symbol, name) == name { source } else { none };
+  }
+  if kind == TYPE_NUMBER || kind == TYPE_ENUM {
+    return number_literal_type(c, number_from_text(&text, 0, text.len()));
+  }
+  if kind == TYPE_BIGINT {
+    return bigint_literal_type(c, name);
+  }
+  if kind == TYPE_BOOLEAN {
+    if is_text(&text, "true") {
+      return c.true_type;
+    }
+    return if is_text(&text, "false") { c.false_type } else { c.boolean_type };
+  }
+  return if text_of_part(c, part) == text { part } else { none };
+}

@@ -1,0 +1,536 @@
+// Finds out what type parameters stand for from the members of two object types.
+import core::marker;
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::checking::arrays;
+import tsvx::checking::checker;
+import tsvx::checking::constraints;
+import tsvx::checking::each_type;
+import tsvx::checking::generic_types;
+import tsvx::checking::index_infos;
+import tsvx::checking::infer_types;
+import tsvx::checking::inference;
+import tsvx::checking::instantiate;
+import tsvx::checking::keys;
+import tsvx::checking::mapped_types;
+import tsvx::checking::optional_types;
+import tsvx::checking::parameters;
+import tsvx::checking::properties;
+import tsvx::checking::related_members;
+import tsvx::checking::related_signatures;
+import tsvx::checking::reverse_mapped;
+import tsvx::checking::signature_instances;
+import tsvx::checking::signatures;
+import tsvx::checking::symbol_types;
+import tsvx::checking::tuples;
+import tsvx::checking::type_references;
+import tsvx::checking::unions;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+import tsvx::types::types;
+
+/// Compares the elements of tuples, or the properties, signatures and index signatures.
+pkg fn infer_from_objects(c: &mut Checker, n: &mut Inferring, source: Type, target: Type) -> void {
+  if are_same_references(c, source, target) {
+    infer_from_reference(c, n, source, target);
+    return;
+  }
+  if is_generic_mapped_type(c, source) && is_generic_mapped_type(c, target) {
+    infer_from_mapped_types(c, n, source, target);
+  }
+  if c.types.is_object(target, OBJECT_MAPPED) && !name_of_mapped_type(c, target).exists() {
+    let keys = keys_of_mapped_type(c, target);
+    if infer_to_mapped_type(c, n, source, target, keys) {
+      return;
+    }
+  }
+  if are_unrelated(c, source, target) {
+    return;
+  }
+  if is_array_or_tuple_type(c, source) {
+    if is_tuple_type(c, target) {
+      infer_to_tuple(c, n, source, target);
+      return;
+    }
+    if is_array_type(c, target) {
+      infer_from_infos(c, n, source, target);
+      return;
+    }
+  }
+  infer_from_properties(c, n, source, target);
+  infer_from_signatures(c, n, source, target, false);
+  infer_from_signatures(c, n, source, target, true);
+  infer_from_infos(c, n, source, target);
+}
+
+/// Whether both are arrays, or instances of the same class or interface.
+pkg fn are_same_references(c: &Checker, source: Type, target: Type) -> bool {
+  if !c.types.is_object(source, OBJECT_REFERENCE) || !c.types.is_object(target, OBJECT_REFERENCE) {
+    return false;
+  }
+  return reference_target(c, source) == reference_target(c, target) || is_array_type(c, source) && is_array_type(c, target);
+}
+
+fn smaller(a: i32, b: i32) -> i32 {
+  return if a < b { a } else { b };
+}
+
+// Whether each type lacks something that the other one needs. Then the source is for another type of a
+// union, for example, and says nothing about this one.
+fn are_unrelated(c: &mut Checker, source: Type, target: Type) -> bool {
+  if is_tuple_type(c, source) && is_tuple_type(c, target) {
+    let own = tuple_of(c, source);
+    let wanted = tuple_of(c, target);
+    let is_short = wanted.combined_flags & ELEMENT_VARIADIC == 0 && wanted.min_length > own.min_length;
+    let is_long = own.combined_flags & ELEMENT_VARIABLE != 0 || wanted.fixed_length < own.fixed_length;
+    return is_short || wanted.combined_flags & ELEMENT_VARIABLE == 0 && is_long;
+  }
+  return !missing_properties(c, source, target, false, true, true).is_empty() && !missing_properties(c, target, source, false, false, true).is_empty();
+}
+
+fn infer_from_properties(c: &mut Checker, n: &mut Inferring, source: Type, target: Type) -> void {
+  let properties = properties_of_object(c, target);
+  for i in 0..c.symbol_lists.count(properties) {
+    let wanted = c.symbol_lists.at(properties, i);
+    let name = c.symbols.name(wanted);
+    let own = property_of_type(c, source, name);
+    if own.exists() {
+      let own_type = present_type_of_symbol(c, own);
+      let wanted_type = present_type_of_symbol(c, wanted);
+      infer_from(c, n, own_type, wanted_type);
+    }
+  }
+}
+
+fn infer_from_infos(c: &mut Checker, n: &mut Inferring, source: Type, target: Type) -> void {
+  let are_mapped = c.types.has(source, OBJECT_MAPPED) && c.types.has(target, OBJECT_MAPPED);
+  let priority = if are_mapped { PRIORITY_HOMOMORPHIC_MAPPED_TYPE } else { PRIORITY_NONE };
+  let list = infos_of_type(c, target);
+  let infos = c.info_lists.elements(list);
+  if can_infer_index(c, source) {
+    for info in infos.iter() {
+      let wanted = c.types.info(*info);
+      let types = types_for_key(c, source, wanted.key);
+      if !types.is_empty() {
+        let all = union_type(c, &types);
+        infer_with(c, n, all, wanted.value, priority);
+      }
+    }
+  }
+  for info in infos.iter() {
+    let wanted = c.types.info(*info);
+    let own = info_for_key(c, source, wanted.key);
+    if own.exists() {
+      infer_with(c, n, c.types.info(own).value, wanted.value, priority);
+    }
+  }
+}
+
+// The types of the properties and index signatures that an index signature with the key would have to
+// allow.
+fn types_for_key(c: &mut Checker, source: Type, key: Type) -> Vec<Type> {
+  let mut types = Vec<Type>::new();
+  let properties = properties_of_type(c, source);
+  for i in 0..c.symbol_lists.count(properties) {
+    let property = c.symbol_lists.at(properties, i);
+    let own_key = key_of_property(c, property, TYPE_STRING_OR_NUMBER_LITERAL_OR_UNIQUE, false);
+    if !fits_index_key(c, own_key, key) {
+      continue;
+    }
+    let t = type_of_symbol(c, property);
+    types.push(if c.symbols.has_flag(property, SYMBOL_OPTIONAL) {
+      remove_missing_or_undefined(c, t)
+    } else {
+      t
+    });
+  }
+  let infos = infos_of_type(c, source);
+  for info in c.info_lists.elements(infos).iter() {
+    let own = c.types.info(*info);
+    if fits_index_key(c, own.key, key) {
+      types.push(own.value);
+    }
+  }
+  return types;
+}
+
+// Mapped types.
+
+/// Compares two types such as `{ [P in K]: T }` with each other.
+pkg fn infer_from_mapped_types(
+  c: &mut Checker,
+  n: &mut Inferring,
+  source: Type,
+  target: Type
+) -> void {
+  let own_keys = keys_of_mapped_type(c, source);
+  let wanted_keys = keys_of_mapped_type(c, target);
+  infer_from(c, n, own_keys, wanted_keys);
+  let own_template = template_of_mapped_type(c, source);
+  let wanted_template = template_of_mapped_type(c, target);
+  infer_from(c, n, own_template, wanted_template);
+  let own_name = name_of_mapped_type(c, source);
+  let wanted_name = name_of_mapped_type(c, target);
+  if own_name.exists() && wanted_name.exists() {
+    infer_from(c, n, own_name, wanted_name);
+  }
+}
+
+// Compares an object with a mapped type that has the given keys. It gives false if the keys say nothing.
+fn infer_to_mapped_type(
+  c: &mut Checker,
+  n: &mut Inferring,
+  source: Type,
+  target: Type,
+  keys: Type
+) -> bool {
+  if c.types.is(keys, TYPE_UNION_OR_INTERSECTION) {
+    let mut found = false;
+    for part in members_of(c, keys).iter() {
+      let own = infer_to_mapped_type(c, n, source, target, *part);
+      found = found || own;
+    }
+    return found;
+  }
+  if c.types.is(keys, TYPE_INDEX) {
+    let place = place_of_inference(c, n.context, c.types.index(keys).target);
+    if place >= 0 && !inference_at(c, n.context, place).is_fixed {
+      let found = infer_homomorphic(c, source, target, keys);
+      if found.exists() {
+        let is_partial = c.types.has(source, OBJECT_NON_INFERRABLE_TYPE);
+        let priority = if is_partial {
+          PRIORITY_PARTIAL_HOMOMORPHIC_MAPPED_TYPE
+        } else {
+          PRIORITY_HOMOMORPHIC_MAPPED_TYPE
+        };
+        infer_with(c, n, found, inference_at(c, n.context, place).parameter, priority);
+      }
+    }
+    return true;
+  }
+  if !c.types.is(keys, TYPE_TYPE_PARAMETER) {
+    return false;
+  }
+  let flags = if c.type_patterns.get(source).exists() {
+    INDEX_NO_INDEX_SIGNATURES
+  } else {
+    INDEX_NONE
+  };
+  let own_keys = index_type_with(c, source, flags);
+  infer_with(c, n, own_keys, keys, PRIORITY_MAPPED_TYPE_CONSTRAINT);
+  let constraint = constraint_of_type(c, keys);
+  if constraint.exists() && infer_to_mapped_type(c, n, source, target, constraint) {
+    return true;
+  }
+  let mut types = Vec<Type>::new();
+  let properties = properties_of_type(c, source);
+  for i in 0..c.symbol_lists.count(properties) {
+    types.push(type_of_symbol(c, c.symbol_lists.at(properties, i)));
+  }
+  let infos = infos_of_type(c, source);
+  for info in c.info_lists.elements(infos).iter() {
+    if *info != c.enum_number_info {
+      types.push(c.types.info(*info).value);
+    }
+  }
+  let all = union_type(c, &types);
+  let template = template_of_mapped_type(c, target);
+  infer_from(c, n, all, template);
+  return true;
+}
+
+// Tuples.
+
+fn infer_to_tuple(c: &mut Checker, n: &mut Inferring, source: Type, target: Type) -> void {
+  let own_types = type_arguments_of(c, source);
+  let own = c.lists.elements(own_types);
+  let types = type_arguments_of(c, target);
+  let wanted = c.lists.elements(types);
+  let elements = tuple_elements_of(c, target);
+  let own_count = arity_of(c, source);
+  let count = arity_of(c, target);
+  let is_tuple = is_tuple_type(c, source);
+  if is_tuple && have_same_structure(c, source, target) {
+    for i in 0..count {
+      infer_from(c, n, own[i], wanted[i]);
+    }
+    return;
+  }
+  let mut start = 0;
+  let mut end = 0;
+  if is_tuple {
+    let own_tuple = tuple_of(c, source);
+    let tuple = tuple_of(c, target);
+    start = smaller(own_tuple.fixed_length, tuple.fixed_length);
+    if tuple.combined_flags & ELEMENT_VARIABLE != 0 {
+      end = smaller(end_count(c, own_tuple, ELEMENT_FIXED), end_count(c, tuple, ELEMENT_FIXED));
+    }
+  }
+  for i in 0..start {
+    infer_from(c, n, own[i], wanted[i]);
+  }
+  let has_only_rest = is_tuple && own_count - start - end == 1 && tuple_elements_of(c, source)[start].flags & ELEMENT_REST != 0;
+  if !is_tuple || has_only_rest {
+    for i in start..count - end {
+      let is_spread = elements[i].flags & ELEMENT_VARIADIC != 0;
+      let rest = if is_spread { array_type(c, own[start]) } else { own[start] };
+      infer_from(c, n, rest, wanted[i]);
+    }
+  } else if count - start - end == 2 {
+    infer_to_two_spreads(c, n, source, target, start, end);
+  } else if count - start - end == 1 {
+    if elements[start].flags & ELEMENT_VARIADIC != 0 {
+      let is_guess = elements[count - 1].flags & ELEMENT_OPTIONAL != 0;
+      let priority = if is_guess { PRIORITY_SPECULATIVE_TUPLE } else { PRIORITY_NONE };
+      let middle = slice_of_tuple(c, source, start, end);
+      infer_with(c, n, middle, wanted[start], priority);
+    } else if elements[start].flags & ELEMENT_REST != 0 {
+      infer_from_slice(c, n, source, start, end, wanted[start]);
+    }
+  }
+  for i in 0..end {
+    infer_from(c, n, own[own_count - i - 1], wanted[count - i - 1]);
+  }
+}
+
+fn have_same_structure(c: &Checker, a: Type, b: Type) -> bool {
+  let first = tuple_elements_of(c, a);
+  let second = tuple_elements_of(c, b);
+  if first.len() != second.len() {
+    return false;
+  }
+  for i in 0..first.len() {
+    if first[i].flags & ELEMENT_VARIABLE != second[i].flags & ELEMENT_VARIABLE {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Compares the type of any element of a part of a tuple.
+fn infer_from_slice(
+  c: &mut Checker,
+  n: &mut Inferring,
+  source: Type,
+  from: i32,
+  end_skip: i32,
+  target: Type
+) -> void {
+  let rest = type_of_slice(c, source, from, end_skip, false, REDUCE_LITERALS);
+  if rest.exists() {
+    infer_from(c, n, rest, target);
+  }
+}
+
+// `[...A, ...B]`, `[...A, ...B[]]` or `[...A[], ...B]`. The parts of the source for both are known only if
+// one of them has a certain number of elements.
+fn infer_to_two_spreads(
+  c: &mut Checker,
+  n: &mut Inferring,
+  source: Type,
+  target: Type,
+  start: i32,
+  end: i32
+) -> void {
+  let types = type_arguments_of(c, target);
+  let first = c.lists.at(types, start);
+  let second = c.lists.at(types, start + 1);
+  let elements = tuple_elements_of(c, target);
+  let first_flags = elements[start].flags;
+  let second_flags = elements[start + 1].flags;
+  let own_count = arity_of(c, source);
+  if first_flags & second_flags & ELEMENT_VARIADIC != 0 {
+    let place = place_of_inference(c, n.context, first);
+    if place >= 0 && inference_at(c, n.context, place).implied_count >= 0 {
+      let count = inference_at(c, n.context, place).implied_count;
+      let before = slice_of_tuple(c, source, start, end + own_count - count);
+      infer_from(c, n, before, first);
+      let after = slice_of_tuple(c, source, start + count, end);
+      infer_from(c, n, after, second);
+    }
+  } else if first_flags & ELEMENT_VARIADIC != 0 && second_flags & ELEMENT_REST != 0 {
+    let count = count_by_constraint(c, n.context, first);
+    if count >= 0 {
+      let before = slice_of_tuple(c, source, start, own_count - (start + count));
+      infer_from(c, n, before, first);
+      infer_from_slice(c, n, source, start + count, end, second);
+    }
+  } else if first_flags & ELEMENT_REST != 0 && second_flags & ELEMENT_VARIADIC != 0 {
+    let count = count_by_constraint(c, n.context, second);
+    let last = own_count - end_count(c, tuple_of(c, target), ELEMENT_FIXED);
+    if count >= 0 && last - count >= start {
+      let after = middle_of_tuple(c, source, last - count, last);
+      infer_from_slice(c, n, source, start, end + count, first);
+      infer_from(c, n, after, second);
+    }
+  }
+}
+
+fn middle_of_tuple(c: &mut Checker, t: Type, from: i32, to: i32) -> Type {
+  let list = type_arguments_of(c, t);
+  let all = c.lists.elements(list);
+  let all_elements = tuple_elements_of(c, t);
+  let mut types = Vec<Type>::new();
+  let mut elements = Vec<TupleElement>::new();
+  for i in from..to {
+    types.push(all[i]);
+    elements.push(all_elements[i]);
+  }
+  return tuple_type_with(c, &types, &elements, false);
+}
+
+// How many elements the constraint of a type parameter asks for, or -1.
+fn count_by_constraint(c: &mut Checker, context: InferenceContext, t: Type) -> i32 {
+  let place = place_of_inference(c, context, t);
+  if place < 0 {
+    return -1;
+  }
+  let constraint = base_constraint_of(c, inference_at(c, context, place).parameter);
+  if !constraint.exists() || !is_tuple_type(c, constraint) {
+    return -1;
+  }
+  let tuple = tuple_of(c, constraint);
+  return if tuple.combined_flags & ELEMENT_VARIABLE == 0 { tuple.fixed_length } else { -1 };
+}
+
+// Signatures.
+
+// Compares the signatures from the last one to the first one.
+fn infer_from_signatures(
+  c: &mut Checker,
+  n: &mut Inferring,
+  source: Type,
+  target: Type,
+  is_construct: bool
+) -> void {
+  let own_list = signatures_of_type(c, source, is_construct);
+  let own = c.signature_lists.elements(own_list);
+  if own.is_empty() {
+    return;
+  }
+  let list = signatures_of_type(c, target, is_construct);
+  let wanted = c.signature_lists.elements(list);
+  for i in 0..wanted.len() {
+    let place = own.len() - wanted.len() + i;
+    let first = base_signature(c, own[if place > 0 {
+      place
+    } else {
+      0
+    }]);
+    let second = erased_signature(c, wanted[i]);
+    infer_from_signature(c, n, first, second);
+  }
+}
+
+fn infer_from_signature(
+  c: &mut Checker,
+  n: &mut Inferring,
+  source: Signature,
+  target: Signature
+) -> void {
+  if c.types.signature(source).flags & SIGNATURE_IS_NON_INFERRABLE == 0 {
+    let outer = n.is_both;
+    n.is_both = outer || is_method(c, target);
+    for pair in parameter_pairs(c, source, target).iter() {
+      infer_from_parameter(c, n, pair.source, pair.target);
+    }
+    n.is_both = outer;
+  }
+  let results = result_pair(c, source, target);
+  if results.target.exists() {
+    infer_from(c, n, results.source, results.target);
+  }
+}
+
+/// Types of two signatures that belong together.
+struct TypePair {
+  source: Type,
+  target: Type,
+}
+
+impl Copy for TypePair {}
+
+// The types of `this` and of the parameters. A rest parameter of the target gets all parameters that are
+// left over.
+fn parameter_pairs(c: &mut Checker, source: Signature, target: Signature) -> Vec<TypePair> {
+  let mut pairs = Vec<TypePair>::new();
+  let own_count = parameter_count(c, source);
+  let own_rest = variable_rest_type(c, source);
+  let rest = variable_rest_type(c, target);
+  let mut count = parameter_count(c, target);
+  if rest.exists() {
+    count -= 1;
+  }
+  if !own_rest.exists() {
+    count = smaller(own_count, count);
+  }
+  let own_this = this_type_of_signature(c, source);
+  if own_this.exists() {
+    let wanted_this = this_type_of_signature(c, target);
+    if wanted_this.exists() {
+      pairs.push(TypePair { source: own_this, target: wanted_this });
+    }
+  }
+  for i in 0..count {
+    let own = type_at(c, source, i);
+    let wanted = type_at(c, target, i);
+    pairs.push(TypePair { source: own, target: wanted });
+  }
+  if rest.exists() {
+    let is_readonly = is_const_variable(c, rest, 0) && !some_type(c, rest, |k: &mut Checker, part: Type| is_mutable_array_like_type(k, part));
+    let own = rest_type_at(c, source, count, is_readonly);
+    pairs.push(TypePair { source: own, target: rest });
+  }
+  return pairs;
+}
+
+// The types of the type predicates, or else of the results. The target is none if it has no type
+// parameters.
+fn result_pair(c: &mut Checker, source: Signature, target: Signature) -> TypePair {
+  let predicate = predicate_of(c, target);
+  if predicate.exists() {
+    let own = predicate_of(c, source);
+    if own.exists() && are_same_kind(c, own, predicate) {
+      let own_type = c.types.predicate(own).is_type;
+      let wanted_type = c.types.predicate(predicate).is_type;
+      if own_type.exists() && wanted_type.exists() {
+        return TypePair { source: own_type, target: wanted_type };
+      }
+    }
+  }
+  let result = return_type_of(c, target);
+  if !has_type_variables(c, result) {
+    return TypePair {
+      source: Type::none(),
+      target: Type::none()
+    };
+  }
+  let own_result = return_type_of(c, source);
+  return TypePair { source: own_result, target: result };
+}
+
+/// Infers from the parameters of a function to those of another one, whose types are looked for.
+pub fn infer_from_parameters(
+  c: &mut Checker,
+  context: InferenceContext,
+  source: Signature,
+  target: Signature
+) -> void {
+  for pair in parameter_pairs(c, source, target).iter() {
+    infer_types(c, context, pair.source, pair.target, PRIORITY_NONE);
+  }
+}
+
+/// Infers from the result of a function to that of another one, whose types are looked for.
+pub fn infer_from_results(
+  c: &mut Checker,
+  context: InferenceContext,
+  source: Signature,
+  target: Signature
+) -> void {
+  let pair = result_pair(c, source, target);
+  if pair.target.exists() {
+    infer_types(c, context, pair.source, pair.target, PRIORITY_RETURN_TYPE);
+  }
+}

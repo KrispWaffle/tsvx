@@ -1,0 +1,155 @@
+// Finds the type `T` for which `{ [K in keyof T]: ... }` is a given type.
+import std::vec;
+import tsvx::binding::symbols;
+import tsvx::checking::arrays;
+import tsvx::checking::checker;
+import tsvx::checking::comparison;
+import tsvx::checking::index_infos;
+import tsvx::checking::indexed_access;
+import tsvx::checking::infer_types;
+import tsvx::checking::inference;
+import tsvx::checking::mapped_types;
+import tsvx::checking::outer_parameters;
+import tsvx::checking::properties;
+import tsvx::checking::recursion;
+import tsvx::checking::symbol_types;
+import tsvx::checking::tuples;
+import tsvx::checking::widening;
+import tsvx::types::cache;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+
+/// The type that the mapped type `target` would make `source` from, or none. `keys` is its `keyof T`.
+/// An object type gets the types of its properties only when they are needed.
+pub fn infer_homomorphic(c: &mut Checker, source: Type, target: Type, keys: Type) -> Type {
+  let key = key3(CACHED_HOMOMORPHIC, source, target, keys);
+  let known = c.cache.get(key);
+  if known.exists() {
+    return known;
+  }
+  let t = new_reverse_mapped(c, source, target, keys);
+  if t.exists() {
+    c.cache.put(key, t);
+  }
+  return t;
+}
+
+fn new_reverse_mapped(c: &mut Checker, source: Type, target: Type, keys: Type) -> Type {
+  let none = Type::none();
+  let has_info = info_of_type(c, source, c.string_type).exists();
+  let properties = properties_of_type(c, source);
+  let has_properties = !c.symbol_lists.is_empty(properties);
+  if !has_info && !(has_properties && is_partly_known(c, source)) {
+    return none;
+  }
+  if is_array_type(c, source) {
+    let element = element_type_of_array(c, source);
+    let found = infer_reverse_mapped(c, element, target, keys);
+    if !found.exists() {
+      return none;
+    }
+    return if is_readonly_array_type(c, source) {
+      readonly_array_type(c, found)
+    } else {
+      array_type(c, found)
+    };
+  }
+  if is_tuple_type(c, source) {
+    return reverse_mapped_tuple(c, source, target, keys);
+  }
+  let t = c.types.add_object(OBJECT_REVERSE_MAPPED | OBJECT_ANONYMOUS, Symbol::none());
+  let record = c.types.edit_reverse_mapped(t);
+  record.source = source;
+  record.mapped_type = target;
+  record.constraint_type = keys;
+  return t;
+}
+
+fn reverse_mapped_tuple(c: &mut Checker, source: Type, target: Type, keys: Type) -> Type {
+  let mut types = Vec<Type>::new();
+  for t in element_types(c, source).iter() {
+    let found = infer_reverse_mapped(c, *t, target, keys);
+    if !found.exists() {
+      return found;
+    }
+    types.push(found);
+  }
+  let mut elements = tuple_elements_of(c, source);
+  if mapped_modifiers(c, target) & MAPPED_INCLUDE_OPTIONAL != 0 {
+    for i in 0..elements.len() {
+      if elements[i].flags & ELEMENT_OPTIONAL != 0 {
+        elements[i].flags = ELEMENT_REQUIRED;
+      }
+    }
+  }
+  return tuple_type_with(c, &types, &elements, tuple_of(c, source).is_readonly);
+}
+
+// Whether there is a part of the type that does not wait for the type of a parameter.
+fn is_partly_known(c: &mut Checker, t: Type) -> bool {
+  if !c.types.has(t, OBJECT_NON_INFERRABLE_TYPE) {
+    return true;
+  }
+  if c.types.is_object(t, OBJECT_OBJECT_LITERAL) {
+    let properties = properties_of_type(c, t);
+    for i in 0..c.symbol_lists.count(properties) {
+      let own = type_of_symbol(c, c.symbol_lists.at(properties, i));
+      if is_partly_known(c, own) {
+        return true;
+      }
+    }
+  }
+  if is_tuple_type(c, t) {
+    for element in element_types(c, t).iter() {
+      if is_partly_known(c, *element) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/// The type of a property of `T` when the mapped type `target` makes `source` from it. None if the types
+/// go on for ever.
+pub fn infer_reverse_mapped(c: &mut Checker, source: Type, target: Type, keys: Type) -> Type {
+  let key = key3(CACHED_REVERSE_MAPPED, source, target, keys);
+  let known = c.cache.get(key);
+  if known.exists() {
+    return known;
+  }
+  c.reverse_sources.push(source);
+  c.reverse_targets.push(target);
+  let outer = c.reverse_expanding;
+  if is_last_nested(c, false, DEEP_INFERENCE) {
+    c.reverse_expanding |= SIDE_SOURCE;
+  }
+  if is_last_nested(c, true, DEEP_INFERENCE) {
+    c.reverse_expanding |= SIDE_TARGET;
+  }
+  let is_endless = c.reverse_expanding == SIDE_BOTH;
+  let t = if is_endless { Type::none() } else { compute_reverse_mapped(c, source, target, keys) };
+  c.reverse_sources.pop();
+  c.reverse_targets.pop();
+  c.reverse_expanding = outer;
+  let kept = if is_endless { c.unknown_type } else { t };
+  c.cache.put(key, kept);
+  return t;
+}
+
+fn is_last_nested(c: &mut Checker, is_target: bool, depth: i32) -> bool {
+  let mut types = Vec<Type>::new();
+  push_all_types(&mut types, if is_target { &c.reverse_targets } else { &c.reverse_sources });
+  return is_nested_in(c, types[types.len() - 1], &types, depth);
+}
+
+fn compute_reverse_mapped(c: &mut Checker, source: Type, target: Type, keys: Type) -> Type {
+  let name = parameter_of_mapped_type(c, target);
+  let property = indexed_access_type(c, c.types.index(keys).target, name);
+  let template = template_of_mapped_type(c, target);
+  let context = new_inference(c, c.lists.one(property));
+  infer_types(c, context, source, template, PRIORITY_NONE);
+  let found = type_of_candidates(c, inference_at(c, context, 0));
+  let t = if found.exists() { found } else { c.unknown_type };
+  return widened_type(c, t);
+}

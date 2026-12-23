@@ -1,0 +1,110 @@
+// The type for several candidates of a type parameter.
+import std::vec;
+import tsvx::checking::checker;
+import tsvx::checking::each_type;
+import tsvx::checking::literals;
+import tsvx::checking::relations;
+import tsvx::checking::unions;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+
+/// The type of the list that all others fit to. If there is none, it is the leftmost one that no other
+/// one is better than.
+pub fn common_supertype(c: &mut Checker, types: &Vec<Type>) -> Type {
+  if types.len() == 1 {
+    return types[0];
+  }
+  let mut present = Vec<Type>::with_capacity(types.len());
+  let mut nullable = 0;
+  for t in types.iter() {
+    if c.strict_null_checks {
+      present.push(filter_type(c, *t, |k: &mut Checker, part: Type| !k.types.is(part, TYPE_NULLABLE)));
+      nullable |= flags_of_parts(c, *t) & TYPE_NULLABLE;
+    } else {
+      present.push(*t);
+    }
+  }
+  let t = if are_literals_of_one_type(c, &present) {
+    union_type(c, &present)
+  } else {
+    single_supertype(c, &present)
+  };
+  return with_nullable(c, t, nullable);
+}
+
+fn flags_of_parts(c: &Checker, t: Type) -> i32 {
+  let mut flags = 0;
+  for part in parts_of(c, t).iter() {
+    flags |= c.types.flags(*part);
+  }
+  return flags;
+}
+
+/// The type with `undefined` or `null` for those of the two flags that it does not have.
+pub fn with_nullable(c: &mut Checker, t: Type, flags: i32) -> Type {
+  let missing = flags & !c.types.flags(t) & TYPE_NULLABLE;
+  if missing == 0 {
+    return t;
+  }
+  let mut types = Vec<Type>::new();
+  types.push(t);
+  if missing & TYPE_UNDEFINED != 0 {
+    types.push(c.undefined_type);
+  }
+  if missing & TYPE_NULL != 0 {
+    types.push(c.null_type);
+  }
+  return union_type(c, &types);
+}
+
+// Whether all types are literals such as `1` and `2`, so that their union is the best.
+fn are_literals_of_one_type(c: &mut Checker, types: &Vec<Type>) -> bool {
+  let mut common = Type::none();
+  for t in types.iter() {
+    if c.types.is(*t, TYPE_NEVER) {
+      continue;
+    }
+    let base = base_type_of_literal(c, *t);
+    if !common.exists() {
+      common = base;
+    }
+    if base == *t || base != common {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn single_supertype(c: &mut Checker, types: &Vec<Type>) -> Type {
+  let mut strict = types[0];
+  for i in 1..types.len() {
+    if is_type_strict_subtype_of(c, strict, types[i]) {
+      strict = types[i];
+    }
+  }
+  let mut fits = true;
+  for t in types.iter() {
+    fits = fits && (*t == strict || is_type_strict_subtype_of(c, *t, strict));
+  }
+  if fits {
+    return strict;
+  }
+  let mut loose = types[0];
+  for i in 1..types.len() {
+    if is_type_subtype_of(c, loose, types[i]) {
+      loose = types[i];
+    }
+  }
+  return loose;
+}
+
+/// The leftmost type of the list that fits to all others that come before it.
+pub fn common_subtype(c: &mut Checker, types: &Vec<Type>) -> Type {
+  let mut best = types[0];
+  for i in 1..types.len() {
+    if is_type_subtype_of(c, types[i], best) {
+      best = types[i];
+    }
+  }
+  return best;
+}
