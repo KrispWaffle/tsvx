@@ -8,7 +8,7 @@ TypeScript 7.1.2. Work in progress: it does not compile a program yet.
 | Scanner | Done. It gives the same tokens and errors as TypeScript on every test file |
 | Parser | Done for TypeScript, TSX and JSON, with the same trees and errors as TypeScript. JavaScript files still need the types in their JSDoc comments |
 | Binder | Done for the same files, with the same symbols, scopes, code flow and errors as TypeScript |
-| JavaScript output | The printer, the removal of types, the code for enums, namespaces and parameter properties, the CommonJS and ES module formats, and the removal of unused imports are done, with the same text and source maps as TypeScript. So is newer syntax for older versions of JavaScript, down to ES2015: `using`, `async`, `for await`, object rest and spread, `?.`, `??`, class fields, private names, static blocks, `accessor`, decorators and more. `experimentalDecorators`, `emitDecoratorMetadata` and JSX are done too |
+| JavaScript output | The printer, the removal of types, the code for enums, namespaces and parameter properties, the CommonJS and ES module formats, and the removal of unused imports are done, with the same text and source maps as TypeScript. So is newer syntax for older versions of JavaScript, down to ES2015: `using`, `async`, `for await`, object rest and spread, `?.`, `??`, class fields, private names, static blocks, `accessor`, decorators and more. `experimentalDecorators`, `emitDecoratorMetadata`, JSX and the values of `const enum` members are done too. Next: the same for JavaScript files |
 | Modules, options, declaration files, checker | Not started |
 
 ## Where the output is not the same
@@ -27,6 +27,8 @@ TypeScript 7.1.2 has a few bugs in its JavaScript output. For these the output h
 - With `experimentalDecorators`, a method with a computed name whose parameters have decorators, but not
   the method itself. TypeScript uses a variable that it does not declare
 - `<a {...{}} />`, for targets before ES2018. TypeScript writes `Object.assign()`, which throws an error
+- `E.A` where `E` is a variable or parameter of the type `any`, in a file that also has a `const enum E`.
+  TypeScript writes the value of the member of the enum
 
 ## Folders
 

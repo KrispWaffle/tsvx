@@ -387,6 +387,37 @@ fn evaluate_member<E: Scoping + Evaluation>(e: &mut E, symbol: Symbol, user: Nod
   return constant;
 }
 
+/// The value of `E.A` or `E["A"]` when `E` is a `const enum`. The output has it in the place of the name.
+pub fn value_to_inline<E: Scoping + Evaluation>(e: &mut E, access: Node) -> ConstantValue {
+  let mut key = Name::empty();
+  if e.tree().is(access, SyntaxKind::PropertyAccessExpression) {
+    key = e.tree().text(e.tree().name(access));
+  } else {
+    let argument = skip_parentheses(e.tree(), e.tree().argument_expression(access));
+    if !is_string_literal(e.tree().kind(argument)) {
+      return ConstantValue::Unknown;
+    }
+    key = e.tree().text(argument);
+  }
+  let mut object = skip_parentheses(e.tree(), e.tree().expression(access));
+  while e.tree().is(object, SyntaxKind::NonNullExpression) {
+    // `E!.A`
+    object = skip_parentheses(e.tree(), e.tree().expression(object));
+  }
+  if !is_entity_name(e.tree(), object) {
+    return ConstantValue::Unknown;
+  }
+  let owner = e.value_symbol(object);
+  if !e.symbols().has_flag(owner, SYMBOL_CONST_ENUM) {
+    return ConstantValue::Unknown;
+  }
+  let member = e.symbols().find(e.symbols().exports(owner), key);
+  if !e.symbols().has_flag(member, SYMBOL_ENUM_MEMBER) {
+    return ConstantValue::Unknown;
+  }
+  return value_of_member(e, e.symbols().value_declaration(member)).value;
+}
+
 /// The value of a member of an enum.
 pub fn value_of_member<E: Scoping + Evaluation>(e: &mut E, member: Node) -> Constant {
   let declaration = e.tree().parent(member);

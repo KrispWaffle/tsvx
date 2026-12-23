@@ -22,6 +22,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/internal/sourcemap"
 	"github.com/microsoft/TypeScript/tsc/internal/transformers"
 	"github.com/microsoft/TypeScript/tsc/internal/transformers/estransforms"
+	"github.com/microsoft/TypeScript/tsc/internal/transformers/inliners"
 	"github.com/microsoft/TypeScript/tsc/internal/transformers/jsxtransforms"
 	"github.com/microsoft/TypeScript/tsc/internal/transformers/moduletransforms"
 	"github.com/microsoft/TypeScript/tsc/internal/transformers/tstransforms"
@@ -132,6 +133,8 @@ func readSteps(text string) (*core.CompilerOptions, []transformers.TransformerFa
 			options.ReactNamespace = "Own"
 		case "own-source":
 			options.JsxImportSource = "own/package"
+		case "const-enums":
+			steps = append(steps, inliners.NewConstEnumInliningTransformer)
 		case "target-2017":
 			options.Target = core.ScriptTargetES2017
 		case "target-2021":

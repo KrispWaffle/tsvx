@@ -1,0 +1,96 @@
+// The values of `const enum` members in the place of their names: `E.A` becomes `0 /* E.A */`.
+import core::convert;
+import core::marker;
+import core::option;
+import std::vec;
+import tsvx::checking::constants;
+import tsvx::output::answers;
+import tsvx::output::draft;
+import tsvx::output::enums_and_namespaces;
+import tsvx::output::make;
+import tsvx::output::rewrite;
+import tsvx::output::visit;
+import tsvx::syntax::kind;
+import tsvx::syntax::tree;
+import tsvx::syntax::trivia;
+import tsvx::text::characters;
+
+struct ConstEnums {
+  work: Rewrite,
+  answers: Answers,
+  // The text of the file.
+  text: Vec<u8>,
+}
+
+/// Replaces the members of `const enum`s in `file`, and gives the new file. `text` is the source.
+pub fn replace_const_enums(
+  work: Rewrite,
+  answers: Answers,
+  text: &Vec<u8>,
+  file: Node
+) -> (Rewrite, Answers, Node) {
+  if !answers.has_constants() {
+    return (work, answers, file);
+  }
+  let mut source = Vec<u8>::new();
+  push_range(&mut source, text, 0, text.len());
+  let mut change = ConstEnums {
+    work: work,
+    answers: answers,
+    text: source
+  };
+  let changed = visit_children(&mut change, file);
+  return (change.work, change.answers, changed);
+}
+
+impl Transform for ConstEnums {
+  fn visit(self: &mut ConstEnums, node: Node) -> Node {
+    let kind = self.work.draft.tree.kind(node);
+    if kind == SyntaxKind::PropertyAccessExpression || kind == SyntaxKind::ElementAccessExpression {
+      let original = self.work.draft.parsed_node(node);
+      if original.exists() {
+        match self.answers.constant(original) {
+          ConstantValue::Number(number) => {
+            let value = new_number_expression(&mut self.work.draft, number);
+            return self.with_name(value, original);
+          },
+          ConstantValue::Text(text) => {
+            let value = new_string(&mut self.work.draft, text);
+            return self.with_name(value, original);
+          },
+          ConstantValue::Unknown => {}
+        }
+      }
+    }
+    return visit_children(self, node);
+  }
+}
+
+impl ConstEnums {
+  /// Adds what the source has for a value as a comment.
+  fn with_name(self: &mut ConstEnums, value: Node, original: Node) -> Node {
+    let mut comment = Vec<u8>::new();
+    comment.push(SPACE as u8);
+    let end = self.work.draft.tree.end(original);
+    let mut at = skip_trivia(&self.text, self.work.draft.tree.start(original));
+    while at < end {
+      comment.push(self.text[at]);
+      if i32::from(self.text[at]) == ASTERISK && at + 1 < end && i32::from(self.text[at + 1]) == SLASH {
+        // The comment has to go on here.
+        comment.push(UNDERSCORE as u8);
+      }
+      at += 1;
+    }
+    comment.push(SPACE as u8);
+    let name = self.work.draft.names.intern_all(&comment);
+    self.work.draft.add_comment(AddedComment {
+      node: value,
+      text: name,
+      is_line: false,
+      starts_line: false,
+      ends_line: false,
+      is_before: false
+    });
+    return value;
+  }
+}
