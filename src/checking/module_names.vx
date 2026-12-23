@@ -8,11 +8,11 @@ import tsvx::binding::symbols;
 import tsvx::checking::checker;
 import tsvx::checking::checker_errors;
 import tsvx::checking::empty_types;
-import tsvx::checking::import_attributes;
 import tsvx::checking::merge_symbols;
 import tsvx::checking::module_formats;
 import tsvx::checking::relations;
 import tsvx::checking::resolve_alias;
+import tsvx::checking::type_nodes;
 import tsvx::diagnostics::diagnostic;
 import tsvx::diagnostics::messages;
 import tsvx::files::kinds;
@@ -348,38 +348,24 @@ fn is_in_kept_import(tree: &Tree, node: Node) -> bool {
   return false;
 }
 
-/// The part of a name of a module from the first `.` of its extension on, for the endings of
-/// TypeScript. Empty when it has none of them.
+/// The ending of a name of a module if it is one of TypeScript, or nothing.
 fn typescript_extension(text: &Vec<u8>) -> Vec<u8> {
-  let mut i = 0;
-  while i < 7 {
-    let ending = bytes_of(match i {
-      0 => {
-        ".d.ts"
-      },
-      1 => {
-        ".d.mts"
-      },
-      2 => {
-        ".d.cts"
-      },
-      3 => {
-        ".tsx"
-      },
-      4 => {
-        ".ts"
-      },
-      5 => {
-        ".mts"
-      },
-      _ => {
-        ".cts"
-      }
-    });
-    if text.len() > ending.len() && part_of(text, text.len() - ending.len(), text.len()) == ending {
-      return ending;
+  for ending in split_at_code(&bytes_of(".d.ts .d.mts .d.cts .tsx .ts .mts .cts"), SPACE).iter() {
+    let start = text.len() - ending.len();
+    if start > 0 && part_of(text, start, text.len()) == *ending {
+      return copy_bytes(ending);
     }
-    i += 1;
+  }
+  return Vec<u8>::new();
+}
+
+/// The first extension of TypeScript anywhere in the name of a module. A pattern in `package.json`
+/// can lead to `foo.ts` from a name like `#/foo.ts.js`.
+fn extension_inside(text: &Vec<u8>) -> Vec<u8> {
+  for ending in split_at_code(&bytes_of(".ts .tsx .d.ts .cts .d.cts .mts .d.mts"), SPACE).iter() {
+    if find_text(text, ending, 0) >= 0 {
+      return copy_bytes(ending);
+    }
   }
   return Vec<u8>::new();
 }
@@ -460,7 +446,8 @@ fn check_extension(c: &mut Checker, request: &Request, found: &Found, number: i3
   }
   if found.uses_ts_extension && !allows_ts_extensions(c, request.file) {
     if is_in_kept_import(&c.tree, request.place) {
-      error1(c, request.specifier, Message::An_import_path_can_only_end_with_a_0_extension_when_allowImportingTsExtensions_is_enabled, ending);
+      let shown = if ending.len() > 0 { ending } else { extension_inside(&request.text) };
+      error1(c, request.specifier, Message::An_import_path_can_only_end_with_a_0_extension_when_allowImportingTsExtensions_is_enabled, shown);
     }
     return;
   }
@@ -523,7 +510,7 @@ fn check_format(c: &mut Checker, request: &Request, number: i32) -> void {
   };
   let mut found = message_at(c, request.specifier, message, texts1(text));
   let path = &c.program.files.get_ref(request.file).path;
-  let is_plain = has_ending(path, String::from_literal(".ts")) || has_ending(path, String::from_literal(".js")) || has_ending(path, String::from_literal(".tsx")) || has_ending(path, String::from_literal(".jsx"));
+  let is_plain = has_ending(path, String::from_literal(".ts")) && !is_declaration_file(path) || has_ending(path, String::from_literal(".js")) || has_ending(path, String::from_literal(".tsx")) || has_ending(path, String::from_literal(".jsx"));
   if is_plain {
     found.explain(how_to_be_module(c, request.file));
   }
@@ -613,7 +600,8 @@ fn report_missing(
   let is_node = c.resolution_kind == RESOLUTION_NODE16 || c.resolution_kind == RESOLUTION_NODE_NEXT;
   let has_extension = find_code(&base_name(&request.text), 0, DOT) >= 0;
   if request.mode.is_es_module() && is_node && is_relative_name(&request.text) && !has_extension {
-    if found.lacking_extension.len() > 0 {
+    let is_folder = code_at(&request.text, request.text.len() - 1) == SLASH;
+    if found.lacking_extension.len() > 0 && !is_folder {
       let mut name = copy_bytes(&request.text);
       if is_text(&found.lacking_extension, ".tsx") {
         push_all(&mut name, &bytes_of(if c.options.keeps_jsx() { ".jsx" } else { ".js" }));
@@ -692,8 +680,10 @@ pub fn type_of_module_attributes(c: &mut Checker, module: Symbol) -> Type {
     let node = nodes[i];
     if c.tree.is(node, SyntaxKind::ModuleDeclaration) && c.tree.is(c.tree.name(node), SyntaxKind::StringLiteral) {
       let attributes = c.tree.attributes(node);
-      let t = type_of_import_attributes(c, attributes);
-      return if t.exists() { t } else { c.empty_object_type };
+      if attributes.exists() {
+        return type_from_node(c, attributes);
+      }
+      break;
     }
   }
   return c.empty_object_type;

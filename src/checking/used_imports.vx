@@ -1,9 +1,18 @@
 // Finds the imports that the output needs. An import that is only used for types goes away.
-import std::vec;
 import tsvx::binding::symbol_flags;
 import tsvx::binding::symbols;
+import tsvx::checking::alias_uses;
 import tsvx::checking::aliases;
+import tsvx::checking::checker;
+import tsvx::checking::entity_names;
+import tsvx::checking::expressions;
+import tsvx::checking::identifiers;
+import tsvx::checking::jsx_namespace;
+import tsvx::checking::late_members;
 import tsvx::checking::metadata_types;
+import tsvx::checking::properties;
+import tsvx::checking::reduced_types;
+import tsvx::checking::resolve_alias;
 import tsvx::checking::resolve_name;
 import tsvx::options::compiler_options;
 import tsvx::syntax::declarations;
@@ -15,103 +24,91 @@ import tsvx::syntax::node_flags;
 import tsvx::syntax::node_groups;
 import tsvx::syntax::tree;
 import tsvx::syntax::value_places;
-import tsvx::text::names;
+import tsvx::types::type_flags;
 
-/// What it takes to find the imports that are used, besides following them.
-pub trait Usage {
-  fn bytes(self: &Self, name: Name) -> Vec<u8>;
-  // What `a.b` is, or none when the type of `a` does not have it or can be anything.
-  fn property(self: &mut Self, access: Node) -> Symbol;
-  // Whether the functions that make JSX elements come from a module that is imported for them.
-  fn imports_jsx_functions(self: &mut Self) -> bool;
-}
-
-/// Notes the aliases that a node of the source uses when it runs.
-pub fn note_used_aliases<S: Scoping + Linking + Usage>(
-  s: &mut S,
-  node: Node,
-  jsx: &JsxSettings
-) -> void {
-  if s.options().emit_decorator_metadata {
-    note_metadata(s, node);
+/// Notes the aliases that a node of a file uses when it runs. The checker has done that already for the
+/// files that it checked.
+pub fn note_used_aliases(c: &mut Checker, node: Node) -> void {
+  if c.options.emit_decorator_metadata {
+    note_metadata(c, node);
   }
-  if s.tree().has_flag(node, NODE_AMBIENT | NODE_IN_WITH_STATEMENT) {
+  if c.tree.has_flag(node, NODE_AMBIENT | NODE_IN_WITH_STATEMENT) {
     return;
   }
-  match s.tree().kind(node) {
+  match c.tree.kind(node) {
     SyntaxKind::Identifier => {
-      note_name(s, node);
+      note_name(c, node);
     },
     SyntaxKind::PropertyAccessExpression => {
-      note_access(s, node);
+      note_access(c, node);
     },
     SyntaxKind::ExportAssignment => {
-      let value = s.tree().expression(node);
-      if s.tree().is(value, SyntaxKind::Identifier) {
-        let found = resolve_name(s, value, s.tree().text(value), SYMBOL_ALL).symbol;
-        let symbol = exported_symbol(s.symbols(), found);
-        note_alias(s, symbol, value);
+      let value = c.tree.expression(node);
+      if c.tree.is(value, SyntaxKind::Identifier) {
+        let found = find_entity_name(c, value, SYMBOL_ALL, true, true, Node::none());
+        let symbol = exported_value(c, found);
+        note_used_alias(c, symbol, value);
       }
     },
     SyntaxKind::JsxOpeningElement => {
-      note_jsx(s, s.tree().tag_name(node), jsx.factory[0]);
+      note_jsx(c, node, c.tree.tag_name(node));
     },
     SyntaxKind::JsxSelfClosingElement => {
-      note_jsx(s, s.tree().tag_name(node), jsx.factory[0]);
+      note_jsx(c, node, c.tree.tag_name(node));
     },
     SyntaxKind::JsxOpeningFragment => {
-      note_jsx(s, node, jsx.fragment_factory[0]);
+      note_jsx(c, node, node);
     },
     SyntaxKind::ImportEqualsDeclaration => {
-      if has_modifier(s.tree(), node, MODIFIER_EXPORT) && is_in_place(s.tree(), node) {
-        note_exported_import(s, node);
+      if is_in_place(&c.tree, node) {
+        note_exported_import(c, node);
       }
     },
     SyntaxKind::ExportSpecifier => {
-      note_export_specifier(s, node);
+      let export = c.tree.parent(c.tree.parent(node));
+      let name = name_before_as(&c.tree, node);
+      if c.tree.is(name, SyntaxKind::Identifier) && !c.tree.module_specifier(export).exists() {
+        let text = c.tree.text(name);
+        let symbol = resolve_name(c, name, text, SYMBOL_ANY_MEANING | SYMBOL_ALIAS).symbol;
+        note_export_specifier(c, node, name, symbol);
+      }
     },
     _ => {},
   }
 }
 
 /// The types of what has a decorator are there when the program runs.
-fn note_metadata<S: Scoping + Linking>(s: &mut S, node: Node) -> void {
-  let hidden = if s.tree().is(node, SyntaxKind::PropertyDeclaration) {
+fn note_metadata(c: &mut Checker, node: Node) -> void {
+  let hidden = if c.tree.is(node, SyntaxKind::PropertyDeclaration) {
     NODE_IN_WITH_STATEMENT
   } else {
     NODE_AMBIENT | NODE_IN_WITH_STATEMENT
   };
-  let tree = s.tree();
-  let options = s.options();
-  if tree.has_flag(node, hidden) || !has_modifier(tree, node, MODIFIER_DECORATOR) || !can_be_decorated(tree, node, options.experimental_decorators) {
+  if c.tree.has_flag(node, hidden) || !has_modifier(&c.tree, node, MODIFIER_DECORATOR) || !can_be_decorated(&c.tree, node, c.options.experimental_decorators) {
     return;
   }
-  let types = metadata_types(tree, node);
-  for i in 0..types.len() {
-    let name = name_in_metadata(s.tree(), types[i], options);
+  for annotation in metadata_types(&c.tree, node).iter() {
+    let name = name_in_metadata(&c.tree, *annotation, c.options);
     if name.exists() {
-      note_type_name(s, name);
+      note_type_name(c, name);
     }
   }
 }
 
-fn note_type_name<S: Scoping + Linking>(s: &mut S, name: Node) -> void {
-  let mut first = name;
-  while s.tree().is(first, SyntaxKind::QualifiedName) {
-    first = s.tree().left(first);
-  }
-  if s.tree().is_missing(first) {
+fn note_type_name(c: &mut Checker, name: Node) -> void {
+  let first = first_name(&c.tree, name);
+  if c.tree.is_missing(first) {
     return;
   }
   let meaning = if first == name { SYMBOL_TYPE } else { SYMBOL_NAMESPACE };
-  let text = s.tree().text(first);
-  let symbol = resolve_name(s, first, text, meaning | SYMBOL_ALIAS).symbol;
-  if !s.symbols().has_flag(symbol, SYMBOL_ALIAS) || type_only_declaration(s, symbol).exists() {
+  let text = c.tree.text(first);
+  let symbol = resolve_name(c, first, text, meaning | SYMBOL_ALIAS).symbol;
+  if !c.symbols.has_flag(symbol, SYMBOL_ALIAS) || type_only_alias(c, symbol).exists() {
     return;
   }
-  let target = follow_alias(s, symbol);
-  if meanings_of(s, symbol, true, false) & SYMBOL_VALUE != 0 && !is_constant_enum(s.symbols(), target) {
-    use_alias(s, symbol);
+  let target = resolve_alias(c, symbol);
+  if symbol_flags_with(c, symbol, true, false) & SYMBOL_VALUE != 0 && !is_constant_enum(c, target) {
+    note_alias(c, symbol);
   }
 }
 
@@ -126,41 +123,26 @@ fn is_in_place(tree: &Tree, node: Node) -> bool {
   return tree.is(tree.expression(reference), SyntaxKind::StringLiteral) && (is_in_module || tree.is(around, SyntaxKind::SourceFile));
 }
 
-/// What a name stands for as a value.
-fn value_named<S: Scoping>(s: &mut S, name: Node) -> Symbol {
-  if s.tree().is_missing(name) {
-    return Symbol::none();
-  }
-  let text = s.tree().text(name);
-  return resolve_name(s, name, text, SYMBOL_VALUE | SYMBOL_EXPORT_VALUE).symbol;
-}
-
 /// Whether the node is the name of a tag that is not the name of a value.
-fn is_plain_tag<S: Scoping + Usage>(s: &S, name: Node) -> bool {
-  if !is_tag_name(s.tree(), name) {
-    return false;
-  }
-  return is_intrinsic_name(&s.bytes(s.tree().text(name)));
+fn is_plain_tag(c: &Checker, name: Node) -> bool {
+  return is_tag_name(&c.tree, name) && is_intrinsic_name(&c.names.bytes(c.tree.text(name)));
 }
 
-fn note_name<S: Scoping + Linking + Usage>(s: &mut S, name: Node) -> void {
-  let parent = s.tree().parent(name);
-  let kind = s.tree().kind(parent);
+fn note_name(c: &mut Checker, name: Node) -> void {
+  let parent = c.tree.parent(name);
+  let kind = c.tree.kind(parent);
   // The name of a member is not looked up here, and `note_access` does what is before it.
   if kind == SyntaxKind::PropertyAccessExpression || kind == SyntaxKind::MetaProperty {
     return;
   }
-  let is_shorthand = kind == SyntaxKind::ShorthandPropertyAssignment;
-  if !is_shorthand && !is_value_name(s.tree(), name) {
+  if kind != SyntaxKind::ShorthandPropertyAssignment && !is_value_name(&c.tree, name) {
     return;
   }
-  if is_plain_tag(s, name) {
+  if is_plain_tag(c, name) || !counts_as_value(&c.tree, name, c.options) {
     return;
   }
-  let symbol = value_named(s, name);
-  if is_only_alias(s.symbols(), symbol, SYMBOL_VALUE) && counts_as_value(s.tree(), name, s.options()) {
-    note_alias(s, symbol, name);
-  }
+  let symbol = symbol_of_identifier(c, name);
+  note_used_alias(c, symbol, name);
 }
 
 /// Whether the checker looks at a name in an expression. It skips some that are in places with errors.
@@ -234,23 +216,22 @@ fn is_checked_base(tree: &Tree, name: Node, clause: Node) -> bool {
 }
 
 /// `a.b` uses the import `a`, unless `b` is a constant that is written instead.
-fn note_access<S: Scoping + Linking + Usage>(s: &mut S, node: Node) -> void {
-  let left = s.tree().expression(node);
-  if !s.tree().is(left, SyntaxKind::Identifier) || is_in_type(s.tree(), node) {
+fn note_access(c: &mut Checker, node: Node) -> void {
+  let left = c.tree.expression(node);
+  if !c.tree.is(left, SyntaxKind::Identifier) || is_in_type(&c.tree, node) {
     return;
   }
-  let symbol = value_named(s, left);
-  if !is_only_alias(s.symbols(), symbol, SYMBOL_VALUE) {
+  let symbol = symbol_of_identifier(c, left);
+  if !is_only_alias(&c.symbols, symbol, SYMBOL_VALUE) {
     return;
   }
-  if !keeps_constants(s, node) {
-    let member = s.property(node);
-    let is_in_enum = s.symbols().has_flag(member, SYMBOL_ENUM_MEMBER) && s.tree().is(s.tree().parent(node), SyntaxKind::EnumMember);
-    if is_in_enum || is_constant_enum(s.symbols(), member) {
-      return;
-    }
+  let object = check_expression_cached(c, left);
+  let mut property = Symbol::none();
+  if !c.types.is(object, TYPE_ANY) {
+    let apparent = apparent_type(c, object);
+    property = property_of_type(c, apparent, c.tree.text(c.tree.name(node)));
   }
-  note_alias(s, symbol, node);
+  note_used_object(c, node, left, property);
 }
 
 /// Whether `a.b` is after `implements`, after the `extends` of an interface, or, as an error, in an
@@ -263,139 +244,55 @@ fn is_in_type(tree: &Tree, node: Node) -> bool {
   return is_heritage_type(tree, outer) || nearest(tree, outer, SyntaxKind::ImportDeclaration).exists();
 }
 
-/// Whether a constant enum that is used here is in the output.
-fn keeps_constants<S: Scoping>(s: &S, place: Node) -> bool {
-  let options = s.options();
-  return options.has_isolated_modules() || options.keeps_const_enums() && is_exported_value(s.tree(), place);
-}
-
-/// A `const enum`, or a namespace that has nothing but those.
-fn is_constant_enum(symbols: &Symbols, symbol: Symbol) -> bool {
-  return symbols.has_flag(symbol, SYMBOL_CONST_ENUM | SYMBOL_CONST_ENUM_ONLY_MODULE);
-}
-
-fn note_alias<S: Scoping + Linking>(s: &mut S, symbol: Symbol, place: Node) -> void {
-  if !is_only_alias(s.symbols(), symbol, SYMBOL_VALUE) {
-    return;
-  }
-  let followed = follow_alias(s, symbol);
-  let target = exported_symbol(s.symbols(), followed);
-  let is_value = meanings_of(s, symbol, true, false) & (SYMBOL_VALUE | SYMBOL_EXPORT_VALUE) != 0;
-  if is_value && (keeps_constants(s, place) || !is_constant_enum(s.symbols(), target)) {
-    use_alias(s, symbol);
-  }
-}
-
-/// The output needs an alias. With `import a = b.c` it needs `b` too, which can also be an alias.
-fn use_alias<S: Scoping + Linking>(s: &mut S, alias: Symbol) -> void {
-  if s.links().is_used(alias) {
-    return;
-  }
-  s.links().set_used(alias);
-  let declaration = alias_declaration(s, alias);
-  let mut first = s.tree().module_reference(declaration);
-  if !s.tree().is(declaration, SyntaxKind::ImportEqualsDeclaration) || s.tree().is(first, SyntaxKind::ExternalModuleReference) {
-    return;
-  }
-  let target = follow_alias(s, alias);
-  if target.exists() && meanings_of(s, target, false, false) & SYMBOL_VALUE == 0 {
-    return;
-  }
-  while s.tree().is(first, SyntaxKind::QualifiedName) {
-    first = s.tree().left(first);
-  }
-  let symbol = value_named(s, first);
-  note_alias(s, symbol, first);
-}
-
-/// `export import a = b;`
-fn note_exported_import<S: Scoping + Linking>(s: &mut S, declaration: Node) -> void {
-  let symbol = s.symbol_of(declaration);
-  let target = follow_alias(s, symbol);
-  let is_value = meanings_of(s, symbol, true, false) & SYMBOL_VALUE != 0;
-  if !target.exists() || is_value && !is_constant_enum(s.symbols(), target) {
-    use_alias(s, symbol);
-  }
-}
-
-/// `export { a }` without `from`
-fn note_export_specifier<S: Scoping + Linking>(s: &mut S, node: Node) -> void {
-  let export = s.tree().parent(s.tree().parent(node));
-  let name = name_before_as(s.tree(), node);
-  if s.tree().module_specifier(export).exists() || has_type_word(s.tree(), node) || !s.tree().is(name, SyntaxKind::Identifier) {
-    return;
-  }
-  let text = s.tree().text(name);
-  let symbol = resolve_name(s, name, text, SYMBOL_ANY_MEANING | SYMBOL_ALIAS).symbol;
-  let mut target = symbol;
-  if s.symbols().has_flag(symbol, SYMBOL_ALIAS) {
-    target = follow_alias(s, symbol);
-  }
-  if !target.exists() || meanings_of(s, target, false, false) & SYMBOL_VALUE != 0 {
-    let value = value_named(s, name);
-    note_alias(s, value, name);
-  }
-}
-
 /// `<a />` needs the function that makes elements, or the object that has it.
-fn note_jsx<S: Scoping + Linking + Usage>(s: &mut S, place: Node, function: Name) -> void {
-  if s.imports_jsx_functions() {
+fn note_jsx(c: &mut Checker, node: Node, place: Node) -> void {
+  if jsx_module(c, node).exists() {
     return;
   }
-  let stays = match s.options().jsx {
-    JsxOutput::Preserve => {
-      true
-    },
-    JsxOutput::ReactNative => {
-      true
-    },
-    _ => {
-      false
-    }
-  };
-  let flags = if stays { SYMBOL_VALUE ^ SYMBOL_ENUM } else { SYMBOL_VALUE };
-  let symbol = resolve_name(s, place, function, flags).symbol;
-  if s.symbols().has_flag(symbol, SYMBOL_ALIAS) && !type_only_declaration(s, symbol).exists() {
-    use_alias(s, symbol);
+  let flags = if c.options.keeps_jsx() { SYMBOL_VALUE ^ SYMBOL_ENUM } else { SYMBOL_VALUE };
+  let owner = jsx_owner(c, node);
+  let symbol = resolve_name(c, place, owner, flags).symbol;
+  if c.symbols.has_flag(symbol, SYMBOL_ALIAS) && !type_only_alias(c, symbol).exists() {
+    note_alias(c, symbol);
   }
 }
 
 /// Whether the output keeps an alias declaration: an import when code uses it, and an export when it
 /// gives a value.
-pub fn keeps_alias<S: Scoping + Linking>(s: &mut S, node: Node, is_module: bool) -> bool {
-  let symbol = s.symbol_of(node);
-  let kind = s.tree().kind(node);
+pub fn keeps_alias(c: &mut Checker, node: Node) -> bool {
+  let symbol = symbol_of(c, node);
+  let kind = c.tree.kind(node);
   if kind == SyntaxKind::ExportSpecifier || kind == SyntaxKind::ExportAssignment {
-    let is_name = kind == SyntaxKind::ExportSpecifier || s.tree().is(s.tree().expression(node), SyntaxKind::Identifier);
-    return !is_name || stands_for_value(s, symbol, true);
+    let is_name = kind == SyntaxKind::ExportSpecifier || c.tree.is(c.tree.expression(node), SyntaxKind::Identifier);
+    return !is_name || stands_for_value(c, symbol, true);
   }
-  if s.links().is_used(symbol) {
+  if is_noted_alias(c, symbol) {
     return true;
   }
   if kind != SyntaxKind::ImportEqualsDeclaration {
     return false;
   }
-  if has_modifier(s.tree(), node, MODIFIER_EXPORT) && s.links().is_followed(symbol) {
-    let target = follow_alias(s, symbol);
-    if !target.exists() || meanings_of(s, target, false, false) & SYMBOL_VALUE != 0 && (s.options().keeps_const_enums() || !is_constant_enum(s.symbols(), target)) {
-      return true;
-    }
+  let target = c.aliases.get(symbol).target;
+  if target.exists() && has_modifier(&c.tree, node, MODIFIER_EXPORT) && symbol_flags(c, target) & SYMBOL_VALUE != 0 && (c.options.keeps_const_enums() || !is_constant_enum(c, target)) {
+    return true;
   }
   // A script gives its names to other scripts.
-  let is_for_scripts = !is_module && s.tree().is(s.tree().parent(node), SyntaxKind::SourceFile) && !s.tree().is(s.tree().module_reference(node), SyntaxKind::ExternalModuleReference);
-  return is_for_scripts && !s.tree().is_missing(s.tree().module_reference(node)) && stands_for_value(s, symbol, false);
+  let around = c.tree.parent(node);
+  let reference = c.tree.module_reference(node);
+  let is_for_scripts = c.tree.is(around, SyntaxKind::SourceFile) && !c.is_module(around) && !c.tree.is(reference, SyntaxKind::ExternalModuleReference);
+  return is_for_scripts && !c.tree.is_missing(reference) && stands_for_value(c, symbol, false);
 }
 
 /// Whether an alias stands for something that is there when the program runs.
-fn stands_for_value<S: Scoping + Linking>(s: &mut S, alias: Symbol, skips_type_only: bool) -> bool {
+fn stands_for_value(c: &mut Checker, alias: Symbol, skips_type_only: bool) -> bool {
   if !alias.exists() {
     return false;
   }
-  let followed = follow_alias(s, alias);
-  let target = exported_symbol(s.symbols(), followed);
-  if !target.exists() {
-    return !skips_type_only || !type_only_declaration(s, alias).exists();
+  let followed = resolve_alias(c, alias);
+  let target = exported_value(c, followed);
+  if target == c.unknown_symbol {
+    return !skips_type_only || !type_only_alias(c, alias).exists();
   }
-  let is_value = meanings_of(s, alias, skips_type_only, true) & SYMBOL_VALUE != 0;
-  return is_value && (s.options().keeps_const_enums() || !is_constant_enum(s.symbols(), target));
+  let is_value = symbol_flags_with(c, alias, skips_type_only, true) & SYMBOL_VALUE != 0;
+  return is_value && (c.options.keeps_const_enums() || !is_constant_enum(c, target));
 }

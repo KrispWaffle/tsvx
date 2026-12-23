@@ -4,6 +4,7 @@ import std::fs;
 import std::vec;
 import tsvx::checking::check_element;
 import tsvx::checking::checker;
+import tsvx::checking::file_answers;
 import tsvx::checking::start_checker;
 import tsvx::command::screen;
 import tsvx::declaring::file;
@@ -12,6 +13,7 @@ import tsvx::diagnostics::order;
 import tsvx::diagnostics::sources;
 import tsvx::options::option_table;
 import tsvx::options::settings;
+import tsvx::output::answers;
 import tsvx::program::check_options;
 import tsvx::program::emit;
 import tsvx::program::explain;
@@ -39,6 +41,8 @@ struct CheckedProgram {
   errors: Vec<Diagnostic>,
   // One for each file, or none at all.
   declarations: Vec<DeclarationText>,
+  // What the output has to know. One for each file, or none at all when nothing is written.
+  answers: Vec<Answers>,
   // Whether the errors keep the program from being written.
   is_stopped: bool,
 }
@@ -49,35 +53,45 @@ fn find_errors(program: Program, option_errors: &OptionErrors) -> CheckedProgram
   for i in 0..program.files.len() {
     push_syntax_errors(&mut list, &program, i);
   }
-  if list.is_empty() {
-    for i in 0..option_errors.list.len() {
-      let error = option_errors.list.get_ref(i);
-      // An error about a source file belongs to the errors of that file.
-      if error.file < 0 {
-        list.push(error.copy());
-      }
-    }
-  }
   let settings = &program.settings;
   let is_only_list = settings.is_on(OPTION_LIST_FILES_ONLY);
-  let is_stopped = is_only_list || settings.is_on(OPTION_NO_EMIT) || !list.is_empty() && settings.is_on(OPTION_NO_EMIT_ON_ERROR);
-  if is_only_list || !list.is_empty() && (is_stopped || !has_declarations(settings)) {
+  let has_syntax_errors = !list.is_empty();
+  if !has_syntax_errors {
+    push_general_errors(&mut list, &option_errors.list);
+  }
+  // The output needs what the checker knows, also in a program that is wrong.
+  let is_never_written = settings.is_on(OPTION_NO_EMIT) || settings.is_on(OPTION_NO_EMIT_ON_ERROR);
+  if is_only_list || has_syntax_errors && is_never_written {
     return CheckedProgram {
       program: program,
       errors: list,
       declarations: Vec<DeclarationText>::new(),
-      is_stopped: is_stopped
+      answers: Vec<Answers>::new(),
+      is_stopped: true
     };
   }
   let mut c = start_checker(program);
-  if list.is_empty() {
-    list = find_type_errors(&mut c, option_errors);
+  if !has_syntax_errors {
+    let has_option_errors = !list.is_empty();
+    push_general_errors(&mut list, &c.errors);
+    if !has_option_errors && list.is_empty() {
+      list = find_type_errors(&mut c, option_errors);
+    }
   }
-  return find_declarations(c, list);
+  return find_output(c, list);
 }
 
-/// Makes the declarations of a program that has these errors.
-fn find_declarations(checker: Checker, errors: Vec<Diagnostic>) -> CheckedProgram {
+/// Adds the errors that are not about a source file.
+fn push_general_errors(list: &mut Vec<Diagnostic>, errors: &Vec<Diagnostic>) -> void {
+  for i in 0..errors.len() {
+    if errors.get_ref(i).file < 0 {
+      list.push(errors.get_ref(i).copy());
+    }
+  }
+}
+
+/// Makes the declarations of a program that has these errors, and finds what its other output has to know.
+fn find_output(checker: Checker, errors: Vec<Diagnostic>) -> CheckedProgram {
   let mut c = checker;
   let mut list = errors;
   let mut made = Vec<DeclarationText>::new();
@@ -96,24 +110,36 @@ fn find_declarations(checker: Checker, errors: Vec<Diagnostic>) -> CheckedProgra
     }
   }
   let is_stopped = is_never_written || is_checked && !list.is_empty();
-  return CheckedProgram { program: c.program, errors: list, declarations: made, is_stopped: is_stopped };
+  let mut answers = Vec<Answers>::new();
+  if !is_stopped {
+    let has_scripts = !c.program.settings.is_on(OPTION_EMIT_DECLARATION_ONLY);
+    for i in 0..c.program.files.len() {
+      let is_script = has_scripts && is_written_out(&c.program, i) && !c.program.files.get_ref(i).format.is_json;
+      answers.push(if is_script { answers_about(&mut c, i) } else { Answers::new(0) });
+    }
+  }
+  return CheckedProgram {
+    program: c.program,
+    errors: list,
+    declarations: made,
+    answers: answers,
+    is_stopped: is_stopped
+  };
 }
 
 /// Finds the errors in the names and types of a program.
 fn find_type_errors(c: &mut Checker, option_errors: &OptionErrors) -> Vec<Diagnostic> {
-  let mut list = errors_of_file(&c.errors, NO_FILE);
-  if list.is_empty() {
-    for i in 0..c.program.files.len() {
-      if skips_checks(&c.program, i) {
-        continue;
-      }
-      check_file(c, i);
-      // Errors in this file that only show in a later one do not count, as in TypeScript.
-      push_errors(&mut list, &checked_errors(&c.program, i, &errors_of_file(&c.errors, i)));
-      push_errors(&mut list, &list_errors(&c.program, i, &option_errors.list));
+  let mut list = Vec<Diagnostic>::new();
+  for i in 0..c.program.files.len() {
+    if skips_checks(&c.program, i) {
+      continue;
     }
-    push_errors(&mut list, &errors_of_file(&c.errors, NO_FILE));
+    check_file(c, i);
+    // Errors in this file that only show in a later one do not count, as in TypeScript.
+    push_errors(&mut list, &checked_errors(&c.program, i, &errors_of_file(&c.errors, i)));
+    push_errors(&mut list, &list_errors(&c.program, i, &option_errors.list));
   }
+  push_general_errors(&mut list, &c.errors);
   return list;
 }
 
@@ -174,6 +200,7 @@ pub fn compile(
   let program = checked.program;
   let is_stopped = checked.is_stopped;
   let declarations = checked.declarations;
+  let answers = checked.answers;
   let mut all = errors;
   push_errors(&mut all, &checked.errors);
   add_sources(&mut sources, &program, &all);
@@ -185,7 +212,7 @@ pub fn compile(
   if !is_stopped && program.settings.is_on(OPTION_NO_EMIT_ON_ERROR) && all.len() > 0 {
     is_skipped = true;
   } else if !is_stopped {
-    let result = emit_program(files, program, declarations, &option_errors.blocked);
+    let result = emit_program(files, program, answers, declarations, &option_errors.blocked);
     is_skipped = result.is_skipped;
     push_errors(&mut all, &result.errors);
     written = result.written;

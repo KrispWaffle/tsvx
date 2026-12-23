@@ -8,10 +8,8 @@ import tsvx::checking::checker_errors;
 import tsvx::checking::decorator_signatures;
 import tsvx::checking::entity_names;
 import tsvx::checking::find_name;
-import tsvx::checking::late_members;
 import tsvx::checking::metadata_types;
 import tsvx::checking::module_values;
-import tsvx::checking::properties;
 import tsvx::checking::relations;
 import tsvx::checking::resolve_alias;
 import tsvx::checking::signatures;
@@ -142,52 +140,13 @@ fn check_types_in_metadata(c: &mut Checker, node: Node) -> void {
   if !c.options.has_isolated_modules() || c.module_kind < MODULE_ES2015 {
     return;
   }
-  let kind = c.tree.kind(node);
-  if kind == SyntaxKind::ClassDeclaration {
-    check_types_of_parameters(c, constructor_with_body(&c.tree, node));
-  } else if is_accessor(kind) {
-    let own = annotation_of_accessor(&c.tree, node);
-    let other_kind = if kind == SyntaxKind::GetAccessor { SyntaxKind::SetAccessor } else { SyntaxKind::GetAccessor };
-    let other = declaration_of_kind(c, symbol_of(c, node), other_kind);
-    check_type_in_metadata(c, if own.exists() || !other.exists() { own } else { annotation_of_accessor(&c.tree, other) });
-  } else if kind == SyntaxKind::MethodDeclaration {
-    check_types_of_parameters(c, node);
-    check_type_in_metadata(c, c.tree.type_node(node));
-  } else if kind == SyntaxKind::PropertyDeclaration {
-    check_type_in_metadata(c, c.tree.type_node(node));
-  } else if kind == SyntaxKind::Parameter {
-    let function = c.tree.parent(node);
-    check_types_of_parameters(c, function);
-    check_type_in_metadata(c, c.tree.type_node(function));
+  for annotation in metadata_types(&c.tree, node).iter() {
+    check_type_in_metadata(c, *annotation);
   }
-}
-
-fn annotation_of_accessor(tree: &Tree, node: Node) -> Node {
-  return if tree.is(node, SyntaxKind::GetAccessor) { tree.type_node(node) } else { type_of_setter(tree, node) };
-}
-
-fn check_types_of_parameters(c: &mut Checker, function: Node) -> void {
-  if !function.exists() {
-    return;
-  }
-  for parameter in c.tree.nodes_of(c.tree.parameters(function)) {
-    let written = c.tree.type_node(parameter);
-    let is_rest = c.tree.dot_dot_dot_token(parameter).exists();
-    check_type_in_metadata(c, if is_rest { element_of_rest_type(&c.tree, written) } else { written });
-  }
-}
-
-// The type of each argument for a parameter `...a: T[]` or `...a: Array<T>`, or none.
-fn element_of_rest_type(tree: &Tree, written: Node) -> Node {
-  if tree.is(written, SyntaxKind::ArrayType) {
-    return tree.element_type(written);
-  }
-  let is_reference = tree.is(written, SyntaxKind::TypeReference) && tree.count(tree.type_arguments(written)) == 1;
-  return if is_reference { tree.first(tree.type_arguments(written)) } else { Node::none() };
 }
 
 fn check_type_in_metadata(c: &mut Checker, node: Node) -> void {
-  let name = name_in_metadata(c, node);
+  let name = name_in_metadata(&c.tree, node, c.options);
   if !name.exists() || !is_entity_name(&c.tree, name) {
     return;
   }
@@ -214,58 +173,4 @@ fn check_type_in_metadata(c: &mut Checker, node: Node) -> void {
   if import_node.exists() {
     relate1(c, number, import_node, Message::X_0_was_imported_here, text_of(c, word));
   }
-}
-
-// The name that stands for the type in the metadata, or none when that is something else.
-fn name_in_metadata(c: &Checker, node: Node) -> Node {
-  return match c.tree.kind(node) {
-    SyntaxKind::IntersectionType => {
-      common_name_in_metadata(c, &c.tree.nodes_of(c.tree.types(node)))
-    },
-    SyntaxKind::UnionType => {
-      common_name_in_metadata(c, &c.tree.nodes_of(c.tree.types(node)))
-    },
-    SyntaxKind::ConditionalType => {
-      let mut parts = Vec<Node>::new();
-      parts.push(c.tree.true_type(node));
-      parts.push(c.tree.false_type(node));
-      common_name_in_metadata(c, &parts)
-    },
-    SyntaxKind::ParenthesizedType => {
-      name_in_metadata(c, c.tree.type_node(node))
-    },
-    SyntaxKind::NamedTupleMember => {
-      name_in_metadata(c, c.tree.type_node(node))
-    },
-    SyntaxKind::TypeReference => {
-      c.tree.type_name(node)
-    },
-    _ => {
-      Node::none()
-    }
-  };
-}
-
-fn common_name_in_metadata(c: &Checker, nodes: &Vec<Node>) -> Node {
-  let mut common = Node::none();
-  for node in nodes.iter() {
-    let kind = c.tree.kind(*node);
-    let is_null = kind == SyntaxKind::LiteralType && c.tree.is(c.tree.literal(*node), SyntaxKind::NullKeyword);
-    if kind == SyntaxKind::NeverKeyword || !c.strict_null_checks && (is_null || kind == SyntaxKind::UndefinedKeyword) {
-      continue;
-    }
-    let own = name_in_metadata(c, *node);
-    if !own.exists() {
-      return own;
-    }
-    if !common.exists() {
-      common = own;
-      continue;
-    }
-    let are_words = c.tree.is(common, SyntaxKind::Identifier) && c.tree.is(own, SyntaxKind::Identifier);
-    if !are_words || c.tree.text(common) != c.tree.text(own) {
-      return Node::none();
-    }
-  }
-  return common;
 }

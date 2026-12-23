@@ -5,7 +5,6 @@ import core::result;
 import std::fs;
 import std::vec;
 import tsvx::binding::bound_file;
-import tsvx::checking::one_file;
 import tsvx::declaring::file;
 import tsvx::diagnostics::diagnostic;
 import tsvx::diagnostics::messages;
@@ -14,6 +13,7 @@ import tsvx::files::write;
 import tsvx::options::compiler_options;
 import tsvx::options::option_table;
 import tsvx::options::settings;
+import tsvx::output::answers;
 import tsvx::output::draft;
 import tsvx::output::file_format;
 import tsvx::output::map_text;
@@ -24,6 +24,7 @@ import tsvx::output::transform_file;
 import tsvx::output::writer;
 import tsvx::program::output_paths;
 import tsvx::program::program;
+import tsvx::syntax::jsx_settings;
 import tsvx::syntax::source_file;
 import tsvx::syntax::tree;
 import tsvx::text::bytes;
@@ -84,11 +85,15 @@ fn print_script(
   path: &Vec<u8>,
   before: BoundFile,
   format: FileFormat,
+  first_answers: Answers,
   options: PrintOptions
 ) -> Printer {
-  let script = before.file.options.script;
+  let mut answers = first_answers;
+  let mut bound = before;
+  let script = bound.file.options.script;
   let steps = Steps::of(plan.options, script.is_javascript(), script.is_javascript() || script.has_jsx());
-  let (bound, answers) = answer_one_file(&text, before, plan.options, &plan.jsx_names);
+  let jsx = JsxSettings::of(&text, &bound.file.comments, plan.options, &plan.jsx_names, &mut bound.file.names);
+  answers.jsx = jsx;
   let (work, root) = transform(&text, path, &bound.file, answers, format, &steps);
   let mut printer = Printer::for_file(text, &bound.file, work.draft, options);
   print_file(&mut printer, root);
@@ -191,6 +196,7 @@ impl Emitted {
     files: &Files,
     plan: &Plan,
     file: ProgramFile,
+    answers: Answers,
     paths: &OutputPaths
   ) -> void {
     let settings = &plan.settings;
@@ -209,7 +215,7 @@ impl Emitted {
     let mut printer = if format.is_json {
       print_json(text, bound.file, options)
     } else {
-      print_script(plan, text, &path, bound, format, options)
+      print_script(plan, text, &path, bound, format, answers, options)
     };
     let mut out = start_of_output(settings, printer.text());
     if has_map {
@@ -272,10 +278,11 @@ fn byte_order_mark() -> Vec<u8> {
 }
 
 /// Writes the output of all files of a program, except to the paths that are blocked. `declarations` has one entry
-/// for each file if the program has declaration files.
+/// for each file if the program has declaration files, and `answers` one for each file.
 pub fn emit_program(
   files: &Files,
   program: Program,
+  answers: Vec<Answers>,
   declarations: Vec<DeclarationText>,
   blocked: &Vec<Vec<u8>>
 ) -> Emitted {
@@ -303,19 +310,23 @@ pub fn emit_program(
   };
   // Files leave a list from its end on, so turn it around.
   let mut waiting = Vec<ProgramFile>::new();
+  let mut waiting_answers = Vec<Answers>::new();
   let mut rest = program.files;
+  let mut rest_of_answers = answers;
   while !rest.is_empty() {
     waiting.push(rest.pop().expect("the list is not empty"));
+    waiting_answers.push(rest_of_answers.pop().expect("each file has its answers"));
   }
   for i in 0..paths.len() {
     let file = waiting.pop().expect("each file has its paths");
+    let known = waiting_answers.pop().expect("each file has its answers");
     let place = paths.get_ref(i);
     let path = copy_bytes(&file.path);
     if !place.script.is_empty() {
       if has_text(blocked, &place.script) {
         result.is_skipped = true;
       } else {
-        result.write_script(files, &plan, file, place);
+        result.write_script(files, &plan, file, known, place);
       }
     }
     if place.declaration.is_empty() || i >= declarations.len() {
