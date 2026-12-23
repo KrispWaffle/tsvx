@@ -45,6 +45,9 @@ pub struct SourceFile {
   pub get errors : SyntaxErrors,
   // The parts of TypeScript in a JavaScript file.
   pub get javascript_errors : Vec<Diagnostic>,
+  // The JSDoc comments of a JavaScript file.
+  pub get jsdoc : Vec<JsdocOfNode>,
+  pub get jsdoc_errors : Vec<Diagnostic>,
   pub get comments : FileComments,
   // The comments that turn off the errors of the line after them.
   pub get directives : Vec<CommentDirective>,
@@ -75,6 +78,11 @@ pub fn parse_source_file(text: &Vec<u8>, options: ParseOptions) -> SourceFile {
       module_mark = find_module_mark(&mut p, root, options);
     }
   }
+  let commonjs_mark = if options.script.is_javascript() && (!module_mark.exists() || module_mark == root) {
+    find_commonjs_mark(&p.tree, root)
+  } else {
+    Node::none()
+  };
   let scanned = p.scanner.into_results();
   return SourceFile {
     options: options,
@@ -82,9 +90,11 @@ pub fn parse_source_file(text: &Vec<u8>, options: ParseOptions) -> SourceFile {
     names: scanned.names,
     root: root,
     module_mark: module_mark,
-    commonjs_mark: Node::none(),
+    commonjs_mark: commonjs_mark,
     errors: scanned.errors,
     javascript_errors: p.javascript_errors,
+    jsdoc: p.jsdoc,
+    jsdoc_errors: p.jsdoc_errors,
     comments: comments,
     directives: scanned.directives
   };
@@ -103,21 +113,39 @@ fn read_comments(p: &mut Parser) -> FileComments {
 /// Reads all statements of the file.
 fn parse_statements(p: &mut Parser) -> Node {
   let start = p.start();
-  let statements = parse_list(p, ListKind::FileStatements);
+  let mut statements = parse_list(p, ListKind::FileStatements);
   let end_start = p.start();
   let end = p.take_as_node();
   p.note_jsdoc(end, end_start);
+  if p.added.len() > 0 {
+    statements = add_last_types(p, statements);
+  }
   let root = p.tree.add(SyntaxKind::SourceFile);
   p.tree.set_list(root, Field::Statements, statements);
   p.tree.set(root, Field::EndOfFileToken, end);
   return p.finish(root, start);
 }
 
+/// Adds what the comments at the end of the file declare.
+fn add_last_types(p: &mut Parser, statements: NodeList) -> NodeList {
+  let mut nodes = Vec<Node>::new();
+  for i in 0..p.tree.count(statements) {
+    nodes.push(p.tree.item(statements, i));
+  }
+  for i in 0..p.added.len() {
+    nodes.push(p.added[i]);
+  }
+  p.added.clear();
+  return p.tree.add_list(p.tree.list_start(statements), p.tree.list_end(statements), &nodes, 0);
+}
+
 /// Reads a statement that is not inside another one.
 pkg fn parse_file_statement(p: &mut Parser) -> Node {
   p.has_await_name = false;
-  let place = p.pending.len();
+  let first = p.pending.len();
   let node = parse_statement(p);
+  // What the comments declare comes before the statement.
+  let place = first + p.added.len();
   if p.has_await_name && !p.tree.has_flag(node, NODE_AWAIT_CONTEXT) {
     p.await_statements.push(place);
   }
@@ -178,6 +206,8 @@ fn read_awaits(p: &mut Parser, root: Node) -> void {
   let end = p.tree.list_end(old);
   let statements = p.tree.add_list(start, end, &p.pending, 0);
   p.pending.clear();
+  // The types in the comments of these statements were added the first time.
+  p.added.clear();
   p.tree.set_list(root, Field::Statements, statements);
   p.tree.set_flags(root, NODE_NONE);
   let root_start = p.tree.start(root);

@@ -18,6 +18,7 @@ import tsvx::syntax::kind;
 import tsvx::syntax::kind_groups;
 import tsvx::syntax::list_kind;
 import tsvx::syntax::node_flags;
+import tsvx::syntax::parse_jsdoc;
 import tsvx::syntax::scanner;
 import tsvx::syntax::script;
 import tsvx::syntax::token_flags;
@@ -42,6 +43,21 @@ impl Start {
   }
 }
 
+/// The JSDoc comments about a node.
+pub struct JsdocOfNode {
+  pub get node: Node,
+  // Nodes of kind `JSDoc`. They are in the tree, but they are not a part of `node`.
+  pub get comments: NodeList,
+}
+
+impl Copy for JsdocOfNode {}
+
+impl JsdocOfNode {
+  pub fn new(node: Node, comments: NodeList) -> JsdocOfNode {
+    return JsdocOfNode { node: node, comments: comments };
+  }
+}
+
 /// Everything that changes while the parser reads, so that it can go back and try something else.
 pub struct ParserState {
   scanner: ScannerState,
@@ -51,6 +67,8 @@ pub struct ParserState {
   failed: bool,
   javascript_error_count: i32,
   has_await_name: bool,
+  jsdoc_count: i32,
+  added_count: i32,
   tree: TreeSize,
 }
 
@@ -81,6 +99,13 @@ pub struct Parser {
   pkg not_arrow_functions: HashSet<i32>,
   // The errors about parts of TypeScript in a JavaScript file.
   pkg javascript_errors: Vec<Diagnostic>,
+  // The JSDoc comments of a JavaScript file, which can hold types. The parser does not read those of
+  // a TypeScript file.
+  pkg jsdoc: Vec<JsdocOfNode>,
+  pkg jsdoc_errors: Vec<Diagnostic>,
+  // What JSDoc comments declare, such as the type of a `@typedef`, until the list that the parser is
+  // in takes it.
+  pkg added: Vec<Node>,
 }
 
 impl Parser {
@@ -105,7 +130,10 @@ impl Parser {
       has_await_name: false,
       await_statements: Vec<i32>::new(),
       not_arrow_functions: HashSet<i32>::new(),
-      javascript_errors: Vec<Diagnostic>::new()
+      javascript_errors: Vec<Diagnostic>::new(),
+      jsdoc: Vec<JsdocOfNode>::new(),
+      jsdoc_errors: Vec<Diagnostic>::new(),
+      added: Vec<Node>::new()
     };
     parser.next();
     return parser;
@@ -167,6 +195,16 @@ impl Parser {
     self.token = self.scanner.scan_jsx_attribute();
   }
 
+  /// Goes to the next token of a JSDoc comment, where white space and line breaks are tokens too.
+  pkg fn next_in_jsdoc(self: &mut Parser) -> void {
+    self.token = self.scanner.scan_jsdoc();
+  }
+
+  /// Goes on in the text of a JSDoc comment, where all words on a line are one token.
+  pkg fn next_in_jsdoc_text(self: &mut Parser, in_backticks: bool) -> void {
+    self.token = self.scanner.scan_jsdoc_text(in_backticks);
+  }
+
   pkg fn at(self: &Parser, kind: SyntaxKind) -> bool {
     return self.token == kind;
   }
@@ -219,6 +257,15 @@ impl Parser {
   pkg fn take(self: &mut Parser, kind: SyntaxKind) -> bool {
     if self.token == kind {
       self.next();
+      return true;
+    }
+    return false;
+  }
+
+  /// Like `take`, but goes on as in a JSDoc comment.
+  pkg fn take_in_jsdoc(self: &mut Parser, kind: SyntaxKind) -> bool {
+    if self.token == kind {
+      self.next_in_jsdoc();
       return true;
     }
     return false;
@@ -302,6 +349,8 @@ impl Parser {
       failed: self.scanner.errors().failed(),
       javascript_error_count: self.javascript_errors.len(),
       has_await_name: self.has_await_name,
+      jsdoc_count: self.jsdoc.len(),
+      added_count: self.added.len(),
       tree: self.tree.size()
     };
   }
@@ -315,6 +364,8 @@ impl Parser {
     self.scanner.errors_mut().set_failed(state.failed);
     self.javascript_errors.truncate(state.javascript_error_count);
     self.has_await_name = state.has_await_name;
+    self.jsdoc.truncate(state.jsdoc_count);
+    self.added.truncate(state.added_count);
     self.tree.shrink(state.tree);
   }
 
@@ -492,9 +543,14 @@ impl Parser {
     return node;
   }
 
-  /// Notes that a JSDoc comment before the node is about it.
+  /// Notes that a JSDoc comment before the node is about it. In a JavaScript file the comment can
+  /// give the node a type, so the parser reads it.
   pkg fn note_jsdoc(self: &mut Parser, node: Node, start: Start) -> void {
-    if start.jsdoc & PRECEDING_JSDOC != 0 {
+    if start.jsdoc & PRECEDING_JSDOC != 0 && self.script.is_javascript() {
+      if !self.in_context(NODE_JSDOC) {
+        read_jsdoc(self, node);
+      }
+    } else if start.jsdoc & PRECEDING_JSDOC != 0 {
       self.tree.add_flags(node, NODE_HAS_JSDOC);
       if start.jsdoc & PRECEDING_JSDOC_DEPRECATED != 0 {
         self.tree.add_flags(node, NODE_POSSIBLY_CONTAINS_DEPRECATED_TAG);

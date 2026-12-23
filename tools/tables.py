@@ -78,6 +78,9 @@ visits = {m[1]: m[2] for m in re.finditer(r'^func \(node \*(\w+)\) ForEachChild\
 visits['JSDocParameterOrPropertyTag'] = 'visit(v, node.TagName) visit(v, node.TypeExpression) visit(v, node.name) visitNodeList(v, node.Comment)'
 visits['SourceFile'] = 'visitNodeList(v, node.Statements) visit(v, node.EndOfFileToken)'
 kinds_of['SourceFile'] = ['SourceFile']
+# What the parser makes of `@typedef` and `@import` in a comment has a kind of its own.
+kinds_of['TypeAliasDeclaration'].append('JSTypeAliasDeclaration')
+kinds_of['ImportDeclaration'].append('JSImportDeclaration')
 layout, fields = {}, {}
 for node, body in visits.items():
     found = [(f[0].upper() + f[1:], bool(l)) for l, f in re.findall(r'visit(NodeList|Nodes|Modifiers)?\(v, node\.(\w+)\)', body)]

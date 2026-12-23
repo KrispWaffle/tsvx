@@ -1,0 +1,278 @@
+// Makes the types and the signatures that JSDoc comments write as lists of tags: the members of
+// `@typedef`, the parameters of `@callback` and `@overload`, and the type parameters of `@template`.
+import core::option;
+import std::string;
+import std::vec;
+import tsvx::diagnostics::diagnostic;
+import tsvx::syntax::fields;
+import tsvx::syntax::jsdoc_types;
+import tsvx::syntax::kind;
+import tsvx::syntax::known_names;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::parser;
+import tsvx::syntax::tree;
+import tsvx::text::characters;
+import tsvx::text::names;
+import tsvx::text::number;
+
+/// The type that a tag gives: a copy of a type in the comment, or `{ a: string }` made of the tags
+/// for its members. Gives none for none.
+pkg fn make_type(p: &mut Parser, source: Node) -> Node {
+  if !p.tree.is(source, SyntaxKind::JSDocTypeLiteral) {
+    return copy_all(p, source);
+  }
+  let tags = p.tree.jsdoc_property_tags(source);
+  let mut members = Vec<Node>::new();
+  for i in 0..p.tree.count(tags) {
+    let tag = p.tree.item(tags, i);
+    if is_listed(p, tag) {
+      let member = make_property(p, tag);
+      members.push(member);
+    }
+  }
+  let list = p.tree.add_list(p.tree.start(source), p.tree.end(source), &members, 0);
+  let literal = p.tree.add(SyntaxKind::TypeLiteral);
+  p.tree.set_list(literal, Field::Members, list);
+  finish_made(p, literal, source);
+  if !p.tree.has_detail(source, ARRAY_TYPE) {
+    return literal;
+  }
+  let array = p.tree.add(SyntaxKind::ArrayType);
+  p.tree.set(array, Field::ElementType, literal);
+  return finish_made(p, array, source);
+}
+
+fn is_listed(p: &Parser, tag: Node) -> bool {
+  return p.tree.is(tag, SyntaxKind::JSDocPropertyTag) || p.tree.is(tag, SyntaxKind::JSDocParameterTag);
+}
+
+/// The type of a parameter or a property, or none.
+fn make_type_of_tag(p: &mut Parser, tag: Node) -> Node {
+  let type_expression = p.tree.type_expression(tag);
+  return if type_expression.exists() {
+    make_type(p, p.tree.type_node(type_expression))
+  } else {
+    Node::none()
+  };
+}
+
+/// Makes the member `name: type` of a type.
+fn make_property(p: &mut Parser, tag: Node) -> Node {
+  let full_name = p.tree.name(tag);
+  let source = if p.tree.is(full_name, SyntaxKind::QualifiedName) {
+    p.tree.right(full_name)
+  } else {
+    full_name
+  };
+  let name = if has_plain_name(p, source) {
+    copy_all(p, source)
+  } else {
+    make_name(p, SyntaxKind::StringLiteral, p.tree.text(source), source)
+  };
+  let mark = make_question_mark(p, tag);
+  let type_node = make_type_of_tag(p, tag);
+  let node = p.tree.add(SyntaxKind::PropertySignature);
+  p.tree.set(node, Field::Name, name);
+  p.tree.set(node, Field::PostfixToken, mark);
+  p.tree.set(node, Field::Type, type_node);
+  return finish_made(p, node, tag);
+}
+
+/// Whether a program can have this name. In a comment, a name can also hold `-`, or be missing.
+fn has_plain_name(p: &Parser, name: Node) -> bool {
+  return is_identifier_text(&p.text_of_name(p.tree.text(name)));
+}
+
+/// Makes a name that is not written like this in the source.
+fn make_name(p: &mut Parser, kind: SyntaxKind, text: Name, source: Node) -> Node {
+  let name = make_token(p, kind, source);
+  p.tree.set_text(name, text);
+  p.tree.add_flags(name, NODE_REPARSER_TRANSFORMED_LITERAL);
+  return name;
+}
+
+/// The `?` of a parameter or a property that can be left out: one between `[` and `]`, or one whose
+/// type ends with `=`.
+pkg fn make_question_mark(p: &mut Parser, tag: Node) -> Node {
+  let type_expression = p.tree.type_expression(tag);
+  let is_optional = p.tree.has_detail(tag, BRACKETED) || type_expression.exists() && p.tree.is(p.tree.type_node(type_expression), SyntaxKind::JSDocOptionalType);
+  return if is_optional { make_token(p, SyntaxKind::QuestionToken, tag) } else { Node::none() };
+}
+
+// Signatures.
+
+/// Makes the function type of a `@callback` tag.
+pkg fn make_function_type(p: &mut Parser, signature: Node) -> Node {
+  let node = p.tree.add(SyntaxKind::FunctionType);
+  let parameters = make_parameters(p, signature);
+  p.tree.set_list(node, Field::Parameters, parameters);
+  let mut returned = make_returned_type(p, signature);
+  if !returned.exists() {
+    returned = make_token(p, SyntaxKind::AnyKeyword, signature);
+  }
+  p.tree.set(node, Field::Type, returned);
+  return finish_made(p, node, signature);
+}
+
+/// Makes the declaration of a function without a body, for an `@overload` tag about it.
+pkg fn make_overload(p: &mut Parser, function: Node, comment: Node, tag: Node) -> Node {
+  let signature = p.tree.type_expression(tag);
+  let node = p.tree.add(p.tree.kind(function));
+  let modifiers = copy_list(&mut p.tree, p.tree.modifiers(function));
+  p.tree.set_list(node, Field::Modifiers, modifiers);
+  if !p.tree.is(function, SyntaxKind::Constructor) {
+    let source_name = p.tree.name(function);
+    check_name(p, source_name);
+    let name = copy_all(p, source_name);
+    p.tree.set(node, Field::Name, name);
+  }
+  let type_parameters = make_type_parameters(p, comment, false);
+  p.tree.set_list(node, Field::TypeParameters, type_parameters);
+  let parameters = make_parameters(p, signature);
+  p.tree.set_list(node, Field::Parameters, parameters);
+  let returned = make_returned_type(p, signature);
+  p.tree.set(node, Field::Type, returned);
+  return finish_made(p, node, p.tree.tag_name(tag));
+}
+
+fn make_returned_type(p: &mut Parser, signature: Node) -> Node {
+  let tag = p.tree.type_node(signature);
+  return if tag.exists() { copy_type(p, p.tree.type_expression(tag)) } else { Node::none() };
+}
+
+fn make_parameters(p: &mut Parser, signature: Node) -> NodeList {
+  let tags = p.tree.parameters(signature);
+  let mut parameters = Vec<Node>::new();
+  for i in 0..p.tree.count(tags) {
+    let tag = p.tree.item(tags, i);
+    if p.tree.is(tag, SyntaxKind::JSDocThisTag) {
+      let parameter = make_this_parameter(p, tag);
+      parameters.push(parameter);
+    } else if is_listed(p, tag) && !p.tree.is(p.tree.name(tag), SyntaxKind::QualifiedName) {
+      let parameter = make_parameter(p, tag, i);
+      parameters.push(parameter);
+    }
+  }
+  return p.tree.add_list(p.tree.list_start(tags), p.tree.list_end(tags), &parameters, 0);
+}
+
+fn make_this_parameter(p: &mut Parser, tag: Node) -> Node {
+  let name = make_token(p, SyntaxKind::Identifier, tag);
+  p.tree.set_text(name, Name::at(NAME_THIS));
+  let type_node = copy_type(p, p.tree.type_expression(tag));
+  let node = p.tree.add(SyntaxKind::Parameter);
+  p.tree.set(node, Field::Name, name);
+  p.tree.set(node, Field::Type, type_node);
+  return finish_made(p, node, tag);
+}
+
+/// Makes a parameter of a `@param` tag, which is at `place` among the tags.
+fn make_parameter(p: &mut Parser, tag: Node, place: i32) -> Node {
+  let node = p.tree.add(SyntaxKind::Parameter);
+  let type_expression = p.tree.type_expression(tag);
+  if type_expression.exists() {
+    let mut source = p.tree.type_node(type_expression);
+    if p.tree.is(source, SyntaxKind::JSDocVariadicType) {
+      let dots = make_token(p, SyntaxKind::DotDotDotToken, tag);
+      p.tree.set(node, Field::DotDotDotToken, dots);
+      source = p.tree.type_node(source);
+    }
+    let type_node = make_type(p, source);
+    p.tree.set(node, Field::Type, type_node);
+  }
+  let source_name = p.tree.name(tag);
+  let name = if has_plain_name(p, source_name) {
+    copy_all(p, source_name)
+  } else {
+    let text = usable_name(p, p.tree.text(source_name), place);
+    make_name(p, SyntaxKind::Identifier, text, source_name)
+  };
+  p.tree.set(node, Field::Name, name);
+  let mark = make_question_mark(p, tag);
+  p.tree.set(node, Field::QuestionToken, mark);
+  return finish_made(p, node, tag);
+}
+
+/// A name for a parameter that has `_` for each character that cannot be in a name. A parameter
+/// without a name gets `_` and its place.
+fn usable_name(p: &mut Parser, name: Name, place: i32) -> Name {
+  let text = p.text_of_name(name);
+  let mut result = Vec<u8>::new();
+  let mut at = 0;
+  while at < text.len() {
+    let next = character_at(&text, at);
+    let fits = if at == 0 { is_identifier_start(next.code) } else { is_identifier_part(next.code) };
+    if fits {
+      push_range(&mut result, &text, at, at + next.size);
+    } else {
+      result.push(UNDERSCORE as u8);
+    }
+    at += next.size;
+  }
+  if text.len() == 0 {
+    result.push(UNDERSCORE as u8);
+    push_decimal(&mut result, place as u64, 1);
+  }
+  return p.scanner.intern_text(result);
+}
+
+// Type parameters.
+
+/// Makes the type parameters of all `@template` tags in a comment, or no list if there are none.
+/// When the comment has a `@typedef` or `@callback` too, they are for that, and not for the function
+/// or class after it.
+pkg fn make_type_parameters(p: &mut Parser, comment: Node, is_for_alias: bool) -> NodeList {
+  let tags = p.tree.tags(comment);
+  let first = p.pending.len();
+  let mut start = -1;
+  let mut end = -1;
+  for i in 0..p.tree.count(tags) {
+    let tag = p.tree.item(tags, i);
+    let is_alias = p.tree.is(tag, SyntaxKind::JSDocTypedefTag) || p.tree.is(tag, SyntaxKind::JSDocCallbackTag);
+    if is_alias && !is_for_alias {
+      p.pending.truncate(first);
+      return NodeList::none();
+    }
+    if p.tree.is(tag, SyntaxKind::JSDocTemplateTag) {
+      start = if start < 0 { p.tree.start(tag) } else { start };
+      end = p.tree.end(tag);
+      push_type_parameters(p, tag);
+    }
+  }
+  if p.pending.len() == first {
+    return NodeList::none();
+  }
+  let list = p.tree.add_list(start, end, &p.pending, first);
+  p.pending.truncate(first);
+  return list;
+}
+
+/// Makes the type parameters of one tag, and leaves them pending. The constraint of the tag is for the first one.
+fn push_type_parameters(p: &mut Parser, tag: Node) -> void {
+  let constraint = p.tree.constraint(tag);
+  let sources = p.tree.type_parameters(tag);
+  for i in 0..p.tree.count(sources) {
+    let source = p.tree.item(sources, i);
+    let parameter = if i == 0 && constraint.exists() {
+      make_constrained(p, source, constraint)
+    } else {
+      copy_all(p, source)
+    };
+    p.pending.push(parameter);
+  }
+}
+
+fn make_constrained(p: &mut Parser, source: Node, constraint: Node) -> Node {
+  let node = p.tree.add(SyntaxKind::TypeParameter);
+  let modifiers = copy_list(&mut p.tree, p.tree.modifiers(source));
+  p.tree.set_list(node, Field::Modifiers, modifiers);
+  let source_name = p.tree.name(source);
+  check_name(p, source_name);
+  let name = copy_all(p, source_name);
+  p.tree.set(node, Field::Name, name);
+  let constraint_type = copy_type(p, constraint);
+  p.tree.set(node, Field::Constraint, constraint_type);
+  let default_type = copy_all(p, p.tree.default_type(source));
+  p.tree.set(node, Field::DefaultType, default_type);
+  return finish_made(p, node, source);
+}

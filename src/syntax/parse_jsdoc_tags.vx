@@ -1,0 +1,891 @@
+// The tags of a JSDoc comment, such as `@param {string} name`.
+//
+// Between the parts of a tag, white space is a token. The types in `{` and `}` are read as in
+// TypeScript, where it is not.
+import core::cmp;
+import core::marker;
+import core::option;
+import std::string;
+import std::vec;
+import tsvx::diagnostics::diagnostic;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::fields;
+import tsvx::syntax::keywords;
+import tsvx::syntax::kind;
+import tsvx::syntax::known_names;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::parse_expressions;
+import tsvx::syntax::parse_jsdoc;
+import tsvx::syntax::parse_modifiers;
+import tsvx::syntax::parse_modules;
+import tsvx::syntax::parse_types;
+import tsvx::syntax::parser;
+import tsvx::syntax::tree;
+import tsvx::text::characters;
+import tsvx::text::names;
+
+/// Which tag has this name.
+fn kind_of_tag(name: Name) -> SyntaxKind {
+  let of_keyword = match kind_of_name(name) {
+    SyntaxKind::ImplementsKeyword => {
+      SyntaxKind::JSDocImplementsTag
+    },
+    SyntaxKind::ExtendsKeyword => {
+      SyntaxKind::JSDocAugmentsTag
+    },
+    SyntaxKind::PublicKeyword => {
+      SyntaxKind::JSDocPublicTag
+    },
+    SyntaxKind::PrivateKeyword => {
+      SyntaxKind::JSDocPrivateTag
+    },
+    SyntaxKind::ProtectedKeyword => {
+      SyntaxKind::JSDocProtectedTag
+    },
+    SyntaxKind::ReadonlyKeyword => {
+      SyntaxKind::JSDocReadonlyTag
+    },
+    SyntaxKind::OverrideKeyword => {
+      SyntaxKind::JSDocOverrideTag
+    },
+    SyntaxKind::ThisKeyword => {
+      SyntaxKind::JSDocThisTag
+    },
+    SyntaxKind::ReturnKeyword => {
+      SyntaxKind::JSDocReturnTag
+    },
+    SyntaxKind::TypeKeyword => {
+      SyntaxKind::JSDocTypeTag
+    },
+    SyntaxKind::SatisfiesKeyword => {
+      SyntaxKind::JSDocSatisfiesTag
+    },
+    SyntaxKind::ImportKeyword => {
+      SyntaxKind::JSDocImportTag
+    },
+    _ => {
+      SyntaxKind::JSDocUnknownTag
+    }
+  };
+  if of_keyword != SyntaxKind::JSDocUnknownTag {
+    return of_keyword;
+  }
+  if name.is(NAME_PARAM) || name.is(NAME_ARG) || name.is(NAME_ARGUMENT) {
+    return SyntaxKind::JSDocParameterTag;
+  }
+  if name.is(NAME_PROPERTY) || name.is(NAME_PROP) {
+    return SyntaxKind::JSDocPropertyTag;
+  }
+  if name.is(NAME_RETURNS) {
+    return SyntaxKind::JSDocReturnTag;
+  }
+  if name.is(NAME_TYPEDEF) {
+    return SyntaxKind::JSDocTypedefTag;
+  }
+  if name.is(NAME_TEMPLATE) {
+    return SyntaxKind::JSDocTemplateTag;
+  }
+  if name.is(NAME_CALLBACK) {
+    return SyntaxKind::JSDocCallbackTag;
+  }
+  if name.is(NAME_OVERLOAD) {
+    return SyntaxKind::JSDocOverloadTag;
+  }
+  if name.is(NAME_AUGMENTS) {
+    return SyntaxKind::JSDocAugmentsTag;
+  }
+  if name.is(NAME_DEPRECATED) {
+    return SyntaxKind::JSDocDeprecatedTag;
+  }
+  if name.is(NAME_SEE) {
+    return SyntaxKind::JSDocSeeTag;
+  }
+  if name.is(NAME_THROWS) || name.is(NAME_EXCEPTION) {
+    return SyntaxKind::JSDocThrowsTag;
+  }
+  return SyntaxKind::JSDocUnknownTag;
+}
+
+/// Reads the `@` and the name of a tag that starts at `at`. `indent` is how far this is from the
+/// start of the line.
+fn read_tag_start(p: &mut Parser, at: i32, indent: i32) -> TagStart {
+  p.next_in_jsdoc();
+  let name = tag_word(p, Option<Message>::Some(Message::Identifier_expected));
+  let space = skip_space_or_asterisk(p);
+  return TagStart {
+    at: at,
+    name: name,
+    indent: indent,
+    space: space
+  };
+}
+
+/// Reads the tag that the parser is at. The tags of the comment before it are pending, from number
+/// `first_tag` on.
+pkg fn parse_tag(p: &mut Parser, first_tag: i32, indent: i32) -> Node {
+  let at = p.scanner.start();
+  let tag = read_tag_start(p, at, indent);
+  let kind = kind_of_tag(p.tree.text(tag.name));
+  return match kind {
+    SyntaxKind::JSDocImplementsTag => {
+      parse_heritage_tag(p, tag, kind)
+    },
+    SyntaxKind::JSDocAugmentsTag => {
+      parse_heritage_tag(p, tag, kind)
+    },
+    SyntaxKind::JSDocThisTag => {
+      parse_this_tag(p, tag)
+    },
+    SyntaxKind::JSDocParameterTag => {
+      parse_listed_tag(p, tag, ListedTag::Parameter)
+    },
+    SyntaxKind::JSDocReturnTag => {
+      report_second_tag(p, tag, first_tag, kind);
+      let type_expression = parse_optional_type(p);
+      finish_with_type(p, tag, kind, type_expression)
+    },
+    SyntaxKind::JSDocThrowsTag => {
+      let type_expression = parse_optional_type(p);
+      finish_with_type(p, tag, kind, type_expression)
+    },
+    SyntaxKind::JSDocTypeTag => {
+      report_second_tag(p, tag, first_tag, kind);
+      let type_expression = parse_type_expression(p, true);
+      finish_with_type(p, tag, kind, type_expression)
+    },
+    SyntaxKind::JSDocSatisfiesTag => {
+      let type_expression = parse_type_expression(p, false);
+      finish_with_type(p, tag, kind, type_expression)
+    },
+    SyntaxKind::JSDocTemplateTag => {
+      parse_template_tag(p, tag)
+    },
+    SyntaxKind::JSDocTypedefTag => {
+      parse_typedef_tag(p, tag)
+    },
+    SyntaxKind::JSDocCallbackTag => {
+      parse_callback_tag(p, tag)
+    },
+    SyntaxKind::JSDocOverloadTag => {
+      parse_overload_tag(p, tag)
+    },
+    SyntaxKind::JSDocSeeTag => {
+      parse_see_tag(p, tag)
+    },
+    SyntaxKind::JSDocImportTag => {
+      parse_import_tag(p, tag)
+    },
+    // `@property` means something only after `@typedef`, which reads it.
+    SyntaxKind::JSDocPropertyTag => {
+      finish_with_type(p, tag, SyntaxKind::JSDocUnknownTag, Node::none())
+    },
+    _ => {
+      finish_with_type(p, tag, kind, Node::none())
+    }
+  };
+}
+
+/// Reports a tag that a comment can have only once.
+fn report_second_tag(p: &mut Parser, tag: TagStart, first_tag: i32, kind: SyntaxKind) -> void {
+  for i in first_tag..p.pending.len() {
+    if p.tree.is(p.pending[i], kind) {
+      let name = p.text_of_name(p.tree.text(tag.name));
+      let start = p.tree.start(tag.name);
+      let end = p.scanner.start();
+      p.error_about_at(Message::X_0_tag_already_specified, name, start, end);
+      return;
+    }
+  }
+}
+
+// The ends of tags.
+
+/// Reads the text after a tag, and finishes the node of the tag with it.
+fn finish_tag(p: &mut Parser, tag: TagStart, node: Node) -> Node {
+  let end = p.position();
+  let text = parse_text_after_tag(p, tag, end);
+  return finish_tag_with(p, tag, node, text, p.position());
+}
+
+fn finish_tag_with(p: &mut Parser, tag: TagStart, node: Node, text: TagText, end: i32) -> Node {
+  p.tree.set(node, Field::TagName, tag.name);
+  p.tree.set_list(node, Field::Comment, text.links);
+  return p.finish_at(node, tag.at, end);
+}
+
+/// Finishes a tag that holds a type, or nothing.
+fn finish_with_type(
+  p: &mut Parser,
+  tag: TagStart,
+  kind: SyntaxKind,
+  type_expression: Node
+) -> Node {
+  let node = p.tree.add(kind);
+  if type_expression.exists() {
+    p.tree.set(node, Field::TypeExpression, type_expression);
+  }
+  return finish_tag(p, tag, node);
+}
+
+// Types and names.
+
+/// Reads the type between `{` and `}`.
+fn parse_type_expression(p: &mut Parser, can_omit_braces: bool) -> Node {
+  let start = p.start();
+  let has_brace = if can_omit_braces {
+    p.take(SyntaxKind::OpenBraceToken)
+  } else {
+    p.expect(SyntaxKind::OpenBraceToken)
+  };
+  let type_node = parse_jsdoc_type(p);
+  if has_brace {
+    expect_in_jsdoc(p, SyntaxKind::CloseBraceToken);
+  }
+  let node = p.tree.add(SyntaxKind::JSDocTypeExpression);
+  p.tree.set(node, Field::Type, type_node);
+  return p.finish(node, start);
+}
+
+fn expect_in_jsdoc(p: &mut Parser, kind: SyntaxKind) -> void {
+  if !p.take_in_jsdoc(kind) {
+    p.error_expected(kind);
+  }
+}
+
+/// Reads the type between `{` and `}` if there is one. A `{@link x}` starts the text after the tag.
+fn parse_optional_type(p: &mut Parser) -> Node {
+  skip_space_or_asterisk(p);
+  if !p.at(SyntaxKind::OpenBraceToken) {
+    return Node::none();
+  }
+  let state = p.mark();
+  let is_link = take_link_start(p).is_some();
+  p.rewind(state);
+  return if is_link { Node::none() } else { parse_type_expression(p, false) };
+}
+
+/// The type in a node of kind `JSDocTypeExpression`, or none.
+fn type_in(p: &Parser, type_expression: Node) -> Node {
+  return if type_expression.exists() { p.tree.type_node(type_expression) } else { Node::none() };
+}
+
+/// Whether a type is `object` or `Object`, or an array of it, whose members can come in tags of
+/// their own.
+fn is_object_type(p: &Parser, type_node: Node) -> bool {
+  let mut inner = type_node;
+  while p.tree.is(inner, SyntaxKind::ArrayType) {
+    inner = p.tree.element_type(inner);
+  }
+  if p.tree.is(inner, SyntaxKind::TypeReference) && !p.tree.type_arguments(inner).exists() {
+    let name = p.tree.type_name(inner);
+    return p.tree.is(name, SyntaxKind::Identifier) && p.tree.text(name).is(NAME_OBJECT_CLASS);
+  }
+  return p.tree.is(inner, SyntaxKind::ObjectKeyword);
+}
+
+/// Reads a word, which can be a keyword and can hold `-`. If there is none, this reports `message`,
+/// if that is there, and makes a name without text.
+fn tag_word(p: &mut Parser, message: Option<Message>) -> Node {
+  let at = p.position();
+  if !p.at_word() {
+    if message.is_some() {
+      p.error(message.expect("there is a message"));
+    }
+    return p.missing_identifier_at(at);
+  }
+  let start = p.scanner.start();
+  let end = p.scanner.end();
+  let name = p.scanner.value();
+  p.next_in_jsdoc();
+  let node = p.add_identifier(name);
+  return p.finish_at(node, start, end);
+}
+
+/// Goes over the `[]` that people write after a name to say that it is an array.
+fn skip_brackets(p: &mut Parser) -> void {
+  if p.take(SyntaxKind::OpenBracketToken) {
+    p.expect(SyntaxKind::CloseBracketToken);
+  }
+}
+
+/// Reads a name such as `a.b`.
+fn parse_dotted_name(p: &mut Parser, message: Option<Message>) -> Node {
+  let mut name = tag_word(p, message);
+  skip_brackets(p);
+  while p.take(SyntaxKind::DotToken) {
+    let right = tag_word(p, Option<Message>::Some(Message::Identifier_expected));
+    skip_brackets(p);
+    name = add_qualified_name(p, p.tree.start(name), name, right);
+  }
+  return name;
+}
+
+// Parameters and properties.
+
+/// The tags that can come one after the other as the parts of something.
+enum ListedTag {
+  // A property of an object type.
+  Property,
+  // A parameter of the function after the comment.
+  Parameter,
+  // A parameter of the function type of `@callback` or `@overload`.
+  OfSignature,
+}
+
+impl Copy for ListedTag {}
+
+impl PartialEq for ListedTag {
+  fn eq(self: &ListedTag, other: &ListedTag) -> bool {
+    return self.code() == other.code();
+  }
+}
+
+impl ListedTag {
+  fn code(self: ListedTag) -> i32 {
+    return match self {
+      ListedTag::Property => {
+        0
+      },
+      ListedTag::Parameter => {
+        1
+      },
+      ListedTag::OfSignature => {
+        2
+      }
+    };
+  }
+
+  /// The kind of the tags in this list.
+  fn kind(self: ListedTag) -> SyntaxKind {
+    return if self == ListedTag::Property {
+      SyntaxKind::JSDocPropertyTag
+    } else {
+      SyntaxKind::JSDocParameterTag
+    };
+  }
+}
+
+/// Reads a tag for a parameter or a property: `{type} name text` or `name {type} text`.
+fn parse_listed_tag(p: &mut Parser, start: TagStart, listed: ListedTag) -> Node {
+  let mut tag = start;
+  let mut type_expression = parse_optional_type(p);
+  let mut is_name_first = !type_expression.exists();
+  skip_space_or_asterisk(p);
+  let is_bracketed = p.at(SyntaxKind::OpenBracketToken);
+  let name = parse_listed_name(p, listed);
+  let space = skip_space_or_asterisk(p);
+  tag.space = space;
+  if is_name_first {
+    type_expression = parse_optional_type(p);
+  }
+  let end = p.position();
+  let text = parse_text_after_tag(p, tag, end);
+  let literal = parse_members(p, tag, listed, type_expression, name);
+  if literal.exists() {
+    type_expression = literal;
+    is_name_first = true;
+  }
+  let node = p.tree.add(listed.kind());
+  p.tree.set(node, Field::TypeExpression, type_expression);
+  p.tree.set(node, Field::Name, name);
+  let bracket_detail = if is_bracketed { BRACKETED } else { 0 };
+  let order_detail = if is_name_first { NAME_FIRST } else { 0 };
+  p.tree.set_details(node, bracket_detail | order_detail);
+  return finish_tag_with(p, tag, node, text, p.position());
+}
+
+/// Reads `name`, `[name]` or `[name = value]`. In a comment for people, the name can also be between
+/// backticks.
+fn parse_listed_name(p: &mut Parser, listed: ListedTag) -> Node {
+  let is_bracketed = p.take_in_jsdoc(SyntaxKind::OpenBracketToken);
+  if is_bracketed {
+    skip_space(p);
+  }
+  let is_quoted = p.take_in_jsdoc(SyntaxKind::BacktickToken);
+  // A parameter can be known by its place, so its name can be missing.
+  let message = if listed == ListedTag::Parameter {
+    Option<Message>::None
+  } else {
+    Option<Message>::Some(Message::Identifier_expected)
+  };
+  let name = parse_dotted_name(p, message);
+  if is_quoted {
+    p.expect_node(SyntaxKind::BacktickToken);
+  }
+  if is_bracketed {
+    skip_space(p);
+    if p.take(SyntaxKind::EqualsToken) {
+      parse_expression(p);
+    }
+    p.expect(SyntaxKind::CloseBracketToken);
+  }
+  return name;
+}
+
+/// Reads the tags after a parameter or a property whose type is `Object` that describe its members,
+/// as in `@param {Object} a` and `@param {string} a.b`. Gives the type that they make, or none.
+fn parse_members(
+  p: &mut Parser,
+  tag: TagStart,
+  listed: ListedTag,
+  type_expression: Node,
+  name: Node
+) -> Node {
+  let type_node = type_in(p, type_expression);
+  if !is_object_type(p, type_node) {
+    return Node::none();
+  }
+  let start = p.start();
+  let first = p.pending.len();
+  while true {
+    let state = p.mark();
+    let child = parse_child_tag(p, listed, tag.indent, name);
+    if !child.exists() {
+      p.rewind(state);
+      break;
+    }
+    if p.tree.is(child, listed.kind()) {
+      p.pending.push(child);
+    } else {
+      report_late_template(p, child);
+    }
+  }
+  if p.pending.len() == first {
+    return Node::none();
+  }
+  let literal = add_type_literal(p, first, p.tree.is(type_node, SyntaxKind::ArrayType));
+  p.finish(literal, start);
+  let node = p.tree.add(SyntaxKind::JSDocTypeExpression);
+  p.tree.set(node, Field::Type, literal);
+  return p.finish(node, start);
+}
+
+/// Makes a type of the tags that are pending from number `first` on.
+fn add_type_literal(p: &mut Parser, first: i32, is_array: bool) -> Node {
+  let literal = p.tree.add(SyntaxKind::JSDocTypeLiteral);
+  if p.pending.len() > first {
+    let start = p.tree.start(p.pending[first]);
+    let list = p.finish_list(start, first);
+    p.tree.set_list(literal, Field::JSDocPropertyTags, list);
+  }
+  if is_array {
+    p.tree.set_details(literal, ARRAY_TYPE);
+  }
+  return literal;
+}
+
+/// Reports a `@template` that comes after the tag whose type it is for. Other tags may be there.
+fn report_late_template(p: &mut Parser, tag: Node) -> void {
+  if p.tree.is(tag, SyntaxKind::JSDocTemplateTag) {
+    let name = p.tree.tag_name(tag);
+    p.error_with_trivia(
+      Message::A_JSDoc_template_tag_may_not_follow_a_typedef_callback_or_overload_tag,
+      name
+    );
+  }
+}
+
+/// Goes on to the next tag and reads it, if it is a part of what `listed` is about. If `name` is
+/// there, it must be about a member of it.
+fn parse_child_tag(p: &mut Parser, listed: ListedTag, indent: i32, name: Node) -> Node {
+  let mut can_be_tag = true;
+  let mut has_asterisk = false;
+  while true {
+    p.next_in_jsdoc();
+    if p.at(SyntaxKind::EndOfFile) {
+      return Node::none();
+    }
+    if p.at(SyntaxKind::AtToken) {
+      if can_be_tag && p.scanner.can_follow_jsdoc_at() {
+        let child = parse_child_tag_here(p, listed, indent);
+        return if is_other_member(p, child, name) { Node::none() } else { child };
+      }
+      has_asterisk = false;
+    } else if p.at(SyntaxKind::NewLineTrivia) {
+      can_be_tag = true;
+      has_asterisk = false;
+    } else if p.at(SyntaxKind::AsteriskToken) {
+      can_be_tag = can_be_tag && !has_asterisk;
+      has_asterisk = true;
+    } else if p.at(SyntaxKind::Identifier) {
+      can_be_tag = false;
+    }
+  }
+  return Node::none();
+}
+
+/// Whether the tag has a name that is not the name of a member of `name`.
+fn is_other_member(p: &Parser, tag: Node, name: Node) -> bool {
+  let is_listed = p.tree.is(tag, SyntaxKind::JSDocParameterTag) || p.tree.is(tag, SyntaxKind::JSDocPropertyTag);
+  if !name.exists() || !is_listed {
+    return false;
+  }
+  let own_name = p.tree.name(tag);
+  if p.tree.is_missing(own_name) {
+    return false;
+  }
+  return p.tree.is(own_name, SyntaxKind::Identifier) || !are_same_names(p, name, p.tree.left(own_name));
+}
+
+fn are_same_names(p: &Parser, first: Node, second: Node) -> bool {
+  let mut a = first;
+  let mut b = second;
+  while p.tree.is(a, SyntaxKind::QualifiedName) && p.tree.is(b, SyntaxKind::QualifiedName) {
+    if p.tree.text(p.tree.right(a)) != p.tree.text(p.tree.right(b)) {
+      return false;
+    }
+    a = p.tree.left(a);
+    b = p.tree.left(b);
+  }
+  return p.tree.kind(a) == p.tree.kind(b) && p.tree.text(a) == p.tree.text(b);
+}
+
+fn parse_child_tag_here(p: &mut Parser, listed: ListedTag, indent: i32) -> Node {
+  let at = p.position();
+  let tag = read_tag_start(p, at, indent);
+  let kind = kind_of_tag(p.tree.text(tag.name));
+  if kind == listed.kind() {
+    return parse_listed_tag(p, tag, listed);
+  }
+  if kind == SyntaxKind::JSDocTypeTag && listed == ListedTag::Property {
+    let type_expression = parse_type_expression(p, true);
+    let node = p.tree.add(kind);
+    p.tree.set(node, Field::TypeExpression, type_expression);
+    let text = TagText { exists: false, links: NodeList::none() };
+    return finish_tag_with(p, tag, node, text, p.position());
+  }
+  if kind == SyntaxKind::JSDocTemplateTag {
+    return parse_template_tag(p, tag);
+  }
+  if kind == SyntaxKind::JSDocThisTag {
+    return parse_this_tag(p, tag);
+  }
+  return Node::none();
+}
+
+// Declarations of types.
+
+/// Reads the name of a type, which can be in namespaces, as in `a.b.Name`. Gives no node if there is
+/// no name.
+fn parse_type_name(p: &mut Parser, is_nested: bool) -> Node {
+  if !p.at_word() {
+    return Node::none();
+  }
+  let start = p.scanner.start();
+  let name = tag_word(p, Option<Message>::None);
+  if !p.take_in_jsdoc(SyntaxKind::DotToken) {
+    if is_nested {
+      p.tree.add_flags(name, NODE_IDENTIFIER_IS_IN_JSDOC_NAMESPACE);
+    }
+    return name;
+  }
+  let inner = parse_type_name(p, true);
+  let namespace = p.tree.add(SyntaxKind::ModuleDeclaration);
+  p.tree.set_token(namespace, SyntaxKind::NamespaceKeyword);
+  p.tree.set(namespace, Field::Name, name);
+  p.tree.set(namespace, Field::Body, inner);
+  if is_nested {
+    p.tree.add_flags(namespace, NODE_NESTED_NAMESPACE);
+  }
+  return p.finish(namespace, Start::at(start));
+}
+
+fn expect_type_name(p: &mut Parser) -> Node {
+  let name = parse_type_name(p, false);
+  return if name.exists() {
+    name
+  } else {
+    tag_word(p, Option<Message>::Some(Message::Identifier_expected))
+  };
+}
+
+/// Reads `@typedef {type} name`, or `@typedef name` with a tag for each property.
+fn parse_typedef_tag(p: &mut Parser, tag: TagStart) -> Node {
+  let own_type = parse_optional_type(p);
+  skip_space_or_asterisk(p);
+  let name = expect_type_name(p);
+  skip_space(p);
+  let mut text = parse_text_before_children(p, tag);
+  let literal = parse_typedef_children(p, tag, own_type);
+  let type_expression = if literal.exists() { literal } else { own_type };
+  let end = if literal.exists() {
+    p.tree.end(literal)
+  } else if text.exists {
+    p.position()
+  } else {
+    p.tree.end(name)
+  };
+  if !text.exists {
+    text = parse_text_after_tag(p, tag, end);
+  }
+  let node = p.tree.add(SyntaxKind::JSDocTypedefTag);
+  p.tree.set(node, Field::TypeExpression, type_expression);
+  p.tree.set(node, Field::Name, name);
+  return finish_tag_with(p, tag, node, text, end);
+}
+
+/// Reads the `@property` tags, or the `@type` tag, after a `@typedef`. Gives the type that they
+/// make, or none if there are no such tags.
+fn parse_typedef_children(p: &mut Parser, tag: TagStart, own_type: Node) -> Node {
+  let type_node = type_in(p, own_type);
+  if own_type.exists() && !is_object_type(p, type_node) {
+    return Node::none();
+  }
+  let first = p.pending.len();
+  let mut child_type = Node::none();
+  let mut has_children = false;
+  while true {
+    let state = p.mark();
+    let child = parse_child_tag(p, ListedTag::Property, tag.indent, Node::none());
+    if !child.exists() {
+      p.rewind(state);
+      break;
+    }
+    has_children = true;
+    if p.tree.is(child, SyntaxKind::JSDocTemplateTag) {
+      report_late_template(p, child);
+    } else if !p.tree.is(child, SyntaxKind::JSDocTypeTag) {
+      p.pending.push(child);
+    } else if !child_type.exists() {
+      child_type = p.tree.type_expression(child);
+    } else {
+      report_second_type(p);
+    }
+  }
+  if !has_children {
+    return Node::none();
+  }
+  if child_type.exists() && !is_object_type(p, type_in(p, child_type)) {
+    p.pending.truncate(first);
+    return child_type;
+  }
+  let start = if p.pending.len() > first { p.tree.start(p.pending[first]) } else { tag.at };
+  let literal = add_type_literal(p, first, p.tree.is(type_node, SyntaxKind::ArrayType));
+  return p.finish(literal, Start::at(start));
+}
+
+fn report_second_type(p: &mut Parser) -> void {
+  if p.error(Message::A_JSDoc_typedef_comment_may_not_contain_multiple_type_tags) {
+    p.scanner.errors_mut().relate(
+      Message::The_tag_was_first_specified_here,
+      0,
+      0,
+      Vec<Vec<u8>>::new()
+    );
+  }
+}
+
+/// Reads `@callback name`, with a tag for each parameter.
+fn parse_callback_tag(p: &mut Parser, tag: TagStart) -> Node {
+  let name = expect_type_name(p);
+  skip_space(p);
+  let text = parse_text_before_children(p, tag);
+  let start = p.position();
+  let node = p.tree.add(SyntaxKind::JSDocCallbackTag);
+  p.tree.set(node, Field::Name, name);
+  return finish_signature_tag(p, tag, node, text, start);
+}
+
+/// Reads `@overload`, with a tag for each parameter.
+fn parse_overload_tag(p: &mut Parser, tag: TagStart) -> Node {
+  skip_space(p);
+  let text = parse_text_before_children(p, tag);
+  let node = p.tree.add(SyntaxKind::JSDocOverloadTag);
+  return finish_signature_tag(p, tag, node, text, tag.at);
+}
+
+fn finish_signature_tag(
+  p: &mut Parser,
+  tag: TagStart,
+  node: Node,
+  text_before: TagText,
+  start: i32
+) -> Node {
+  let signature = parse_signature(p, tag.indent, start);
+  p.tree.set(node, Field::TypeExpression, signature);
+  let mut text = text_before;
+  if !text.exists {
+    let end = p.position();
+    text = parse_text_after_tag(p, tag, end);
+  }
+  let end = if text.exists { p.position() } else { p.tree.end(signature) };
+  return finish_tag_with(p, tag, node, text, end);
+}
+
+/// Reads the `@param` tags and the `@returns` tag of a function type.
+fn parse_signature(p: &mut Parser, indent: i32, start: i32) -> Node {
+  let mut parameters = Vec<Node>::new();
+  let first = p.position();
+  while true {
+    let state = p.mark();
+    let child = parse_child_tag(p, ListedTag::OfSignature, indent, Node::none());
+    if !child.exists() {
+      p.rewind(state);
+      break;
+    }
+    if p.tree.is(child, SyntaxKind::JSDocTemplateTag) {
+      report_late_template(p, child);
+    } else {
+      parameters.push(child);
+    }
+  }
+  let list = p.tree.add_list(first, p.position(), &parameters, 0);
+  let returned = parse_signature_result(p, indent);
+  let node = p.tree.add(SyntaxKind::JSDocSignature);
+  p.tree.set_list(node, Field::Parameters, list);
+  p.tree.set(node, Field::Type, returned);
+  return p.finish(node, Start::at(start));
+}
+
+/// Reads the next tag if it is `@returns`.
+fn parse_signature_result(p: &mut Parser, indent: i32) -> Node {
+  let state = p.mark();
+  if p.take_in_jsdoc(SyntaxKind::AtToken) {
+    let tag = parse_tag(p, p.pending.len(), indent);
+    if p.tree.is(tag, SyntaxKind::JSDocReturnTag) {
+      return tag;
+    }
+  }
+  p.rewind(state);
+  return Node::none();
+}
+
+// Other tags.
+
+fn parse_this_tag(p: &mut Parser, tag: TagStart) -> Node {
+  let type_expression = parse_type_expression(p, true);
+  skip_space(p);
+  return finish_with_type(p, tag, SyntaxKind::JSDocThisTag, type_expression);
+}
+
+/// Reads `@extends {a.b<c>}` or `@implements`.
+fn parse_heritage_tag(p: &mut Parser, tag: TagStart, kind: SyntaxKind) -> Node {
+  let has_brace = p.take(SyntaxKind::OpenBraceToken);
+  let start = p.start();
+  let message = Option<Message>::Some(Message::Identifier_expected);
+  let mut name = tag_word(p, message);
+  while p.take(SyntaxKind::DotToken) {
+    let right = tag_word(p, message);
+    name = add_qualified_name(p, start.at, name, right);
+  }
+  p.scanner.begin_asterisk_skip();
+  let type_arguments = parse_type_arguments(p);
+  p.scanner.end_asterisk_skip();
+  let class = p.tree.add(SyntaxKind::TypeReference);
+  p.tree.set(class, Field::TypeName, name);
+  p.tree.set_list(class, Field::TypeArguments, type_arguments);
+  p.finish(class, start);
+  if has_brace {
+    skip_space(p);
+    p.expect(SyntaxKind::CloseBraceToken);
+  }
+  let node = p.tree.add(kind);
+  p.tree.set(node, Field::ClassName, class);
+  return finish_tag(p, tag, node);
+}
+
+/// Reads `@template {constraint} A, B` or `@template [A = default]`.
+fn parse_template_tag(p: &mut Parser, tag: TagStart) -> Node {
+  let constraint = if p.at(SyntaxKind::OpenBraceToken) {
+    parse_type_expression(p, false)
+  } else {
+    Node::none()
+  };
+  let mut parameters = Vec<Node>::new();
+  while true {
+    skip_space(p);
+    let parameter = parse_template_parameter(p);
+    if parameter.exists() {
+      parameters.push(parameter);
+    }
+    skip_space_or_asterisk(p);
+    if !p.take_in_jsdoc(SyntaxKind::CommaToken) {
+      break;
+    }
+  }
+  let list = p.tree.add_list(0, 0, &parameters, 0);
+  let node = p.tree.add(SyntaxKind::JSDocTemplateTag);
+  p.tree.set(node, Field::Constraint, constraint);
+  p.tree.set_list(node, Field::TypeParameters, list);
+  return finish_tag(p, tag, node);
+}
+
+/// Reads one type parameter, or gives no node if its name is not there.
+fn parse_template_parameter(p: &mut Parser) -> Node {
+  let start = p.start();
+  let is_bracketed = p.take_in_jsdoc(SyntaxKind::OpenBracketToken);
+  if is_bracketed {
+    skip_space(p);
+  }
+  let modifiers = parse_modifiers(p, ModifierRules::with_const());
+  let name = tag_word(
+    p,
+    Option<Message>::Some(
+      Message::Unexpected_token_A_type_parameter_name_was_expected_without_curly_braces
+    )
+  );
+  let mut default_type = Node::none();
+  if is_bracketed {
+    skip_space(p);
+    p.expect(SyntaxKind::EqualsToken);
+    default_type = parse_jsdoc_type(p);
+    p.expect(SyntaxKind::CloseBracketToken);
+  }
+  if p.tree.is_missing(name) {
+    return Node::none();
+  }
+  let node = p.tree.add(SyntaxKind::TypeParameter);
+  p.tree.set_list(node, Field::Modifiers, modifiers);
+  p.tree.set(node, Field::Name, name);
+  p.tree.set(node, Field::DefaultType, default_type);
+  return p.finish(node, start);
+}
+
+/// Reads `@see name`. An address such as `https://a.b` is not a name.
+fn parse_see_tag(p: &mut Parser, tag: TagStart) -> Node {
+  let is_name = p.at_identifier() && !starts_with(p.scanner.text(), p.scanner.end(), &String::from_literal("://"));
+  let node = p.tree.add(SyntaxKind::JSDocSeeTag);
+  if is_name || p.at(SyntaxKind::OpenBraceToken) && is_word_next(p) {
+    let name = parse_name_reference(p);
+    p.tree.set(node, Field::NameExpression, name);
+  }
+  return finish_tag(p, tag, node);
+}
+
+fn is_word_next(p: &mut Parser) -> bool {
+  let state = p.mark();
+  p.next();
+  let is_word = p.at_word();
+  p.rewind(state);
+  return is_word;
+}
+
+fn parse_name_reference(p: &mut Parser) -> Node {
+  let start = p.start();
+  let has_brace = p.take(SyntaxKind::OpenBraceToken);
+  let name = parse_link_name(p);
+  if has_brace {
+    expect_in_jsdoc(p, SyntaxKind::CloseBraceToken);
+  }
+  // The token after the name was read as in a program. Read it again, as in a comment.
+  let at = p.position();
+  p.scanner.reset(at);
+  p.next_in_jsdoc();
+  let node = p.tree.add(SyntaxKind::JSDocNameReference);
+  p.tree.set(node, Field::Name, name);
+  return p.finish(node, start);
+}
+
+/// Reads `@import { a } from "b"`.
+fn parse_import_tag(p: &mut Parser, tag: TagStart) -> Node {
+  let start = p.position();
+  let name = if p.at_identifier() { p.identifier() } else { Node::none() };
+  let clause = parse_import_clause(p, start, name, SyntaxKind::TypeKeyword);
+  let specifier = parse_module_specifier(p);
+  let attributes = parse_optional_attributes(p);
+  let node = p.tree.add(SyntaxKind::JSDocImportTag);
+  p.tree.set(node, Field::ImportClause, clause);
+  p.tree.set(node, Field::ModuleSpecifier, specifier);
+  p.tree.set(node, Field::Attributes, attributes);
+  return finish_tag(p, tag, node);
+}

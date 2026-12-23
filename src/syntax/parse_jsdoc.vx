@@ -1,0 +1,555 @@
+// The JSDoc comments of a JavaScript file.
+//
+// A comment has text, links such as `{@link name}` in it, and tags such as `@param`. The parser keeps
+// the tags and the links. It does not keep the text, which means nothing to a program.
+import core::convert;
+import core::marker;
+import core::option;
+import std::vec;
+import tsvx::diagnostics::diagnostic;
+import tsvx::syntax::comments;
+import tsvx::syntax::fields;
+import tsvx::syntax::jsdoc_types;
+import tsvx::syntax::kind;
+import tsvx::syntax::known_names;
+import tsvx::syntax::list_kind;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::parse_jsdoc_tags;
+import tsvx::syntax::parser;
+import tsvx::syntax::tree;
+import tsvx::text::characters;
+import tsvx::text::names;
+
+/// Reads the comments about `node`, and adds the types in them to the tree.
+pkg fn read_jsdoc(p: &mut Parser, node: Node) -> void {
+  let found = comments_about(p, node);
+  if found.len() == 0 {
+    return;
+  }
+  let mut comments = Vec<Node>::new();
+  let mut start = p.tree.start(node);
+  let mut is_deprecated = false;
+  for i in 0..found.len() {
+    let comment = parse_comment(p, found[i], start);
+    p.tree.set_parent(comment, node);
+    start = p.tree.end(comment);
+    is_deprecated = is_deprecated || find_tag(&p.tree, comment, SyntaxKind::JSDocDeprecatedTag).exists();
+    comments.push(comment);
+  }
+  p.tree.add_flags(node, NODE_HAS_JSDOC);
+  if is_deprecated {
+    p.tree.add_flags(node, NODE_POSSIBLY_CONTAINS_DEPRECATED_TAG);
+  }
+  let list = p.tree.add_list(p.tree.start(comments[0]), start, &comments, 0);
+  add_types_of_comments(p, node, list);
+  p.jsdoc.push(JsdocOfNode::new(node, list));
+}
+
+/// The first tag of this kind in a comment, or none.
+pub fn find_tag(tree: &Tree, comment: Node, kind: SyntaxKind) -> Node {
+  for tag in tree.items(tree.tags(comment)) {
+    if tree.is(tag, kind) {
+      return tag;
+    }
+  }
+  return Node::none();
+}
+
+/// The comments that can be about the node. Before a part of an expression or a list, they can be on
+/// the same line as what comes before it.
+fn comments_about(p: &Parser, node: Node) -> Vec<Comment> {
+  let text = p.scanner.text();
+  let mut found = Vec<Comment>::new();
+  let kind = p.tree.kind(node);
+  let start = p.tree.start(node);
+  if kind == SyntaxKind::Parameter || kind == SyntaxKind::TypeParameter || kind == SyntaxKind::FunctionExpression || kind == SyntaxKind::ArrowFunction || kind == SyntaxKind::ParenthesizedExpression || kind == SyntaxKind::VariableDeclaration || kind == SyntaxKind::ExportSpecifier {
+    push_jsdoc(&mut found, text, &comments_after(text, start), p.tree.end(node));
+  }
+  push_jsdoc(&mut found, text, &comments_before(text, start), p.tree.end(node));
+  return found;
+}
+
+/// Adds the JSDoc comments that end before `end`.
+fn push_jsdoc(found: &mut Vec<Comment>, text: &Vec<u8>, comments: &Vec<Comment>, end: i32) -> void {
+  for i in 0..comments.len() {
+    let comment = comments[i];
+    if is_jsdoc(text, comment) && comment.end <= end {
+      found.push(comment);
+    }
+  }
+}
+
+/// Reads one comment, and comes back to where the parser is. The node starts at `start`, before the
+/// white space in front of the comment.
+fn parse_comment(p: &mut Parser, comment: Comment, start: i32) -> Node {
+  let state = p.scanner.mark();
+  let token = p.token;
+  let context = p.context;
+  let had_await_name = p.has_await_name;
+  let error_count = p.scanner.errors().len();
+  let failed = p.scanner.errors().failed();
+  let limit = p.scanner.set_limit(comment.end - 2);
+  p.scanner.reset(comment.start + 3);
+  p.set_context(NODE_JSDOC, true);
+  p.open_lists.push(ListKind::JsdocComment);
+  let node = parse_comment_parts(p, column_of(p.scanner.text(), comment.start) + 4);
+  p.finish_at(node, start, comment.end);
+  p.open_lists.pop();
+  let errors = p.scanner.errors_mut().take_from(error_count);
+  for i in 0..errors.len() {
+    p.jsdoc_errors.push(errors.get_ref(i).copy());
+  }
+  p.scanner.set_limit(limit);
+  p.scanner.rewind(state);
+  p.scanner.errors_mut().set_failed(failed);
+  p.token = token;
+  p.context = context;
+  p.has_await_name = had_await_name;
+  return node;
+}
+
+/// How many bytes there are before byte `at` on its line.
+fn column_of(text: &Vec<u8>, at: i32) -> i32 {
+  let mut start = at;
+  while start > 0 && i32::from(text[start - 1]) != LINE_FEED {
+    start -= 1;
+  }
+  return at - start;
+}
+
+/// Where the parser is in a line of a comment.
+enum LinePlace {
+  // Before the first word or `*`.
+  Start,
+  // After the `*` that the line starts with.
+  AfterAsterisk,
+  // In text, which goes on up to the end of the line.
+  InText,
+  // In text between backticks, where `{` and `@` mean nothing.
+  InBackticks,
+}
+
+impl Copy for LinePlace {}
+
+/// The reading of the text of a comment, token by token. These functions give it back changed.
+struct CommentText {
+  place: LinePlace,
+  // How far the parser is from the start of the line.
+  indent: i32,
+  // How many backticks there were just now.
+  backticks: i32,
+  // Whether the parser is between two lines with three backticks.
+  in_code: bool,
+}
+
+impl Copy for CommentText {}
+
+impl CommentText {
+  fn new(place: LinePlace, indent: i32) -> CommentText {
+    return CommentText {
+      place: place,
+      indent: indent,
+      backticks: 0,
+      in_code: false
+    };
+  }
+
+  fn in_text(self: &CommentText) -> bool {
+    return match self.place {
+      LinePlace::Start => {
+        false
+      },
+      LinePlace::AfterAsterisk => {
+        false
+      },
+      _ => {
+        true
+      }
+    };
+  }
+
+  fn in_backticks(self: &CommentText) -> bool {
+    return match self.place {
+      LinePlace::InBackticks => {
+        true
+      },
+      _ => {
+        false
+      }
+    };
+  }
+
+  fn at_line_start(self: &CommentText) -> bool {
+    return match self.place {
+      LinePlace::Start => {
+        true
+      },
+      _ => {
+        false
+      }
+    };
+  }
+
+  /// Notes that three backticks have ended, when `token` is not another one.
+  fn end_backticks(self: &mut CommentText, token: SyntaxKind) -> void {
+    if token != SyntaxKind::BacktickToken {
+      if self.backticks >= 3 {
+        self.in_code = !self.in_code;
+      }
+      self.backticks = 0;
+    }
+  }
+
+  fn start_line(self: &mut CommentText) -> void {
+    self.place = LinePlace::Start;
+    self.indent = 0;
+  }
+
+  /// Notes a token that is text.
+  fn add_text(self: &mut CommentText, token: SyntaxKind, length: i32) -> void {
+    if token == SyntaxKind::BacktickToken {
+      self.backticks += 1;
+      self.place = if self.in_backticks() { LinePlace::InText } else { LinePlace::InBackticks };
+    } else if self.in_code {
+      self.place = LinePlace::InBackticks;
+    } else if !self.in_backticks() {
+      self.place = LinePlace::InText;
+    }
+    self.indent += length;
+  }
+}
+
+fn token_length(p: &Parser) -> i32 {
+  return p.scanner.end() - p.scanner.start();
+}
+
+/// Goes on in the way that fits the place on the line.
+fn next_after(p: &mut Parser, text: CommentText) -> void {
+  if text.in_text() {
+    p.next_in_jsdoc_text(text.in_backticks());
+  } else {
+    p.next_in_jsdoc();
+  }
+}
+
+/// Whether the parser is at the `@` of a tag.
+fn at_tag(p: &Parser, text: CommentText) -> bool {
+  return p.at(SyntaxKind::AtToken) && !text.in_code && p.scanner.can_follow_jsdoc_at();
+}
+
+/// Reads the text and the tags of a comment. `indent` is where its text starts on the first line.
+fn parse_comment_parts(p: &mut Parser, indent: i32) -> Node {
+  let mut text = CommentText::new(LinePlace::AfterAsterisk, indent);
+  let mut links = Vec<Node>::new();
+  let first_tag = p.pending.len();
+  p.next_in_jsdoc();
+  while p.take_in_jsdoc(SyntaxKind::WhitespaceTrivia) {}
+  if p.take_in_jsdoc(SyntaxKind::NewLineTrivia) {
+    text.start_line();
+  }
+  while !p.at(SyntaxKind::EndOfFile) {
+    text.end_backticks(p.token);
+    if at_tag(p, text) {
+      let tag = parse_tag(p, first_tag, text.indent);
+      p.pending.push(tag);
+      text.place = LinePlace::Start;
+    } else if p.at(SyntaxKind::NewLineTrivia) {
+      text.start_line();
+    } else if p.at(SyntaxKind::WhitespaceTrivia) {
+      text.indent += token_length(p);
+    } else if p.at(SyntaxKind::AsteriskToken) {
+      // Only the first `*` of a line is not text.
+      text.place = if text.at_line_start() { LinePlace::AfterAsterisk } else { LinePlace::InText };
+      text.indent += 1;
+    } else {
+      let link = parse_link_in(p, text);
+      if link.exists() {
+        text.place = LinePlace::InText;
+        links.push(link);
+      } else {
+        text.add_text(p.token, token_length(p));
+      }
+    }
+    next_after(p, text);
+  }
+  let comment = p.tree.add(SyntaxKind::JSDoc);
+  if links.len() > 0 {
+    let list = p.tree.add_list(p.tree.start(links[0]), p.position(), &links, 0);
+    p.tree.set_list(comment, Field::Comment, list);
+  }
+  if p.pending.len() > first_tag {
+    let start = p.tree.start(p.pending[first_tag]);
+    let list = p.finish_list(start, first_tag);
+    p.tree.set_list(comment, Field::Tags, list);
+  }
+  return comment;
+}
+
+/// Reads the link at a `{` in text, or gives no node.
+fn parse_link_in(p: &mut Parser, text: CommentText) -> Node {
+  return if p.at(SyntaxKind::OpenBraceToken) && !text.in_code {
+    parse_link(p)
+  } else {
+    Node::none()
+  };
+}
+
+// The text after a tag.
+
+/// Where a tag starts, and what is known about the text after it.
+pkg struct TagStart {
+  pkg at: i32,
+  pkg name: Node,
+  // How far the `@` is from the start of its line.
+  pkg indent: i32,
+  // The white space before the text, when it is on another line than the tag. If not, this is empty.
+  pkg space: Space,
+}
+
+impl Copy for TagStart {}
+
+/// The part of a line before its first word.
+pkg struct Space {
+  pkg start: i32,
+  pkg end: i32,
+}
+
+impl Copy for Space {}
+
+impl Space {
+  pkg fn none() -> Space {
+    return Space { start: 0, end: 0 };
+  }
+
+  fn len(self: Space) -> i32 {
+    return self.end - self.start;
+  }
+}
+
+/// The text after a tag. It is there if it is more than white space.
+pkg struct TagText {
+  pkg exists: bool,
+  // The links in the text, or no list.
+  pkg links: NodeList,
+}
+
+impl Copy for TagText {}
+
+/// Reads the text after a tag, up to the next one. `end` is where the parts of the tag end.
+pkg fn parse_text_after_tag(p: &mut Parser, tag: TagStart, end: i32) -> TagText {
+  let length = tag.space.len();
+  let margin = if length == 0 { tag.indent + end - tag.at } else { tag.indent };
+  let mut text = CommentText::new(LinePlace::AfterAsterisk, margin);
+  if margin >= length {
+    return parse_tag_text(p, text, -1, false);
+  }
+  let has_text = !is_all_white_space(p.scanner.text(), tag.space.start + margin, tag.space.end);
+  text.indent = length;
+  return parse_tag_text(p, text, margin, has_text);
+}
+
+/// Reads the text after a tag whose name comes before its text, from the next line on.
+pkg fn parse_text_before_children(p: &mut Parser, tag: TagStart) -> TagText {
+  return parse_tag_text(p, CommentText::new(LinePlace::Start, tag.indent), -1, false);
+}
+
+fn is_all_white_space(text: &Vec<u8>, from: i32, to: i32) -> bool {
+  let mut at = from;
+  while at < to {
+    let next = character_at(text, at);
+    if !is_white_space(next.code) {
+      return false;
+    }
+    at += next.size;
+  }
+  return true;
+}
+
+/// Reads text up to the next tag. `first_margin` is where the text starts on its lines, or -1 as
+/// long as there is no text. White space after the margin is text.
+fn parse_tag_text(
+  p: &mut Parser,
+  start: CommentText,
+  first_margin: i32,
+  has_text: bool
+) -> TagText {
+  let mut text = start;
+  let mut margin = first_margin;
+  let mut has_text_now = has_text;
+  let mut links = Vec<Node>::new();
+  let first = p.position();
+  while !p.at(SyntaxKind::EndOfFile) {
+    text.end_backticks(p.token);
+    if at_tag(p, text) {
+      // The comment goes on at the `@`.
+      p.scanner.go_back_to_start();
+      break;
+    }
+    if p.at(SyntaxKind::NewLineTrivia) {
+      text.start_line();
+    } else if p.at(SyntaxKind::WhitespaceTrivia) {
+      let length = token_length(p);
+      if margin >= 0 && text.indent + length > margin {
+        text.place = if text.in_code { LinePlace::InBackticks } else { LinePlace::InText };
+      }
+      text.indent += length;
+    } else if p.at(SyntaxKind::AsteriskToken) && text.at_line_start() {
+      text.place = LinePlace::AfterAsterisk;
+      text.indent += 1;
+    } else {
+      let indent = text.indent;
+      let is_text = !is_all_white_space(p.scanner.text(), p.scanner.start(), p.scanner.end());
+      let link = parse_link_in(p, text);
+      if link.exists() {
+        text.place = LinePlace::InText;
+        links.push(link);
+      } else {
+        text.add_text(p.token, token_length(p));
+        has_text_now = has_text_now || is_text;
+        margin = if margin < 0 { indent } else { margin };
+      }
+    }
+    next_after(p, text);
+  }
+  if has_text_now {
+    // In TypeScript the text is a node, so an error before it does not count for the tag.
+    p.forget_error();
+  }
+  if links.len() == 0 {
+    return TagText {
+      exists: has_text_now,
+      links: NodeList::none()
+    };
+  }
+  let list = p.tree.add_list(first, p.scanner.end(), &links, 0);
+  return TagText { exists: true, links: list };
+}
+
+// Links.
+
+/// Reads `{@link name text}`, or gives no node and stays at the `{` if this is not a link.
+fn parse_link(p: &mut Parser) -> Node {
+  let start = p.scanner.end() - 1;
+  let state = p.mark();
+  let kind = take_link_start(p);
+  if kind.is_none() {
+    p.rewind(state);
+    return Node::none();
+  }
+  p.next_in_jsdoc();
+  skip_space(p);
+  let name = parse_link_name(p);
+  while !p.at(SyntaxKind::CloseBraceToken) && !p.at(SyntaxKind::NewLineTrivia) && !p.at(SyntaxKind::EndOfFile) {
+    p.next_in_jsdoc();
+  }
+  let link = p.tree.add(kind.expect("there is a link"));
+  p.tree.set(link, Field::Name, name);
+  return p.finish_at(link, start, p.scanner.end());
+}
+
+/// Goes to the name of the tag in `{@link`, and gives the kind of the link, if it is one.
+pkg fn take_link_start(p: &mut Parser) -> Option<SyntaxKind> {
+  skip_space_or_asterisk(p);
+  if !p.at(SyntaxKind::OpenBraceToken) {
+    return Option<SyntaxKind>::None;
+  }
+  p.next_in_jsdoc();
+  if !p.at(SyntaxKind::AtToken) {
+    return Option<SyntaxKind>::None;
+  }
+  p.next_in_jsdoc();
+  if !p.at_word() {
+    return Option<SyntaxKind>::None;
+  }
+  let name = p.scanner.value();
+  if name.is(NAME_LINK) {
+    return Option<SyntaxKind>::Some(SyntaxKind::JSDocLink);
+  }
+  if name.is(NAME_LINKCODE) {
+    return Option<SyntaxKind>::Some(SyntaxKind::JSDocLinkCode);
+  }
+  if name.is(NAME_LINKPLAIN) {
+    return Option<SyntaxKind>::Some(SyntaxKind::JSDocLinkPlain);
+  }
+  return Option<SyntaxKind>::None;
+}
+
+/// Reads the name in a link, as in `a.b#c`, or gives no node if there is none.
+pkg fn parse_link_name(p: &mut Parser) -> Node {
+  if !p.at_word() {
+    return Node::none();
+  }
+  let start = p.start();
+  let mut name = p.word();
+  while p.take(SyntaxKind::DotToken) {
+    let right = if p.at(SyntaxKind::PrivateIdentifier) { p.missing_identifier() } else { p.word() };
+    name = add_qualified_name(p, start.at, name, right);
+  }
+  while p.at(SyntaxKind::PrivateIdentifier) {
+    p.scanner.rescan_hash();
+    p.next_in_jsdoc();
+    let right = p.identifier();
+    name = add_qualified_name(p, start.at, name, right);
+  }
+  return name;
+}
+
+pkg fn add_qualified_name(p: &mut Parser, start: i32, left: Node, right: Node) -> Node {
+  let node = p.tree.add(SyntaxKind::QualifiedName);
+  p.tree.set(node, Field::Left, left);
+  p.tree.set(node, Field::Right, right);
+  return p.finish(node, Start::at(start));
+}
+
+// White space.
+
+fn at_space(p: &Parser) -> bool {
+  return p.at(SyntaxKind::WhitespaceTrivia) || p.at(SyntaxKind::NewLineTrivia);
+}
+
+/// Whether there is only white space up to the end of the comment. It belongs to no node.
+fn is_at_end(p: &mut Parser) -> bool {
+  if !at_space(p) {
+    return false;
+  }
+  let state = p.mark();
+  while at_space(p) {
+    p.next_in_jsdoc();
+  }
+  let is_end = p.at(SyntaxKind::EndOfFile);
+  p.rewind(state);
+  return is_end;
+}
+
+pkg fn skip_space(p: &mut Parser) -> void {
+  if is_at_end(p) {
+    return;
+  }
+  while at_space(p) {
+    p.next_in_jsdoc();
+  }
+}
+
+/// Skips white space, and the `*` that a line starts with. Gives what the last line has of that, or
+/// an empty part if this is still the first line.
+pkg fn skip_space_or_asterisk(p: &mut Parser) -> Space {
+  if is_at_end(p) {
+    return Space::none();
+  }
+  let mut is_line_start = p.is_after_line_break();
+  let mut start = -1;
+  while at_space(p) || is_line_start && p.at(SyntaxKind::AsteriskToken) {
+    if p.at(SyntaxKind::NewLineTrivia) {
+      is_line_start = true;
+      start = p.scanner.end();
+    } else if p.at(SyntaxKind::AsteriskToken) {
+      is_line_start = false;
+    }
+    p.next_in_jsdoc();
+  }
+  return if start < 0 {
+    Space::none()
+  } else {
+    Space { start: start, end: p.position() }
+  };
+}

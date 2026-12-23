@@ -1,7 +1,7 @@
 // Reports the parts of TypeScript that a JavaScript file cannot have.
 //
 // The parser reads both languages in the same way, and calls `check_javascript` for the nodes that
-// can hold something that only TypeScript has.
+// can hold something that only TypeScript has. What comes from a JSDoc comment is allowed.
 import std::string;
 import std::vec;
 import tsvx::diagnostics::diagnostic;
@@ -15,7 +15,7 @@ import tsvx::syntax::tree;
 
 /// Checks a node that is finished. Does nothing if the file is not a JavaScript file.
 pkg fn check_javascript(p: &mut Parser, node: Node) -> void {
-  if !p.script.is_javascript() || p.tree.has_flag(node, NODE_JSDOC) {
+  if !p.script.is_javascript() || p.tree.has_flag(node, NODE_JSDOC | NODE_REPARSED) {
     return;
   }
   let kind = p.tree.kind(node);
@@ -39,7 +39,7 @@ pkg fn check_javascript(p: &mut Parser, node: Node) -> void {
       check_type(p, node);
     },
     SyntaxKind::ImportDeclaration => {
-      if p.tree.has_detail(p.tree.import_clause(node), TYPE_ONLY) {
+      if p.tree.token(p.tree.import_clause(node)) == SyntaxKind::TypeKeyword {
         report_declaration(p, node, String::from_literal("import type"));
       }
     },
@@ -189,19 +189,24 @@ fn report_declaration(p: &mut Parser, node: Node, keyword: String) -> void {
   );
 }
 
-/// Reports a list if there is something in it.
+/// Reports a list if there is something in it that is not from a JSDoc comment.
 fn report_list(p: &mut Parser, list: NodeList, message: Message) -> void {
-  if p.tree.count(list) > 0 {
+  if p.tree.count(list) > 0 && !is_from_comment(p, p.tree.last(list)) {
     let start = p.tree.list_start(list);
     let end = p.tree.list_end(list);
     report_range(p, message, start, end);
   }
 }
 
+/// Whether the node was made of a tag in a JSDoc comment.
+fn is_from_comment(p: &Parser, node: Node) -> bool {
+  return p.tree.has_flag(node, NODE_REPARSED);
+}
+
 // Parts of a declaration.
 
 fn check_question_mark(p: &mut Parser, mark: Node) -> void {
-  if p.tree.is(mark, SyntaxKind::QuestionToken) {
+  if p.tree.is(mark, SyntaxKind::QuestionToken) && !is_from_comment(p, mark) {
     report_about(
       p,
       mark,
@@ -213,7 +218,7 @@ fn check_question_mark(p: &mut Parser, mark: Node) -> void {
 
 fn check_type(p: &mut Parser, node: Node) -> void {
   let type_node = p.tree.type_node(node);
-  if type_node.exists() {
+  if type_node.exists() && !is_from_comment(p, type_node) {
     report(p, type_node, Message::Type_annotations_can_only_be_used_in_TypeScript_files);
   }
 }
@@ -234,7 +239,7 @@ fn check_modifiers(p: &mut Parser, node: Node) -> void {
   for i in 0..p.tree.count(modifiers) {
     let modifier = p.tree.item(modifiers, i);
     let kind = p.tree.kind(modifier);
-    if kind != SyntaxKind::Decorator && modifier_flag(kind) & JAVASCRIPT_MODIFIERS == 0 {
+    if kind != SyntaxKind::Decorator && modifier_flag(kind) & JAVASCRIPT_MODIFIERS == 0 && !is_from_comment(p, modifier) {
       report_about(
         p,
         modifier,

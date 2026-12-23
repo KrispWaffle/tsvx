@@ -1,0 +1,691 @@
+// Puts the types in the JSDoc comments of a JavaScript file into the tree, so that the checker finds
+// them where a TypeScript file has them.
+//
+// A `@typedef`, `@callback`, `@import` or `@overload` becomes a statement or a member before the one
+// after the comment. The other tags change the node after the comment, and only those of the last
+// comment count. The new nodes are copies, with the places of what they are made from.
+import core::option;
+import std::vec;
+import tsvx::diagnostics::diagnostic;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::assigned_members;
+import tsvx::syntax::declarations;
+import tsvx::syntax::fields;
+import tsvx::syntax::jsdoc_signatures;
+import tsvx::syntax::kind;
+import tsvx::syntax::kind_groups;
+import tsvx::syntax::known_names;
+import tsvx::syntax::list_kind;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::parse_jsdoc;
+import tsvx::syntax::parser;
+import tsvx::syntax::tree;
+import tsvx::text::characters;
+import tsvx::text::names;
+
+/// Adds the types in the comments about `node`.
+pkg fn add_types_of_comments(p: &mut Parser, node: Node, comments: NodeList) -> void {
+  for i in 0..p.tree.count(comments) {
+    let comment = p.tree.item(comments, i);
+    let is_last = i == p.tree.count(comments) - 1;
+    let tags = p.tree.tags(comment);
+    for j in 0..p.tree.count(tags) {
+      let tag = p.tree.item(tags, j);
+      add_declaration(p, node, comment, tag);
+      if is_last {
+        change_node(p, node, comment, tag);
+      }
+    }
+  }
+}
+
+// Making nodes.
+
+/// Finishes a node that is made from `source`.
+pkg fn finish_made(p: &mut Parser, node: Node, source: Node) -> Node {
+  let start = p.tree.start(source);
+  let end = p.tree.end(source);
+  p.tree.set_range(node, start, end);
+  p.tree.set_flags(node, p.context | NODE_REPARSED);
+  return node;
+}
+
+/// Makes a token, or a node that holds nothing.
+pkg fn make_token(p: &mut Parser, kind: SyntaxKind, source: Node) -> Node {
+  let node = p.tree.add(kind);
+  return finish_made(p, node, source);
+}
+
+/// Copies a node with everything in it. The node can be none.
+pkg fn copy_all(p: &mut Parser, node: Node) -> Node {
+  if !node.exists() {
+    return node;
+  }
+  let copy = copy_deep(&mut p.tree, node);
+  p.tree.add_flags(copy, NODE_REPARSED);
+  return copy;
+}
+
+fn copy_deep(tree: &mut Tree, node: Node) -> Node {
+  let copy = tree.add_copy(node);
+  for i in 0..tree.part_count(node) {
+    let part = tree.part(node, i);
+    if part.is_list() {
+      let list = copy_list(tree, part.list());
+      tree.attach_part(copy, i, Part::of_list(list));
+      set_parents(tree, copy, list);
+    } else if part.node().exists() {
+      let child = copy_deep(tree, part.node());
+      tree.attach_part(copy, i, Part::of_node(child));
+      tree.set_parent(child, copy);
+    }
+  }
+  return copy;
+}
+
+fn set_parents(tree: &mut Tree, node: Node, list: NodeList) -> void {
+  for i in 0..tree.count(list) {
+    let item = tree.item(list, i);
+    tree.set_parent(item, node);
+  }
+}
+
+/// Copies a list with everything in it. The list can be none.
+pkg fn copy_list(tree: &mut Tree, list: NodeList) -> NodeList {
+  if !list.exists() {
+    return list;
+  }
+  let mut items = Vec<Node>::with_capacity(tree.count(list));
+  for i in 0..tree.count(list) {
+    let item = tree.item(list, i);
+    let copy = copy_deep(tree, item);
+    items.push(copy);
+  }
+  return tree.add_list(tree.list_start(list), tree.list_end(list), &items, 0);
+}
+
+/// A copy of the type in a node of kind `JSDocTypeExpression`, or none.
+pkg fn copy_type(p: &mut Parser, type_expression: Node) -> Node {
+  if !type_expression.exists() {
+    return Node::none();
+  }
+  let type_node = p.tree.type_node(type_expression);
+  return copy_all(p, type_node);
+}
+
+/// A list of `node`, with the place of `source`.
+fn list_with(p: &mut Parser, node: Node, source: Node) -> NodeList {
+  let mut items = Vec<Node>::new();
+  items.push(node);
+  return p.tree.add_list(p.tree.start(source), p.tree.end(source), &items, 0);
+}
+
+/// The list with one more node at the end.
+fn with_node(p: &mut Parser, list: NodeList, node: Node) -> NodeList {
+  let mut items = Vec<Node>::new();
+  for i in 0..p.tree.count(list) {
+    items.push(p.tree.item(list, i));
+  }
+  items.push(node);
+  return p.tree.add_list(p.tree.list_start(list), p.tree.list_end(list), &items, 0);
+}
+
+/// Reports a name that comes from a comment and has characters that a name cannot have.
+pkg fn check_name(p: &mut Parser, name: Node) -> void {
+  if !p.tree.is(name, SyntaxKind::Identifier) || is_identifier_text(&p.text_of_name(p.tree.text(name))) {
+    return;
+  }
+  let start = p.tree.start(name);
+  let end = p.tree.end(name);
+  // When there is no name, the error is about the character before it.
+  p.error_at(Message::Identifier_expected, if start == end { start - 1 } else { start }, end);
+}
+
+// Declarations.
+
+/// Adds what the tag declares, if it declares something.
+fn add_declaration(p: &mut Parser, node: Node, comment: Node, tag: Node) -> void {
+  let kind = p.tree.kind(tag);
+  if kind == SyntaxKind::JSDocTypedefTag || kind == SyntaxKind::JSDocCallbackTag {
+    if p.tree.type_expression(tag).exists() {
+      add_type_alias(p, comment, tag);
+    }
+  } else if kind == SyntaxKind::JSDocImportTag {
+    if p.tree.import_clause(tag).exists() {
+      add_import(p, tag);
+    }
+  } else if kind == SyntaxKind::JSDocOverloadTag {
+    let parent_kind = p.tree.kind(node);
+    let can_have_overloads = parent_kind == SyntaxKind::FunctionDeclaration || parent_kind == SyntaxKind::MethodDeclaration || parent_kind == SyntaxKind::Constructor;
+    if can_have_overloads && !is_in_object(p) {
+      let overload = make_overload(p, node, comment, tag);
+      p.added.push(overload);
+    }
+  }
+}
+
+/// Whether the parser is in an object literal.
+fn is_in_object(p: &Parser) -> bool {
+  for i in 0..p.open_lists.len() {
+    let is_object = match p.open_lists[i] {
+      ListKind::ObjectMembers => {
+        true
+      },
+      _ => {
+        false
+      }
+    };
+    if is_object {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// Adds `type Name = ..` for a `@typedef` or a `@callback`.
+fn add_type_alias(p: &mut Parser, comment: Node, tag: Node) -> void {
+  let full_name = p.tree.name(tag);
+  let type_expression = p.tree.type_expression(tag);
+  let is_callback = p.tree.is(tag, SyntaxKind::JSDocCallbackTag);
+  let alias = p.tree.add(SyntaxKind::JSTypeAliasDeclaration);
+  if p.tree.is(full_name, SyntaxKind::ModuleDeclaration) {
+    let modifiers = make_export(p, tag);
+    p.tree.set_list(alias, Field::Modifiers, modifiers);
+  }
+  let source_name = innermost_name(p, full_name);
+  let function = if is_callback {
+    make_function_type(p, type_expression)
+  } else {
+    check_name(p, source_name);
+    Node::none()
+  };
+  let name = copy_all(p, source_name);
+  let type_parameters = make_type_parameters(p, comment, true);
+  let type_node = if is_callback {
+    function
+  } else if p.tree.is(type_expression, SyntaxKind::JSDocTypeExpression) {
+    copy_type(p, type_expression)
+  } else {
+    make_type(p, type_expression)
+  };
+  p.tree.set(alias, Field::Name, name);
+  p.tree.set_list(alias, Field::TypeParameters, type_parameters);
+  p.tree.set(alias, Field::Type, type_node);
+  finish_made(p, alias, tag);
+  p.tree.add_flags(alias, NODE_HAS_JSDOC);
+  let comments = list_with(p, comment, comment);
+  p.jsdoc.push(JsdocOfNode::new(alias, comments));
+  let statement = wrap_in_namespaces(p, full_name, alias, false);
+  p.added.push(statement);
+}
+
+fn make_export(p: &mut Parser, source: Node) -> NodeList {
+  let modifier = make_token(p, SyntaxKind::ExportKeyword, source);
+  return list_with(p, modifier, source);
+}
+
+/// The `Name` of `a.b.Name`. When it is not there, the last name that is.
+fn innermost_name(p: &Parser, full_name: Node) -> Node {
+  let mut name = full_name;
+  while p.tree.is(name, SyntaxKind::ModuleDeclaration) {
+    let body = p.tree.body(name);
+    if !body.exists() {
+      return p.tree.name(name);
+    }
+    name = body;
+  }
+  return name;
+}
+
+/// Puts the type `a.b.Name` into `namespace a { export namespace b { .. } }`.
+fn wrap_in_namespaces(p: &mut Parser, full_name: Node, statement: Node, is_nested: bool) -> Node {
+  if !p.tree.is(full_name, SyntaxKind::ModuleDeclaration) {
+    return statement;
+  }
+  let inner_name = p.tree.body(full_name);
+  let inner = wrap_in_namespaces(p, inner_name, statement, true);
+  let block = p.tree.add(SyntaxKind::ModuleBlock);
+  let statements = list_with(p, inner, full_name);
+  p.tree.set_list(block, Field::Statements, statements);
+  finish_made(p, block, full_name);
+  let namespace = p.tree.add(SyntaxKind::ModuleDeclaration);
+  p.tree.set_token(namespace, SyntaxKind::NamespaceKeyword);
+  if is_nested {
+    // The outermost one is exported if the file is a module, which the binder knows.
+    let modifiers = make_export(p, full_name);
+    p.tree.set_list(namespace, Field::Modifiers, modifiers);
+  }
+  let source_name = p.tree.name(full_name);
+  let name = copy_all(p, source_name);
+  p.tree.set(namespace, Field::Name, name);
+  p.tree.set(namespace, Field::Body, block);
+  return finish_made(p, namespace, full_name);
+}
+
+/// Adds `import type ..` for an `@import`.
+fn add_import(p: &mut Parser, tag: Node) -> void {
+  let source_clause = p.tree.import_clause(tag);
+  let clause = copy_all(p, source_clause);
+  p.tree.set_token(clause, SyntaxKind::TypeKeyword);
+  let source_specifier = p.tree.module_specifier(tag);
+  let specifier = copy_all(p, source_specifier);
+  let source_attributes = p.tree.attributes(tag);
+  let attributes = copy_all(p, source_attributes);
+  let node = p.tree.add(SyntaxKind::JSImportDeclaration);
+  p.tree.set(node, Field::ImportClause, clause);
+  p.tree.set(node, Field::ModuleSpecifier, specifier);
+  p.tree.set(node, Field::Attributes, attributes);
+  finish_made(p, node, tag);
+  p.added.push(node);
+}
+
+// Changes of the node after the comment.
+
+fn change_node(p: &mut Parser, node: Node, comment: Node, tag: Node) -> void {
+  match p.tree.kind(tag) {
+    SyntaxKind::JSDocTypeTag => {
+      if !set_type(p, node, tag) {
+        set_full_signature(p, node, tag);
+      }
+    },
+    SyntaxKind::JSDocSatisfiesTag => {
+      add_satisfies(p, node, tag);
+    },
+    SyntaxKind::JSDocTemplateTag => {
+      set_type_parameters(p, node, comment);
+    },
+    SyntaxKind::JSDocParameterTag => {
+      set_parameter_type(p, node, comment, tag);
+    },
+    SyntaxKind::JSDocThisTag => {
+      add_this_parameter(p, node, tag);
+    },
+    SyntaxKind::JSDocReturnTag => {
+      set_returned_type(p, node, tag);
+    },
+    SyntaxKind::JSDocReadonlyTag => {
+      add_modifier(p, node, tag, SyntaxKind::ReadonlyKeyword);
+    },
+    SyntaxKind::JSDocPrivateTag => {
+      add_modifier(p, node, tag, SyntaxKind::PrivateKeyword);
+    },
+    SyntaxKind::JSDocPublicTag => {
+      add_modifier(p, node, tag, SyntaxKind::PublicKeyword);
+    },
+    SyntaxKind::JSDocProtectedTag => {
+      add_modifier(p, node, tag, SyntaxKind::ProtectedKeyword);
+    },
+    SyntaxKind::JSDocOverrideTag => {
+      add_modifier(p, node, tag, SyntaxKind::OverrideKeyword);
+    },
+    SyntaxKind::JSDocImplementsTag => {
+      add_implemented(p, node, tag);
+    },
+    SyntaxKind::JSDocAugmentsTag => {
+      set_base_type_arguments(p, node, tag);
+    },
+    _ => {}
+  }
+}
+
+/// The variables that a `var`, `let` or `const` statement declares.
+fn variables_of(p: &Parser, statement: Node) -> NodeList {
+  return p.tree.declarations(p.tree.declaration_list(statement));
+}
+
+/// The assignment in an expression statement that declares something, or none.
+fn declaring_assignment(p: &Parser, statement: Node) -> Node {
+  let expression = p.tree.expression(statement);
+  if !p.tree.is(expression, SyntaxKind::BinaryExpression) {
+    return Node::none();
+  }
+  let declares = assigned_member(&p.tree, expression) != AssignedMember::None;
+  return if declares { expression } else { Node::none() };
+}
+
+/// Gives the node the type of a `@type` tag, or says that it cannot have one.
+fn set_type(p: &mut Parser, node: Node, tag: Node) -> bool {
+  let kind = p.tree.kind(node);
+  if kind == SyntaxKind::ReturnStatement || kind == SyntaxKind::ParenthesizedExpression {
+    return cast_part(p, node, Field::Expression, tag, SyntaxKind::AsExpression);
+  }
+  let target = if kind == SyntaxKind::VariableStatement {
+    first_without_type(p, variables_of(p, node))
+  } else if kind == SyntaxKind::ExpressionStatement {
+    declaring_assignment(p, node)
+  } else if can_have_type(kind) && !p.tree.type_node(node).exists() {
+    node
+  } else {
+    Node::none()
+  };
+  if !target.exists() {
+    return false;
+  }
+  let type_expression = p.tree.type_expression(tag);
+  let type_node = if kind == SyntaxKind::Parameter {
+    make_type(p, p.tree.type_node(type_expression))
+  } else {
+    copy_type(p, type_expression)
+  };
+  p.tree.set(target, Field::Type, type_node);
+  return true;
+}
+
+fn can_have_type(kind: SyntaxKind) -> bool {
+  return kind == SyntaxKind::VariableDeclaration || kind == SyntaxKind::ExportAssignment || kind == SyntaxKind::PropertyDeclaration || kind == SyntaxKind::PropertyAssignment || kind == SyntaxKind::ShorthandPropertyAssignment || kind == SyntaxKind::GetAccessor || kind == SyntaxKind::Parameter;
+}
+
+fn first_without_type(p: &Parser, variables: NodeList) -> Node {
+  for variable in p.tree.items(variables) {
+    if !p.tree.type_node(variable).exists() {
+      return variable;
+    }
+  }
+  return Node::none();
+}
+
+/// Puts `as type` or `satisfies type` after a part of the node, if the part is there.
+fn cast_part(p: &mut Parser, node: Node, field: Field, tag: Node, kind: SyntaxKind) -> bool {
+  let expression = p.tree.child(node, field);
+  if !expression.exists() {
+    return false;
+  }
+  let type_node = copy_type(p, p.tree.type_expression(tag));
+  let cast = p.tree.add(kind);
+  p.tree.set(cast, Field::Expression, expression);
+  p.tree.set(cast, Field::Type, type_node);
+  p.finish_at(cast, p.tree.start(expression), p.tree.end(expression));
+  p.tree.set(node, field, cast);
+  return true;
+}
+
+fn add_satisfies(p: &mut Parser, node: Node, tag: Node) -> void {
+  match p.tree.kind(node) {
+    SyntaxKind::VariableStatement => {
+      let variables = variables_of(p, node);
+      for i in 0..p.tree.count(variables) {
+        let variable = p.tree.item(variables, i);
+        if cast_part(p, variable, Field::Initializer, tag, SyntaxKind::SatisfiesExpression) {
+          return;
+        }
+      }
+    },
+    SyntaxKind::VariableDeclaration => {
+      cast_part(p, node, Field::Initializer, tag, SyntaxKind::SatisfiesExpression);
+    },
+    SyntaxKind::PropertyDeclaration => {
+      cast_part(p, node, Field::Initializer, tag, SyntaxKind::SatisfiesExpression);
+    },
+    SyntaxKind::PropertyAssignment => {
+      cast_part(p, node, Field::Initializer, tag, SyntaxKind::SatisfiesExpression);
+    },
+    SyntaxKind::ShorthandPropertyAssignment => {
+      let field = Field::ObjectAssignmentInitializer;
+      cast_part(p, node, field, tag, SyntaxKind::SatisfiesExpression);
+    },
+    SyntaxKind::ReturnStatement => {
+      cast_part(p, node, Field::Expression, tag, SyntaxKind::SatisfiesExpression);
+    },
+    SyntaxKind::ParenthesizedExpression => {
+      cast_part(p, node, Field::Expression, tag, SyntaxKind::SatisfiesExpression);
+    },
+    SyntaxKind::ExportAssignment => {
+      cast_part(p, node, Field::Expression, tag, SyntaxKind::SatisfiesExpression);
+    },
+    SyntaxKind::ExpressionStatement => {
+      let assignment = declaring_assignment(p, node);
+      if assignment.exists() {
+        cast_part(p, assignment, Field::Right, tag, SyntaxKind::SatisfiesExpression);
+      }
+    },
+    _ => {}
+  }
+}
+
+// Changes of a function.
+
+/// The function that a comment about `node` is about, such as the one that a variable starts with,
+/// or none.
+fn function_of(p: &Parser, node: Node) -> Node {
+  let mut function = match p.tree.kind(node) {
+    SyntaxKind::VariableStatement => {
+      p.tree.initializer(p.tree.first(variables_of(p, node)))
+    },
+    SyntaxKind::PropertyAssignment => {
+      p.tree.initializer(node)
+    },
+    SyntaxKind::PropertyDeclaration => {
+      p.tree.initializer(node)
+    },
+    SyntaxKind::ExportAssignment => {
+      p.tree.expression(node)
+    },
+    SyntaxKind::ReturnStatement => {
+      p.tree.expression(node)
+    },
+    SyntaxKind::ExpressionStatement => {
+      assigned_value(p, p.tree.expression(node))
+    },
+    _ => {
+      node
+    }
+  };
+  while p.tree.is(function, SyntaxKind::SatisfiesExpression) {
+    function = p.tree.expression(function);
+  }
+  return if is_function_declaration(p.tree.kind(function)) { function } else { Node::none() };
+}
+
+/// The `value` of `a = b = value`.
+fn assigned_value(p: &Parser, expression: Node) -> Node {
+  let mut value = expression;
+  while is_assignment_operator(binary_operator(&p.tree, value)) {
+    value = p.tree.right(value);
+  }
+  return value;
+}
+
+/// Gives a function without any types the function type of a `@type` tag.
+fn set_full_signature(p: &mut Parser, node: Node, tag: Node) -> void {
+  let function = function_of(p, node);
+  if !function.exists() || p.tree.type_parameters(function).exists() || p.tree.type_node(function).exists() {
+    return;
+  }
+  for parameter in p.tree.items(p.tree.parameters(function)) {
+    if p.tree.type_node(parameter).exists() {
+      return;
+    }
+  }
+  let type_node = copy_type(p, p.tree.type_expression(tag));
+  p.tree.set(function, Field::FullSignature, type_node);
+}
+
+fn set_type_parameters(p: &mut Parser, node: Node, comment: Node) -> void {
+  let function = function_of(p, node);
+  let target = if is_class(p.tree.kind(node)) { node } else { function };
+  if !target.exists() || p.tree.type_parameters(target).exists() || p.tree.full_signature(target).exists() {
+    return;
+  }
+  let list = make_type_parameters(p, comment, false);
+  p.tree.set_list(target, Field::TypeParameters, list);
+}
+
+/// Gives a parameter the type of a `@param` tag, and a `?` if the tag says that it can be left out.
+fn set_parameter_type(p: &mut Parser, node: Node, comment: Node, tag: Node) -> void {
+  let function = function_of(p, node);
+  if !function.exists() || p.tree.full_signature(function).exists() {
+    return;
+  }
+  let parameter = find_parameter(p, function, comment, tag);
+  if !parameter.exists() {
+    return;
+  }
+  let type_expression = p.tree.type_expression(tag);
+  if type_expression.exists() && !p.tree.type_node(parameter).exists() {
+    let type_node = make_type(p, p.tree.type_node(type_expression));
+    p.tree.set(parameter, Field::Type, type_node);
+  }
+  if !p.tree.question_token(parameter).exists() {
+    let mark = make_question_mark(p, tag);
+    p.tree.set(parameter, Field::QuestionToken, mark);
+  }
+}
+
+/// The parameter that a `@param` tag is about: the one with its name, or the one at its place if one
+/// of them has no name.
+fn find_parameter(p: &Parser, function: Node, comment: Node, tag: Node) -> Node {
+  let mut place = 0;
+  for other in p.tree.items(p.tree.tags(comment)) {
+    if other == tag {
+      break;
+    }
+    if p.tree.is(other, SyntaxKind::JSDocParameterTag) {
+      place += 1;
+    }
+  }
+  let tag_name = p.tree.name(tag);
+  let parameters = p.tree.parameters(function);
+  for i in 0..p.tree.count(parameters) {
+    let parameter = p.tree.item(parameters, i);
+    let name = p.tree.name(parameter);
+    let is_here = if !p.tree.is(name, SyntaxKind::Identifier) {
+      i == place
+    } else {
+      p.tree.is(tag_name, SyntaxKind::Identifier) && (p.tree.text(name) == p.tree.text(tag_name) || i == place && p.tree.text(tag_name) == Name::empty())
+    };
+    if is_here {
+      return parameter;
+    }
+  }
+  return Node::none();
+}
+
+/// Adds the parameter `this` of a `@this` tag, if the function has none.
+fn add_this_parameter(p: &mut Parser, node: Node, tag: Node) -> void {
+  let function = function_of(p, node);
+  if !function.exists() {
+    return;
+  }
+  let old = p.tree.parameters(function);
+  if p.tree.count(old) > 0 && is_this_parameter(&p.tree, p.tree.item(old, 0)) {
+    return;
+  }
+  let source = p.tree.tag_name(tag);
+  let name = make_token(p, SyntaxKind::Identifier, source);
+  p.tree.set_text(name, Name::at(NAME_THIS));
+  let type_node = copy_type(p, p.tree.type_expression(tag));
+  let parameter = p.tree.add(SyntaxKind::Parameter);
+  p.tree.set(parameter, Field::Name, name);
+  p.tree.set(parameter, Field::Type, type_node);
+  finish_made(p, parameter, source);
+  let mut items = Vec<Node>::new();
+  items.push(parameter);
+  for i in 0..p.tree.count(old) {
+    items.push(p.tree.item(old, i));
+  }
+  let list = p.tree.add_list(p.tree.list_start(old), p.tree.list_end(old), &items, 0);
+  p.tree.set_list(function, Field::Parameters, list);
+}
+
+fn set_returned_type(p: &mut Parser, node: Node, tag: Node) -> void {
+  let function = function_of(p, node);
+  if !function.exists() || p.tree.full_signature(function).exists() || p.tree.type_node(function).exists() {
+    return;
+  }
+  let type_node = copy_type(p, p.tree.type_expression(tag));
+  p.tree.set(function, Field::Type, type_node);
+}
+
+// Changes of a class and its members.
+
+/// Adds a modifier to a member of a class, or to an assignment that declares one.
+fn add_modifier(p: &mut Parser, node: Node, tag: Node, modifier: SyntaxKind) -> void {
+  let kind = p.tree.kind(node);
+  let target = if kind == SyntaxKind::ExpressionStatement { p.tree.expression(node) } else { node };
+  let target_kind = p.tree.kind(target);
+  let is_function = is_method_or_accessor(target_kind);
+  let is_member = target_kind == SyntaxKind::PropertyDeclaration || target_kind == SyntaxKind::Constructor || target_kind == SyntaxKind::BinaryExpression;
+  // The members of an object literal cannot have these modifiers.
+  if !is_member && (!is_function || is_in_object(p)) {
+    return;
+  }
+  let added = make_token(p, modifier, tag);
+  let old = p.tree.modifiers(target);
+  let list = if old.exists() { with_node(p, old, added) } else { list_with(p, added, tag) };
+  p.tree.set_list(target, Field::Modifiers, list);
+}
+
+/// The `extends` or `implements` clause of a class, or none.
+fn find_clause(p: &Parser, class: Node, keyword: SyntaxKind) -> Node {
+  if !is_class(p.tree.kind(class)) {
+    return Node::none();
+  }
+  for clause in p.tree.items(p.tree.heritage_clauses(class)) {
+    if p.tree.token(clause) == keyword {
+      return clause;
+    }
+  }
+  return Node::none();
+}
+
+/// Adds the type of an `@implements` tag to those that the class implements.
+fn add_implemented(p: &mut Parser, node: Node, tag: Node) -> void {
+  if !is_class(p.tree.kind(node)) {
+    return;
+  }
+  let source = p.tree.class_name(tag);
+  let type_node = copy_all(p, source);
+  let clause = find_clause(p, node, SyntaxKind::ImplementsKeyword);
+  if clause.exists() {
+    let types = with_node(p, p.tree.types(clause), type_node);
+    p.tree.set_list(clause, Field::Types, types);
+    return;
+  }
+  let types = list_with(p, type_node, source);
+  let made = p.tree.add(SyntaxKind::HeritageClause);
+  p.tree.set_token(made, SyntaxKind::ImplementsKeyword);
+  p.tree.set_list(made, Field::Types, types);
+  finish_made(p, made, source);
+  let old = p.tree.heritage_clauses(node);
+  let clauses = if old.exists() { with_node(p, old, made) } else { list_with(p, made, source) };
+  p.tree.set_list(node, Field::HeritageClauses, clauses);
+}
+
+/// Gives the base class the type arguments of an `@extends` tag, if both name the same class.
+fn set_base_type_arguments(p: &mut Parser, node: Node, tag: Node) -> void {
+  let clause = find_clause(p, node, SyntaxKind::ExtendsKeyword);
+  if !clause.exists() || p.tree.count(p.tree.types(clause)) != 1 {
+    return;
+  }
+  let target = p.tree.item(p.tree.types(clause), 0);
+  let source = p.tree.class_name(tag);
+  let base = p.tree.expression(target);
+  let arguments = p.tree.type_arguments(source);
+  if p.tree.type_arguments(target).exists() || !arguments.exists() || p.tree.is(base, SyntaxKind::NullKeyword) {
+    return;
+  }
+  if is_entity_name(&p.tree, base) && !is_same_name(p, base, p.tree.type_name(source)) {
+    return;
+  }
+  let list = copy_list(&mut p.tree, arguments);
+  for i in 0..p.tree.count(list) {
+    let item = p.tree.item(list, i);
+    p.tree.add_flags(item, NODE_REPARSED);
+  }
+  p.tree.set_list(target, Field::TypeArguments, list);
+}
+
+/// Whether the expression `a.b` is written like the name `a.b` of a type.
+fn is_same_name(p: &Parser, expression: Node, name: Node) -> bool {
+  let mut a = expression;
+  let mut b = name;
+  while p.tree.is(a, SyntaxKind::PropertyAccessExpression) && p.tree.is(b, SyntaxKind::QualifiedName) {
+    if p.tree.text(p.tree.name(a)) != p.tree.text(p.tree.right(b)) {
+      return false;
+    }
+    a = p.tree.expression(a);
+    b = p.tree.left(b);
+  }
+  return p.tree.is(a, SyntaxKind::Identifier) && p.tree.is(b, SyntaxKind::Identifier) && p.tree.text(a) == p.tree.text(b);
+}

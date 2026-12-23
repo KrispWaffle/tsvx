@@ -48,6 +48,8 @@ impl Copy for ScannerState {}
 
 pub struct Scanner {
   text : &Vec<u8>,
+  // Where the scanner takes the text to end. In a JSDoc comment, this is before the `*/`.
+  limit : i32,
   // Whether the file can hold JSX, where `</` is one token.
   jsx : bool,
   state : ScannerState,
@@ -92,6 +94,7 @@ impl Scanner {
   pub fn new(text: &Vec<u8>, jsx: bool) -> Scanner {
     return Scanner {
       text : text,
+      limit : text.len(),
       jsx : jsx,
       state : ScannerState {
         at : 0,
@@ -153,8 +156,8 @@ impl Scanner {
     return self.names.intern(self.text, from, to);
   }
 
-  pub fn intern_text(self: &mut Scanner, text: &Vec<u8>) -> Name {
-    return self.names.intern(text, 0, text.len());
+  pub fn intern_text(self: &mut Scanner, text: Vec<u8>) -> Name {
+    return self.names.intern(&text, 0, text.len());
   }
 
   pub fn errors(self: &Scanner) -> &SyntaxErrors {
@@ -188,6 +191,13 @@ impl Scanner {
     self.directives.truncate(state.directive_count);
   }
 
+  /// Makes the scanner stop at byte `limit` as if the text ended there. Gives the limit from before.
+  pub fn set_limit(self: &mut Scanner, limit: i32) -> i32 {
+    let before = self.limit;
+    self.limit = limit;
+    return before;
+  }
+
   /// Starts again at byte `at`, without a token.
   pub fn reset(self: &mut Scanner, at: i32) -> void {
     self.state.at = at;
@@ -196,6 +206,12 @@ impl Scanner {
     self.state.kind = SyntaxKind::Unknown;
     self.state.value = Name::empty();
     self.state.flags = NO_TOKEN_FLAGS;
+  }
+
+  /// Makes the next token start where this one does.
+  pub fn go_back_to_start(self: &mut Scanner) -> void {
+    self.state.at = self.state.start;
+    self.state.full_start = self.state.start;
   }
 
   /// Makes `scan` skip a `*` that starts a line, as in a type inside a JSDoc comment, until
@@ -212,11 +228,20 @@ impl Scanner {
   // character, and `character` reads all of it.
   fn peek(self: &Scanner, ahead: i32) -> i32 {
     let at = self.state.at + ahead;
-    return if at < self.text.len() { i32::from(self.text[at]) } else { END_OF_TEXT };
+    return if at < self.limit { i32::from(self.text[at]) } else { END_OF_TEXT };
   }
 
   fn character(self: &Scanner) -> Character {
-    return character_at(self.text, self.state.at);
+    return if self.state.at < self.limit {
+      character_at(self.text, self.state.at)
+    } else {
+      Character::new(END_OF_TEXT, 0)
+    };
+  }
+
+  // Goes on at byte `at`, but not after the end of the text.
+  fn go_to(self: &mut Scanner, at: i32) -> void {
+    self.state.at = if at < self.limit { at } else { self.limit };
   }
 
   // Goes over `size` bytes and makes them the end of a token.
@@ -341,7 +366,7 @@ impl Scanner {
   }
 
   fn skip_line_comment(self: &mut Scanner) -> void {
-    self.state.at = end_of_line(self.text, self.state.at + 2);
+    self.go_to(end_of_line(self.text, self.state.at + 2));
     self.note_directive(self.state.start, false);
   }
 
@@ -350,7 +375,7 @@ impl Scanner {
     let is_jsdoc = self.peek(0) == ASTERISK && self.peek(1) != SLASH;
     let mut line_start = self.state.start;
     let mut closed = false;
-    while !closed && self.state.at < self.text.len() {
+    while !closed && self.state.at < self.limit {
       let code = self.peek(0);
       if code == ASTERISK && self.peek(1) == SLASH {
         self.state.at += 2;
@@ -446,7 +471,7 @@ impl Scanner {
 
   fn skip_conflict_marker(self: &mut Scanner) -> void {
     self.errors.report(Message::Merge_conflict_marker_encountered, self.state.at, CONFLICT_MARKER_LENGTH);
-    self.state.at = end_of_conflict_marker(self.text, self.state.at);
+    self.go_to(end_of_conflict_marker(self.text, self.state.at));
   }
 
   // Reads a token that is made of signs. No other kind of token starts with `code`.
@@ -622,7 +647,7 @@ impl Scanner {
     let found = self.character();
     if found.code == REPLACEMENT {
       self.errors.report(Message::File_appears_to_be_binary, 0, 0);
-      self.state.at = self.text.len();
+      self.state.at = self.limit;
       return Option<SyntaxKind>::Some(SyntaxKind::NonTextFileMarkerTrivia);
     }
     if is_white_space(found.code) {

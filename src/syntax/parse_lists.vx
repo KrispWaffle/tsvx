@@ -6,7 +6,6 @@ import tsvx::diagnostics::messages;
 import tsvx::syntax::kind;
 import tsvx::syntax::kind_groups;
 import tsvx::syntax::list_kind;
-import tsvx::syntax::node_flags;
 import tsvx::syntax::parse_classes;
 import tsvx::syntax::parse_expressions;
 import tsvx::syntax::parse_functions;
@@ -22,10 +21,12 @@ import tsvx::syntax::tree;
 pkg fn parse_list(p: &mut Parser, kind: ListKind) -> NodeList {
   let start = p.position();
   let first = p.pending.len();
+  let first_added = p.added.len();
   p.open_lists.push(kind);
   while !is_list_end(p, kind) {
     if is_element(p, kind, false) {
       let element = parse_element(p, kind);
+      take_added(p, kind, first_added);
       p.pending.push(element);
     } else if must_end_list(p, kind) {
       break;
@@ -33,6 +34,34 @@ pkg fn parse_list(p: &mut Parser, kind: ListKind) -> NodeList {
   }
   p.open_lists.pop();
   return p.finish_list(start, first);
+}
+
+/// Puts what the JSDoc comments in the element declare before it. Types and imports can only be
+/// among statements, so another list leaves them to the list around it.
+fn take_added(p: &mut Parser, kind: ListKind, first: i32) -> void {
+  let has_statements = match kind {
+    ListKind::FileStatements => {
+      true
+    },
+    ListKind::BlockStatements => {
+      true
+    },
+    _ => {
+      false
+    }
+  };
+  let mut kept = first;
+  for i in first..p.added.len() {
+    let node = p.added[i];
+    let is_statement = p.tree.is(node, SyntaxKind::JSTypeAliasDeclaration) || p.tree.is(node, SyntaxKind::JSImportDeclaration);
+    if is_statement && !has_statements {
+      p.added[kept] = node;
+      kept += 1;
+    } else {
+      p.pending.push(node);
+    }
+  }
+  p.added.truncate(kept);
 }
 
 /// Reads a list with `,` between its elements, up to the token that ends it. Gives no list if an

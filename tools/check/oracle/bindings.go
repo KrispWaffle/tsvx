@@ -85,7 +85,16 @@ func (d *dumper) scope(label string, t ast.SymbolTable) {
 }
 
 func (d *dumper) node(n *ast.Node, depth int) {
-	fmt.Fprintf(&d.out, "%s%d %d %d ", strings.Repeat(" ", depth), n.Kind, n.Pos(), n.Flags)
+	place, flags := n, n.Flags
+	if flags&ast.NodeFlagsReparsed != 0 && (n.Kind == ast.KindParameter || n.Kind == ast.KindPropertySignature) {
+		// tsvx does not copy the comments of the tags that these are made of.
+		flags &^= ast.NodeFlagsHasJSDoc
+	}
+	if n.Pos() < 0 && n.Parent != nil {
+		// tsvx gives these nodes the place of what they are in.
+		place, flags = n.Parent, n.Parent.Flags&^(ast.NodeFlagsHasJSDoc|ast.NodeFlagsThisNodeHasError|ast.NodeFlagsThisNodeOrAnySubNodesHasError)
+	}
+	fmt.Fprintf(&d.out, "%s%d %d %d ", strings.Repeat(" ", depth), n.Kind, place.Pos(), flags)
 	if x := n.DeclarationData(); x != nil {
 		d.symbol(x.Symbol)
 	} else {

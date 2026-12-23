@@ -8,6 +8,7 @@
 import core::convert;
 import core::option;
 import core::result;
+import std::hash_map;
 import std::io;
 import std::root;
 import std::string;
@@ -27,6 +28,10 @@ import tsvx::text::number;
 fn push_field(out: &mut Vec<u8>, value: i32) -> void {
   push_decimal(out, value as u64, 1);
   out.push(SPACE as u8);
+}
+
+fn abs(value: i32) -> i32 {
+  return if value < 0 { -value } else { value };
 }
 
 fn push_word(out: &mut Vec<u8>, word: String) -> void {
@@ -62,8 +67,30 @@ fn kept_details(kind: SyntaxKind) -> i32 {
   return 255;
 }
 
+// Whether this is a node of a JSDoc comment. TypeScript visits its parts in another order.
+fn is_of_jsdoc(kind: SyntaxKind) -> bool {
+  return kind.code() >= SyntaxKind::JSDocTypeExpression.code() && kind.code() <= SyntaxKind::JSDocImportTag.code();
+}
+
+// The parts of a node, in the order of the source for those of a JSDoc comment.
+fn parts_in_order(tree: &Tree, node: Node) -> Vec<Node> {
+  let mut parts = Vec<Node>::new();
+  for child in tree.children(node) {
+    let mut at = parts.len();
+    parts.push(child);
+    while is_of_jsdoc(tree.kind(node)) && at > 0 && tree.start(parts[at - 1]) > tree.start(child) {
+      parts.swap(at - 1, at);
+      at -= 1;
+    }
+  }
+  return parts;
+}
+
 // A number that depends on where the lists of a node are.
 fn list_sum(tree: &Tree, node: Node) -> i32 {
+  if is_of_jsdoc(tree.kind(node)) {
+    return 0;
+  }
   let mut lists = Vec<NodeList>::new();
   lists.push(tree.arguments(node));
   lists.push(tree.attribute_list(node));
@@ -91,7 +118,13 @@ fn list_sum(tree: &Tree, node: Node) -> i32 {
   return sum;
 }
 
-fn push_node(out: &mut Vec<u8>, file: &SourceFile, node: Node, depth: i32) -> void {
+fn push_node(
+  out: &mut Vec<u8>,
+  file: &SourceFile,
+  jsdoc: &HashMap<i32, NodeList>,
+  node: Node,
+  depth: i32
+) -> void {
   let tree = &file.tree;
   for _i in 0..depth {
     out.push(SPACE as u8);
@@ -113,15 +146,39 @@ fn push_node(out: &mut Vec<u8>, file: &SourceFile, node: Node, depth: i32) -> vo
   push_field(out, has_parents);
   push_value(out, &file.names, tree.text(node));
   out.push(LINE_FEED as u8);
-  for child in tree.children(node) {
-    push_node(out, file, child, depth + 1);
+  let parts = parts_in_order(tree, node);
+  for i in 0..parts.len() {
+    push_node(out, file, jsdoc, parts[i], depth + 1);
   }
+  let comments = match jsdoc.get(&node.index()) {
+    Option::Some(list) => {
+      *list
+    },
+    Option::None => {
+      NodeList::none()
+    }
+  };
+  for comment in tree.items(comments) {
+    push_node(out, file, jsdoc, comment, depth + 1);
+  }
+}
+
+fn jsdoc_by_node(file: &SourceFile) -> HashMap<i32, NodeList> {
+  let mut by_node = HashMap<i32, NodeList>::new();
+  for i in 0..file.jsdoc.len() {
+    by_node.insert(file.jsdoc[i].node.index(), file.jsdoc[i].comments);
+  }
+  return by_node;
 }
 
 fn push_diagnostic(out: &mut Vec<u8>, error: &Diagnostic) -> void {
   push_field(out, error.message.code());
   push_field(out, error.start);
-  push_decimal(out, error.length as u64, 1);
+  if error.length < 0 {
+    // The end can come before the first token, when that is missing.
+    out.push(MINUS as u8);
+  }
+  push_decimal(out, abs(error.length) as u64, 1);
   for i in 0..error.arguments.len() {
     let argument = error.arguments.get_ref(i);
     out.push(SPACE as u8);
@@ -230,13 +287,21 @@ fn push_comments(out: &mut Vec<u8>, comments: &FileComments) -> void {
 
 fn dump(file: &SourceFile) -> Vec<u8> {
   let mut out = Vec<u8>::new();
-  push_node(&mut out, file, file.root, 0);
+  push_node(&mut out, file, &jsdoc_by_node(file), file.root, 0);
   for i in 0..file.errors.len() {
     push_diagnostic(&mut out, file.errors.get(i));
   }
   for i in 0..file.javascript_errors.len() {
     push_word(&mut out, String::from_literal("js "));
     push_diagnostic(&mut out, file.javascript_errors.get_ref(i));
+  }
+  for i in 0..file.jsdoc_errors.len() {
+    push_word(&mut out, String::from_literal("jsdoc "));
+    push_diagnostic(&mut out, file.jsdoc_errors.get_ref(i));
+  }
+  if file.commonjs_mark.exists() {
+    push_word(&mut out, String::from_literal("commonjs"));
+    out.push(LINE_FEED as u8);
   }
   if file.module_mark.exists() {
     push_word(&mut out, String::from_literal("module "));

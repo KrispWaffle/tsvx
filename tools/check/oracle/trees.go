@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 
@@ -18,8 +19,9 @@ import (
 )
 
 type dumper struct {
-	out  bytes.Buffer
-	file *ast.SourceFile
+	out        bytes.Buffer
+	file       *ast.SourceFile
+	javascript bool
 }
 
 func value(s string) string {
@@ -90,6 +92,10 @@ func details(n *ast.Node) (text string, token ast.Kind, d int) {
 		d = bit(n.IsTypeOnly(), 2)
 	case ast.KindExportAssignment:
 		d = bit(n.AsExportAssignment().IsExportEquals, 4)
+	case ast.KindJSDocParameterTag, ast.KindJSDocPropertyTag:
+		d = bit(n.AsJSDocParameterOrPropertyTag().IsBracketed, 32) | bit(n.AsJSDocParameterOrPropertyTag().IsNameFirst, 64)
+	case ast.KindJSDocTypeLiteral:
+		d = bit(n.AsJSDocTypeLiteral().IsArrayType, 128)
 	case ast.KindImportType:
 		d = bit(n.AsImportTypeNode().IsTypeOf, 8)
 	}
@@ -129,6 +135,16 @@ func (d *dumper) node(n *ast.Node, depth int) {
 		},
 	})
 	n.VisitEachChild(visitor)
+	// The parser of tsvx does not keep the text of comments.
+	children = slices.DeleteFunc(children, func(c *ast.Node) bool { return c.Kind == ast.KindJSDocText })
+	flags := n.Flags
+	if flags&ast.NodeFlagsReparsed != 0 && (n.Kind == ast.KindParameter || n.Kind == ast.KindPropertySignature) {
+		flags &^= ast.NodeFlagsHasJSDoc
+	}
+	if n.Kind >= ast.KindJSDocTypeExpression && n.Kind <= ast.KindJSDocImportTag {
+		lists = nil
+		slices.SortStableFunc(children, func(a, b *ast.Node) int { return a.Pos() - b.Pos() })
+	}
 	sum := 0
 	for _, l := range lists {
 		sum += l.Pos() + l.End()*3 + 1
@@ -139,9 +155,22 @@ func (d *dumper) node(n *ast.Node, depth int) {
 			parent = 0
 		}
 	}
-	fmt.Fprintf(&d.out, "%s%d %d %d %d %d %d %d %d %s\n", strings.Repeat(" ", depth), n.Kind, n.Pos(), n.End(), n.Flags, token, bits, sum, parent, value(text))
+	place := n
+	if n.Pos() < 0 && n.Parent != nil {
+		// tsvx gives these nodes the place of what they are in.
+		place, flags = n.Parent, n.Parent.Flags
+	}
+	fmt.Fprintf(&d.out, "%s%d %d %d %d %d %d %d %d %s\n", strings.Repeat(" ", depth), n.Kind, place.Pos(), place.End(), flags, token, bits, sum, parent, value(text))
 	for _, c := range children {
 		d.node(c, depth+1)
+	}
+	if d.javascript {
+		for _, c := range n.JSDoc(d.file) {
+			// These copies are only for editors.
+			if c.Flags&ast.NodeFlagsReparsed == 0 {
+				d.node(c, depth+1)
+			}
+		}
 	}
 }
 
@@ -172,7 +201,7 @@ func dump(path string) []byte {
 		kind = core.ScriptKindJSON
 	}
 	file := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: tspath.RootedFilePath(path)}, string(bytes), kind)
-	d := &dumper{file: file}
+	d := &dumper{file: file, javascript: kind == core.ScriptKindJS}
 	d.node(file.AsNode(), 0)
 	for _, x := range file.Diagnostics() {
 		d.diagnostic(x)
@@ -180,6 +209,13 @@ func dump(path string) []byte {
 	for _, x := range file.JSDiagnostics() {
 		d.out.WriteString("js ")
 		d.diagnostic(x)
+	}
+	for _, x := range file.JSDocDiagnostics() {
+		d.out.WriteString("jsdoc ")
+		d.diagnostic(x)
+	}
+	if file.CommonJSModuleIndicator != nil {
+		d.out.WriteString("commonjs\n")
 	}
 	if m := file.ExternalModuleIndicator; m != nil {
 		fmt.Fprintf(&d.out, "module %d %d\n", m.Kind, m.Pos())
