@@ -1,0 +1,275 @@
+// Modules, namespaces, imports and exports.
+import std::vec;
+import tsvx::binding::bind_members;
+import tsvx::binding::binder;
+import tsvx::binding::bound_file;
+import tsvx::binding::declare;
+import tsvx::binding::node_tables;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::declarations;
+import tsvx::syntax::kind;
+import tsvx::syntax::known_names;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::namespace_contents;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::script;
+import tsvx::syntax::source_file;
+import tsvx::syntax::tree;
+import tsvx::text::names;
+
+/// Gives a file that is a module its symbol.
+pkg fn bind_file(b: &mut Binder, root: Node) -> void {
+  note_export_context(b, root);
+  if b.is_module() {
+    bind_file_as_module(b);
+  } else if b.file.options.script.is_json() {
+    bind_file_as_module(b);
+    // What the file holds is what `module.exports` would be.
+    let module = b.nodes.symbol(root);
+    let exports = b.symbols.exports_for(module);
+    declare(b, exports, module, root, SYMBOL_PROPERTY, SYMBOL_ALL);
+    b.nodes.set_symbol(root, module);
+  }
+}
+
+/// Does what must wait until all statements of the file are bound.
+pkg fn finish_file(b: &mut Binder, root: Node) -> void {
+  if b.file.tree.has_flag(root, NODE_JAVASCRIPT_FILE) {
+    let statements = b.file.tree.statements(root);
+    for i in 0..b.file.tree.count(statements) {
+      let statement = b.file.tree.item(statements, i);
+      if b.file.tree.is(statement, SyntaxKind::JSTypeAliasDeclaration) {
+        declare_in_block(b, statement, SYMBOL_TYPE_ALIAS, NOT_WITH_TYPE_ALIAS);
+      }
+    }
+    if b.saw_commonjs {
+      declare_commonjs_names(b, root);
+    }
+  }
+  if b.has_own_names() {
+    share_types_with_export(b, b.nodes.symbol(root));
+  }
+}
+
+/// Declares `module`, `module.exports` and `exports`, unless the file does.
+fn declare_commonjs_names(b: &mut Binder, root: Node) -> void {
+  let locals = b.locals_for(root);
+  let module_name = Name::at(NAME_MODULE);
+  let exports_name = Name::at(NAME_EXPORTS);
+  if !b.symbols.find(locals, module_name).exists() {
+    let module = b.symbols.add(SYMBOL_FUNCTION_SCOPED_VARIABLE | SYMBOL_MODULE_EXPORTS, module_name);
+    let exports = b.symbols.add(SYMBOL_PROPERTY | SYMBOL_MODULE_EXPORTS, exports_name);
+    declare_as_file(b, module, root);
+    declare_as_file(b, exports, root);
+    b.symbols.set_parent(exports, module);
+    let members = b.symbols.members_for(module);
+    b.symbols.put(members, exports_name, exports);
+    b.symbols.put(locals, module_name, module);
+  }
+  if !b.symbols.find(locals, exports_name).exists() {
+    let exports = b.symbols.add(SYMBOL_FUNCTION_SCOPED_VARIABLE | SYMBOL_MODULE_EXPORTS, exports_name);
+    declare_as_file(b, exports, root);
+    b.symbols.put(locals, exports_name, exports);
+  }
+}
+
+fn declare_as_file(b: &mut Binder, symbol: Symbol, root: Node) -> void {
+  b.symbols.add_declaration(symbol, root);
+  b.symbols.set_value_declaration(symbol, root);
+}
+
+/// When a module has `export = value`, whoever imports it gets only the value. So the types that the
+/// module also exports become members of the value.
+pkg fn share_types_with_export(b: &mut Binder, module: Symbol) -> void {
+  let exports = b.symbols.exports(module);
+  let value = b.symbols.find(exports, Name::at(NAME_EXPORT_EQUALS));
+  if !value.exists() {
+    return;
+  }
+  let mut shared = Vec<Binding>::new();
+  for binding in b.symbols.entries(exports) {
+    let is_type = b.symbols.has_flag(binding.symbol, SYMBOL_TYPE | SYMBOL_NAMESPACE);
+    if is_type && !b.symbols.name(binding.symbol).is(NAME_EXPORT_EQUALS) {
+      shared.push(binding);
+    }
+  }
+  for i in 0..shared.len() {
+    let members = b.symbols.exports_for(value);
+    b.symbols.put(members, b.symbols.name(shared[i].symbol), shared[i].symbol);
+    b.symbols.add_flags(value, SYMBOL_NAMESPACE_MODULE);
+  }
+}
+
+/// Notes whether the declarations in a file or namespace are exported without `export`. They are where
+/// nothing runs, unless there is an `export { .. }` or `export =`.
+fn note_export_context(b: &mut Binder, node: Node) -> void {
+  let exports_all = b.file.tree.has_flag(node, NODE_AMBIENT) && !has_export_statement(&b.file.tree, node);
+  if exports_all {
+    b.file.tree.add_flags(node, NODE_EXPORT_CONTEXT);
+  } else {
+    b.file.tree.clear_flags(node, NODE_EXPORT_CONTEXT);
+  }
+}
+
+fn has_export_statement(tree: &Tree, node: Node) -> bool {
+  let block = if tree.is(node, SyntaxKind::ModuleDeclaration) { tree.body(node) } else { node };
+  if tree.is(block, SyntaxKind::ModuleDeclaration) {
+    return false;
+  }
+  for statement in tree.items(tree.statements(block)) {
+    if tree.is(statement, SyntaxKind::ExportDeclaration) || tree.is(statement, SyntaxKind::ExportAssignment) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// `namespace N {}`, `declare module "name" {}` or `declare global {}`
+pkg fn bind_module_declaration(b: &mut Binder, node: Node) -> void {
+  note_export_context(b, node);
+  if is_ambient_module(&b.file.tree, node) {
+    if has_modifier(&b.file.tree, node, MODIFIER_EXPORT) {
+      b.error_at_start(
+        node,
+        Message::X_export_modifier_cannot_be_applied_to_ambient_modules_and_module_augmentations_since_they_are_always_visible
+      );
+    }
+    if is_augmentation(b, node) {
+      declare_namespace(b, node);
+    } else {
+      bind_ambient_module(b, node);
+    }
+    return;
+  }
+  let contents = declare_namespace(b, node);
+  if contents == NamespaceContents::Types {
+    return;
+  }
+  let symbol = b.nodes.symbol(node);
+  let is_other_value = b.symbols.has_flag(symbol, SYMBOL_FUNCTION | SYMBOL_CLASS | SYMBOL_REGULAR_ENUM);
+  if contents == NamespaceContents::ConstEnums && !is_other_value && !has_values(b, symbol) {
+    b.symbols.add_flags(symbol, SYMBOL_CONST_ENUM_ONLY_MODULE);
+  } else {
+    note_values(b, symbol);
+  }
+}
+
+/// Whether an earlier declaration of the namespace has values in it.
+fn has_values(b: &Binder, symbol: Symbol) -> bool {
+  for i in 0..b.value_namespaces.len() {
+    if b.value_namespaces[i] == symbol {
+      return true;
+    }
+  }
+  return false;
+}
+
+fn declare_namespace(b: &mut Binder, node: Node) -> NamespaceContents {
+  let contents = contents_of_namespace(&b.file.tree, node);
+  if contents == NamespaceContents::Types {
+    declare_here(b, node, SYMBOL_NAMESPACE_MODULE, NOT_WITH_NAMESPACE_MODULE);
+  } else {
+    declare_here(b, node, SYMBOL_VALUE_MODULE, NOT_WITH_VALUE_MODULE);
+  }
+  return contents;
+}
+
+/// Whether `declare module "name"` adds to a module that is declared elsewhere: at the top of a file
+/// that is a module, or in another `declare module` of a file that is not.
+fn is_augmentation(b: &Binder, node: Node) -> bool {
+  let tree = &b.file.tree;
+  let parent = tree.parent(node);
+  if tree.is(parent, SyntaxKind::SourceFile) {
+    return b.is_module();
+  }
+  let outer = tree.parent(parent);
+  return tree.is(parent, SyntaxKind::ModuleBlock) && is_ambient_module(tree, outer) && tree.is(tree.parent(outer), SyntaxKind::SourceFile) && !b.is_module();
+}
+
+/// `declare module "name"`, or `declare module "*.css"` for all modules with such a name.
+fn bind_ambient_module(b: &mut Binder, node: Node) -> void {
+  let symbol = declare_here(b, node, SYMBOL_VALUE_MODULE, NOT_WITH_VALUE_MODULE);
+  let name = b.file.tree.name(node);
+  if !b.file.tree.is(name, SyntaxKind::StringLiteral) {
+    return;
+  }
+  let text = b.file.names.bytes(b.file.tree.text(name));
+  let asterisks = count_asterisks(&text);
+  if asterisks > 1 {
+    let range = range_of_token(b.text, b.file.options.script, b.file.tree.start(name));
+    b.errors.push(Diagnostic::about(
+      Message::Pattern_0_can_have_at_most_one_Asterisk_character,
+      range.start,
+      range.end - range.start,
+      text
+    ));
+  } else if asterisks == 1 {
+    b.pattern_modules.push(PatternModule { node: name, symbol: symbol });
+  } else if b.file.tree.attributes(node).exists() {
+    b.error(
+      name,
+      Message::An_ambient_module_declaration_with_import_attributes_must_use_a_pattern_name_with_an_Asterisk_character
+    );
+  }
+}
+
+/// `export as namespace Name`
+pkg fn bind_namespace_export(b: &mut Binder, node: Node) -> void {
+  if b.file.tree.modifiers(node).exists() {
+    b.error(node, Message::Modifiers_cannot_appear_here);
+  }
+  if !b.file.tree.is(b.file.tree.parent(node), SyntaxKind::SourceFile) {
+    b.error(node, Message::Global_module_exports_may_only_appear_at_top_level);
+  } else if !b.is_module() {
+    b.error(node, Message::Global_module_exports_may_only_appear_in_module_files);
+  } else if !b.file.options.is_declaration {
+    b.error(node, Message::Global_module_exports_may_only_appear_in_declaration_files);
+  } else {
+    if !b.global_exports.exists() {
+      b.global_exports = b.symbols.add_scope();
+    }
+    let module = b.nodes.symbol(b.file.root);
+    declare(b, b.global_exports, module, node, SYMBOL_ALIAS, NOT_WITH_ALIAS);
+  }
+}
+
+/// `export * from "name"`, or `export * as name from "name"`. The names in `export { a, b }` are bound
+/// one by one.
+pkg fn bind_export_declaration(b: &mut Binder, node: Node) -> void {
+  let module = b.nodes.symbol(b.container);
+  let clause = b.file.tree.export_clause(node);
+  if !module.exists() {
+    // It is in a place where it is not allowed.
+    let name = declared_name(b, node);
+    declare_unnamed(b, node, SYMBOL_EXPORT_STAR, name);
+  } else if !clause.exists() {
+    let exports = b.symbols.exports_for(module);
+    declare(b, exports, module, node, SYMBOL_EXPORT_STAR, SYMBOL_NONE);
+  } else if b.file.tree.is(clause, SyntaxKind::NamespaceExport) {
+    let exports = b.symbols.exports_for(module);
+    declare(b, exports, module, clause, SYMBOL_ALIAS, NOT_WITH_ALIAS);
+  }
+}
+
+/// `export default value` or `export = value`
+pkg fn bind_export_assignment(b: &mut Binder, node: Node) -> void {
+  let module = b.nodes.symbol(b.container);
+  if !module.exists() {
+    let name = declared_name(b, node);
+    declare_unnamed(b, node, SYMBOL_VALUE, name);
+    return;
+  }
+  let is_alias = is_alias_value(&b.file.tree, b.file.tree.expression(node));
+  let exports = b.symbols.exports_for(module);
+  let symbol = declare(b, exports, module, node, if is_alias {
+    SYMBOL_ALIAS
+  } else {
+    SYMBOL_PROPERTY
+  }, SYMBOL_ALL);
+  if b.file.tree.has_detail(node, EXPORT_EQUALS) {
+    set_value_declaration(b, symbol, node);
+  }
+}

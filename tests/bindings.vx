@@ -1,0 +1,316 @@
+// Prints the symbols, scopes and steps that the binder finds, for tools/check/compare.py, which
+// compares them with those that TypeScript's own binder finds.
+//
+// Use: bindings <file with paths> [show]
+//
+// For each file it prints a number that depends on everything the binder found. With `show` it prints
+// all of that too.
+import core::convert;
+import core::option;
+import core::result;
+import std::io;
+import std::root;
+import std::string;
+import std::vec;
+import tsvx::binding::bound_file;
+import tsvx::binding::flow;
+import tsvx::binding::node_tables;
+import tsvx::binding::symbols;
+import tsvx::diagnostics::diagnostic;
+import tsvx::diagnostics::messages;
+import tsvx::files::kinds;
+import tsvx::files::read;
+import tsvx::syntax::kind;
+import tsvx::syntax::known_names;
+import tsvx::syntax::source_file;
+import tsvx::syntax::tree;
+import tsvx::text::characters;
+import tsvx::text::names;
+import tsvx::text::number;
+
+// The output, and the numbers that symbols and steps have in it, which are given in the order in
+// which they first come up.
+struct Printer {
+  out: Vec<u8>,
+  symbol_numbers: Vec<i32>,
+  symbols: Vec<Symbol>,
+  flow_numbers: Vec<i32>,
+  flows: Vec<Flow>,
+}
+
+impl Printer {
+  fn word(self: &mut Printer, word: String) -> void {
+    push_text(&mut self.out, &word);
+  }
+
+  fn number(self: &mut Printer, value: i32) -> void {
+    push_decimal(&mut self.out, value as u64, 1);
+    self.out.push(SPACE as u8);
+  }
+
+  fn line_end(self: &mut Printer) -> void {
+    self.out.push(LINE_FEED as u8);
+  }
+
+  fn symbol(self: &mut Printer, symbol: Symbol) -> void {
+    if symbol.exists() && self.symbol_numbers[symbol.index()] == 0 {
+      self.symbols.push(symbol);
+      self.symbol_numbers[symbol.index()] = self.symbols.len();
+    }
+    self.number(self.symbol_numbers[symbol.index()]);
+  }
+
+  fn flow(self: &mut Printer, flow: Flow) -> void {
+    if flow.exists() && self.flow_numbers[flow.index()] == 0 {
+      self.flows.push(flow);
+      self.flow_numbers[flow.index()] = self.flows.len();
+    }
+    self.number(self.flow_numbers[flow.index()]);
+  }
+
+  fn node(self: &mut Printer, tree: &Tree, node: Node) -> void {
+    if !node.exists() {
+      self.word(String::from_literal("- "));
+      return;
+    }
+    push_decimal(&mut self.out, tree.kind(node).code() as u64, 1);
+    self.out.push(AT as u8);
+    self.number(tree.start(node));
+  }
+
+  // The numbers in some made-up names depend on the order in which a program makes them, so they are
+  // left out.
+  fn name(self: &mut Printer, names: &Names, name: Name) -> void {
+    let text = names.text(name);
+    let is_made_up = text.len() > 1 && i32::from(text[0]) == MADE_UP_NAME_MARK;
+    let is_private = is_made_up && i32::from(text[1]) == HASH;
+    let is_pattern = is_made_up && i32::from(text[1]) == DOUBLE_QUOTE;
+    let mut in_number = false;
+    let mut is_done = !is_private && !is_pattern;
+    for i in 0..text.len() {
+      let code = i32::from(text[i]);
+      let is_digit = code >= 48 && code <= 57;
+      if in_number && is_digit {
+        continue;
+      }
+      if in_number {
+        in_number = false;
+        is_done = true;
+      }
+      if code == LINE_FEED {
+        self.word(String::from_literal("\\n"));
+      } else {
+        self.out.push(text[i]);
+      }
+      if !is_done && (is_private && i == 1 || is_pattern && code == AT && i > 8) {
+        in_number = true;
+      }
+    }
+    self.out.push(SPACE as u8);
+  }
+
+  fn scope(self: &mut Printer, label: String, bound: &BoundFile, scope: Scope) -> void {
+    if bound.symbols.count(scope) == 0 {
+      return;
+    }
+    self.word(label);
+    self.word(String::from_literal("{ "));
+    for binding in bound.symbols.entries(scope) {
+      self.name(&bound.file.names, binding.name);
+      self.symbol(binding.symbol);
+    }
+    self.word(String::from_literal("} "));
+  }
+
+  fn tree(self: &mut Printer, bound: &BoundFile, node: Node, depth: i32) -> void {
+    let tree = &bound.file.tree;
+    let nodes = &bound.nodes;
+    for _i in 0..depth {
+      self.out.push(SPACE as u8);
+    }
+    self.number(tree.kind(node).code());
+    self.number(tree.start(node));
+    self.number(tree.flags(node));
+    self.symbol(nodes.symbol(node));
+    self.flow(nodes.flow(node));
+    if nodes.local_symbol(node).exists() {
+      self.word(String::from_literal("local "));
+      self.symbol(nodes.local_symbol(node));
+    }
+    if nodes.end_flow(node).exists() {
+      self.word(String::from_literal("end "));
+      self.flow(nodes.end_flow(node));
+    }
+    if nodes.return_flow(node).exists() {
+      self.word(String::from_literal("return "));
+      self.flow(nodes.return_flow(node));
+    }
+    self.scope(String::from_literal("locals"), bound, nodes.locals(node));
+    if nodes.next_scope(node).exists() {
+      self.word(String::from_literal("next "));
+      self.node(tree, nodes.next_scope(node));
+    }
+    self.line_end();
+    for child in tree.children(node) {
+      self.tree(bound, child, depth + 1);
+    }
+  }
+
+  fn one_symbol(self: &mut Printer, bound: &BoundFile, symbol: Symbol) -> void {
+    let symbols = &bound.symbols;
+    let tree = &bound.file.tree;
+    self.word(String::from_literal("symbol "));
+    self.symbol(symbol);
+    self.number(symbols.flags(symbol));
+    self.name(&bound.file.names, symbols.name(symbol));
+    self.symbol(symbols.parent(symbol));
+    self.symbol(symbols.export_symbol(symbol));
+    self.node(tree, symbols.value_declaration(symbol));
+    self.word(String::from_literal("in "));
+    for declaration in symbols.declarations(symbol) {
+      self.node(tree, declaration);
+    }
+    self.scope(String::from_literal("members"), bound, symbols.members(symbol));
+    self.scope(String::from_literal("exports"), bound, symbols.exports(symbol));
+    self.line_end();
+  }
+
+  fn one_flow(self: &mut Printer, bound: &BoundFile, flow: Flow) -> void {
+    let flows = &bound.flows;
+    let flags = flows.flags(flow);
+    self.word(String::from_literal("flow "));
+    self.flow(flow);
+    self.number(flags);
+    if flags & FLOW_REDUCE_LABEL != 0 {
+      self.flow(flows.label(flow));
+      self.ways(flows, flow);
+      self.flow(flows.before(flow));
+      self.line_end();
+      return;
+    }
+    self.node(&bound.file.tree, flows.node(flow));
+    if flags & FLOW_SWITCH_CLAUSE != 0 {
+      self.number(flows.first_clause(flow));
+      self.number(flows.end_clause(flow));
+    }
+    self.flow(flows.before(flow));
+    self.ways(flows, flow);
+    self.line_end();
+  }
+
+  fn ways(self: &mut Printer, flows: &FlowGraph, flow: Flow) -> void {
+    let mut list = flows.ways(flow);
+    while list.exists() {
+      self.flow(flows.first(list));
+      list = flows.rest(list);
+    }
+  }
+
+  fn diagnostic(self: &mut Printer, error: &Diagnostic) -> void {
+    self.number(error.message.code());
+    self.number(error.start);
+    push_decimal(&mut self.out, error.length as u64, 1);
+    for i in 0..error.arguments.len() {
+      let argument = error.arguments.get_ref(i);
+      self.out.push(SPACE as u8);
+      push_range(&mut self.out, argument, 0, argument.len());
+    }
+    self.line_end();
+    for i in 0..error.related.len() {
+      self.word(String::from_literal("+"));
+      self.diagnostic(error.related.get_ref(i));
+    }
+  }
+}
+
+fn zeros(count: i32) -> Vec<i32> {
+  let mut list = Vec<i32>::with_capacity(count);
+  for _i in 0..count {
+    list.push(0);
+  }
+  return list;
+}
+
+fn dump(bound: &BoundFile) -> Vec<u8> {
+  let mut p = Printer {
+    out: Vec<u8>::new(),
+    symbol_numbers: zeros(bound.symbols.len()),
+    symbols: Vec<Symbol>::new(),
+    flow_numbers: zeros(bound.flows.len()),
+    flows: Vec<Flow>::new()
+  };
+  p.tree(bound, bound.file.root, 0);
+  p.scope(String::from_literal("global"), bound, bound.global_exports);
+  for i in 0..bound.pattern_modules.len() {
+    let module = bound.pattern_modules[i];
+    p.word(String::from_literal("pattern "));
+    p.name(&bound.file.names, bound.file.tree.text(module.node));
+    p.symbol(module.symbol);
+  }
+  p.line_end();
+  let mut next_symbol = 0;
+  let mut next_flow = 0;
+  while next_symbol < p.symbols.len() || next_flow < p.flows.len() {
+    if next_symbol < p.symbols.len() {
+      p.one_symbol(bound, p.symbols[next_symbol]);
+      next_symbol += 1;
+    } else {
+      p.one_flow(bound, p.flows[next_flow]);
+      next_flow += 1;
+    }
+  }
+  for i in 0..bound.errors.len() {
+    p.diagnostic(bound.errors.get_ref(i));
+  }
+  return p.out;
+}
+
+fn hash_of(bytes: &Vec<u8>) -> u32 {
+  let mut hash : u32 = 2166136261;
+  for i in 0..bytes.len() {
+    hash = (hash ^ u32::from(bytes[i])) * 16777619u32;
+  }
+  return hash;
+}
+
+fn options_for(path: &Vec<u8>) -> ParseOptions {
+  return ParseOptions {
+    script: script_kind_of(path),
+    is_declaration: is_declaration_file(path),
+    is_always_module: false,
+    is_module_with_jsx: false
+  };
+}
+
+fn main(root: Root, args: Vec<String>) -> i32 {
+  if args.len() < 2 {
+    eprintln!("Use: bindings <file with paths> [show]");
+    return 2;
+  }
+  let shows = args.len() > 2;
+  let list = read_file(&root.files, args.get_ref(1)).expect("cannot read the list of files");
+  let mut output = root.stdout;
+  let mut start = 0;
+  for i in 0..list.len() {
+    if i32::from(list[i]) != LINE_FEED {
+      continue;
+    }
+    let mut path = Vec<u8>::new();
+    push_range(&mut path, &list, start, i);
+    start = i + 1;
+    let path_text = String::from_utf8(&path).expect("a path is not UTF-8");
+    let text = read_file(&root.files, &path_text).expect("cannot read a file");
+    let bound = bind_source_file(&text, &path, parse_source_file(&text, options_for(&path)));
+    let found = dump(&bound);
+    let mut out = Vec<u8>::new();
+    push_decimal(&mut out, u64::from(hash_of(&found)), 1);
+    out.push(SPACE as u8);
+    push_range(&mut out, &path, 0, path.len());
+    out.push(LINE_FEED as u8);
+    if shows {
+      push_range(&mut out, &found, 0, found.len());
+    }
+    output.write_all(&out).expect("cannot write the output");
+  }
+  return 0;
+}

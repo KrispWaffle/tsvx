@@ -1,0 +1,115 @@
+// Uses of names and statements that JavaScript does not allow in strict mode. TypeScript takes all
+// code to be in strict mode, as the code of modules and classes always is.
+import std::vec;
+import tsvx::binding::binder;
+import tsvx::diagnostics::diagnostic;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::declarations;
+import tsvx::syntax::keywords;
+import tsvx::syntax::kind;
+import tsvx::syntax::kind_groups;
+import tsvx::syntax::known_names;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::text::names;
+
+/// Checks a name that is a word with a meaning in some places, such as `let`, `await` and `yield`.
+pkg fn check_identifier(b: &mut Binder, node: Node) -> void {
+  let word = kind_of_name(b.file.tree.text(node));
+  let is_reserved_later = word.code() >= FIRST_FUTURE_RESERVED_WORD && word.code() <= LAST_FUTURE_RESERVED_WORD;
+  let is_await = word == SyntaxKind::AwaitKeyword;
+  if !is_reserved_later && !is_await && word != SyntaxKind::YieldKeyword {
+    return;
+  }
+  // A file with syntax errors has enough of them.
+  if b.file.errors.len() > 0 || b.file.tree.has_flag(node, NODE_AMBIENT | NODE_JSDOC) || is_member_name(&b.file.tree, node) {
+    return;
+  }
+  let mut message = Message::Identifier_expected_0_is_a_reserved_word_that_cannot_be_used_here;
+  if is_reserved_later {
+    message = if class_around(&b.file.tree, node).exists() {
+      Message::Identifier_expected_0_is_a_reserved_word_in_strict_mode_Class_definitions_are_automatically_in_strict_mode
+    } else if b.is_module() {
+      Message::Identifier_expected_0_is_a_reserved_word_in_strict_mode_Modules_are_automatically_in_strict_mode
+    } else {
+      Message::Identifier_expected_0_is_a_reserved_word_in_strict_mode
+    };
+  } else if is_await && b.is_module() && is_at_top_level(&b.file.tree, node) {
+    message = Message::Identifier_expected_0_is_a_reserved_word_at_the_top_level_of_a_module;
+  } else if !b.file.tree.has_flag(node, if is_await {
+    NODE_AWAIT_CONTEXT
+  } else {
+    NODE_YIELD_CONTEXT
+  }) {
+    return;
+  }
+  let written = b.written_name(node);
+  b.error_about(node, message, written);
+}
+
+/// Checks that a member of a class is not called `#constructor`.
+pkg fn check_private_name(b: &mut Binder, node: Node) -> void {
+  if b.file.tree.text(node).is(NAME_HASH_CONSTRUCTOR) && b.file.errors.len() == 0 {
+    let written = b.written_name(node);
+    b.error_about(node, Message::X_constructor_is_a_reserved_word, written);
+  }
+}
+
+/// Checks that `name`, which gets a value in `context`, is not `eval` or `arguments`.
+pkg fn check_assigned_name(b: &mut Binder, context: Node, name: Node) -> void {
+  let text = b.file.tree.text(name);
+  if !b.file.tree.is(name, SyntaxKind::Identifier) || !text.is(NAME_EVAL) && !text.is(NAME_ARGUMENTS) {
+    return;
+  }
+  let is_in_class = is_class(b.file.tree.kind(context)) || class_around(&b.file.tree, context).exists();
+  let message = if is_in_class {
+    Message::Code_contained_in_a_class_is_evaluated_in_JavaScript_s_strict_mode_which_does_not_allow_this_use_of_0_For_more_information_see_https_Colon_Slash_Slashdeveloper_mozilla_org_Slashen_US_Slashdocs_SlashWeb_SlashJavaScript_SlashReference_SlashStrict_mode
+  } else if b.is_module() {
+    Message::Invalid_use_of_0_Modules_are_automatically_in_strict_mode
+  } else {
+    Message::Invalid_use_of_0_in_strict_mode
+  };
+  let written = b.file.names.bytes(text);
+  b.error_about(name, message, written);
+}
+
+/// Checks the name of a function, a class or a parameter, which can be `eval` where nothing runs.
+pkg fn check_declared_name(b: &mut Binder, node: Node) -> void {
+  if !b.file.tree.has_flag(node, NODE_AMBIENT) {
+    check_assigned_name(b, node, b.file.tree.name(node));
+  }
+}
+
+pkg fn check_binary(b: &mut Binder, node: Node) -> void {
+  let target = b.file.tree.left(node);
+  if is_assignment_operator(binary_operator(&b.file.tree, node)) && is_left_hand_side(b.file.tree.kind(target)) {
+    check_assigned_name(b, node, target);
+  }
+}
+
+pkg fn check_unary(b: &mut Binder, node: Node) -> void {
+  if is_step(&b.file.tree, node) {
+    check_assigned_name(b, node, b.file.tree.operand(node));
+  }
+}
+
+pkg fn check_catch(b: &mut Binder, node: Node) -> void {
+  check_assigned_name(b, node, b.file.tree.name(b.file.tree.variable_declaration(node)));
+}
+
+/// `delete name` is not allowed. Only members can be deleted.
+pkg fn check_delete(b: &mut Binder, node: Node) -> void {
+  let operand = b.file.tree.expression(node);
+  if b.file.tree.is(operand, SyntaxKind::Identifier) {
+    b.error(operand, Message::X_delete_cannot_be_called_on_an_identifier_in_strict_mode);
+  }
+}
+
+/// Only a statement that declares nothing can have a label.
+pkg fn check_label(b: &mut Binder, node: Node) -> void {
+  let kind = b.file.tree.kind(b.file.tree.statement(node));
+  if is_declaration_statement(kind) || kind == SyntaxKind::VariableStatement {
+    b.error_at_start(b.file.tree.label(node), Message::A_label_is_not_allowed_here);
+  }
+}

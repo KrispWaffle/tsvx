@@ -1,0 +1,234 @@
+// Questions about what a node is, for the parts of the compiler that come after the parser.
+import tsvx::syntax::kind;
+import tsvx::syntax::kind_groups;
+import tsvx::syntax::tree;
+
+pub fn is_class(kind: SyntaxKind) -> bool {
+  return kind == SyntaxKind::ClassDeclaration || kind == SyntaxKind::ClassExpression;
+}
+
+/// `{ a, b }` or `[a, b]` as the name of a variable or parameter.
+pub fn is_binding_pattern(kind: SyntaxKind) -> bool {
+  return kind == SyntaxKind::ObjectBindingPattern || kind == SyntaxKind::ArrayBindingPattern;
+}
+
+/// `a.b` or `a[b]`.
+pub fn is_access(kind: SyntaxKind) -> bool {
+  return kind == SyntaxKind::PropertyAccessExpression || kind == SyntaxKind::ElementAccessExpression;
+}
+
+/// `function () {}` or `() => {}`.
+pub fn is_function_value(kind: SyntaxKind) -> bool {
+  return kind == SyntaxKind::FunctionExpression || kind == SyntaxKind::ArrowFunction;
+}
+
+pub fn is_accessor(kind: SyntaxKind) -> bool {
+  return kind == SyntaxKind::GetAccessor || kind == SyntaxKind::SetAccessor;
+}
+
+pub fn is_method_or_accessor(kind: SyntaxKind) -> bool {
+  return kind == SyntaxKind::MethodDeclaration || is_accessor(kind);
+}
+
+/// A string without parts that are computed, in quotes or backticks.
+pub fn is_string_literal(kind: SyntaxKind) -> bool {
+  return kind == SyntaxKind::StringLiteral || kind == SyntaxKind::NoSubstitutionTemplateLiteral;
+}
+
+pub fn is_string_or_number(kind: SyntaxKind) -> bool {
+  return is_string_literal(kind) || kind == SyntaxKind::NumericLiteral;
+}
+
+pub fn is_boolean_literal(kind: SyntaxKind) -> bool {
+  return kind == SyntaxKind::TrueKeyword || kind == SyntaxKind::FalseKeyword;
+}
+
+pub fn is_for_in_or_of(kind: SyntaxKind) -> bool {
+  return kind == SyntaxKind::ForInStatement || kind == SyntaxKind::ForOfStatement;
+}
+
+/// `&&`, `||` or `??`, which may not compute their right side.
+pub fn is_logical_operator(kind: SyntaxKind) -> bool {
+  return kind == SyntaxKind::AmpersandAmpersandToken || kind == SyntaxKind::BarBarToken || kind == SyntaxKind::QuestionQuestionToken;
+}
+
+/// `&&=`, `||=` or `??=`.
+pub fn is_logical_assignment(kind: SyntaxKind) -> bool {
+  return kind == SyntaxKind::AmpersandAmpersandEqualsToken || kind == SyntaxKind::BarBarEqualsToken || kind == SyntaxKind::QuestionQuestionEqualsToken;
+}
+
+/// `++` or `--`.
+pub fn is_step_operator(kind: SyntaxKind) -> bool {
+  return kind == SyntaxKind::PlusPlusToken || kind == SyntaxKind::MinusMinusToken;
+}
+
+/// A function, method, constructor or accessor, which can have a body.
+pub fn is_function_declaration(kind: SyntaxKind) -> bool {
+  return kind == SyntaxKind::FunctionDeclaration || kind == SyntaxKind::Constructor || is_method_or_accessor(kind) || is_function_value(kind);
+}
+
+/// Everything with parameters: functions, and the types and signatures of functions.
+pub fn is_function_like(kind: SyntaxKind) -> bool {
+  let is_signature = kind == SyntaxKind::MethodSignature || kind == SyntaxKind::CallSignature || kind == SyntaxKind::ConstructSignature || kind == SyntaxKind::IndexSignature;
+  return is_function_declaration(kind) || is_signature || kind == SyntaxKind::FunctionType || kind == SyntaxKind::ConstructorType;
+}
+
+/// What can stand between the braces of a class.
+pub fn is_class_member(kind: SyntaxKind) -> bool {
+  return kind == SyntaxKind::Constructor || kind == SyntaxKind::PropertyDeclaration || is_method_or_accessor(kind) || kind == SyntaxKind::IndexSignature || kind == SyntaxKind::ClassStaticBlockDeclaration || kind == SyntaxKind::SemicolonClassElement;
+}
+
+/// A statement that declares something, other than `var`, `let` and `const`.
+pub fn is_declaration_statement(kind: SyntaxKind) -> bool {
+  let declares_value = kind == SyntaxKind::FunctionDeclaration || kind == SyntaxKind::MissingDeclaration || kind == SyntaxKind::ClassDeclaration || kind == SyntaxKind::EnumDeclaration || kind == SyntaxKind::ModuleDeclaration;
+  let declares_type = kind == SyntaxKind::InterfaceDeclaration || kind == SyntaxKind::TypeAliasDeclaration || kind == SyntaxKind::JSTypeAliasDeclaration;
+  let imports = kind == SyntaxKind::ImportDeclaration || kind == SyntaxKind::JSImportDeclaration || kind == SyntaxKind::ImportEqualsDeclaration;
+  let exports = kind == SyntaxKind::ExportDeclaration || kind == SyntaxKind::ExportAssignment || kind == SyntaxKind::NamespaceExportDeclaration;
+  return declares_value || declares_type || imports || exports;
+}
+
+pub fn is_statement(kind: SyntaxKind) -> bool {
+  return kind.code() >= FIRST_STATEMENT && kind.code() <= LAST_STATEMENT;
+}
+
+/// `(a)` gives `a`.
+pub fn skip_parentheses(tree: &Tree, node: Node) -> Node {
+  let mut inner = node;
+  while tree.is(inner, SyntaxKind::ParenthesizedExpression) {
+    inner = tree.expression(inner);
+  }
+  return inner;
+}
+
+/// The operator of a binary expression, or `Unknown` for other nodes.
+pub fn binary_operator(tree: &Tree, node: Node) -> SyntaxKind {
+  if !tree.is(node, SyntaxKind::BinaryExpression) {
+    return SyntaxKind::Unknown;
+  }
+  return tree.kind(tree.operator_token(node));
+}
+
+/// A binary expression with `&&`, `||` or `??`, also after `!` or in parentheses.
+pub fn is_logical_expression(tree: &Tree, node: Node) -> bool {
+  let mut inner = node;
+  while true {
+    if tree.is(inner, SyntaxKind::ParenthesizedExpression) {
+      inner = tree.expression(inner);
+    } else if is_negation(tree, inner) {
+      inner = tree.operand(inner);
+    } else {
+      break;
+    }
+  }
+  return is_logical_operator(binary_operator(tree, inner));
+}
+
+/// `!a`
+pub fn is_negation(tree: &Tree, node: Node) -> bool {
+  return tree.is(node, SyntaxKind::PrefixUnaryExpression) && tree.token(node) == SyntaxKind::ExclamationToken;
+}
+
+/// `++a`, `a++`, `--a` or `a--`.
+pub fn is_step(tree: &Tree, node: Node) -> bool {
+  let kind = tree.kind(node);
+  return (kind == SyntaxKind::PrefixUnaryExpression || kind == SyntaxKind::PostfixUnaryExpression) && is_step_operator(tree.token(node));
+}
+
+/// `+1` or `-1`.
+pub fn is_signed_number(tree: &Tree, node: Node) -> bool {
+  if !tree.is(node, SyntaxKind::PrefixUnaryExpression) || !tree.is(tree.operand(node), SyntaxKind::NumericLiteral) {
+    return false;
+  }
+  return tree.token(node) == SyntaxKind::PlusToken || tree.token(node) == SyntaxKind::MinusToken;
+}
+
+/// `[a, b] = c` or `{ a, b } = c`.
+pub fn is_destructuring_assignment(tree: &Tree, node: Node) -> bool {
+  if binary_operator(tree, node) != SyntaxKind::EqualsToken {
+    return false;
+  }
+  let target = tree.left(node);
+  return tree.is(target, SyntaxKind::ObjectLiteralExpression) || tree.is(target, SyntaxKind::ArrayLiteralExpression);
+}
+
+/// The assignment, `++`, `--`, `for..in` or `for..of` that gives `node` a value, or none.
+pub fn assignment_to(tree: &Tree, node: Node) -> Node {
+  let mut target = node;
+  while true {
+    let parent = tree.parent(target);
+    let kind = tree.kind(parent);
+    if kind == SyntaxKind::BinaryExpression {
+      let assigns = is_assignment_operator(binary_operator(tree, parent)) && tree.left(parent) == target;
+      return if assigns { parent } else { Node::none() };
+    }
+    if kind == SyntaxKind::PrefixUnaryExpression || kind == SyntaxKind::PostfixUnaryExpression {
+      return if is_step_operator(tree.token(parent)) { parent } else { Node::none() };
+    }
+    if is_for_in_or_of(kind) {
+      return if tree.initializer(parent) == target { parent } else { Node::none() };
+    }
+    if kind == SyntaxKind::ParenthesizedExpression || kind == SyntaxKind::ArrayLiteralExpression || kind == SyntaxKind::SpreadElement || kind == SyntaxKind::NonNullExpression {
+      target = parent;
+    } else if kind == SyntaxKind::SpreadAssignment {
+      target = tree.parent(parent);
+    } else if kind == SyntaxKind::ShorthandPropertyAssignment && tree.name(parent) == target || kind == SyntaxKind::PropertyAssignment && tree.name(parent) != target {
+      target = tree.parent(parent);
+    } else {
+      return Node::none();
+    }
+  }
+  return Node::none();
+}
+
+/// A name, or names with dots between them.
+pub fn is_entity_name(tree: &Tree, node: Node) -> bool {
+  let mut inner = node;
+  while tree.is(inner, SyntaxKind::PropertyAccessExpression) && tree.is(tree.name(inner), SyntaxKind::Identifier) {
+    inner = tree.expression(inner);
+  }
+  return tree.is(inner, SyntaxKind::Identifier);
+}
+
+/// A name that can also start with `this`, `super` or `import.meta`, as in `this.assert`.
+pub fn is_dotted_name(tree: &Tree, node: Node) -> bool {
+  let mut inner = node;
+  while tree.is(inner, SyntaxKind::PropertyAccessExpression) || tree.is(inner, SyntaxKind::ParenthesizedExpression) {
+    inner = tree.expression(inner);
+  }
+  let kind = tree.kind(inner);
+  return kind == SyntaxKind::Identifier || kind == SyntaxKind::ThisKeyword || kind == SyntaxKind::SuperKeyword || kind == SyntaxKind::MetaProperty;
+}
+
+/// The node of the member in `a.b`, `a["b"]` or `a[1]`, or none if it must be computed.
+pub fn accessed_name(tree: &Tree, node: Node) -> Node {
+  if tree.is(node, SyntaxKind::PropertyAccessExpression) {
+    let name = tree.name(node);
+    return if tree.is(name, SyntaxKind::Identifier) { name } else { Node::none() };
+  }
+  let argument = skip_parentheses(tree, tree.argument_expression(node));
+  return if is_string_or_number(tree.kind(argument)) { argument } else { Node::none() };
+}
+
+/// The call of a function where it is written, as in `(function () {})()`, or none.
+pub fn immediate_call(tree: &Tree, function: Node) -> Node {
+  if !is_function_value(tree.kind(function)) {
+    return Node::none();
+  }
+  let mut callee = function;
+  let mut parent = tree.parent(function);
+  while tree.is(parent, SyntaxKind::ParenthesizedExpression) {
+    callee = parent;
+    parent = tree.parent(parent);
+  }
+  let is_called = tree.is(parent, SyntaxKind::CallExpression) && tree.expression(parent) == callee;
+  return if is_called { parent } else { Node::none() };
+}
+
+/// The innermost class that `node` is in, or none.
+pub fn class_around(tree: &Tree, node: Node) -> Node {
+  let mut outer = tree.parent(node);
+  while outer.exists() && !is_class(tree.kind(outer)) {
+    outer = tree.parent(outer);
+  }
+  return outer;
+}

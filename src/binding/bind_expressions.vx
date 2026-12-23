@@ -1,0 +1,453 @@
+// The ways through expressions: `&&`, `||`, `??`, `?.` and `? :` skip parts, and assignments and some
+// calls are steps of their own.
+import std::vec;
+import tsvx::binding::bind_statements;
+import tsvx::binding::binder;
+import tsvx::binding::flow;
+import tsvx::binding::narrowing;
+import tsvx::binding::node_tables;
+import tsvx::syntax::kind;
+import tsvx::syntax::kind_groups;
+import tsvx::syntax::known_names;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::optional_chains;
+import tsvx::syntax::tree;
+import tsvx::text::names;
+
+pkg fn bind_expression_flow(b: &mut Binder, node: Node) -> void {
+  match b.file.tree.kind(node) {
+    SyntaxKind::PrefixUnaryExpression => {
+      bind_unary(b, node);
+    },
+    SyntaxKind::PostfixUnaryExpression => {
+      bind_unary(b, node);
+    },
+    SyntaxKind::BinaryExpression => {
+      bind_binary(b, node);
+    },
+    SyntaxKind::ConditionalExpression => {
+      bind_conditional(b, node);
+    },
+    SyntaxKind::DeleteExpression => {
+      b.bind_children(node);
+      let operand = b.file.tree.expression(node);
+      if b.file.tree.is(operand, SyntaxKind::PropertyAccessExpression) {
+        note_assignment(b, operand);
+      }
+    },
+    SyntaxKind::CallExpression => {
+      bind_call(b, node);
+    },
+    _ => {
+      if is_optional_chain(&b.file.tree, node) {
+        bind_whole_chain(b, node);
+      } else {
+        b.bind_children(node);
+      }
+    }
+  }
+}
+
+/// Binds a value that decides where the program goes on: at one label when it is true, and at another
+/// one when it is false. Without a value, it goes on as if there were `true`.
+pkg fn bind_condition(b: &mut Binder, node: Node, true_to: Flow, false_to: Flow) -> void {
+  bind_with_targets(b, node, true_to, false_to);
+  let tree = &b.file.tree;
+  let is_logical = is_logical_assignment(binary_operator(tree, skip_parentheses(tree, node))) || is_logical_expression(tree, node);
+  // Those have added the ways to the labels themselves.
+  if !is_logical && !(is_optional_chain(tree, node) && is_outermost_optional_chain(tree, node)) {
+    split(b, node, true_to, false_to);
+  }
+}
+
+/// Binds a value, where the parts of a logical expression in it can lead to the labels.
+fn bind_with_targets(b: &mut Binder, node: Node, true_to: Flow, false_to: Flow) -> void {
+  let old_true = b.true_to;
+  let old_false = b.false_to;
+  b.true_to = true_to;
+  b.false_to = false_to;
+  b.bind(node);
+  b.true_to = old_true;
+  b.false_to = old_false;
+}
+
+/// Adds the ways to both labels, with what is known when `node` is true and when it is false.
+fn split(b: &mut Binder, node: Node, true_to: Flow, false_to: Flow) -> void {
+  let when_true = condition_step(b, node, true);
+  b.flows.add_way(true_to, when_true);
+  let when_false = condition_step(b, node, false);
+  b.flows.add_way(false_to, when_false);
+}
+
+/// The step after a condition that was true or false.
+fn condition_step(b: &mut Binder, node: Node, is_true: bool) -> Flow {
+  let flow = b.flow;
+  if b.flows.is_unreachable(flow) {
+    return flow;
+  }
+  if !node.exists() {
+    return if is_true { flow } else { b.flows.unreachable };
+  }
+  let tree = &b.file.tree;
+  let is_never = tree.is(node, if is_true {
+    SyntaxKind::FalseKeyword
+  } else {
+    SyntaxKind::TrueKeyword
+  });
+  if is_never && !is_before_question_dot(tree, node) && binary_operator(tree, tree.parent(node)) != SyntaxKind::QuestionQuestionToken {
+    return b.flows.unreachable;
+  }
+  if !can_narrow(tree, node) {
+    return flow;
+  }
+  b.flows.note_use(flow);
+  return b.flows.add(if is_true { FLOW_TRUE_CONDITION } else { FLOW_FALSE_CONDITION }, node, flow);
+}
+
+/// Adds a step that changes a variable, a member or an array.
+fn note_change(b: &mut Binder, flags: i32, node: Node) -> void {
+  b.flows.note_use(b.flow);
+  b.saw_effect = true;
+  let step = b.flows.add(flags, node, b.flow);
+  if b.error_to.exists() {
+    b.flows.add_way(b.error_to, step);
+  }
+  b.flow = step;
+}
+
+/// Adds a step for a call.
+fn add_call(b: &mut Binder, node: Node) -> void {
+  b.flows.note_use(b.flow);
+  b.saw_effect = true;
+  let step = b.flows.add(FLOW_CALL, node, b.flow);
+  b.flow = step;
+}
+
+/// Adds a step for a call whose result is not used, because it may check something for the code after
+/// it. The type checker can only tell for functions that are called by their name.
+pkg fn note_call(b: &mut Binder, node: Node) -> void {
+  let callee = b.file.tree.expression(node);
+  if b.file.tree.is(node, SyntaxKind::CallExpression) && !b.file.tree.is(callee, SyntaxKind::SuperKeyword) && is_dotted_name(&b.file.tree, callee) {
+    add_call(b, node);
+  }
+}
+
+/// Adds the steps for the variables and members that get a value when `target` is the left side of an
+/// assignment.
+pkg fn note_assignment(b: &mut Binder, target: Node) -> void {
+  let kind = b.file.tree.kind(target);
+  if kind == SyntaxKind::ArrayLiteralExpression {
+    let elements = b.file.tree.elements(target);
+    for i in 0..b.file.tree.count(elements) {
+      let element = b.file.tree.item(elements, i);
+      if b.file.tree.is(element, SyntaxKind::SpreadElement) {
+        note_assignment(b, b.file.tree.expression(element));
+      } else {
+        note_pattern_part(b, element);
+      }
+    }
+  } else if kind == SyntaxKind::ObjectLiteralExpression {
+    let properties = b.file.tree.properties(target);
+    for i in 0..b.file.tree.count(properties) {
+      let property = b.file.tree.item(properties, i);
+      let property_kind = b.file.tree.kind(property);
+      if property_kind == SyntaxKind::PropertyAssignment {
+        note_pattern_part(b, b.file.tree.initializer(property));
+      } else if property_kind == SyntaxKind::ShorthandPropertyAssignment {
+        note_assignment(b, b.file.tree.name(property));
+      } else if property_kind == SyntaxKind::SpreadAssignment {
+        note_assignment(b, b.file.tree.expression(property));
+      }
+    }
+  } else if is_reference(&b.file.tree, target) {
+    note_change(b, FLOW_ASSIGNMENT, target);
+  }
+}
+
+/// A part of a pattern, which can have a default value, as in `[a = 1] = b`.
+fn note_pattern_part(b: &mut Binder, node: Node) -> void {
+  let has_default = binary_operator(&b.file.tree, node) == SyntaxKind::EqualsToken;
+  note_assignment(b, if has_default { b.file.tree.left(node) } else { node });
+}
+
+fn bind_unary(b: &mut Binder, node: Node) -> void {
+  if is_negation(&b.file.tree, node) {
+    // `!a` is true when `a` is false.
+    bind_with_targets(b, b.file.tree.operand(node), b.false_to, b.true_to);
+    return;
+  }
+  b.bind_children(node);
+  if is_step(&b.file.tree, node) {
+    note_assignment(b, b.file.tree.operand(node));
+  }
+}
+
+fn bind_binary(b: &mut Binder, node: Node) -> void {
+  if is_destructuring_assignment(&b.file.tree, node) {
+    bind_destructuring(b, node);
+    return;
+  }
+  let operator = binary_operator(&b.file.tree, node);
+  if is_logical_operator(operator) || is_logical_assignment(operator) {
+    if is_outermost_logical(&b.file.tree, node) {
+      let end = b.flows.add_label(FLOW_BRANCH_LABEL);
+      let flow = b.flow;
+      let saw_effect = b.saw_effect;
+      b.saw_effect = false;
+      bind_logical(b, node, end, end);
+      join_after(b, end, flow, saw_effect);
+    } else {
+      bind_logical(b, node, b.true_to, b.false_to);
+    }
+    return;
+  }
+  let left = b.file.tree.left(node);
+  let right = b.file.tree.right(node);
+  b.bind(left);
+  b.bind(b.file.tree.type_node(node));
+  if operator == SyntaxKind::CommaToken {
+    note_call(b, left);
+  }
+  b.bind(b.file.tree.operator_token(node));
+  b.bind(right);
+  if operator == SyntaxKind::CommaToken {
+    note_call(b, right);
+  }
+  if is_assignment_operator(operator) && !assignment_to(&b.file.tree, node).exists() {
+    note_assignment(b, left);
+    let is_element = operator == SyntaxKind::EqualsToken && b.file.tree.is(left, SyntaxKind::ElementAccessExpression);
+    if is_element && is_narrowed_operand(&b.file.tree, b.file.tree.expression(left)) {
+      note_change(b, FLOW_ARRAY_MUTATION, node);
+    }
+  }
+}
+
+/// Goes on after an expression that can skip a part of itself. When nothing in it was a step that
+/// matters, the code after it is as if the expression were not there.
+fn join_after(b: &mut Binder, end: Flow, before: Flow, saw_effect: bool) -> void {
+  if b.saw_effect {
+    continue_at(b, end);
+  } else {
+    b.flow = before;
+  }
+  b.saw_effect = b.saw_effect || saw_effect;
+}
+
+/// Whether the result of a logical expression is used as a value, and not to decide where the
+/// expression or statement around it goes on.
+fn is_outermost_logical(tree: &Tree, node: Node) -> bool {
+  let mut inner = node;
+  let mut parent = tree.parent(node);
+  while tree.is(parent, SyntaxKind::ParenthesizedExpression) || is_negation(tree, parent) {
+    inner = parent;
+    parent = tree.parent(parent);
+  }
+  let kind = tree.kind(parent);
+  let has_condition = kind == SyntaxKind::IfStatement || kind == SyntaxKind::WhileStatement || kind == SyntaxKind::DoStatement;
+  let is_condition = has_condition && tree.expression(parent) == inner || tree.condition(parent) == inner;
+  let is_in_chain = is_optional_chain(tree, parent) && tree.expression(parent) == inner;
+  return !is_condition && !is_in_chain && !is_logical_expression(tree, parent);
+}
+
+fn bind_logical(b: &mut Binder, node: Node, true_to: Flow, false_to: Flow) -> void {
+  let operator = binary_operator(&b.file.tree, node);
+  let left = b.file.tree.left(node);
+  let right = b.file.tree.right(node);
+  let before_right = b.flows.add_label(FLOW_BRANCH_LABEL);
+  let is_and = operator == SyntaxKind::AmpersandAmpersandToken || operator == SyntaxKind::AmpersandAmpersandEqualsToken;
+  if is_and {
+    bind_condition(b, left, before_right, false_to);
+  } else {
+    bind_condition(b, left, true_to, before_right);
+  }
+  continue_at(b, before_right);
+  b.bind(b.file.tree.operator_token(node));
+  if is_logical_assignment(operator) {
+    bind_with_targets(b, right, true_to, false_to);
+    note_assignment(b, left);
+    split(b, node, true_to, false_to);
+  } else {
+    bind_condition(b, right, true_to, false_to);
+  }
+}
+
+/// `[a, b] = c`. The right side of a whole assignment comes last here, although the program computes it
+/// first. In a pattern, `= c` is a default value, and comes before the name that gets it.
+fn bind_destructuring(b: &mut Binder, node: Node) -> void {
+  let left = b.file.tree.left(node);
+  let is_default = b.in_pattern;
+  if is_default {
+    b.in_pattern = false;
+    b.bind(b.file.tree.operator_token(node));
+    b.bind(b.file.tree.right(node));
+  }
+  b.in_pattern = true;
+  b.bind(left);
+  b.bind(b.file.tree.type_node(node));
+  if !is_default {
+    b.in_pattern = false;
+    b.bind(b.file.tree.operator_token(node));
+    b.bind(b.file.tree.right(node));
+  }
+  note_assignment(b, left);
+}
+
+fn bind_conditional(b: &mut Binder, node: Node) -> void {
+  let true_label = b.flows.add_label(FLOW_BRANCH_LABEL);
+  let false_label = b.flows.add_label(FLOW_BRANCH_LABEL);
+  let end = b.flows.add_label(FLOW_BRANCH_LABEL);
+  let flow = b.flow;
+  let saw_effect = b.saw_effect;
+  b.saw_effect = false;
+  bind_condition(b, b.file.tree.condition(node), true_label, false_label);
+  continue_at(b, true_label);
+  b.bind(b.file.tree.question_token(node));
+  b.bind(b.file.tree.when_true(node));
+  go_to(b, end);
+  continue_at(b, false_label);
+  b.bind(b.file.tree.colon_token(node));
+  b.bind(b.file.tree.when_false(node));
+  go_to(b, end);
+  join_after(b, end, flow, saw_effect);
+}
+
+fn bind_call(b: &mut Binder, node: Node) -> void {
+  let callee = b.file.tree.expression(node);
+  if is_optional_chain(&b.file.tree, node) {
+    bind_whole_chain(b, node);
+  } else if is_function_value(b.file.tree.kind(skip_parentheses(&b.file.tree, callee))) {
+    // The arguments are computed before the function that is called at once runs.
+    b.bind_list(b.file.tree.type_arguments(node));
+    b.bind_list(b.file.tree.arguments(node));
+    b.bind(callee);
+  } else {
+    b.bind_children(node);
+    if b.file.tree.is(callee, SyntaxKind::SuperKeyword) {
+      add_call(b, node);
+    }
+  }
+  // `list.push(..)` can change what is known about the elements of a list.
+  if b.file.tree.is(callee, SyntaxKind::PropertyAccessExpression) {
+    let name = b.file.tree.name(callee);
+    let text = b.file.tree.text(name);
+    let changes = b.file.tree.is(name, SyntaxKind::Identifier) && (text.is(NAME_PUSH) || text.is(NAME_UNSHIFT));
+    if changes && is_narrowed_operand(&b.file.tree, b.file.tree.expression(callee)) {
+      note_change(b, FLOW_ARRAY_MUTATION, node);
+    }
+  }
+}
+
+/// Binds a chain with `?.` whose result is a value.
+fn bind_whole_chain(b: &mut Binder, node: Node) -> void {
+  if !is_outermost_logical(&b.file.tree, node) {
+    bind_chain(b, node, b.true_to, b.false_to);
+    return;
+  }
+  let end = b.flows.add_label(FLOW_BRANCH_LABEL);
+  let flow = b.flow;
+  let saw_effect = b.saw_effect;
+  bind_chain(b, node, end, end);
+  join_after(b, end, flow, saw_effect);
+}
+
+/// `a?.b.c` is like `a && a.b.c`: the part before the `?.` is a condition, and the rest runs only when
+/// that is not `undefined`.
+fn bind_chain(b: &mut Binder, node: Node, true_to: Flow, false_to: Flow) -> void {
+  let object = b.file.tree.expression(node);
+  let is_root = is_optional_chain_root(&b.file.tree, node);
+  let mut after_object = true_to;
+  if is_root {
+    after_object = b.flows.add_label(FLOW_BRANCH_LABEL);
+  }
+  bind_with_targets(b, object, after_object, false_to);
+  if ends_chain(&b.file.tree, object) {
+    split(b, object, after_object, false_to);
+  }
+  if is_root {
+    continue_at(b, after_object);
+  }
+  let old_true = b.true_to;
+  let old_false = b.false_to;
+  b.true_to = true_to;
+  b.false_to = false_to;
+  bind_after_object(b, node);
+  b.true_to = old_true;
+  b.false_to = old_false;
+  if is_outermost_optional_chain(&b.file.tree, node) {
+    split(b, node, true_to, false_to);
+  }
+}
+
+/// Whether the node is a value of its own for the chain that it is in.
+fn ends_chain(tree: &Tree, node: Node) -> bool {
+  return !is_optional_chain(tree, node) || is_outermost_optional_chain(tree, node);
+}
+
+/// Binds a node of a chain without the part before the `?.` or the dot.
+fn bind_after_object(b: &mut Binder, node: Node) -> void {
+  b.bind(b.file.tree.question_dot_token(node));
+  if b.file.tree.is(node, SyntaxKind::PropertyAccessExpression) {
+    b.bind(b.file.tree.name(node));
+  } else if b.file.tree.is(node, SyntaxKind::ElementAccessExpression) {
+    b.bind(b.file.tree.argument_expression(node));
+  } else if b.file.tree.is(node, SyntaxKind::CallExpression) {
+    b.bind_list(b.file.tree.type_arguments(node));
+    b.bind_list(b.file.tree.arguments(node));
+  }
+}
+
+// Variables and parameters.
+
+pkg fn bind_variable_flow(b: &mut Binder, node: Node) -> void {
+  b.bind_children(node);
+  let statement = b.file.tree.parent(b.file.tree.parent(node));
+  if b.file.tree.initializer(node).exists() || is_for_in_or_of(b.file.tree.kind(statement)) {
+    note_variable(b, node);
+  }
+}
+
+/// Adds the steps for the names that a declaration with a value gives that value to.
+fn note_variable(b: &mut Binder, node: Node) -> void {
+  let name = b.file.tree.name(node);
+  if !is_binding_pattern(b.file.tree.kind(name)) {
+    note_change(b, FLOW_ASSIGNMENT, node);
+    return;
+  }
+  let elements = b.file.tree.elements(name);
+  for i in 0..b.file.tree.count(elements) {
+    note_variable(b, b.file.tree.item(elements, i));
+  }
+}
+
+/// The default value of a part of a pattern is computed before the names in the part get a value.
+pkg fn bind_binding_element_flow(b: &mut Binder, node: Node) -> void {
+  b.bind(b.file.tree.dot_dot_dot_token(node));
+  b.bind(b.file.tree.property_name(node));
+  bind_default(b, b.file.tree.initializer(node));
+  b.bind(b.file.tree.name(node));
+}
+
+pkg fn bind_parameter_flow(b: &mut Binder, node: Node) -> void {
+  b.bind_list(b.file.tree.modifiers(node));
+  b.bind(b.file.tree.dot_dot_dot_token(node));
+  b.bind(b.file.tree.question_token(node));
+  b.bind(b.file.tree.type_node(node));
+  bind_default(b, b.file.tree.initializer(node));
+  b.bind(b.file.tree.name(node));
+}
+
+/// Binds a default value, which the program may not need to compute.
+fn bind_default(b: &mut Binder, node: Node) -> void {
+  if !node.exists() {
+    return;
+  }
+  let before = b.flow;
+  b.bind(node);
+  if before == b.flows.unreachable || before == b.flow {
+    return;
+  }
+  let end = b.flows.add_label(FLOW_BRANCH_LABEL);
+  b.flows.add_way(end, before);
+  go_to(b, end);
+  continue_at(b, end);
+}

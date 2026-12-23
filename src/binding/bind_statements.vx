@@ -1,0 +1,391 @@
+// The ways through statements.
+import core::marker;
+import std::vec;
+import tsvx::binding::bind_expressions;
+import tsvx::binding::binder;
+import tsvx::binding::flow;
+import tsvx::binding::narrowing;
+import tsvx::binding::node_tables;
+import tsvx::syntax::kind;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::text::names;
+
+pkg fn bind_statement(b: &mut Binder, node: Node) -> void {
+  match b.file.tree.kind(node) {
+    SyntaxKind::WhileStatement => {
+      bind_while(b, node);
+    },
+    SyntaxKind::DoStatement => {
+      bind_do(b, node);
+    },
+    SyntaxKind::ForStatement => {
+      bind_for(b, node);
+    },
+    SyntaxKind::ForInStatement => {
+      bind_for_in_or_of(b, node);
+    },
+    SyntaxKind::ForOfStatement => {
+      bind_for_in_or_of(b, node);
+    },
+    SyntaxKind::IfStatement => {
+      bind_if(b, node);
+    },
+    SyntaxKind::ReturnStatement => {
+      b.bind(b.file.tree.expression(node));
+      if b.return_to.exists() {
+        b.flows.add_way(b.return_to, b.flow);
+      }
+      b.saw_return = true;
+      leave(b);
+    },
+    SyntaxKind::ThrowStatement => {
+      b.bind(b.file.tree.expression(node));
+      leave(b);
+    },
+    SyntaxKind::BreakStatement => {
+      bind_jump(b, node, true);
+    },
+    SyntaxKind::ContinueStatement => {
+      bind_jump(b, node, false);
+    },
+    SyntaxKind::TryStatement => {
+      bind_try(b, node);
+    },
+    SyntaxKind::SwitchStatement => {
+      bind_switch(b, node);
+    },
+    SyntaxKind::ExpressionStatement => {
+      let value = b.file.tree.expression(node);
+      b.bind(value);
+      note_call(b, value);
+    },
+    SyntaxKind::LabeledStatement => {
+      bind_labeled(b, node);
+    },
+    _ => {
+      b.bind_children(node);
+    }
+  }
+}
+
+/// Notes that the program does not get to what comes next.
+fn leave(b: &mut Binder) -> void {
+  b.stop();
+  b.saw_effect = true;
+}
+
+/// Makes a complete label the place where the program goes on.
+pkg fn continue_at(b: &mut Binder, label: Flow) -> void {
+  let next = b.flows.finish_label(label);
+  b.flow = next;
+}
+
+/// Adds the way from here to a label.
+pkg fn go_to(b: &mut Binder, label: Flow) -> void {
+  b.flows.add_way(label, b.flow);
+}
+
+/// Makes `continue outer` go to this label, when the loop is the statement of `outer:`.
+fn set_continue(b: &mut Binder, loop_node: Node, label: Flow) -> void {
+  let mut place = b.labels.len() - 1;
+  let mut parent = b.file.tree.parent(loop_node);
+  while place >= b.first_label && b.file.tree.is(parent, SyntaxKind::LabeledStatement) {
+    b.labels[place].continue_to = label;
+    place -= 1;
+    parent = b.file.tree.parent(parent);
+  }
+}
+
+/// Binds the statement that a loop repeats.
+fn bind_repeated(b: &mut Binder, statement: Node, break_to: Flow, continue_to: Flow) -> void {
+  let old_break = b.break_to;
+  let old_continue = b.continue_to;
+  b.break_to = break_to;
+  b.continue_to = continue_to;
+  b.bind(statement);
+  b.break_to = old_break;
+  b.continue_to = old_continue;
+}
+
+fn bind_while(b: &mut Binder, node: Node) -> void {
+  let start = b.flows.add_label(FLOW_LOOP_LABEL);
+  let body = b.flows.add_label(FLOW_BRANCH_LABEL);
+  let end = b.flows.add_label(FLOW_BRANCH_LABEL);
+  set_continue(b, node, start);
+  go_to(b, start);
+  b.flow = start;
+  bind_condition(b, b.file.tree.expression(node), body, end);
+  continue_at(b, body);
+  bind_repeated(b, b.file.tree.statement(node), end, start);
+  go_to(b, start);
+  continue_at(b, end);
+}
+
+fn bind_do(b: &mut Binder, node: Node) -> void {
+  let start = b.flows.add_label(FLOW_LOOP_LABEL);
+  let condition = b.flows.add_label(FLOW_BRANCH_LABEL);
+  let end = b.flows.add_label(FLOW_BRANCH_LABEL);
+  set_continue(b, node, condition);
+  go_to(b, start);
+  b.flow = start;
+  bind_repeated(b, b.file.tree.statement(node), end, condition);
+  go_to(b, condition);
+  continue_at(b, condition);
+  bind_condition(b, b.file.tree.expression(node), start, end);
+  continue_at(b, end);
+}
+
+fn bind_for(b: &mut Binder, node: Node) -> void {
+  b.bind(b.file.tree.initializer(node));
+  if b.is_unreachable() {
+    // A loop that nothing leads to would only have the way back from its own end, and never end.
+    b.bind(b.file.tree.condition(node));
+    b.bind(b.file.tree.statement(node));
+    b.bind(b.file.tree.incrementor(node));
+    return;
+  }
+  let start = b.flows.add_label(FLOW_LOOP_LABEL);
+  let body = b.flows.add_label(FLOW_BRANCH_LABEL);
+  let step = b.flows.add_label(FLOW_BRANCH_LABEL);
+  let end = b.flows.add_label(FLOW_BRANCH_LABEL);
+  set_continue(b, node, start);
+  go_to(b, start);
+  b.flow = start;
+  bind_condition(b, b.file.tree.condition(node), body, end);
+  continue_at(b, body);
+  bind_repeated(b, b.file.tree.statement(node), end, step);
+  go_to(b, step);
+  continue_at(b, step);
+  b.bind(b.file.tree.incrementor(node));
+  go_to(b, start);
+  continue_at(b, end);
+}
+
+fn bind_for_in_or_of(b: &mut Binder, node: Node) -> void {
+  let variable = b.file.tree.initializer(node);
+  b.bind(b.file.tree.expression(node));
+  if b.is_unreachable() {
+    // As in `bind_for`.
+    b.bind(variable);
+    b.bind(b.file.tree.statement(node));
+    return;
+  }
+  let start = b.flows.add_label(FLOW_LOOP_LABEL);
+  let end = b.flows.add_label(FLOW_BRANCH_LABEL);
+  set_continue(b, node, start);
+  go_to(b, start);
+  b.flow = start;
+  if b.file.tree.is(node, SyntaxKind::ForOfStatement) {
+    b.bind(b.file.tree.await_modifier(node));
+  }
+  go_to(b, end);
+  b.bind(variable);
+  if !b.file.tree.is(variable, SyntaxKind::VariableDeclarationList) {
+    note_assignment(b, variable);
+  }
+  bind_repeated(b, b.file.tree.statement(node), end, start);
+  go_to(b, start);
+  continue_at(b, end);
+}
+
+fn bind_if(b: &mut Binder, node: Node) -> void {
+  let then_label = b.flows.add_label(FLOW_BRANCH_LABEL);
+  let else_label = b.flows.add_label(FLOW_BRANCH_LABEL);
+  let end = b.flows.add_label(FLOW_BRANCH_LABEL);
+  bind_condition(b, b.file.tree.expression(node), then_label, else_label);
+  continue_at(b, then_label);
+  b.bind(b.file.tree.then_statement(node));
+  go_to(b, end);
+  continue_at(b, else_label);
+  b.bind(b.file.tree.else_statement(node));
+  go_to(b, end);
+  continue_at(b, end);
+}
+
+/// `break`, `continue`, or one of them with a label.
+fn bind_jump(b: &mut Binder, node: Node, is_break: bool) -> void {
+  let label = b.file.tree.label(node);
+  let mut target = if is_break { b.break_to } else { b.continue_to };
+  if label.exists() {
+    b.bind(label);
+    target = Flow::none();
+    let name = b.file.tree.text(label);
+    let mut place = b.labels.len() - 1;
+    while place >= b.first_label && b.labels[place].name != name {
+      place -= 1;
+    }
+    if place >= b.first_label {
+      b.labels[place].is_used = true;
+      target = if is_break { b.labels[place].break_to } else { b.labels[place].continue_to };
+    }
+  }
+  if target.exists() {
+    go_to(b, target);
+    leave(b);
+  }
+}
+
+fn bind_labeled(b: &mut Binder, node: Node) -> void {
+  let end = b.flows.add_label(FLOW_BRANCH_LABEL);
+  let label = b.file.tree.label(node);
+  b.labels.push(ActiveLabel {
+    name: b.file.tree.text(label),
+    break_to: end,
+    continue_to: Flow::none(),
+    is_used: false
+  });
+  b.bind(label);
+  b.bind(b.file.tree.statement(node));
+  let last = b.labels.len() - 1;
+  if !b.labels[last].is_used {
+    b.file.tree.add_flags(label, NODE_UNREACHABLE);
+  }
+  b.labels.truncate(last);
+  go_to(b, end);
+  continue_at(b, end);
+}
+
+/// Any code in a `try` can fail, but only the steps that change something matter for what comes
+/// after. So each of them leads to the label for errors, `error_to`, and so does the start.
+fn bind_try(b: &mut Binder, node: Node) -> void {
+  let old_return = b.return_to;
+  let old_error = b.error_to;
+  let catch_clause = b.file.tree.catch_clause(node);
+  let finally_block = b.file.tree.finally_block(node);
+  let end = b.flows.add_label(FLOW_BRANCH_LABEL);
+  let returned = b.flows.add_label(FLOW_BRANCH_LABEL);
+  let mut failed = b.flows.add_label(FLOW_BRANCH_LABEL);
+  if finally_block.exists() {
+    b.return_to = returned;
+  }
+  go_to(b, failed);
+  b.error_to = failed;
+  b.bind(b.file.tree.try_block(node));
+  go_to(b, end);
+  if catch_clause.exists() {
+    continue_at(b, failed);
+    // The code in the `catch` can fail too.
+    failed = b.flows.add_label(FLOW_BRANCH_LABEL);
+    go_to(b, failed);
+    b.error_to = failed;
+    b.bind(catch_clause);
+    go_to(b, end);
+  }
+  b.return_to = old_return;
+  b.error_to = old_error;
+  if finally_block.exists() {
+    bind_finally(b, finally_block, end, failed, returned);
+  } else {
+    continue_at(b, end);
+  }
+}
+
+/// The program gets to a `finally` in three ways: from the end of the other blocks, after an error, or
+/// by a `return`. The code in it must work for all of them. After it, the program goes on only if it
+/// came in the first way. So a `FLOW_REDUCE_LABEL` there leaves only that way to the `finally`.
+fn bind_finally(b: &mut Binder, block: Node, end: Flow, failed: Flow, returned: Flow) -> void {
+  let ended_ways = b.flows.ways(end);
+  let failed_ways = b.flows.ways(failed);
+  let returned_ways = b.flows.ways(returned);
+  let label = b.flows.add_label(FLOW_BRANCH_LABEL);
+  let others = b.flows.join(failed_ways, returned_ways);
+  let all = b.flows.join(ended_ways, others);
+  b.flows.set_ways(label, all);
+  b.flow = label;
+  b.bind(block);
+  if b.flows.is_unreachable(b.flow) {
+    b.stop();
+    return;
+  }
+  if b.return_to.exists() && returned_ways.exists() {
+    let way = b.flows.add_reduce_label(label, returned_ways, b.flow);
+    b.flows.add_way(b.return_to, way);
+  }
+  if b.error_to.exists() && failed_ways.exists() {
+    let way = b.flows.add_reduce_label(label, failed_ways, b.flow);
+    b.flows.add_way(b.error_to, way);
+  }
+  let mut next = b.flows.unreachable;
+  if ended_ways.exists() {
+    next = b.flows.add_reduce_label(label, ended_ways, b.flow);
+  }
+  b.flow = next;
+}
+
+fn bind_switch(b: &mut Binder, node: Node) -> void {
+  let end = b.flows.add_label(FLOW_BRANCH_LABEL);
+  let block = b.file.tree.case_block(node);
+  b.bind(b.file.tree.expression(node));
+  let old_break = b.break_to;
+  let old_before = b.before_clauses;
+  b.break_to = end;
+  let before = b.flow;
+  b.before_clauses = before;
+  b.bind(block);
+  go_to(b, end);
+  if !has_default_clause(&b.file.tree, block) {
+    // None of the clauses may be chosen.
+    let none = b.flows.add_switch_clause(b.before_clauses, node, 0, 0);
+    b.flows.add_way(end, none);
+  }
+  b.break_to = old_break;
+  b.before_clauses = old_before;
+  continue_at(b, end);
+}
+
+fn has_default_clause(tree: &Tree, block: Node) -> bool {
+  for clause in tree.items(tree.clauses(block)) {
+    if tree.is(clause, SyntaxKind::DefaultClause) {
+      return true;
+    }
+  }
+  return false;
+}
+
+pkg fn bind_case_block(b: &mut Binder, node: Node) -> void {
+  let statement = b.file.tree.parent(node);
+  let value = b.file.tree.expression(statement);
+  let narrows = b.file.tree.is(value, SyntaxKind::TrueKeyword) || can_narrow(&b.file.tree, value);
+  let clauses = b.file.tree.clauses(node);
+  let count = b.file.tree.count(clauses);
+  // The end of the clause before, when the program goes on from it.
+  let mut fall_through = b.flows.unreachable;
+  let mut i = 0;
+  while i < count {
+    // Clauses without statements belong to the next one that has some.
+    let first = i;
+    while i + 1 < count && b.file.tree.count(b.file.tree.statements(b.file.tree.item(clauses, i))) == 0 {
+      if fall_through == b.flows.unreachable {
+        b.start_clause();
+      }
+      b.bind(b.file.tree.item(clauses, i));
+      i += 1;
+    }
+    let label = b.flows.add_label(FLOW_BRANCH_LABEL);
+    let mut chosen = b.before_clauses;
+    if narrows {
+      chosen = b.flows.add_switch_clause(b.before_clauses, statement, first, i + 1);
+    }
+    b.flows.add_way(label, chosen);
+    b.flows.add_way(label, fall_through);
+    continue_at(b, label);
+    let clause = b.file.tree.item(clauses, i);
+    b.bind(clause);
+    fall_through = b.flow;
+    if !b.flows.is_unreachable(b.flow) && i != count - 1 {
+      b.nodes.set_end_flow(clause, b.flow);
+    }
+    i += 1;
+  }
+}
+
+pkg fn bind_clause(b: &mut Binder, node: Node) -> void {
+  // The value after `case` is computed before any clause is chosen.
+  let flow = b.flow;
+  b.start_clause();
+  b.bind(b.file.tree.expression(node));
+  b.flow = flow;
+  b.bind_list(b.file.tree.statements(node));
+}

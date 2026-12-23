@@ -296,6 +296,10 @@ impl Tree {
     self.records[node.number].flags |= flags;
   }
 
+  pub fn clear_flags(self: &mut Tree, node: Node, flags: i32) -> void {
+    self.records[node.number].flags &= flags ^ -1;
+  }
+
   pub fn set_flags(self: &mut Tree, node: Node, flags: i32) -> void {
     self.records[node.number].flags = flags;
   }
@@ -409,16 +413,40 @@ impl Tree {
     };
   }
 
-  /// The nodes that `node` holds, in the order of their fields.
-  pub fn children(self: &Tree, node: Node) -> Children {
-    let record = self.records[node.number];
-    return Children {
-      tree: self,
+  /// The way through the nodes that `node` holds, for `next_child`. It does not hold on to the tree,
+  /// so the tree can change between two steps.
+  pub fn walk(self: &Tree, node: Node) -> Walk {
+    let record = self.records.get_ref(node.number);
+    return Walk {
       slot: record.slots,
       last_slot: record.slots + slot_count(record.kind),
       item: 0,
       last_item: 0
     };
+  }
+
+  /// The next node on the way, or none at the end.
+  pub fn next_child(self: &Tree, walk: &mut Walk) -> Node {
+    while walk.item >= walk.last_item {
+      if walk.slot >= walk.last_slot {
+        return Node::none();
+      }
+      let value = self.slots[walk.slot];
+      walk.slot += 1;
+      if value > 0 {
+        return Node { number: value };
+      }
+      let list = self.lists[-value];
+      walk.item = list.first;
+      walk.last_item = list.first + list.count;
+    }
+    walk.item += 1;
+    return self.elements[walk.item - 1];
+  }
+
+  /// The nodes that `node` holds, in the order of their fields.
+  pub fn children(self: &Tree, node: Node) -> Children {
+    return Children { tree: self, walk: self.walk(node) };
   }
 
   pub fn left(self: &Tree, node: Node) -> Node {
@@ -834,9 +862,8 @@ impl Iterator for Items {
   }
 }
 
-/// The nodes that a node holds, one after the other.
-pub struct Children {
-  tree: &Tree,
+/// A way through the nodes that a node holds.
+pub struct Walk {
   slot: i32,
   last_slot: i32,
   // Places in `elements`, while a list is not finished.
@@ -844,27 +871,22 @@ pub struct Children {
   last_item: i32,
 }
 
+impl Copy for Walk {}
+
+/// The nodes that a node holds, one after the other.
+pub struct Children {
+  tree: &Tree,
+  walk: Walk,
+}
+
 impl Iterator for Children {
   type Item = Node;
 
   fn next(self: &mut Children) -> Option<Node> {
-    while true {
-      if self.item < self.last_item {
-        self.item += 1;
-        return Option<Node>::Some(self.tree.elements[self.item - 1]);
-      }
-      if self.slot >= self.last_slot {
-        return Option<Node>::None();
-      }
-      let value = self.tree.slots[self.slot];
-      self.slot += 1;
-      if value > 0 {
-        return Option<Node>::Some(Node { number: value });
-      }
-      let list = self.tree.lists[-value];
-      self.item = list.first;
-      self.last_item = list.first + list.count;
+    let child = self.tree.next_child(&mut self.walk);
+    if !child.exists() {
+      return Option<Node>::None();
     }
-    return Option<Node>::None();
+    return Option<Node>::Some(child);
   }
 }

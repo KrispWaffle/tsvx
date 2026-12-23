@@ -1,0 +1,436 @@
+// What the binder does with a node before it goes on to what is in it: giving declarations their
+// symbols, names their place in the ways through the code, and checking the rules of strict mode.
+import std::string;
+import std::vec;
+import tsvx::binding::bind_members;
+import tsvx::binding::bind_modules;
+import tsvx::binding::binder;
+import tsvx::binding::declare;
+import tsvx::binding::flow;
+import tsvx::binding::narrowing;
+import tsvx::binding::node_tables;
+import tsvx::binding::strict_mode;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::assigned_members;
+import tsvx::syntax::declarations;
+import tsvx::syntax::kind;
+import tsvx::syntax::known_names;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::text::names;
+import tsvx::text::number;
+
+pkg fn bind_node(b: &mut Binder, node: Node) -> void {
+  match b.file.tree.kind(node) {
+    SyntaxKind::Identifier => {
+      b.nodes.set_flow(node, b.flow);
+      check_identifier(b, node);
+    },
+    SyntaxKind::PrivateIdentifier => {
+      check_private_name(b, node);
+    },
+    SyntaxKind::ThisKeyword => {
+      b.saw_this = true;
+      b.nodes.set_flow(node, b.flow);
+    },
+    SyntaxKind::ThisType => {
+      b.saw_this = true;
+    },
+    SyntaxKind::SuperKeyword => {
+      b.nodes.set_flow(node, b.flow);
+    },
+    SyntaxKind::MetaProperty => {
+      b.nodes.set_flow(node, b.flow);
+    },
+    SyntaxKind::QualifiedName => {
+      if is_in_type_query(&b.file.tree, node) {
+        b.nodes.set_flow(node, b.flow);
+      }
+    },
+    SyntaxKind::PropertyAccessExpression => {
+      bind_access(b, node);
+    },
+    SyntaxKind::ElementAccessExpression => {
+      bind_access(b, node);
+    },
+    SyntaxKind::BinaryExpression => {
+      bind_assignment(b, node);
+      check_binary(b, node);
+    },
+    SyntaxKind::CallExpression => {
+      if b.file.tree.has_flag(node, NODE_JAVASCRIPT_FILE) {
+        bind_assignment(b, node);
+        if is_require_call(&b.file.tree, node) {
+          note_commonjs(b);
+        }
+      }
+    },
+    SyntaxKind::CatchClause => {
+      check_catch(b, node);
+    },
+    SyntaxKind::DeleteExpression => {
+      check_delete(b, node);
+    },
+    SyntaxKind::PrefixUnaryExpression => {
+      check_unary(b, node);
+    },
+    SyntaxKind::PostfixUnaryExpression => {
+      check_unary(b, node);
+    },
+    SyntaxKind::WithStatement => {
+      b.error_at_start(node, Message::X_with_statements_are_not_allowed_in_strict_mode);
+    },
+    SyntaxKind::LabeledStatement => {
+      check_label(b, node);
+    },
+    SyntaxKind::TypeParameter => {
+      bind_type_parameter(b, node);
+    },
+    SyntaxKind::Parameter => {
+      bind_parameter(b, node);
+    },
+    SyntaxKind::VariableDeclaration => {
+      bind_variable(b, node);
+    },
+    SyntaxKind::BindingElement => {
+      b.nodes.set_flow(node, b.flow);
+      bind_variable(b, node);
+    },
+    SyntaxKind::PropertyDeclaration => {
+      bind_property(b, node);
+    },
+    SyntaxKind::PropertySignature => {
+      bind_property(b, node);
+    },
+    SyntaxKind::PropertyAssignment => {
+      bind_member(b, node, SYMBOL_PROPERTY, NOT_WITH_PROPERTY);
+    },
+    SyntaxKind::ShorthandPropertyAssignment => {
+      bind_member(b, node, SYMBOL_PROPERTY, NOT_WITH_PROPERTY);
+    },
+    SyntaxKind::EnumMember => {
+      bind_member(b, node, SYMBOL_ENUM_MEMBER, NOT_WITH_ENUM_MEMBER);
+    },
+    SyntaxKind::MethodDeclaration => {
+      bind_method(b, node);
+    },
+    SyntaxKind::MethodSignature => {
+      bind_method(b, node);
+    },
+    SyntaxKind::GetAccessor => {
+      bind_member(b, node, SYMBOL_GET_ACCESSOR, NOT_WITH_GET_ACCESSOR);
+    },
+    SyntaxKind::SetAccessor => {
+      bind_member(b, node, SYMBOL_SET_ACCESSOR, NOT_WITH_SET_ACCESSOR);
+    },
+    SyntaxKind::Constructor => {
+      declare_here(b, node, SYMBOL_CONSTRUCTOR, SYMBOL_NONE);
+    },
+    SyntaxKind::CallSignature => {
+      declare_here(b, node, SYMBOL_SIGNATURE, SYMBOL_NONE);
+    },
+    SyntaxKind::ConstructSignature => {
+      declare_here(b, node, SYMBOL_SIGNATURE, SYMBOL_NONE);
+    },
+    SyntaxKind::IndexSignature => {
+      declare_here(b, node, SYMBOL_SIGNATURE, SYMBOL_NONE);
+    },
+    SyntaxKind::FunctionDeclaration => {
+      note_async(b, node);
+      check_declared_name(b, node);
+      declare_in_block(b, node, SYMBOL_FUNCTION, NOT_WITH_FUNCTION);
+    },
+    SyntaxKind::FunctionExpression => {
+      bind_function_value(b, node);
+    },
+    SyntaxKind::ArrowFunction => {
+      bind_function_value(b, node);
+    },
+    SyntaxKind::FunctionType => {
+      bind_function_type(b, node);
+    },
+    SyntaxKind::ConstructorType => {
+      bind_function_type(b, node);
+    },
+    SyntaxKind::TypeLiteral => {
+      declare_unnamed(b, node, SYMBOL_TYPE_LITERAL, Name::at(NAME_FOR_TYPE));
+    },
+    SyntaxKind::MappedType => {
+      declare_unnamed(b, node, SYMBOL_TYPE_LITERAL, Name::at(NAME_FOR_TYPE));
+    },
+    SyntaxKind::ObjectLiteralExpression => {
+      declare_unnamed(b, node, SYMBOL_OBJECT_LITERAL, Name::at(NAME_FOR_OBJECT));
+    },
+    SyntaxKind::JsxAttributes => {
+      declare_unnamed(b, node, SYMBOL_OBJECT_LITERAL, Name::at(NAME_FOR_JSX_ATTRIBUTES));
+    },
+    SyntaxKind::JsxAttribute => {
+      declare_here(b, node, SYMBOL_PROPERTY, NOT_WITH_PROPERTY);
+    },
+    SyntaxKind::ClassExpression => {
+      bind_class(b, node);
+    },
+    SyntaxKind::ClassDeclaration => {
+      bind_class(b, node);
+    },
+    SyntaxKind::InterfaceDeclaration => {
+      declare_in_block(b, node, SYMBOL_INTERFACE, NOT_WITH_INTERFACE);
+    },
+    SyntaxKind::TypeAliasDeclaration => {
+      declare_in_block(b, node, SYMBOL_TYPE_ALIAS, NOT_WITH_TYPE_ALIAS);
+    },
+    SyntaxKind::JSTypeAliasDeclaration => {
+      // Those at the top of the file wait until it is known whether the file is a module.
+      if !b.file.tree.is(b.block, SyntaxKind::SourceFile) {
+        declare_in_block(b, node, SYMBOL_TYPE_ALIAS, NOT_WITH_TYPE_ALIAS);
+      }
+    },
+    SyntaxKind::EnumDeclaration => {
+      if is_const_enum(&b.file.tree, node) {
+        declare_in_block(b, node, SYMBOL_CONST_ENUM, NOT_WITH_CONST_ENUM);
+      } else {
+        declare_in_block(b, node, SYMBOL_REGULAR_ENUM, NOT_WITH_REGULAR_ENUM);
+      }
+    },
+    SyntaxKind::ModuleDeclaration => {
+      bind_module_declaration(b, node);
+    },
+    SyntaxKind::ImportEqualsDeclaration => {
+      declare_here(b, node, SYMBOL_ALIAS, NOT_WITH_ALIAS);
+    },
+    SyntaxKind::NamespaceImport => {
+      declare_here(b, node, SYMBOL_ALIAS, NOT_WITH_ALIAS);
+    },
+    SyntaxKind::ImportSpecifier => {
+      declare_here(b, node, SYMBOL_ALIAS, NOT_WITH_ALIAS);
+    },
+    SyntaxKind::ExportSpecifier => {
+      declare_here(b, node, SYMBOL_ALIAS, NOT_WITH_ALIAS);
+    },
+    SyntaxKind::ImportClause => {
+      if b.file.tree.name(node).exists() {
+        declare_here(b, node, SYMBOL_ALIAS, NOT_WITH_ALIAS);
+      }
+    },
+    SyntaxKind::NamespaceExportDeclaration => {
+      bind_namespace_export(b, node);
+    },
+    SyntaxKind::ExportDeclaration => {
+      bind_export_declaration(b, node);
+    },
+    SyntaxKind::ExportAssignment => {
+      bind_export_assignment(b, node);
+    },
+    SyntaxKind::SourceFile => {
+      bind_file(b, node);
+    },
+    _ => {}
+  }
+}
+
+/// Whether a name is in `typeof a.b` as a type.
+fn is_in_type_query(tree: &Tree, node: Node) -> bool {
+  let mut outer = node;
+  while tree.is(outer, SyntaxKind::QualifiedName) {
+    outer = tree.parent(outer);
+  }
+  return tree.is(outer, SyntaxKind::TypeQuery);
+}
+
+fn bind_access(b: &mut Binder, node: Node) -> void {
+  if is_reference(&b.file.tree, node) {
+    b.nodes.set_flow(node, b.flow);
+  }
+}
+
+/// Notes that the file has an `async` function, for which older targets need a helper.
+fn note_async(b: &mut Binder, node: Node) -> void {
+  if !b.file.options.is_declaration && !b.file.tree.has_flag(node, NODE_AMBIENT) && is_async_function(&b.file.tree, node) {
+    b.file_flags |= NODE_HAS_ASYNC_FUNCTIONS;
+  }
+}
+
+/// `SYMBOL_OPTIONAL` for a member with `?` after its name.
+fn optional_flag(tree: &Tree, node: Node) -> i32 {
+  return if tree.is(tree.postfix_token(node), SyntaxKind::QuestionToken) {
+    SYMBOL_OPTIONAL
+  } else {
+    SYMBOL_NONE
+  };
+}
+
+fn bind_member(b: &mut Binder, node: Node, flags: i32, conflicts: i32) -> void {
+  note_async(b, node);
+  if is_member_of_expression(&b.file.tree, node) {
+    b.nodes.set_flow(node, b.flow);
+  }
+  if has_computed_name(&b.file.tree, node) {
+    declare_unnamed(b, node, flags, Name::at(NAME_FOR_COMPUTED));
+  } else {
+    declare_here(b, node, flags, conflicts);
+  }
+}
+
+fn bind_property(b: &mut Binder, node: Node) -> void {
+  let optional = optional_flag(&b.file.tree, node);
+  let is_accessor = b.file.tree.is(node, SyntaxKind::PropertyDeclaration) && has_modifier(&b.file.tree, node, MODIFIER_ACCESSOR);
+  if is_accessor {
+    bind_member(b, node, SYMBOL_ACCESSOR | optional, NOT_WITH_ACCESSOR);
+  } else {
+    bind_member(b, node, SYMBOL_PROPERTY | optional, NOT_WITH_PROPERTY);
+  }
+}
+
+fn bind_method(b: &mut Binder, node: Node) -> void {
+  let is_in_object = b.file.tree.is(node, SyntaxKind::MethodDeclaration) && b.file.tree.is(b.file.tree.parent(node), SyntaxKind::ObjectLiteralExpression);
+  let flags = SYMBOL_METHOD | optional_flag(&b.file.tree, node);
+  bind_member(b, node, flags, if is_in_object { SYMBOL_VALUE } else { NOT_WITH_METHOD });
+}
+
+fn bind_function_value(b: &mut Binder, node: Node) -> void {
+  note_async(b, node);
+  b.nodes.set_flow(node, b.flow);
+  let mut name = Name::at(NAME_FOR_FUNCTION);
+  let written = b.file.tree.name(node);
+  if written.exists() {
+    check_declared_name(b, node);
+    name = b.file.tree.text(written);
+  }
+  declare_unnamed(b, node, SYMBOL_FUNCTION, name);
+}
+
+/// The type `() => T` gets the same symbols as `{ (): T }`: one for the type, with a member for what
+/// can be called.
+fn bind_function_type(b: &mut Binder, node: Node) -> void {
+  let name = declared_name(b, node);
+  let signature = b.symbols.add(SYMBOL_SIGNATURE, name);
+  add_declaration(b, signature, node, SYMBOL_SIGNATURE);
+  let type_literal = b.symbols.add(SYMBOL_TYPE_LITERAL, Name::at(NAME_FOR_TYPE));
+  add_declaration(b, type_literal, node, SYMBOL_TYPE_LITERAL);
+  let members = b.symbols.members_for(type_literal);
+  b.symbols.put(members, name, signature);
+}
+
+fn bind_class(b: &mut Binder, node: Node) -> void {
+  check_declared_name(b, node);
+  if b.file.tree.is(node, SyntaxKind::ClassDeclaration) {
+    declare_in_block(b, node, SYMBOL_CLASS, NOT_WITH_CLASS);
+  } else {
+    let written = b.file.tree.name(node);
+    let name = if written.exists() { b.file.tree.text(written) } else { Name::at(NAME_FOR_CLASS) };
+    declare_unnamed(b, node, SYMBOL_CLASS, name);
+  }
+  // Every class has a static member `prototype`, which it cannot declare itself.
+  let class = b.nodes.symbol(node);
+  let name = Name::at(NAME_PROTOTYPE);
+  let prototype = b.symbols.add(SYMBOL_PROPERTY | SYMBOL_PROTOTYPE, name);
+  let exports = b.symbols.exports_for(class);
+  let declared = b.symbols.find(exports, name);
+  if declared.exists() {
+    let place = b.symbols.first_declaration(declared);
+    b.error_about(place, Message::Duplicate_identifier_0, b.file.names.bytes(name));
+  }
+  b.symbols.put(exports, name, prototype);
+  b.symbols.set_parent(prototype, class);
+}
+
+fn bind_type_parameter(b: &mut Binder, node: Node) -> void {
+  let parent = b.file.tree.parent(node);
+  if !b.file.tree.is(parent, SyntaxKind::InferType) {
+    declare_here(b, node, SYMBOL_TYPE_PARAMETER, NOT_WITH_TYPE_PARAMETER);
+    return;
+  }
+  let conditional = conditional_type_around(&b.file.tree, parent);
+  if conditional.exists() {
+    let locals = b.locals_for(conditional);
+    declare(b, locals, Symbol::none(), node, SYMBOL_TYPE_PARAMETER, NOT_WITH_TYPE_PARAMETER);
+  } else {
+    let name = declared_name(b, node);
+    declare_unnamed(b, node, SYMBOL_TYPE_PARAMETER, name);
+  }
+}
+
+/// The conditional type that `infer T` belongs to: the one that has it after its `extends`.
+fn conditional_type_around(tree: &Tree, node: Node) -> Node {
+  let mut inner = node;
+  while inner.exists() {
+    let parent = tree.parent(inner);
+    if tree.is(parent, SyntaxKind::ConditionalType) && tree.extends_type(parent) == inner {
+      return parent;
+    }
+    inner = parent;
+  }
+  return Node::none();
+}
+
+fn bind_variable(b: &mut Binder, node: Node) -> void {
+  let name = b.file.tree.name(node);
+  check_assigned_name(b, node, name);
+  if !name.exists() || is_binding_pattern(b.file.tree.kind(name)) {
+    return;
+  }
+  if is_required_variable(&b.file.tree, node) {
+    declare_here(b, node, SYMBOL_ALIAS, NOT_WITH_ALIAS);
+  } else if is_block_scoped(&b.file.tree, node) {
+    declare_in_block(b, node, SYMBOL_BLOCK_SCOPED_VARIABLE, NOT_WITH_BLOCK_SCOPED_VARIABLE);
+  } else {
+    // A part of the pattern of a parameter cannot share its name with another parameter.
+    let is_parameter = b.file.tree.is(root_declaration(&b.file.tree, node), SyntaxKind::Parameter);
+    let conflicts = if is_parameter {
+      NOT_WITH_PARAMETER
+    } else {
+      NOT_WITH_FUNCTION_SCOPED_VARIABLE
+    };
+    declare_here(b, node, SYMBOL_FUNCTION_SCOPED_VARIABLE, conflicts);
+  }
+}
+
+/// `const name = require("module")` in a JavaScript file, or a part of a pattern there.
+fn is_required_variable(tree: &Tree, node: Node) -> bool {
+  if !tree.has_flag(node, NODE_JAVASCRIPT_FILE) {
+    return false;
+  }
+  let variable = if tree.is(node, SyntaxKind::BindingElement) {
+    tree.parent(tree.parent(node))
+  } else {
+    node
+  };
+  if !tree.is(variable, SyntaxKind::VariableDeclaration) || tree.type_node(variable).exists() {
+    return false;
+  }
+  let statement = tree.parent(tree.parent(variable));
+  return !has_modifier(tree, statement, MODIFIER_EXPORT) && is_require_of_literal(tree, tree.initializer(variable));
+}
+
+fn bind_parameter(b: &mut Binder, node: Node) -> void {
+  check_declared_name(b, node);
+  let function = b.file.tree.parent(node);
+  if is_binding_pattern(b.file.tree.kind(b.file.tree.name(node))) {
+    let mut name = String::from_literal("__").to_bytes();
+    push_decimal(&mut name, place_of_parameter(&b.file.tree, function, node) as u64, 1);
+    let place_name = b.file.names.intern_all(&name);
+    declare_unnamed(b, node, SYMBOL_FUNCTION_SCOPED_VARIABLE, place_name);
+  } else {
+    declare_here(b, node, SYMBOL_FUNCTION_SCOPED_VARIABLE, NOT_WITH_PARAMETER);
+  }
+  if is_parameter_property(&b.file.tree, node) {
+    let class = b.nodes.symbol(b.file.tree.parent(function));
+    let members = b.symbols.members_for(class);
+    let is_optional = b.file.tree.question_token(node).exists();
+    let flags = if is_optional { SYMBOL_PROPERTY | SYMBOL_OPTIONAL } else { SYMBOL_PROPERTY };
+    declare(b, members, class, node, flags, NOT_WITH_PROPERTY);
+  }
+}
+
+fn place_of_parameter(tree: &Tree, function: Node, node: Node) -> i32 {
+  let parameters = tree.parameters(function);
+  let mut place = 0;
+  while tree.item(parameters, place) != node {
+    place += 1;
+  }
+  return place;
+}

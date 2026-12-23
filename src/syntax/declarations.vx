@@ -1,0 +1,262 @@
+// Questions about declarations: what they are called, and what their modifiers and `let` or `const`
+// say about them.
+import tsvx::syntax::assigned_members;
+import tsvx::syntax::kind;
+import tsvx::syntax::kind_groups;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::text::names;
+
+/// The `MODIFIER_..` flags of the words before a declaration.
+pub fn modifiers_of(tree: &Tree, node: Node) -> i32 {
+  let mut flags = MODIFIER_NONE;
+  for modifier in tree.items(tree.modifiers(node)) {
+    flags |= modifier_flag(tree.kind(modifier));
+  }
+  return flags;
+}
+
+pub fn has_modifier(tree: &Tree, node: Node, flags: i32) -> bool {
+  return modifiers_of(tree, node) & flags != 0;
+}
+
+/// The variable or parameter that a part of a pattern belongs to, or the node itself.
+pub fn root_declaration(tree: &Tree, node: Node) -> Node {
+  let mut root = node;
+  while tree.is(root, SyntaxKind::BindingElement) {
+    root = tree.parent(tree.parent(root));
+  }
+  return root;
+}
+
+/// Where the modifiers and flags of a variable are: the declaration itself, the list that it is in,
+/// and the statement around that.
+struct VariableParts {
+  declaration: Node,
+  list: Node,
+  statement: Node,
+}
+
+fn variable_parts(tree: &Tree, node: Node) -> VariableParts {
+  let declaration = root_declaration(tree, node);
+  let mut next = declaration;
+  let mut list = Node::none();
+  let mut statement = Node::none();
+  if tree.is(next, SyntaxKind::VariableDeclaration) {
+    next = tree.parent(next);
+  }
+  if tree.is(next, SyntaxKind::VariableDeclarationList) {
+    list = next;
+    next = tree.parent(next);
+  }
+  if tree.is(next, SyntaxKind::VariableStatement) {
+    statement = next;
+  }
+  return VariableParts {
+    declaration: declaration,
+    list: list,
+    statement: statement
+  };
+}
+
+/// The modifiers of a declaration. Those of a variable are before its `let` or `var`.
+pub fn all_modifiers_of(tree: &Tree, node: Node) -> i32 {
+  let parts = variable_parts(tree, node);
+  return modifiers_of(tree, parts.declaration) | modifiers_of(tree, parts.list) | modifiers_of(tree, parts.statement);
+}
+
+/// The `NODE_..` flags of a declaration. Those of a variable are also on its list, such as `NODE_LET`.
+pub fn all_flags_of(tree: &Tree, node: Node) -> i32 {
+  let parts = variable_parts(tree, node);
+  return tree.flags(parts.declaration) | tree.flags(parts.list) | tree.flags(parts.statement);
+}
+
+/// Whether the variable is from `let`, `const`, `using` or `catch`, and not from `var`.
+pub fn is_block_scoped(tree: &Tree, node: Node) -> bool {
+  if all_flags_of(tree, node) & NODE_BLOCK_SCOPED != 0 {
+    return true;
+  }
+  let root = root_declaration(tree, node);
+  return tree.is(root, SyntaxKind::VariableDeclaration) && tree.is(tree.parent(root), SyntaxKind::CatchClause);
+}
+
+/// Whether this is a member of the class itself, not of its objects.
+pub fn is_static(tree: &Tree, node: Node) -> bool {
+  let kind = tree.kind(node);
+  return kind == SyntaxKind::ClassStaticBlockDeclaration || is_class_member(kind) && has_modifier(tree, node, MODIFIER_STATIC);
+}
+
+/// `constructor(private name)`, which declares a member of the class too.
+pub fn is_parameter_property(tree: &Tree, node: Node) -> bool {
+  return tree.is(node, SyntaxKind::Parameter) && has_modifier(tree, node, MODIFIER_PARAMETER_PROPERTY) && tree.is(tree.parent(node), SyntaxKind::Constructor);
+}
+
+/// An `async` function with a body, and without `*`.
+pub fn is_async_function(tree: &Tree, node: Node) -> bool {
+  let kind = tree.kind(node);
+  let can_be_async = kind == SyntaxKind::FunctionDeclaration || is_function_value(kind) || kind == SyntaxKind::MethodDeclaration;
+  return can_be_async && tree.body(node).exists() && !tree.asterisk_token(node).exists() && has_modifier(tree, node, MODIFIER_ASYNC);
+}
+
+pub fn is_const_enum(tree: &Tree, node: Node) -> bool {
+  return all_modifiers_of(tree, node) & MODIFIER_CONST != 0;
+}
+
+/// `declare global`
+pub fn is_global_augmentation(tree: &Tree, node: Node) -> bool {
+  return tree.is(node, SyntaxKind::ModuleDeclaration) && tree.token(node) == SyntaxKind::GlobalKeyword;
+}
+
+/// `declare module "name"` or `declare global`.
+pub fn is_ambient_module(tree: &Tree, node: Node) -> bool {
+  return tree.is(node, SyntaxKind::ModuleDeclaration) && (tree.is(tree.name(node), SyntaxKind::StringLiteral) || is_global_augmentation(tree, node));
+}
+
+/// The method or accessor of an object literal or of a class expression.
+pub fn is_member_of_expression(tree: &Tree, node: Node) -> bool {
+  let parent = tree.parent(node);
+  return is_method_or_accessor(tree.kind(node)) && (tree.is(parent, SyntaxKind::ObjectLiteralExpression) || tree.is(parent, SyntaxKind::ClassExpression));
+}
+
+/// What a declaration is called, or none. A function without a name can take the one of the variable
+/// or member that it is the value of.
+pub fn name_of_declaration(tree: &Tree, node: Node) -> Node {
+  let own = own_name(tree, node);
+  if own.exists() {
+    return own;
+  }
+  let kind = tree.kind(node);
+  return if is_function_value(kind) || kind == SyntaxKind::ClassExpression {
+    assigned_name(tree, node)
+  } else {
+    Node::none()
+  };
+}
+
+fn own_name(tree: &Tree, node: Node) -> Node {
+  let kind = tree.kind(node);
+  if kind == SyntaxKind::BinaryExpression || kind == SyntaxKind::CallExpression {
+    let member = assigned_member(tree, node);
+    if member == AssignedMember::DefinedOfObject || member == AssignedMember::DefinedExport {
+      return tree.item(tree.arguments(node), 1);
+    }
+    if member == AssignedMember::OfObject || member == AssignedMember::OfThis || member == AssignedMember::Export {
+      let target = tree.left(node);
+      let name = accessed_name(tree, target);
+      return if name.exists() { name } else { target };
+    }
+    return Node::none();
+  }
+  if kind == SyntaxKind::ExportAssignment {
+    let value = tree.expression(node);
+    return if tree.is(value, SyntaxKind::Identifier) { value } else { Node::none() };
+  }
+  return tree.name(node);
+}
+
+/// The name of the variable or member that gets `node` as its value.
+fn assigned_name(tree: &Tree, node: Node) -> Node {
+  let parent = tree.parent(node);
+  let kind = tree.kind(parent);
+  if kind == SyntaxKind::PropertyAssignment || kind == SyntaxKind::BindingElement {
+    return tree.name(parent);
+  }
+  if kind == SyntaxKind::VariableDeclaration {
+    let name = tree.name(parent);
+    return if tree.is(name, SyntaxKind::Identifier) { name } else { Node::none() };
+  }
+  if kind == SyntaxKind::BinaryExpression && tree.right(parent) == node {
+    let target = tree.left(parent);
+    if tree.is(target, SyntaxKind::Identifier) {
+      return target;
+    }
+    if tree.is(target, SyntaxKind::PropertyAccessExpression) {
+      return tree.name(target);
+    }
+    if tree.is(target, SyntaxKind::ElementAccessExpression) {
+      return accessed_name(tree, target);
+    }
+  }
+  return Node::none();
+}
+
+/// Whether the name of a declaration must be computed, as in `[key]: 1`.
+pub fn has_computed_name(tree: &Tree, node: Node) -> bool {
+  return is_computed_name(tree, name_of_declaration(tree, node));
+}
+
+pub fn is_computed_name(tree: &Tree, name: Node) -> bool {
+  let mut value = Node::none();
+  if tree.is(name, SyntaxKind::ComputedPropertyName) {
+    value = tree.expression(name);
+  } else if tree.is(name, SyntaxKind::ElementAccessExpression) {
+    value = skip_parentheses(tree, tree.argument_expression(name));
+  } else {
+    return false;
+  }
+  return !is_string_or_number(tree.kind(value)) && !is_signed_number(tree, value);
+}
+
+/// Whether the identifier only names a member or an import, so that it can be a reserved word.
+pub fn is_member_name(tree: &Tree, node: Node) -> bool {
+  let parent = tree.parent(node);
+  let kind = tree.kind(parent);
+  let is_member = kind == SyntaxKind::PropertyDeclaration || kind == SyntaxKind::PropertySignature || kind == SyntaxKind::MethodSignature || is_method_or_accessor(kind) || kind == SyntaxKind::EnumMember || kind == SyntaxKind::PropertyAssignment || kind == SyntaxKind::PropertyAccessExpression;
+  if is_member {
+    return tree.name(parent) == node;
+  }
+  if kind == SyntaxKind::QualifiedName {
+    return tree.right(parent) == node;
+  }
+  if kind == SyntaxKind::BindingElement || kind == SyntaxKind::ImportSpecifier {
+    return tree.property_name(parent) == node;
+  }
+  let is_jsx = kind == SyntaxKind::JsxAttribute || kind == SyntaxKind::JsxSelfClosingElement || kind == SyntaxKind::JsxOpeningElement || kind == SyntaxKind::JsxClosingElement;
+  return kind == SyntaxKind::ExportSpecifier || is_jsx;
+}
+
+/// Whether `this` and `await` at this node are those of the file, not of a function or class in it.
+pub fn is_at_top_level(tree: &Tree, node: Node) -> bool {
+  let mut inner = node;
+  let parent = tree.parent(node);
+  // The name of a class or function belongs to what is around it.
+  let is_named = tree.is(parent, SyntaxKind::ClassDeclaration) || tree.is(parent, SyntaxKind::FunctionDeclaration);
+  if tree.is(node, SyntaxKind::Identifier) && is_named && tree.name(parent) == node {
+    inner = parent;
+  }
+  return tree.is(this_container(tree, inner), SyntaxKind::SourceFile);
+}
+
+/// What `this` at the node belongs to: a function, a member of a class, a namespace, an enum or the
+/// file. Arrow functions count, although they take `this` from what is around them.
+fn this_container(tree: &Tree, node: Node) -> Node {
+  let mut outer = tree.parent(node);
+  while outer.exists() {
+    let kind = tree.kind(outer);
+    if kind == SyntaxKind::ComputedPropertyName {
+      // A computed name belongs to what is around the class or object.
+      outer = tree.parent(tree.parent(outer));
+    } else if kind == SyntaxKind::Decorator {
+      let decorated = tree.parent(outer);
+      let member = if tree.is(decorated, SyntaxKind::Parameter) {
+        tree.parent(decorated)
+      } else {
+        decorated
+      };
+      if is_class_member(tree.kind(member)) {
+        outer = member;
+      }
+    } else {
+      let is_type = kind == SyntaxKind::FunctionType || kind == SyntaxKind::ConstructorType;
+      let is_member = kind == SyntaxKind::PropertyDeclaration || kind == SyntaxKind::PropertySignature || kind == SyntaxKind::ClassStaticBlockDeclaration;
+      let is_scope = kind == SyntaxKind::ModuleDeclaration || kind == SyntaxKind::EnumDeclaration || kind == SyntaxKind::SourceFile;
+      if is_function_like(kind) && !is_type || is_member || is_scope {
+        return outer;
+      }
+    }
+    outer = tree.parent(outer);
+  }
+  return outer;
+}

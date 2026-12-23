@@ -1,0 +1,295 @@
+// The ways through a program: from each place, how it can have been reached.
+//
+// The type checker walks these ways backwards from the use of a variable, to find what the program
+// must have checked or assigned before. So a step knows the step before it, and a place where several
+// ways meet, a label, knows all of them. Steps that tell the type checker nothing are left out.
+import core::cmp;
+import core::marker;
+import std::vec;
+import tsvx::syntax::tree;
+
+// What a step is. Each is one bit.
+
+/// The program never gets here.
+pub const FLOW_UNREACHABLE : i32 = 1;
+/// The start of the file or of a function.
+pub const FLOW_START : i32 = 2;
+/// Several ways meet, as after an `if`.
+pub const FLOW_BRANCH_LABEL : i32 = 4;
+/// Several ways meet at the start of a loop, and one of them comes from later in the loop.
+pub const FLOW_LOOP_LABEL : i32 = 8;
+/// A variable or member gets a value.
+pub const FLOW_ASSIGNMENT : i32 = 16;
+/// The condition was true.
+pub const FLOW_TRUE_CONDITION : i32 = 32;
+/// The condition was false.
+pub const FLOW_FALSE_CONDITION : i32 = 64;
+/// One of some clauses of a `switch` was chosen.
+pub const FLOW_SWITCH_CLAUSE : i32 = 128;
+/// An array may have changed, by `push`, `unshift` or an assignment to an element.
+pub const FLOW_ARRAY_MUTATION : i32 = 256;
+/// A call that may check something, or may never return.
+pub const FLOW_CALL : i32 = 512;
+/// While the ways before this step are followed, the label of a `finally` has fewer ways to it.
+pub const FLOW_REDUCE_LABEL : i32 = 1024;
+/// Another step comes after this one.
+pub const FLOW_REFERENCED : i32 = 2048;
+/// Several other steps come after this one.
+pub const FLOW_SHARED : i32 = 4096;
+/// Any label.
+pub const FLOW_LABEL : i32 = 12;
+/// Any condition.
+pub const FLOW_CONDITION : i32 = 96;
+
+/// A step on a way through the program, or none.
+pub struct Flow {
+  number: i32,
+}
+
+impl Copy for Flow {}
+
+impl PartialEq for Flow {
+  fn eq(self: &Flow, other: &Flow) -> bool {
+    return self.number == other.number;
+  }
+}
+
+impl Flow {
+  pub fn none() -> Flow {
+    return Flow { number: 0 };
+  }
+
+  /// The place of the step in the tables, from 1 on.
+  pub fn index(self: Flow) -> i32 {
+    return self.number;
+  }
+
+  pub fn exists(self: Flow) -> bool {
+    return self.number != 0;
+  }
+}
+
+/// The ways to a label, or none.
+pub struct FlowList {
+  number: i32,
+}
+
+impl Copy for FlowList {}
+
+impl FlowList {
+  pub fn none() -> FlowList {
+    return FlowList { number: 0 };
+  }
+
+  pub fn exists(self: FlowList) -> bool {
+    return self.number != 0;
+  }
+}
+
+struct FlowRecord {
+  flags: i32,
+  // The assignment, condition, call or `switch`.
+  node: Node,
+  // The step before this one. A label has `ways` instead.
+  before: Flow,
+  // The ways to a label, or those that a `FLOW_REDUCE_LABEL` gives to `label` for a while.
+  ways: FlowList,
+  label: Flow,
+  // The clauses of a `switch` that can have been chosen: from `first_clause` up to `end_clause`. None
+  // of them, when these are equal.
+  first_clause: i32,
+  end_clause: i32,
+}
+
+impl Copy for FlowRecord {}
+
+struct Way {
+  flow: Flow,
+  next: FlowList,
+}
+
+impl Copy for Way {}
+
+/// The steps of a source file.
+pub struct FlowGraph {
+  records: Vec<FlowRecord>,
+  ways: Vec<Way>,
+  // The one step that stands for all places that the program never gets to.
+  pub get unreachable: Flow,
+}
+
+impl FlowGraph {
+  pub fn new() -> FlowGraph {
+    let mut graph = FlowGraph {
+      records: Vec<FlowRecord>::new(),
+      ways: Vec<Way>::new(),
+      unreachable: Flow { number: 1 }
+    };
+    graph.add(0, Node::none(), Flow::none());
+    graph.add(FLOW_UNREACHABLE, Node::none(), Flow::none());
+    graph.ways.push(Way {
+      flow: Flow::none(),
+      next: FlowList::none()
+    });
+    return graph;
+  }
+
+  /// How many steps there are, with step 0.
+  pub fn len(self: &FlowGraph) -> i32 {
+    return self.records.len();
+  }
+
+  /// Adds a step that comes after `before`.
+  pub fn add(self: &mut FlowGraph, flags: i32, node: Node, before: Flow) -> Flow {
+    let flow = Flow { number: self.records.len() };
+    self.records.push(FlowRecord {
+      flags: flags,
+      node: node,
+      before: before,
+      ways: FlowList::none(),
+      label: Flow::none(),
+      first_clause: 0,
+      end_clause: 0
+    });
+    return flow;
+  }
+
+  /// Adds a label that no way leads to yet.
+  pub fn add_label(self: &mut FlowGraph, flags: i32) -> Flow {
+    return self.add(flags, Node::none(), Flow::none());
+  }
+
+  /// Adds the choice of one of the clauses from `first` up to `end` of a `switch`.
+  pub fn add_switch_clause(
+    self: &mut FlowGraph,
+    before: Flow,
+    statement: Node,
+    first: i32,
+    end: i32
+  ) -> Flow {
+    self.note_use(before);
+    let flow = self.add(FLOW_SWITCH_CLAUSE, statement, before);
+    self.records[flow.number].first_clause = first;
+    self.records[flow.number].end_clause = end;
+    return flow;
+  }
+
+  /// Adds a step for which `label` has only the given ways to it.
+  pub fn add_reduce_label(self: &mut FlowGraph, label: Flow, ways: FlowList, before: Flow) -> Flow {
+    let flow = self.add(FLOW_REDUCE_LABEL, Node::none(), before);
+    self.records[flow.number].label = label;
+    self.records[flow.number].ways = ways;
+    return flow;
+  }
+
+  pub fn flags(self: &FlowGraph, flow: Flow) -> i32 {
+    return self.records[flow.number].flags;
+  }
+
+  pub fn is_unreachable(self: &FlowGraph, flow: Flow) -> bool {
+    return self.records[flow.number].flags & FLOW_UNREACHABLE != 0;
+  }
+
+  /// The assignment, condition, call or `switch`.
+  pub fn node(self: &FlowGraph, flow: Flow) -> Node {
+    return self.records[flow.number].node;
+  }
+
+  /// The step before this one, unless it is a label.
+  pub fn before(self: &FlowGraph, flow: Flow) -> Flow {
+    return self.records[flow.number].before;
+  }
+
+  /// The ways to a label, or those that a `FLOW_REDUCE_LABEL` gives to another label.
+  pub fn ways(self: &FlowGraph, flow: Flow) -> FlowList {
+    return self.records[flow.number].ways;
+  }
+
+  /// The label that a `FLOW_REDUCE_LABEL` changes.
+  pub fn label(self: &FlowGraph, flow: Flow) -> Flow {
+    return self.records[flow.number].label;
+  }
+
+  pub fn first_clause(self: &FlowGraph, flow: Flow) -> i32 {
+    return self.records[flow.number].first_clause;
+  }
+
+  pub fn end_clause(self: &FlowGraph, flow: Flow) -> i32 {
+    return self.records[flow.number].end_clause;
+  }
+
+  /// The step at the end of the first way of a list.
+  pub fn first(self: &FlowGraph, list: FlowList) -> Flow {
+    return self.ways[list.number].flow;
+  }
+
+  /// The list without its first way.
+  pub fn rest(self: &FlowGraph, list: FlowList) -> FlowList {
+    return self.ways[list.number].next;
+  }
+
+  pub fn set_node(self: &mut FlowGraph, flow: Flow, node: Node) -> void {
+    self.records[flow.number].node = node;
+  }
+
+  pub fn set_ways(self: &mut FlowGraph, flow: Flow, ways: FlowList) -> void {
+    self.records[flow.number].ways = ways;
+  }
+
+  /// Notes that a step comes after `flow`.
+  pub fn note_use(self: &mut FlowGraph, flow: Flow) -> void {
+    let is_used = self.records[flow.number].flags & FLOW_REFERENCED != 0;
+    self.records[flow.number].flags |= if is_used {
+      FLOW_SHARED
+    } else {
+      FLOW_REFERENCED
+    };
+  }
+
+  fn list(self: &mut FlowGraph, flow: Flow, next: FlowList) -> FlowList {
+    let list = FlowList { number: self.ways.len() };
+    self.ways.push(Way { flow: flow, next: next });
+    return list;
+  }
+
+  /// Adds a way to a label, unless the program never takes it or it is there already.
+  pub fn add_way(self: &mut FlowGraph, label: Flow, flow: Flow) -> void {
+    if self.is_unreachable(flow) {
+      return;
+    }
+    let mut last = FlowList::none();
+    let mut list = self.ways(label);
+    while list.exists() {
+      if self.first(list) == flow {
+        return;
+      }
+      last = list;
+      list = self.rest(list);
+    }
+    let added = self.list(flow, FlowList::none());
+    if last.exists() {
+      self.ways[last.number].next = added;
+    } else {
+      self.records[label.number].ways = added;
+    }
+    self.note_use(flow);
+  }
+
+  /// A list with the ways of both.
+  pub fn join(self: &mut FlowGraph, front: FlowList, back: FlowList) -> FlowList {
+    if !front.exists() {
+      return back;
+    }
+    let rest = self.join(self.rest(front), back);
+    return self.list(self.first(front), rest);
+  }
+
+  /// The step after a label is complete. A label with one way to it is not needed.
+  pub fn finish_label(self: &FlowGraph, label: Flow) -> Flow {
+    let ways = self.ways(label);
+    if !ways.exists() {
+      return self.unreachable;
+    }
+    return if self.rest(ways).exists() { label } else { self.first(ways) };
+  }
+}

@@ -1,0 +1,135 @@
+// What the binder finds out about the nodes of a source file, by the numbers of the nodes.
+import core::marker;
+import std::vec;
+import tsvx::binding::flow;
+import tsvx::binding::symbols;
+import tsvx::syntax::tree;
+
+/// What is known about a node with a scope of its own, or with an end that the type checker asks for.
+struct ScopeNode {
+  locals: Scope,
+  // The next node with a scope, in the order of the file.
+  next: Node,
+  // For an exported declaration: the symbol that code in the module uses.
+  local_symbol: Symbol,
+  // The end of a function, or of a clause of a `switch` from which the program goes on to the next.
+  end_flow: Flow,
+  // Where the ways to the end of a constructor or of a `static` block meet, with those of `return`.
+  return_flow: Flow,
+}
+
+impl Copy for ScopeNode {}
+
+pub struct NodeTables {
+  symbols: Vec<Symbol>,
+  flows: Vec<Flow>,
+  // The place of the node in `scope_nodes`, or 0. Few nodes have one.
+  places: Vec<i32>,
+  scope_nodes: Vec<ScopeNode>,
+}
+
+impl NodeTables {
+  /// Tables for a tree with `count` nodes.
+  pub fn new(count: i32) -> NodeTables {
+    let mut tables = NodeTables {
+      symbols: Vec<Symbol>::with_capacity(count),
+      flows: Vec<Flow>::with_capacity(count),
+      places: Vec<i32>::with_capacity(count),
+      scope_nodes: Vec<ScopeNode>::new()
+    };
+    for _i in 0..count {
+      tables.symbols.push(Symbol::none());
+      tables.flows.push(Flow::none());
+      tables.places.push(0);
+    }
+    tables.add_scope_node();
+    return tables;
+  }
+
+  /// What the declaration declares.
+  pub fn symbol(self: &NodeTables, node: Node) -> Symbol {
+    return self.symbols[node.index()];
+  }
+
+  /// The step before a name, a member access or a statement.
+  pub fn flow(self: &NodeTables, node: Node) -> Flow {
+    return self.flows[node.index()];
+  }
+
+  /// The names that are declared in the node, for the code in it only.
+  pub fn locals(self: &NodeTables, node: Node) -> Scope {
+    return self.scope_nodes[self.places[node.index()]].locals;
+  }
+
+  /// The next node with a scope, in the order of the file.
+  pub fn next_scope(self: &NodeTables, node: Node) -> Node {
+    return self.scope_nodes[self.places[node.index()]].next;
+  }
+
+  /// For an exported declaration: the symbol that code in the module uses.
+  pub fn local_symbol(self: &NodeTables, node: Node) -> Symbol {
+    return self.scope_nodes[self.places[node.index()]].local_symbol;
+  }
+
+  /// The end of a function, or of a clause of a `switch` from which the program goes on to the next.
+  /// There is none when the program cannot get there.
+  pub fn end_flow(self: &NodeTables, node: Node) -> Flow {
+    return self.scope_nodes[self.places[node.index()]].end_flow;
+  }
+
+  /// Where the ways to the end of a constructor or of a `static` block meet, with those of `return`.
+  pub fn return_flow(self: &NodeTables, node: Node) -> Flow {
+    return self.scope_nodes[self.places[node.index()]].return_flow;
+  }
+
+  pub fn set_symbol(self: &mut NodeTables, node: Node, symbol: Symbol) -> void {
+    self.symbols[node.index()] = symbol;
+  }
+
+  pub fn set_flow(self: &mut NodeTables, node: Node, flow: Flow) -> void {
+    self.flows[node.index()] = flow;
+  }
+
+  pub fn set_locals(self: &mut NodeTables, node: Node, locals: Scope) -> void {
+    let place = self.place_for(node);
+    self.scope_nodes[place].locals = locals;
+  }
+
+  pub fn set_next_scope(self: &mut NodeTables, node: Node, next: Node) -> void {
+    let place = self.place_for(node);
+    self.scope_nodes[place].next = next;
+  }
+
+  pub fn set_local_symbol(self: &mut NodeTables, node: Node, symbol: Symbol) -> void {
+    let place = self.place_for(node);
+    self.scope_nodes[place].local_symbol = symbol;
+  }
+
+  pub fn set_end_flow(self: &mut NodeTables, node: Node, flow: Flow) -> void {
+    let place = self.place_for(node);
+    self.scope_nodes[place].end_flow = flow;
+  }
+
+  pub fn set_return_flow(self: &mut NodeTables, node: Node, flow: Flow) -> void {
+    let place = self.place_for(node);
+    self.scope_nodes[place].return_flow = flow;
+  }
+
+  fn place_for(self: &mut NodeTables, node: Node) -> i32 {
+    if self.places[node.index()] == 0 {
+      self.places[node.index()] = self.scope_nodes.len();
+      self.add_scope_node();
+    }
+    return self.places[node.index()];
+  }
+
+  fn add_scope_node(self: &mut NodeTables) -> void {
+    self.scope_nodes.push(ScopeNode {
+      locals: Scope::none(),
+      next: Node::none(),
+      local_symbol: Symbol::none(),
+      end_flow: Flow::none(),
+      return_flow: Flow::none()
+    });
+  }
+}

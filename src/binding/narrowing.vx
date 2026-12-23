@@ -1,0 +1,159 @@
+// Which expressions can tell the type checker more about the type of a variable or member. Only the
+// conditions with such expressions are steps in the ways through the program.
+import tsvx::syntax::kind;
+import tsvx::syntax::kind_groups;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+
+/// Whether the result of a condition can tell more about a type, as in `typeof x === "string"`.
+pkg fn can_narrow(tree: &Tree, node: Node) -> bool {
+  return match tree.kind(node) {
+    SyntaxKind::Identifier => {
+      true
+    },
+    SyntaxKind::ThisKeyword => {
+      true
+    },
+    SyntaxKind::PropertyAccessExpression => {
+      has_reference(tree, node)
+    },
+    SyntaxKind::ElementAccessExpression => {
+      has_reference(tree, node)
+    },
+    SyntaxKind::CallExpression => {
+      has_reference_argument(tree, node)
+    },
+    SyntaxKind::ParenthesizedExpression => {
+      can_narrow(tree, tree.expression(node))
+    },
+    SyntaxKind::NonNullExpression => {
+      can_narrow(tree, tree.expression(node))
+    },
+    SyntaxKind::TypeOfExpression => {
+      can_narrow(tree, tree.expression(node))
+    },
+    SyntaxKind::BinaryExpression => {
+      binary_can_narrow(tree, node)
+    },
+    SyntaxKind::PrefixUnaryExpression => {
+      is_negation(tree, node) && can_narrow(tree, tree.operand(node))
+    },
+    _ => {
+      false
+    }
+  };
+}
+
+/// Whether the type checker can follow the value of the expression from one place to another: a
+/// variable, or a member that has a name.
+pkg fn is_reference(tree: &Tree, node: Node) -> bool {
+  return match tree.kind(node) {
+    SyntaxKind::Identifier => {
+      true
+    },
+    SyntaxKind::ThisKeyword => {
+      true
+    },
+    SyntaxKind::SuperKeyword => {
+      true
+    },
+    SyntaxKind::MetaProperty => {
+      true
+    },
+    SyntaxKind::PropertyAccessExpression => {
+      is_reference(tree, tree.expression(node))
+    },
+    SyntaxKind::ParenthesizedExpression => {
+      is_reference(tree, tree.expression(node))
+    },
+    SyntaxKind::NonNullExpression => {
+      is_reference(tree, tree.expression(node))
+    },
+    SyntaxKind::ElementAccessExpression => {
+      let argument = tree.argument_expression(node);
+      is_string_or_number(tree.kind(argument)) || is_entity_name(tree, argument) && is_reference(tree, tree.expression(node))
+    },
+    SyntaxKind::BinaryExpression => {
+      let operator = binary_operator(tree, node);
+      operator == SyntaxKind::CommaToken && is_reference(tree, tree.right(node)) || is_assignment_operator(operator) && is_left_hand_side(tree.kind(tree.left(node)))
+    },
+    _ => {
+      false
+    }
+  };
+}
+
+/// Whether this is a reference, or a chain with `?.` that starts from one.
+fn has_reference(tree: &Tree, node: Node) -> bool {
+  let mut inner = node;
+  while !is_reference(tree, inner) {
+    let kind = tree.kind(inner);
+    let is_chain = is_access(kind) || kind == SyntaxKind::CallExpression || kind == SyntaxKind::NonNullExpression;
+    if !is_chain || !tree.has_flag(inner, NODE_OPTIONAL_CHAIN) {
+      return false;
+    }
+    inner = tree.expression(inner);
+  }
+  return true;
+}
+
+/// Whether a call is about a reference, as `is_string(x)` and `x.is_string()` can be.
+fn has_reference_argument(tree: &Tree, call: Node) -> bool {
+  for argument in tree.items(tree.arguments(call)) {
+    if has_reference(tree, argument) {
+      return true;
+    }
+  }
+  let callee = tree.expression(call);
+  return tree.is(callee, SyntaxKind::PropertyAccessExpression) && has_reference(tree, tree.expression(callee));
+}
+
+fn binary_can_narrow(tree: &Tree, node: Node) -> bool {
+  let operator = binary_operator(tree, node);
+  if operator == SyntaxKind::EqualsToken || is_logical_assignment(operator) {
+    return has_reference(tree, tree.left(node));
+  }
+  if operator == SyntaxKind::InstanceOfKeyword {
+    return is_narrowed_operand(tree, tree.left(node));
+  }
+  if operator == SyntaxKind::InKeyword || operator == SyntaxKind::CommaToken {
+    return can_narrow(tree, tree.right(node));
+  }
+  let is_strict = operator == SyntaxKind::EqualsEqualsEqualsToken || operator == SyntaxKind::ExclamationEqualsEqualsToken;
+  if !is_strict && operator != SyntaxKind::EqualsEqualsToken && operator != SyntaxKind::ExclamationEqualsToken {
+    return false;
+  }
+  let left = skip_parentheses(tree, tree.left(node));
+  let right = skip_parentheses(tree, tree.right(node));
+  if is_narrowed_operand(tree, left) || is_narrowed_operand(tree, right) {
+    return true;
+  }
+  if is_typeof_check(tree, right, left) || is_typeof_check(tree, left, right) {
+    return true;
+  }
+  return is_boolean_literal(tree.kind(right)) && can_narrow(tree, left) || is_boolean_literal(tree.kind(left)) && can_narrow(tree, right);
+}
+
+/// Whether the type checker can learn something about what the operand refers to.
+pkg fn is_narrowed_operand(tree: &Tree, node: Node) -> bool {
+  let mut inner = node;
+  while true {
+    let operator = binary_operator(tree, inner);
+    if tree.is(inner, SyntaxKind::ParenthesizedExpression) {
+      inner = tree.expression(inner);
+    } else if operator == SyntaxKind::EqualsToken {
+      inner = tree.left(inner);
+    } else if operator == SyntaxKind::CommaToken {
+      inner = tree.right(inner);
+    } else {
+      break;
+    }
+  }
+  return has_reference(tree, inner);
+}
+
+/// `typeof x` and a string, the two sides of a comparison.
+fn is_typeof_check(tree: &Tree, check: Node, name: Node) -> bool {
+  return tree.is(check, SyntaxKind::TypeOfExpression) && is_narrowed_operand(tree, tree.expression(check)) && is_string_literal(tree.kind(name));
+}

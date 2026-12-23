@@ -1,0 +1,114 @@
+// Which part of a node an error about it points to. For a long declaration that is only its name.
+import core::marker;
+import std::vec;
+import tsvx::syntax::declarations;
+import tsvx::syntax::kind;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::scanner;
+import tsvx::syntax::script;
+import tsvx::syntax::tree;
+import tsvx::syntax::trivia;
+
+/// A part of the text of a file.
+pub struct TextRange {
+  pub start: i32,
+  pub end: i32,
+}
+
+impl Copy for TextRange {}
+
+/// The first token from byte `at` on.
+pub fn range_of_token(text: &Vec<u8>, script: ScriptKind, at: i32) -> TextRange {
+  let mut scanner = Scanner::new(text, script.has_jsx());
+  scanner.reset(at);
+  scanner.scan();
+  return TextRange {
+    start: scanner.start(),
+    end: scanner.end()
+  };
+}
+
+/// The part of `node` that an error about it points to.
+pub fn error_range(text: &Vec<u8>, script: ScriptKind, tree: &Tree, node: Node) -> TextRange {
+  let kind = tree.kind(node);
+  if kind == SyntaxKind::SourceFile {
+    let start = skip_trivia(text, 0);
+    return if start == text.len() {
+      TextRange { start: 0, end: 0 }
+    } else {
+      range_of_token(text, script, start)
+    };
+  }
+  if kind == SyntaxKind::ArrowFunction {
+    return range_of_arrow_function(text, tree, node);
+  }
+  if kind == SyntaxKind::CaseClause || kind == SyntaxKind::DefaultClause {
+    let statements = tree.statements(node);
+    let end = if tree.count(statements) > 0 {
+      tree.start(tree.item(statements, 0))
+    } else {
+      tree.end(node)
+    };
+    return TextRange {
+      start: skip_trivia(text, tree.start(node)),
+      end: end
+    };
+  }
+  if kind == SyntaxKind::ReturnStatement || kind == SyntaxKind::YieldExpression {
+    return range_of_token(text, script, tree.start(node));
+  }
+  if kind == SyntaxKind::SatisfiesExpression {
+    return range_of_token(text, script, tree.end(tree.expression(node)));
+  }
+  if kind == SyntaxKind::Constructor {
+    return range_of_constructor(text, script, tree.start(node));
+  }
+  let mut shown = node;
+  if points_to_name(kind) {
+    shown = name_of_declaration(tree, node);
+  } else if kind == SyntaxKind::ClassExpression {
+    shown = tree.name(node);
+  }
+  if !shown.exists() {
+    return range_of_token(text, script, tree.start(node));
+  }
+  let mut start = tree.start(shown);
+  if !tree.is_missing(shown) && !tree.is(shown, SyntaxKind::JsxText) {
+    start = skip_trivia(text, start);
+  }
+  return TextRange { start: start, end: tree.end(shown) };
+}
+
+fn points_to_name(kind: SyntaxKind) -> bool {
+  let is_variable = kind == SyntaxKind::VariableDeclaration || kind == SyntaxKind::BindingElement || kind == SyntaxKind::NamespaceImport;
+  let is_function = kind == SyntaxKind::FunctionDeclaration || kind == SyntaxKind::FunctionExpression || is_method_or_accessor(kind);
+  let is_member = kind == SyntaxKind::EnumMember || kind == SyntaxKind::PropertyDeclaration || kind == SyntaxKind::PropertySignature;
+  let is_type = kind == SyntaxKind::InterfaceDeclaration || kind == SyntaxKind::TypeAliasDeclaration || kind == SyntaxKind::JSTypeAliasDeclaration;
+  let is_block = kind == SyntaxKind::ClassDeclaration || kind == SyntaxKind::ModuleDeclaration || kind == SyntaxKind::EnumDeclaration;
+  return is_variable || is_function || is_member || is_type || is_block;
+}
+
+/// The first line of the function, when its body has more than one.
+fn range_of_arrow_function(text: &Vec<u8>, tree: &Tree, node: Node) -> TextRange {
+  let start = skip_trivia(text, tree.start(node));
+  let body = tree.body(node);
+  if tree.is(body, SyntaxKind::Block) {
+    let line_end = end_of_line(text, tree.start(body));
+    if line_end < tree.end(body) {
+      return TextRange { start: start, end: line_end };
+    }
+  }
+  return TextRange { start: start, end: tree.end(node) };
+}
+
+/// The modifiers and the word `constructor`.
+fn range_of_constructor(text: &Vec<u8>, script: ScriptKind, at: i32) -> TextRange {
+  let mut scanner = Scanner::new(text, script.has_jsx());
+  scanner.reset(at);
+  let mut token = scanner.scan();
+  let start = scanner.start();
+  while token != SyntaxKind::ConstructorKeyword && token != SyntaxKind::StringLiteral && token != SyntaxKind::EndOfFile {
+    token = scanner.scan();
+  }
+  return TextRange { start: start, end: scanner.end() };
+}

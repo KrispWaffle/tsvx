@@ -1,0 +1,264 @@
+// Members that assignments declare: `f.member = 1` for a function `f`, and what `this.name = 1`,
+// `exports.name = 1` and `module.exports = 1` do in a JavaScript file.
+import std::vec;
+import tsvx::binding::binder;
+import tsvx::binding::declare;
+import tsvx::binding::node_tables;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::syntax::assigned_members;
+import tsvx::syntax::declarations;
+import tsvx::syntax::kind;
+import tsvx::syntax::known_names;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::source_file;
+import tsvx::syntax::tree;
+import tsvx::text::names;
+
+/// Binds an assignment or a call that may declare a member.
+pkg fn bind_assignment(b: &mut Binder, node: Node) -> void {
+  match assigned_member(&b.file.tree, node) {
+    AssignedMember::None => {},
+    AssignedMember::ModuleExports => {
+      bind_module_exports(b, node);
+    },
+    AssignedMember::Export => {
+      bind_named_export(b, node);
+    },
+    AssignedMember::DefinedExport => {
+      bind_named_export(b, node);
+    },
+    AssignedMember::OfThis => {
+      bind_this_member(b, node);
+    },
+    AssignedMember::OfObject => {
+      b.assignments.push(MemberAssignment {
+        node: node,
+        container: b.container,
+        block: b.block
+      });
+    },
+    AssignedMember::DefinedOfObject => {
+      b.assignments.push(MemberAssignment {
+        node: node,
+        container: b.container,
+        block: b.block
+      });
+    }
+  }
+}
+
+/// Notes that the file is a CommonJS module, at the first place that shows it. Says whether it is one.
+pkg fn note_commonjs(b: &mut Binder) -> bool {
+  if !b.file.commonjs_mark.exists() {
+    return false;
+  }
+  if !b.saw_commonjs {
+    b.saw_commonjs = true;
+    if !b.is_module() {
+      bind_file_as_module(b);
+    }
+  }
+  return true;
+}
+
+/// Gives the file a symbol, which has its exports. The name is the path without its extension.
+pkg fn bind_file_as_module(b: &mut Binder) -> void {
+  let mut name = Vec<u8>::new();
+  name.push(DOUBLE_QUOTE as u8);
+  push_range(&mut name, b.path, 0, stem_length(b.path));
+  name.push(DOUBLE_QUOTE as u8);
+  let module_name = b.file.names.intern_all(&name);
+  declare_unnamed(b, b.file.root, SYMBOL_VALUE_MODULE, module_name);
+}
+
+/// Whether a value is only another name for something, as in `export default Name`.
+pkg fn is_alias_value(tree: &Tree, value: Node) -> bool {
+  return is_entity_name(tree, value) || tree.is(value, SyntaxKind::ClassExpression);
+}
+
+/// `module.exports = value`
+fn bind_module_exports(b: &mut Binder, node: Node) -> void {
+  if !note_commonjs(b) {
+    return;
+  }
+  let module = b.nodes.symbol(b.file.root);
+  let exports = b.symbols.exports_for(module);
+  let is_alias = is_alias_value(&b.file.tree, b.file.tree.right(node));
+  let symbol = declare(b, exports, module, node, if is_alias {
+    SYMBOL_ALIAS
+  } else {
+    SYMBOL_PROPERTY
+  }, SYMBOL_NONE);
+  set_value_declaration(b, symbol, node);
+}
+
+/// `exports.name = value`
+fn bind_named_export(b: &mut Binder, node: Node) -> void {
+  if !note_commonjs(b) {
+    return;
+  }
+  let module = b.nodes.symbol(b.file.root);
+  let exports = b.symbols.exports_for(module);
+  let is_alias = is_alias_value(&b.file.tree, b.file.tree.right(node));
+  declare(
+    b,
+    exports,
+    module,
+    node,
+    if is_alias { SYMBOL_ALIAS } else { SYMBOL_FUNCTION_SCOPED_VARIABLE },
+    NOT_WITH_FUNCTION_SCOPED_VARIABLE
+  );
+}
+
+/// The class whose member has the code of this place in it, or none.
+fn class_of_this(b: &Binder) -> Node {
+  let kind = b.file.tree.kind(b.this_container);
+  if kind == SyntaxKind::FunctionDeclaration || kind == SyntaxKind::FunctionExpression {
+    return Node::none();
+  }
+  return b.file.tree.parent(b.this_container);
+}
+
+/// The names that `this.name` can declare or use at this place, or none outside of a class.
+fn scope_of_this(b: &mut Binder) -> Scope {
+  let class = class_of_this(b);
+  if !class.exists() {
+    return Scope::none();
+  }
+  let symbol = b.nodes.symbol(class);
+  return if is_static(&b.file.tree, b.this_container) {
+    b.symbols.exports_for(symbol)
+  } else {
+    b.symbols.members_for(symbol)
+  };
+}
+
+/// `this.name = value`
+fn bind_this_member(b: &mut Binder, node: Node) -> void {
+  let scope = scope_of_this(b);
+  if !scope.exists() {
+    return;
+  }
+  let class = b.nodes.symbol(class_of_this(b));
+  if has_computed_name(&b.file.tree, node) {
+    declare_this_member(b, scope, class, node, SYMBOL_PROPERTY, Name::at(NAME_FOR_COMPUTED));
+    add_computed_member(b, class, node);
+  } else {
+    let name = declared_name(b, node);
+    declare_this_member(b, scope, class, node, SYMBOL_PROPERTY | SYMBOL_ASSIGNMENT, name);
+  }
+}
+
+/// Notes an assignment to a member whose name only the type checker can find out.
+fn add_computed_member(b: &mut Binder, symbol: Symbol, node: Node) -> void {
+  let exports = b.symbols.exports_for(symbol);
+  let name = Name::at(NAME_FOR_ASSIGNMENT);
+  let mut assignments = b.symbols.find(exports, name);
+  if !assignments.exists() {
+    assignments = b.symbols.add(SYMBOL_NONE, name);
+    b.symbols.put(exports, name, assignments);
+  }
+  b.symbols.add_declaration(assignments, node);
+}
+
+/// Binds the assignments that waited for the end of the file.
+pkg fn bind_assigned_members(b: &mut Binder) -> void {
+  for i in 0..b.assignments.len() {
+    let assignment = b.assignments[i];
+    let container = assignment.container;
+    let block = assignment.block;
+    b.container = container;
+    b.block = block;
+    bind_assigned_member(b, assignment.node);
+  }
+}
+
+/// `object.name = value` or `Object.defineProperty(object, "name", ..)`
+fn bind_assigned_member(b: &mut Binder, node: Node) -> void {
+  let object = if b.file.tree.is(node, SyntaxKind::CallExpression) {
+    b.file.tree.item(b.file.tree.arguments(node), 0)
+  } else {
+    b.file.tree.expression(b.file.tree.left(node))
+  };
+  let mut symbol = find_object(b, object, b.block);
+  if !symbol.exists() {
+    symbol = find_object(b, object, b.container);
+  }
+  symbol = value_with_members(b, symbol);
+  if !symbol.exists() {
+    return;
+  }
+  if has_computed_name(&b.file.tree, node) {
+    declare_unnamed(b, node, SYMBOL_PROPERTY | SYMBOL_ASSIGNMENT, Name::at(NAME_FOR_COMPUTED));
+    add_computed_member(b, symbol, node);
+    return;
+  }
+  // A member that is declared in another way does not need the assignment.
+  let exports = b.symbols.exports_for(symbol);
+  let name = declared_name(b, node);
+  let known = b.symbols.find(exports, name);
+  if !known.exists() || b.symbols.has_flag(known, SYMBOL_ASSIGNMENT) {
+    declare(b, exports, symbol, node, SYMBOL_PROPERTY | SYMBOL_ASSIGNMENT, NOT_WITH_PROPERTY);
+  }
+}
+
+/// What `name`, `name.member` or `this.member` is, as far as that is known without types.
+fn find_object(b: &mut Binder, node: Node, container: Node) -> Symbol {
+  if b.file.tree.is(node, SyntaxKind::Identifier) {
+    return find_name(b, b.file.tree.text(node), container);
+  }
+  let member = accessed_name(&b.file.tree, node);
+  if !member.exists() {
+    return Symbol::none();
+  }
+  let name = b.file.tree.text(member);
+  let object = b.file.tree.expression(node);
+  if b.file.tree.is(object, SyntaxKind::ThisKeyword) {
+    let scope = scope_of_this(b);
+    return b.symbols.find(scope, name);
+  }
+  let found = find_object(b, object, container);
+  let owner = value_with_members(b, found);
+  return b.symbols.find(b.symbols.exports(owner), name);
+}
+
+fn find_name(b: &Binder, name: Name, container: Node) -> Symbol {
+  let local = b.symbols.find(b.nodes.locals(container), name);
+  if local.exists() {
+    let exported = b.symbols.export_symbol(local);
+    return if exported.exists() { exported } else { local };
+  }
+  return b.symbols.find(b.symbols.exports(b.nodes.symbol(container)), name);
+}
+
+/// The symbol that gets the members that are assigned to `symbol`: that of the function itself, or of
+/// the function that a constant holds. None, when members cannot be added.
+fn value_with_members(b: &Binder, symbol: Symbol) -> Symbol {
+  let tree = &b.file.tree;
+  let declaration = b.symbols.value_declaration(symbol);
+  let kind = tree.kind(declaration);
+  let is_javascript = tree.has_flag(declaration, NODE_JAVASCRIPT_FILE);
+  if kind == SyntaxKind::FunctionDeclaration || is_javascript && kind == SyntaxKind::ClassDeclaration {
+    return symbol;
+  }
+  let mut value = Node::none();
+  if kind == SyntaxKind::VariableDeclaration && (is_javascript || tree.has_flag(tree.parent(declaration), NODE_CONST)) {
+    value = tree.initializer(declaration);
+  } else if kind == SyntaxKind::BinaryExpression && is_javascript {
+    value = tree.right(declaration);
+  }
+  let value_kind = tree.kind(value);
+  if is_function_value(value_kind) {
+    return b.nodes.symbol(value);
+  }
+  // In JavaScript also `{}` and classes get members in this way.
+  let is_empty_object = value_kind == SyntaxKind::ObjectLiteralExpression && tree.count(tree.properties(value)) == 0 && !tree.type_node(declaration).exists();
+  let is_object = value_kind == SyntaxKind::ClassExpression || is_empty_object;
+  return if is_object && tree.has_flag(value, NODE_JAVASCRIPT_FILE) {
+    b.nodes.symbol(value)
+  } else {
+    Symbol::none()
+  };
+}

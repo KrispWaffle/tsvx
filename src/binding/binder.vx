@@ -1,0 +1,611 @@
+// What the parts of the binder share: the place in the program where it is, and the way through the
+// nodes.
+//
+// The binder goes once through the whole tree. It gives each declaration a symbol, puts the symbol
+// into the scope where its name can be used, and notes the ways through the code. It also reports the
+// uses of names that JavaScript does not allow in modules and classes.
+//
+// The work for each kind of node is in the `bind_*.vx` files, as functions that take the binder.
+import core::marker;
+import core::option;
+import std::string;
+import std::vec;
+import tsvx::binding::bind_declarations;
+import tsvx::binding::bind_expressions;
+import tsvx::binding::bind_members;
+import tsvx::binding::bind_modules;
+import tsvx::binding::bind_statements;
+import tsvx::binding::bound_file;
+import tsvx::binding::flow;
+import tsvx::binding::narrowing;
+import tsvx::binding::node_tables;
+import tsvx::binding::strict_mode;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::diagnostics::diagnostic;
+import tsvx::diagnostics::messages;
+import tsvx::files::kinds;
+import tsvx::syntax::declarations;
+import tsvx::syntax::error_range;
+import tsvx::syntax::kind;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::source_file;
+import tsvx::syntax::tree;
+import tsvx::syntax::trivia;
+import tsvx::text::characters;
+import tsvx::text::names;
+import tsvx::text::number;
+
+// What a node means for the names and the code in it. Each is one bit.
+
+/// Declarations in it belong to it, such as the members of a class.
+const CONTAINER : i32 = 1;
+/// `let`, `const` and classes in it belong to it.
+const BLOCK : i32 = 2;
+/// The code in it does not run where it is written.
+const OWN_FLOW : i32 = 4;
+const FUNCTION : i32 = 8;
+/// A function that is a value, so that it can be called where it is written.
+const FUNCTION_VALUE : i32 = 16;
+/// It has a scope for names that only the code in it can use.
+const HAS_LOCALS : i32 = 32;
+const INTERFACE : i32 = 64;
+/// A method or accessor of an object literal or class expression.
+const MEMBER_OF_EXPRESSION : i32 = 128;
+/// It has a `this` of its own.
+const OWN_THIS : i32 = 256;
+/// A `this` in it is one of the code around it too.
+const PASSES_THIS : i32 = 512;
+
+/// A label such as `outer:`, while the binder is in its statement.
+pub struct ActiveLabel {
+  pub name: Name,
+  // Where `break outer` and `continue outer` go to.
+  pub break_to: Flow,
+  pub continue_to: Flow,
+  pub is_used: bool,
+}
+
+impl Copy for ActiveLabel {}
+
+/// An assignment such as `f.member = 1`. What `f` is can be declared later in the file, so these wait
+/// until the end.
+pub struct MemberAssignment {
+  pub node: Node,
+  pub container: Node,
+  pub block: Node,
+}
+
+impl Copy for MemberAssignment {}
+
+pub struct Binder {
+  pkg text: &Vec<u8>,
+  pkg path: &Vec<u8>,
+  pkg file: SourceFile,
+  pkg symbols: Symbols,
+  pkg flows: FlowGraph,
+  pkg nodes: NodeTables,
+  pkg errors: Vec<Diagnostic>,
+  pkg global_exports: Scope,
+  pkg pattern_modules: Vec<PatternModule>,
+  // The innermost node around this place whose names or members declarations here can become.
+  pkg container: Node,
+  // The same for `let`, `const` and classes.
+  pkg block: Node,
+  // What `this` is a part of here, or none.
+  pkg this_container: Node,
+  // The last node that got a scope.
+  last_scope: Node,
+  // The step before this place.
+  pkg flow: Flow,
+  // The labels where the program goes on from here, or none: after `break`, `continue` and `return`,
+  // when a condition is true or false, and after an error.
+  pkg break_to: Flow,
+  pkg continue_to: Flow,
+  pkg return_to: Flow,
+  pkg true_to: Flow,
+  pkg false_to: Flow,
+  pkg error_to: Flow,
+  // The step before the clauses of the `switch` around this place.
+  pkg before_clauses: Flow,
+  // The labels around this place. Those before number `first_label` belong to another function.
+  pkg labels: Vec<ActiveLabel>,
+  pkg first_label: i32,
+  // The `NODE_..` flags for the file.
+  pkg file_flags: i32,
+  pkg saw_this: bool,
+  pkg saw_return: bool,
+  // Whether there was a step that other steps cannot be left out around.
+  pkg saw_effect: bool,
+  // Whether this place is in the left side of `[a, b] = c`, where the order is another one.
+  pkg in_pattern: bool,
+  saw_syntax_error: bool,
+  // Whether a `require(..)` or use of `exports` was seen in a CommonJS module.
+  pkg saw_commonjs: bool,
+  // The namespaces that have more than constant enums in one of their declarations.
+  pkg value_namespaces: Vec<Symbol>,
+  pkg assignments: Vec<MemberAssignment>,
+}
+
+impl Binder {
+  pub fn new(text: &Vec<u8>, path: &Vec<u8>, file: SourceFile) -> Binder {
+    let count = file.tree.len();
+    return Binder {
+      text: text,
+      path: path,
+      file: file,
+      symbols: Symbols::new(),
+      flows: FlowGraph::new(),
+      nodes: NodeTables::new(count),
+      errors: Vec<Diagnostic>::new(),
+      global_exports: Scope::none(),
+      pattern_modules: Vec<PatternModule>::new(),
+      container: Node::none(),
+      block: Node::none(),
+      this_container: Node::none(),
+      last_scope: Node::none(),
+      flow: Flow::none(),
+      break_to: Flow::none(),
+      continue_to: Flow::none(),
+      return_to: Flow::none(),
+      true_to: Flow::none(),
+      false_to: Flow::none(),
+      error_to: Flow::none(),
+      before_clauses: Flow::none(),
+      labels: Vec<ActiveLabel>::new(),
+      first_label: 0,
+      file_flags: NODE_NONE,
+      saw_this: false,
+      saw_return: false,
+      saw_effect: false,
+      in_pattern: false,
+      saw_syntax_error: false,
+      saw_commonjs: false,
+      value_namespaces: Vec<Symbol>::new(),
+      assignments: Vec<MemberAssignment>::new()
+    };
+  }
+
+  /// Whether the file is an ES module.
+  pkg fn is_module(self: &Binder) -> bool {
+    return self.file.module_mark.exists();
+  }
+
+  /// Whether the names of the file belong to it alone. A file counts as a CommonJS module only from
+  /// the place where the binder has seen that it is one.
+  pkg fn has_own_names(self: &Binder) -> bool {
+    return self.is_module() || self.saw_commonjs;
+  }
+
+  pkg fn is_unreachable(self: &Binder) -> bool {
+    return self.flow == self.flows.unreachable;
+  }
+
+  /// Notes that the program does not get to what comes next.
+  pkg fn stop(self: &mut Binder) -> void {
+    let nowhere = self.flows.unreachable;
+    self.flow = nowhere;
+  }
+
+  /// Goes back to the step before the clauses of the `switch`.
+  pkg fn start_clause(self: &mut Binder) -> void {
+    let before = self.before_clauses;
+    self.flow = before;
+  }
+
+  /// The scope of a node, which starts empty.
+  pkg fn locals_for(self: &mut Binder, node: Node) -> Scope {
+    let known = self.nodes.locals(node);
+    if known.exists() {
+      return known;
+    }
+    let scope = self.symbols.add_scope();
+    self.nodes.set_locals(node, scope);
+    return scope;
+  }
+
+  // Errors.
+
+  /// Reports an error about a node.
+  pkg fn error(self: &mut Binder, node: Node, message: Message) -> void {
+    let range = self.range_of(node);
+    self.errors.push(Diagnostic::new(message, range.start, range.end - range.start));
+  }
+
+  /// Reports an error about a node, whose text has a `{0}`, which `argument` stands for.
+  pkg fn error_about(self: &mut Binder, node: Node, message: Message, argument: Vec<u8>) -> void {
+    let range = self.range_of(node);
+    self.errors.push(Diagnostic::about(message, range.start, range.end - range.start, argument));
+  }
+
+  /// Reports an error about the first token of a node.
+  pkg fn error_at_start(self: &mut Binder, node: Node, message: Message) -> void {
+    let range = range_of_token(self.text, self.file.options.script, self.file.tree.start(node));
+    self.errors.push(Diagnostic::new(message, range.start, range.end - range.start));
+  }
+
+  pkg fn range_of(self: &Binder, node: Node) -> TextRange {
+    return error_range(self.text, self.file.options.script, &self.file.tree, node);
+  }
+
+  /// A name as it is written in the source.
+  pkg fn written_name(self: &Binder, name: Node) -> Vec<u8> {
+    let start = self.file.tree.start(name);
+    let end = self.file.tree.end(name);
+    if start == end {
+      return String::from_literal("(Missing)").to_bytes();
+    }
+    let mut text = Vec<u8>::new();
+    push_range(&mut text, self.text, skip_trivia(self.text, start), end);
+    return text;
+  }
+
+  // The way through the nodes.
+
+  /// Binds a node and all that is in it. The node can be none.
+  pkg fn bind(self: &mut Binder, node: Node) -> void {
+    if !node.exists() {
+      return;
+    }
+    bind_node(self, node);
+    let mut has_error = self.file.tree.has_flag(node, NODE_THIS_NODE_HAS_ERROR);
+    if self.file.tree.kind(node).code() >= FIRST_NODE {
+      let saw_error = self.saw_syntax_error;
+      self.saw_syntax_error = false;
+      let role = role_of(&self.file.tree, node);
+      if role == 0 {
+        self.bind_parts(node);
+      } else {
+        self.bind_container(node, role);
+      }
+      has_error = has_error || self.saw_syntax_error;
+      self.saw_syntax_error = saw_error;
+    }
+    if has_error {
+      self.file.tree.add_flags(node, NODE_THIS_NODE_OR_ANY_CHILD_HAS_ERROR);
+      self.saw_syntax_error = true;
+    }
+  }
+
+  pkg fn bind_list(self: &mut Binder, list: NodeList) -> void {
+    for i in 0..self.file.tree.count(list) {
+      self.bind(self.file.tree.item(list, i));
+    }
+  }
+
+  /// Binds what a node holds, in the order of the source.
+  pkg fn bind_children(self: &mut Binder, node: Node) -> void {
+    let mut walk = self.file.tree.walk(node);
+    while true {
+      let child = self.file.tree.next_child(&mut walk);
+      if !child.exists() {
+        break;
+      }
+      self.bind(child);
+    }
+  }
+
+  /// Binds statements. Functions come first, because they can be used before their declaration.
+  pkg fn bind_statements(self: &mut Binder, list: NodeList) -> void {
+    for i in 0..self.file.tree.count(list) {
+      let statement = self.file.tree.item(list, i);
+      if self.file.tree.is(statement, SyntaxKind::FunctionDeclaration) {
+        self.bind(statement);
+      }
+    }
+    for i in 0..self.file.tree.count(list) {
+      let statement = self.file.tree.item(list, i);
+      if !self.file.tree.is(statement, SyntaxKind::FunctionDeclaration) {
+        self.bind(statement);
+      }
+    }
+  }
+
+  /// Binds a node that has names of its own, or code that runs at another time.
+  fn bind_container(self: &mut Binder, node: Node, role: i32) -> void {
+    let container = self.container;
+    let block = self.block;
+    let this_container = self.this_container;
+    if role & CONTAINER != 0 {
+      self.container = node;
+    }
+    if role & (CONTAINER | BLOCK) != 0 {
+      self.block = node;
+      if role & HAS_LOCALS != 0 {
+        if self.last_scope.exists() {
+          self.nodes.set_next_scope(self.last_scope, node);
+        }
+        self.last_scope = node;
+      }
+    }
+    if role & OWN_THIS != 0 {
+      self.this_container = node;
+    }
+    if role & OWN_FLOW != 0 {
+      self.bind_with_own_flow(node, role);
+    } else if role & INTERFACE != 0 {
+      let saw_this = self.saw_this;
+      self.saw_this = false;
+      self.bind_parts(node);
+      if self.saw_this {
+        self.file.tree.add_flags(node, NODE_CONTAINS_THIS);
+      }
+      self.saw_this = saw_this;
+    } else {
+      self.bind_parts(node);
+    }
+    if self.file.tree.is(node, SyntaxKind::SourceFile) {
+      finish_file(self, node);
+    } else if is_ambient_module(&self.file.tree, node) {
+      share_types_with_export(self, self.nodes.symbol(node));
+    }
+    self.container = container;
+    self.block = block;
+    self.this_container = this_container;
+  }
+
+  /// Binds a function, or another node whose code does not run where it is written.
+  fn bind_with_own_flow(self: &mut Binder, node: Node, role: i32) -> void {
+    let kind = self.file.tree.kind(node);
+    let flow = self.flow;
+    let break_to = self.break_to;
+    let continue_to = self.continue_to;
+    let return_to = self.return_to;
+    let error_to = self.error_to;
+    let first_label = self.first_label;
+    let saw_return = self.saw_return;
+    let saw_this = self.saw_this;
+    // The code of a function that is called where it is written does run there. Its `return` only
+    // leaves the function, as `break` leaves a loop.
+    let runs_here = kind == SyntaxKind::ClassStaticBlockDeclaration || role & FUNCTION_VALUE != 0 && self.is_called_at_once(node);
+    if !runs_here {
+      let has_node = role & (FUNCTION_VALUE | MEMBER_OF_EXPRESSION) != 0;
+      let start = self.flows.add(FLOW_START, if has_node {
+        node
+      } else {
+        Node::none()
+      }, Flow::none());
+      self.flow = start;
+    }
+    // The type checker looks at the end of a constructor to see which members have a value then.
+    let is_followed = runs_here || kind == SyntaxKind::Constructor;
+    let mut end_label = Flow::none();
+    if is_followed {
+      end_label = self.flows.add_label(FLOW_BRANCH_LABEL);
+    }
+    self.return_to = end_label;
+    self.error_to = Flow::none();
+    self.break_to = Flow::none();
+    self.continue_to = Flow::none();
+    self.first_label = self.labels.len();
+    self.saw_return = false;
+    self.saw_this = false;
+    self.bind_parts(node);
+    self.file.tree.clear_flags(node, NODE_REACHABILITY_AND_EMIT_FLAGS | NODE_CONTAINS_THIS);
+    let body = self.file.tree.body(node);
+    let has_end = role & FUNCTION != 0 && kind != SyntaxKind::ClassStaticBlockDeclaration;
+    if has_end && !self.flows.is_unreachable(self.flow) && !self.file.tree.is_missing(body) {
+      self.file.tree.add_flags(
+        node,
+        if self.saw_return {
+          NODE_HAS_IMPLICIT_RETURN | NODE_HAS_EXPLICIT_RETURN
+        } else {
+          NODE_HAS_IMPLICIT_RETURN
+        }
+      );
+      self.nodes.set_end_flow(node, self.flow);
+    }
+    if self.saw_this {
+      self.file.tree.add_flags(node, NODE_CONTAINS_THIS);
+    }
+    if kind == SyntaxKind::SourceFile {
+      self.file.tree.add_flags(node, self.file_flags);
+    }
+    if is_followed {
+      self.flows.add_way(end_label, self.flow);
+      let end = self.flows.finish_label(end_label);
+      self.flow = end;
+      if kind == SyntaxKind::Constructor || kind == SyntaxKind::ClassStaticBlockDeclaration {
+        self.nodes.set_return_flow(node, end);
+      }
+    }
+    if !runs_here {
+      self.flow = flow;
+    }
+    self.break_to = break_to;
+    self.continue_to = continue_to;
+    self.return_to = return_to;
+    self.error_to = error_to;
+    self.first_label = first_label;
+    self.saw_return = saw_return;
+    self.saw_this = saw_this || role & PASSES_THIS != 0 && self.saw_this;
+  }
+
+  fn is_called_at_once(self: &Binder, node: Node) -> bool {
+    let tree = &self.file.tree;
+    let is_plain = !has_modifier(tree, node, MODIFIER_ASYNC) && !tree.asterisk_token(node).exists();
+    return is_plain && immediate_call(tree, node).exists();
+  }
+
+  /// Binds what a node holds, in the order in which the program runs it, and notes the steps in it.
+  fn bind_parts(self: &mut Binder, node: Node) -> void {
+    let in_pattern = self.in_pattern;
+    let kind = self.file.tree.kind(node);
+    // Only a few nodes can be a part of a pattern, and those take the value back below.
+    self.in_pattern = false;
+    if self.is_unreachable() {
+      self.nodes.set_flow(node, Flow::none());
+      if can_run(&self.file.tree, node) {
+        self.file.tree.add_flags(node, NODE_UNREACHABLE);
+      }
+      self.bind_children(node);
+      self.in_pattern = in_pattern;
+      return;
+    }
+    if is_statement(kind) {
+      self.nodes.set_flow(node, self.flow);
+      bind_statement(self, node);
+      self.in_pattern = in_pattern;
+      return;
+    }
+    let is_pattern_part = kind == SyntaxKind::ObjectLiteralExpression || kind == SyntaxKind::ArrayLiteralExpression || kind == SyntaxKind::PropertyAssignment || kind == SyntaxKind::SpreadElement;
+    if is_pattern_part || is_destructuring_assignment(&self.file.tree, node) {
+      self.in_pattern = in_pattern;
+    }
+    match kind {
+      SyntaxKind::SourceFile => {
+        self.bind_statements(self.file.tree.statements(node));
+        self.bind(self.file.tree.end_of_file_token(node));
+      },
+      SyntaxKind::ModuleBlock => {
+        self.bind_statements(self.file.tree.statements(node));
+      },
+      SyntaxKind::Block => {
+        self.bind_statements(self.file.tree.statements(node));
+      },
+      SyntaxKind::CaseBlock => {
+        bind_case_block(self, node);
+      },
+      SyntaxKind::CaseClause => {
+        bind_clause(self, node);
+      },
+      SyntaxKind::DefaultClause => {
+        bind_clause(self, node);
+      },
+      SyntaxKind::VariableDeclaration => {
+        bind_variable_flow(self, node);
+      },
+      SyntaxKind::BindingElement => {
+        bind_binding_element_flow(self, node);
+      },
+      SyntaxKind::Parameter => {
+        bind_parameter_flow(self, node);
+      },
+      _ => {
+        bind_expression_flow(self, node);
+      }
+    }
+    self.in_pattern = in_pattern;
+  }
+}
+
+/// Whether the program does something at this statement when it gets there.
+fn can_run(tree: &Tree, node: Node) -> bool {
+  let kind = tree.kind(node);
+  if kind == SyntaxKind::VariableStatement {
+    let list = tree.declaration_list(node);
+    if all_flags_of(tree, list) & NODE_BLOCK_SCOPED != 0 {
+      return true;
+    }
+    for declaration in tree.items(tree.declarations(list)) {
+      if tree.initializer(declaration).exists() {
+        return true;
+      }
+    }
+    return false;
+  }
+  return is_statement(kind) || kind == SyntaxKind::ClassDeclaration || kind == SyntaxKind::EnumDeclaration || kind == SyntaxKind::ModuleDeclaration;
+}
+
+/// What a node means for the names and the code in it.
+fn role_of(tree: &Tree, node: Node) -> i32 {
+  let kind = tree.kind(node);
+  let function = CONTAINER | OWN_FLOW | HAS_LOCALS | FUNCTION;
+  return match kind {
+    SyntaxKind::ClassExpression => {
+      CONTAINER
+    },
+    SyntaxKind::ClassDeclaration => {
+      CONTAINER
+    },
+    SyntaxKind::EnumDeclaration => {
+      CONTAINER
+    },
+    SyntaxKind::ObjectLiteralExpression => {
+      CONTAINER
+    },
+    SyntaxKind::TypeLiteral => {
+      CONTAINER
+    },
+    SyntaxKind::JsxAttributes => {
+      CONTAINER
+    },
+    SyntaxKind::InterfaceDeclaration => {
+      CONTAINER | INTERFACE
+    },
+    SyntaxKind::ModuleDeclaration => {
+      CONTAINER | HAS_LOCALS
+    },
+    SyntaxKind::TypeAliasDeclaration => {
+      CONTAINER | HAS_LOCALS
+    },
+    SyntaxKind::JSTypeAliasDeclaration => {
+      CONTAINER | HAS_LOCALS
+    },
+    SyntaxKind::MappedType => {
+      CONTAINER | HAS_LOCALS
+    },
+    SyntaxKind::IndexSignature => {
+      CONTAINER | HAS_LOCALS
+    },
+    SyntaxKind::SourceFile => {
+      CONTAINER | HAS_LOCALS | OWN_FLOW
+    },
+    SyntaxKind::ModuleBlock => {
+      OWN_FLOW
+    },
+    SyntaxKind::PropertyDeclaration => {
+      if tree.initializer(node).exists() {
+        OWN_FLOW | OWN_THIS
+      } else {
+        0
+      }
+    },
+    SyntaxKind::FunctionExpression => {
+      function | FUNCTION_VALUE | OWN_THIS
+    },
+    SyntaxKind::ArrowFunction => {
+      function | FUNCTION_VALUE | PASSES_THIS
+    },
+    SyntaxKind::ClassStaticBlockDeclaration => {
+      function | OWN_THIS
+    },
+    SyntaxKind::Block => {
+      // The names in the body of a function belong to the function.
+      let parent = tree.kind(tree.parent(node));
+      if is_function_like(parent) || parent == SyntaxKind::ClassStaticBlockDeclaration {
+        0
+      } else {
+        BLOCK | HAS_LOCALS
+      }
+    },
+    SyntaxKind::CatchClause => {
+      BLOCK | HAS_LOCALS
+    },
+    SyntaxKind::ForStatement => {
+      BLOCK | HAS_LOCALS
+    },
+    SyntaxKind::ForInStatement => {
+      BLOCK | HAS_LOCALS
+    },
+    SyntaxKind::ForOfStatement => {
+      BLOCK | HAS_LOCALS
+    },
+    SyntaxKind::CaseBlock => {
+      BLOCK | HAS_LOCALS
+    },
+    _ => {
+      if is_member_of_expression(tree, node) {
+        function | OWN_THIS | MEMBER_OF_EXPRESSION
+      } else if is_function_declaration(kind) {
+        function | OWN_THIS
+      } else if is_function_like(kind) {
+        function | PASSES_THIS
+      } else {
+        0
+      }
+    }
+  };
+}

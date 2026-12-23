@@ -1,0 +1,170 @@
+// Assignments that declare something: `f.member = 1` for a function `f`, and in JavaScript files also
+// `this.member = 1`, `exports.name = 1`, `module.exports = 1` and `Object.defineProperty(..)`.
+import core::cmp;
+import core::marker;
+import tsvx::syntax::kind;
+import tsvx::syntax::known_names;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::text::names;
+
+pub enum AssignedMember {
+  // The node declares nothing.
+  None,
+  // `module.exports = value`
+  ModuleExports,
+  // `exports.name = value` or `module.exports.name = value`
+  Export,
+  // `this.name = value`
+  OfThis,
+  // `object.name = value`
+  OfObject,
+  // `Object.defineProperty(object, "name", ..)`
+  DefinedOfObject,
+  // `Object.defineProperty(exports, "name", ..)`
+  DefinedExport,
+}
+
+impl Copy for AssignedMember {}
+
+impl AssignedMember {
+  fn code(self: AssignedMember) -> i32 {
+    return match self {
+      AssignedMember::None => {
+        0
+      },
+      AssignedMember::ModuleExports => {
+        1
+      },
+      AssignedMember::Export => {
+        2
+      },
+      AssignedMember::OfThis => {
+        3
+      },
+      AssignedMember::OfObject => {
+        4
+      },
+      AssignedMember::DefinedOfObject => {
+        5
+      },
+      AssignedMember::DefinedExport => {
+        6
+      }
+    };
+  }
+}
+
+impl PartialEq for AssignedMember {
+  fn eq(self: &AssignedMember, other: &AssignedMember) -> bool {
+    return self.code() == other.code();
+  }
+}
+
+/// What the assignment or call declares.
+pub fn assigned_member(tree: &Tree, node: Node) -> AssignedMember {
+  if tree.is(node, SyntaxKind::BinaryExpression) {
+    return member_of_assignment(tree, node);
+  }
+  if tree.has_flag(node, NODE_JAVASCRIPT_FILE) && is_define_property(tree, node) {
+    let object = tree.item(tree.arguments(node), 0);
+    if is_exports(tree, object) || is_module_exports(tree, object) {
+      return AssignedMember::DefinedExport;
+    }
+    return AssignedMember::DefinedOfObject;
+  }
+  return AssignedMember::None;
+}
+
+fn member_of_assignment(tree: &Tree, node: Node) -> AssignedMember {
+  let target = tree.left(node);
+  if binary_operator(tree, node) != SyntaxKind::EqualsToken || !is_access(tree.kind(target)) {
+    return AssignedMember::None;
+  }
+  let object = tree.expression(target);
+  let is_javascript = tree.has_flag(target, NODE_JAVASCRIPT_FILE);
+  if is_javascript {
+    if is_module_exports(tree, target) && !is_exports(tree, tree.right(node)) {
+      return AssignedMember::ModuleExports;
+    }
+    if (is_module_exports(tree, object) || is_exports(tree, object)) && accessed_name(tree, target).exists() {
+      return AssignedMember::Export;
+    }
+    if tree.is(object, SyntaxKind::ThisKeyword) {
+      return AssignedMember::OfThis;
+    }
+  }
+  let has_name = tree.is(target, SyntaxKind::ElementAccessExpression) || tree.is(tree.name(target), SyntaxKind::Identifier);
+  let is_named_object = if is_javascript {
+    is_static_object(tree, object)
+  } else {
+    is_entity_name(tree, object)
+  };
+  return if has_name && is_named_object { AssignedMember::OfObject } else { AssignedMember::None };
+}
+
+/// `this` or a name, with any members after it whose names are known.
+fn is_static_object(tree: &Tree, node: Node) -> bool {
+  let mut object = node;
+  while is_access(tree.kind(object)) {
+    let has_name = if tree.is(object, SyntaxKind::PropertyAccessExpression) {
+      tree.is(tree.name(object), SyntaxKind::Identifier)
+    } else {
+      is_string_or_number(tree.kind(tree.argument_expression(object)))
+    };
+    if !has_name {
+      return false;
+    }
+    object = tree.expression(object);
+  }
+  return tree.is(object, SyntaxKind::Identifier) || tree.is(object, SyntaxKind::ThisKeyword);
+}
+
+fn is_name(tree: &Tree, node: Node, name: i32) -> bool {
+  return tree.is(node, SyntaxKind::Identifier) && tree.text(node).is(name);
+}
+
+/// The name `exports`.
+pub fn is_exports(tree: &Tree, node: Node) -> bool {
+  return is_name(tree, node, NAME_EXPORTS);
+}
+
+/// `module.exports` or `module["exports"]`.
+pub fn is_module_exports(tree: &Tree, node: Node) -> bool {
+  if !is_access(tree.kind(node)) || !is_name(tree, tree.expression(node), NAME_MODULE) {
+    return false;
+  }
+  let name = accessed_name(tree, node);
+  return name.exists() && tree.text(name).is(NAME_EXPORTS);
+}
+
+/// `require(name)`, where the parser cannot know that `name` is a string.
+pub fn is_require_call(tree: &Tree, node: Node) -> bool {
+  return tree.is(node, SyntaxKind::CallExpression) && is_name(tree, tree.expression(node), NAME_REQUIRE) && tree.count(tree.arguments(node)) == 1;
+}
+
+/// `require("name")`
+pub fn is_require_of_literal(tree: &Tree, node: Node) -> bool {
+  return is_require_call(tree, node) && is_string_literal(tree.kind(tree.item(tree.arguments(node), 0)));
+}
+
+/// `Object.defineProperty(object, "name", descriptor)`
+fn is_define_property(tree: &Tree, node: Node) -> bool {
+  let arguments = tree.arguments(node);
+  let callee = tree.expression(node);
+  if tree.count(arguments) != 3 || !tree.is(callee, SyntaxKind::PropertyAccessExpression) {
+    return false;
+  }
+  let is_define = is_name(tree, tree.expression(callee), NAME_OBJECT_CLASS) && tree.text(tree.name(callee)).is(NAME_DEFINE_PROPERTY);
+  if !is_define || !is_string_or_number(tree.kind(tree.item(arguments, 1))) {
+    return false;
+  }
+  // The object can be anything with a name but `this`.
+  let object = tree.item(arguments, 0);
+  let mut start = object;
+  while is_access(tree.kind(start)) {
+    start = tree.expression(start);
+  }
+  return is_static_object(tree, object) && tree.is(start, SyntaxKind::Identifier);
+}

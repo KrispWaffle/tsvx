@@ -1,0 +1,407 @@
+// Symbols: what the names of a program stand for.
+//
+// A symbol is a number, as a node is. The declarations of one thing share its symbol: all
+// declarations of an interface, or a function and the namespace that adds members to it.
+//
+// The names that belong to something are in a scope: the members of a class, the exports of a
+// module, or the variables of a block. All scopes share one hash table, with the scope and the name as
+// the key, so the many scopes with one or two names in them need no table of their own.
+import core::cmp;
+import core::convert;
+import core::iter;
+import core::marker;
+import core::option;
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::syntax::tree;
+import tsvx::text::names;
+
+/// What a name stands for, or none.
+pub struct Symbol {
+  number: i32,
+}
+
+impl Copy for Symbol {}
+
+impl PartialEq for Symbol {
+  fn eq(self: &Symbol, other: &Symbol) -> bool {
+    return self.number == other.number;
+  }
+}
+
+impl Symbol {
+  pub fn none() -> Symbol {
+    return Symbol { number: 0 };
+  }
+
+  /// The place of the symbol in the tables, from 1 on.
+  pub fn index(self: Symbol) -> i32 {
+    return self.number;
+  }
+
+  pub fn exists(self: Symbol) -> bool {
+    return self.number != 0;
+  }
+}
+
+/// A set of names with their symbols, or none.
+pub struct Scope {
+  number: i32,
+}
+
+impl Copy for Scope {}
+
+impl Scope {
+  pub fn none() -> Scope {
+    return Scope { number: 0 };
+  }
+
+  pub fn exists(self: Scope) -> bool {
+    return self.number != 0;
+  }
+}
+
+struct SymbolRecord {
+  flags: i32,
+  name: Name,
+  // The first and the last entry in `declarations`, or 0.
+  first_declaration: i32,
+  last_declaration: i32,
+  // The declaration that says what value this is.
+  value_declaration: Node,
+  // The class, module or enum that this is a member of.
+  parent: Symbol,
+  members: Scope,
+  exports: Scope,
+  // For the symbol inside a module of something that it exports: the symbol that others see.
+  export_symbol: Symbol,
+}
+
+impl Copy for SymbolRecord {}
+
+struct Declaration {
+  node: Node,
+  // The next declaration of the same symbol, or 0.
+  next: i32,
+}
+
+impl Copy for Declaration {}
+
+struct ScopeRecord {
+  // The first and the last entry in `entries`, or 0.
+  first: i32,
+  last: i32,
+  count: i32,
+}
+
+impl Copy for ScopeRecord {}
+
+struct Entry {
+  scope: Scope,
+  name: Name,
+  symbol: Symbol,
+  // The next entry of the same scope, or 0.
+  next: i32,
+}
+
+impl Copy for Entry {}
+
+/// The symbols and scopes of a source file.
+pub struct Symbols {
+  records: Vec<SymbolRecord>,
+  declarations: Vec<Declaration>,
+  scopes: Vec<ScopeRecord>,
+  entries: Vec<Entry>,
+  // The hash table: places in `entries`, or 0. The length is a power of two.
+  slots: Vec<i32>,
+}
+
+const FIRST_SCOPE_SLOTS : i32 = 64;
+
+fn empty_slots(count: i32) -> Vec<i32> {
+  let mut slots = Vec<i32>::with_capacity(count);
+  for _i in 0..count {
+    slots.push(0);
+  }
+  return slots;
+}
+
+fn hash_of(scope: Scope, name: Name) -> u32 {
+  let mixed = (scope.number as u32 * 2654435769u32 ^ name.index() as u32) * 2246822519u32;
+  return mixed ^ mixed >> 15;
+}
+
+impl Symbols {
+  pub fn new() -> Symbols {
+    let mut symbols = Symbols {
+      records: Vec<SymbolRecord>::new(),
+      declarations: Vec<Declaration>::new(),
+      scopes: Vec<ScopeRecord>::new(),
+      entries: Vec<Entry>::new(),
+      slots: empty_slots(FIRST_SCOPE_SLOTS)
+    };
+    // What is asked of "none" gives none again.
+    symbols.add(SYMBOL_NONE, Name::empty());
+    symbols.add_scope();
+    symbols.declarations.push(Declaration { node: Node::none(), next: 0 });
+    symbols.entries.push(Entry {
+      scope: Scope::none(),
+      name: Name::empty(),
+      symbol: Symbol::none(),
+      next: 0
+    });
+    return symbols;
+  }
+
+  /// How many symbols there are, with symbol 0.
+  pub fn len(self: &Symbols) -> i32 {
+    return self.records.len();
+  }
+
+  pub fn add(self: &mut Symbols, flags: i32, name: Name) -> Symbol {
+    let symbol = Symbol { number: self.records.len() };
+    self.records.push(SymbolRecord {
+      flags: flags,
+      name: name,
+      first_declaration: 0,
+      last_declaration: 0,
+      value_declaration: Node::none(),
+      parent: Symbol::none(),
+      members: Scope::none(),
+      exports: Scope::none(),
+      export_symbol: Symbol::none()
+    });
+    return symbol;
+  }
+
+  /// The `SYMBOL_..` flags.
+  pub fn flags(self: &Symbols, symbol: Symbol) -> i32 {
+    return self.records[symbol.number].flags;
+  }
+
+  pub fn has_flag(self: &Symbols, symbol: Symbol, flags: i32) -> bool {
+    return self.records[symbol.number].flags & flags != 0;
+  }
+
+  pub fn name(self: &Symbols, symbol: Symbol) -> Name {
+    return self.records[symbol.number].name;
+  }
+
+  /// The class, module or enum that this is a member of.
+  pub fn parent(self: &Symbols, symbol: Symbol) -> Symbol {
+    return self.records[symbol.number].parent;
+  }
+
+  /// The declaration that says what value this is.
+  pub fn value_declaration(self: &Symbols, symbol: Symbol) -> Node {
+    return self.records[symbol.number].value_declaration;
+  }
+
+  /// For the symbol inside a module of something that it exports: the symbol that others see.
+  pub fn export_symbol(self: &Symbols, symbol: Symbol) -> Symbol {
+    return self.records[symbol.number].export_symbol;
+  }
+
+  pub fn members(self: &Symbols, symbol: Symbol) -> Scope {
+    return self.records[symbol.number].members;
+  }
+
+  pub fn exports(self: &Symbols, symbol: Symbol) -> Scope {
+    return self.records[symbol.number].exports;
+  }
+
+  pub fn set_flags(self: &mut Symbols, symbol: Symbol, flags: i32) -> void {
+    self.records[symbol.number].flags = flags;
+  }
+
+  pub fn add_flags(self: &mut Symbols, symbol: Symbol, flags: i32) -> void {
+    self.records[symbol.number].flags |= flags;
+  }
+
+  pub fn set_parent(self: &mut Symbols, symbol: Symbol, parent: Symbol) -> void {
+    self.records[symbol.number].parent = parent;
+  }
+
+  pub fn set_value_declaration(self: &mut Symbols, symbol: Symbol, node: Node) -> void {
+    self.records[symbol.number].value_declaration = node;
+  }
+
+  pub fn set_export_symbol(self: &mut Symbols, symbol: Symbol, exported: Symbol) -> void {
+    self.records[symbol.number].export_symbol = exported;
+  }
+
+  /// The scope of the members, which starts empty.
+  pub fn members_for(self: &mut Symbols, symbol: Symbol) -> Scope {
+    if !self.records[symbol.number].members.exists() {
+      let scope = self.add_scope();
+      self.records[symbol.number].members = scope;
+    }
+    return self.records[symbol.number].members;
+  }
+
+  /// The scope of the exports, which starts empty.
+  pub fn exports_for(self: &mut Symbols, symbol: Symbol) -> Scope {
+    if !self.records[symbol.number].exports.exists() {
+      let scope = self.add_scope();
+      self.records[symbol.number].exports = scope;
+    }
+    return self.records[symbol.number].exports;
+  }
+
+  /// The declarations of the symbol, for a `for` loop.
+  pub fn declarations(self: &Symbols, symbol: Symbol) -> Declarations {
+    return Declarations {
+      symbols: self,
+      next: self.records[symbol.number].first_declaration
+    };
+  }
+
+  /// The first declaration, or none.
+  pub fn first_declaration(self: &Symbols, symbol: Symbol) -> Node {
+    return self.declarations[self.records[symbol.number].first_declaration].node;
+  }
+
+  /// Adds a declaration, unless it is there already.
+  pub fn add_declaration(self: &mut Symbols, symbol: Symbol, node: Node) -> void {
+    for declaration in self.declarations(symbol) {
+      if declaration == node {
+        return;
+      }
+    }
+    let place = self.declarations.len();
+    self.declarations.push(Declaration { node: node, next: 0 });
+    let last = self.records[symbol.number].last_declaration;
+    if last == 0 {
+      self.records[symbol.number].first_declaration = place;
+    } else {
+      self.declarations[last].next = place;
+    }
+    self.records[symbol.number].last_declaration = place;
+  }
+
+  // Scopes.
+
+  pub fn add_scope(self: &mut Symbols) -> Scope {
+    let scope = Scope { number: self.scopes.len() };
+    self.scopes.push(ScopeRecord { first: 0, last: 0, count: 0 });
+    return scope;
+  }
+
+  /// How many names are in the scope.
+  pub fn count(self: &Symbols, scope: Scope) -> i32 {
+    return self.scopes[scope.number].count;
+  }
+
+  /// The slot of a name of the scope, or the free slot where it would go.
+  fn slot_of(self: &Symbols, scope: Scope, name: Name) -> i32 {
+    let mask = self.slots.len() - 1;
+    let mut slot = hash_of(scope, name) as i32 & mask;
+    while self.slots[slot] != 0 {
+      let entry = self.entries.get_ref(self.slots[slot]);
+      if entry.name == name && entry.scope.number == scope.number {
+        break;
+      }
+      slot = slot + 1 & mask;
+    }
+    return slot;
+  }
+
+  /// What the name stands for in the scope, or none.
+  pub fn find(self: &Symbols, scope: Scope, name: Name) -> Symbol {
+    return self.entries[self.slots[self.slot_of(scope, name)]].symbol;
+  }
+
+  /// Makes the name stand for the symbol. A name that is in the scope already keeps its place in the
+  /// order.
+  pub fn put(self: &mut Symbols, scope: Scope, name: Name, symbol: Symbol) -> void {
+    let slot = self.slot_of(scope, name);
+    let found = self.slots[slot];
+    if found != 0 {
+      self.entries[found].symbol = symbol;
+      return;
+    }
+    let place = self.entries.len();
+    self.entries.push(Entry {
+      scope: scope,
+      name: name,
+      symbol: symbol,
+      next: 0
+    });
+    self.slots[slot] = place;
+    let last = self.scopes[scope.number].last;
+    if last == 0 {
+      self.scopes[scope.number].first = place;
+    } else {
+      self.entries[last].next = place;
+    }
+    self.scopes[scope.number].last = place;
+    self.scopes[scope.number].count += 1;
+    // At most half of the slots are in use, so a search ends soon.
+    if place * 2 > self.slots.len() {
+      self.grow();
+    }
+  }
+
+  fn grow(self: &mut Symbols) -> void {
+    self.slots = empty_slots(self.slots.len() * 2);
+    for place in 1..self.entries.len() {
+      let entry = self.entries[place];
+      let slot = self.slot_of(entry.scope, entry.name);
+      self.slots[slot] = place;
+    }
+  }
+
+  /// The names of the scope with their symbols, in the order in which they came, for a `for` loop.
+  pub fn entries(self: &Symbols, scope: Scope) -> ScopeEntries {
+    return ScopeEntries {
+      symbols: self,
+      next: self.scopes[scope.number].first
+    };
+  }
+}
+
+/// The declarations of a symbol, one after the other.
+pub struct Declarations {
+  symbols: &Symbols,
+  next: i32,
+}
+
+impl Iterator for Declarations {
+  type Item = Node;
+
+  fn next(self: &mut Declarations) -> Option<Node> {
+    if self.next == 0 {
+      return Option<Node>::None();
+    }
+    let declaration = self.symbols.declarations[self.next];
+    self.next = declaration.next;
+    return Option<Node>::Some(declaration.node);
+  }
+}
+
+/// A name in a scope, and what it stands for there.
+pub struct Binding {
+  pub get name: Name,
+  pub get symbol: Symbol,
+}
+
+impl Copy for Binding {}
+
+/// The names of a scope, one after the other.
+pub struct ScopeEntries {
+  symbols: &Symbols,
+  next: i32,
+}
+
+impl Iterator for ScopeEntries {
+  type Item = Binding;
+
+  fn next(self: &mut ScopeEntries) -> Option<Binding> {
+    if self.next == 0 {
+      return Option<Binding>::None();
+    }
+    let entry = self.symbols.entries[self.next];
+    self.next = entry.next;
+    return Option<Binding>::Some(Binding { name: entry.name, symbol: entry.symbol });
+  }
+}

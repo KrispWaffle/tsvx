@@ -7,7 +7,8 @@ TypeScript 7.1.2. Work in progress: it does not compile a program yet.
 | --- | --- |
 | Scanner | Done. It gives the same tokens and errors as TypeScript on every test file |
 | Parser | Done for TypeScript, TSX and JSON, with the same trees and errors as TypeScript. JavaScript files still need the types in their JSDoc comments |
-| Binder and JavaScript output | Next |
+| Binder | Done for the same files, with the same symbols, scopes, code flow and errors as TypeScript |
+| JavaScript output | Next |
 | Modules, options, declaration files, checker | Not started |
 
 ## Folders
@@ -15,6 +16,7 @@ TypeScript 7.1.2. Work in progress: it does not compile a program yet.
 - `src/text/`: characters, names and numbers
 - `src/diagnostics/`: the messages of the compiler, and lists of errors
 - `src/syntax/`: from text to a syntax tree
+- `src/binding/`: which declaration each name belongs to, and the ways through the code
 - `src/files/`: reading files
 - `tests/`: programs that print what one part of the compiler does
 - `tools/check/`: compares those programs, and the whole compiler, with Microsoft's

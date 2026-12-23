@@ -1,0 +1,195 @@
+// What a namespace has in it. A namespace with only types is not there when the program runs, so the
+// compiler writes no code for it, and it cannot be used as a value.
+import core::cmp;
+import core::marker;
+import core::option;
+import std::hash_map;
+import tsvx::syntax::declarations;
+import tsvx::syntax::kind;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::tree;
+import tsvx::text::names;
+
+pub enum NamespaceContents {
+  Types,
+  // Types and constant enums, whose values the compiler can put where they are used.
+  ConstEnums,
+  Values,
+}
+
+impl Copy for NamespaceContents {}
+
+impl NamespaceContents {
+  /// The order in which what an export stands for counts, when it stands for several things.
+  fn rank(self: NamespaceContents) -> i32 {
+    return match self {
+      NamespaceContents::Types => {
+        0
+      },
+      NamespaceContents::Values => {
+        1
+      },
+      NamespaceContents::ConstEnums => {
+        2
+      }
+    };
+  }
+}
+
+impl PartialEq for NamespaceContents {
+  fn eq(self: &NamespaceContents, other: &NamespaceContents) -> bool {
+    return self.rank() == other.rank();
+  }
+}
+
+/// The statements that were looked at. One that is still being looked at counts as `Types`, so that
+/// exports that stand for each other come to an end.
+struct Search {
+  tree: &Tree,
+  found: HashMap<i32, NamespaceContents>,
+}
+
+pub fn contents_of_namespace(tree: &Tree, node: Node) -> NamespaceContents {
+  let mut search = Search {
+    tree: tree,
+    found: HashMap<i32, NamespaceContents>::new()
+  };
+  return search.of_namespace(node);
+}
+
+impl Search {
+  fn of_namespace(self: &mut Search, node: Node) -> NamespaceContents {
+    let body = self.tree.body(node);
+    return if body.exists() { self.of_statement(body) } else { NamespaceContents::Values };
+  }
+
+  fn of_statement(self: &mut Search, node: Node) -> NamespaceContents {
+    let key = node.index();
+    match self.found.get(&key) {
+      Option<&NamespaceContents>::Some(contents) => {
+        return *contents;
+      },
+      Option<&NamespaceContents>::None => {}
+    }
+    self.found.insert(key, NamespaceContents::Types);
+    let contents = self.look_at(node);
+    self.found.insert(key, contents);
+    return contents;
+  }
+
+  fn look_at(self: &mut Search, node: Node) -> NamespaceContents {
+    let kind = self.tree.kind(node);
+    if kind == SyntaxKind::InterfaceDeclaration || kind == SyntaxKind::TypeAliasDeclaration || kind == SyntaxKind::JSTypeAliasDeclaration {
+      return NamespaceContents::Types;
+    }
+    if kind == SyntaxKind::EnumDeclaration && is_const_enum(self.tree, node) {
+      return NamespaceContents::ConstEnums;
+    }
+    let is_import = kind == SyntaxKind::ImportDeclaration || kind == SyntaxKind::JSImportDeclaration || kind == SyntaxKind::ImportEqualsDeclaration;
+    if is_import && !has_modifier(self.tree, node, MODIFIER_EXPORT) {
+      return NamespaceContents::Types;
+    }
+    if kind == SyntaxKind::ExportDeclaration {
+      let clause = self.tree.export_clause(node);
+      if !self.tree.module_specifier(node).exists() && self.tree.is(clause, SyntaxKind::NamedExports) {
+        return self.of_exports(clause);
+      }
+    }
+    if kind == SyntaxKind::ModuleBlock {
+      return self.of_block(node);
+    }
+    if kind == SyntaxKind::ModuleDeclaration {
+      return self.of_namespace(node);
+    }
+    return NamespaceContents::Values;
+  }
+
+  fn of_block(self: &mut Search, block: Node) -> NamespaceContents {
+    let mut contents = NamespaceContents::Types;
+    let statements = self.tree.statements(block);
+    for i in 0..self.tree.count(statements) {
+      let next = self.of_statement(self.tree.item(statements, i));
+      if next == NamespaceContents::Values {
+        return next;
+      }
+      if next == NamespaceContents::ConstEnums {
+        contents = next;
+      }
+    }
+    return contents;
+  }
+
+  /// What `export { a, b }` exports.
+  fn of_exports(self: &mut Search, clause: Node) -> NamespaceContents {
+    let mut contents = NamespaceContents::Types;
+    let specifiers = self.tree.elements(clause);
+    for i in 0..self.tree.count(specifiers) {
+      let next = self.of_target(self.tree.item(specifiers, i));
+      if next.rank() > contents.rank() {
+        contents = next;
+      }
+      if contents == NamespaceContents::Values {
+        break;
+      }
+    }
+    return contents;
+  }
+
+  /// What the name in an export stands for. A name that is not declared around it can be a value.
+  fn of_target(self: &mut Search, specifier: Node) -> NamespaceContents {
+    let property_name = self.tree.property_name(specifier);
+    let name = if property_name.exists() { property_name } else { self.tree.name(specifier) };
+    if !self.tree.is(name, SyntaxKind::Identifier) {
+      return NamespaceContents::Values;
+    }
+    let mut outer = self.tree.parent(specifier);
+    while outer.exists() {
+      let kind = self.tree.kind(outer);
+      if kind == SyntaxKind::Block || kind == SyntaxKind::ModuleBlock || kind == SyntaxKind::SourceFile {
+        let mut is_found = false;
+        let mut contents = NamespaceContents::Types;
+        let statements = self.tree.statements(outer);
+        for i in 0..self.tree.count(statements) {
+          let statement = self.tree.item(statements, i);
+          if !declares(self.tree, statement, self.tree.text(name)) {
+            continue;
+          }
+          let next = self.of_statement(statement);
+          if !is_found || next.rank() > contents.rank() {
+            contents = next;
+          }
+          is_found = true;
+          if contents == NamespaceContents::Values {
+            return contents;
+          }
+          // It is not known here what the import stands for.
+          if self.tree.is(statement, SyntaxKind::ImportEqualsDeclaration) {
+            contents = NamespaceContents::Values;
+          }
+        }
+        if is_found {
+          return contents;
+        }
+      }
+      outer = self.tree.parent(outer);
+    }
+    return NamespaceContents::Values;
+  }
+}
+
+/// Whether the statement declares this name.
+fn declares(tree: &Tree, statement: Node, name: Name) -> bool {
+  let own = tree.name(statement);
+  if own.exists() {
+    return tree.is(own, SyntaxKind::Identifier) && tree.text(own) == name;
+  }
+  if tree.is(statement, SyntaxKind::VariableStatement) {
+    for declaration in tree.items(tree.declarations(tree.declaration_list(statement))) {
+      let variable = tree.name(declaration);
+      if tree.is(variable, SyntaxKind::Identifier) && tree.text(variable) == name {
+        return true;
+      }
+    }
+  }
+  return false;
+}

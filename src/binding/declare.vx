@@ -1,0 +1,469 @@
+// Giving a declaration its symbol, and the errors about names that are declared twice.
+import std::string;
+import std::vec;
+import tsvx::binding::binder;
+import tsvx::binding::node_tables;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::diagnostics::diagnostic;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::assigned_members;
+import tsvx::syntax::declarations;
+import tsvx::syntax::error_range;
+import tsvx::syntax::kind;
+import tsvx::syntax::known_names;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::text::characters;
+import tsvx::text::names;
+import tsvx::text::number;
+
+/// Gives a declaration the symbol of its name in `scope`: the one that is there already, or a new
+/// one. `flags` say what it declares, and `conflicts` what the name cannot be already. If it is, that
+/// is an error, and the declaration gets a symbol of its own.
+pkg fn declare(
+  b: &mut Binder,
+  scope: Scope,
+  parent: Symbol,
+  node: Node,
+  flags: i32,
+  conflicts: i32
+) -> Symbol {
+  let name = if parent.exists() && is_default_export(&b.file.tree, node) {
+    Name::at(NAME_DEFAULT)
+  } else {
+    declared_name(b, node)
+  };
+  let mut symbol = Symbol::none();
+  if name.is(NAME_FOR_MISSING) {
+    symbol = b.symbols.add(SYMBOL_NONE, name);
+  } else {
+    symbol = b.symbols.find(scope, name);
+    if !symbol.exists() {
+      symbol = b.symbols.add(SYMBOL_NONE, name);
+      b.symbols.put(scope, name, symbol);
+    } else if b.symbols.has_flag(symbol, conflicts) {
+      if b.symbols.has_flag(symbol, SYMBOL_REPLACEABLE_BY_METHOD) {
+        symbol = b.symbols.add(SYMBOL_NONE, name);
+        b.symbols.put(scope, name, symbol);
+      } else if !is_assignment_to_variable(b, symbol, flags) {
+        report_conflict(b, node, symbol, flags);
+        symbol = b.symbols.add(SYMBOL_NONE, name);
+      }
+    }
+  }
+  add_declaration(b, symbol, node, flags);
+  if !b.symbols.parent(symbol).exists() {
+    b.symbols.set_parent(symbol, parent);
+  }
+  return symbol;
+}
+
+/// Declares `this.name = ..` in a class. When the class declares the name in another way, that is the
+/// one that counts.
+pkg fn declare_this_member(
+  b: &mut Binder,
+  scope: Scope,
+  parent: Symbol,
+  node: Node,
+  flags: i32,
+  name: Name
+) -> void {
+  let mut symbol = b.symbols.find(scope, name);
+  if !symbol.exists() {
+    symbol = b.symbols.add(SYMBOL_REPLACEABLE_BY_METHOD, name);
+    b.symbols.put(scope, name, symbol);
+  } else if !b.symbols.has_flag(symbol, SYMBOL_REPLACEABLE_BY_METHOD) {
+    return;
+  }
+  add_declaration(b, symbol, node, flags);
+  if !b.symbols.parent(symbol).exists() {
+    b.symbols.set_parent(symbol, parent);
+  }
+}
+
+/// `export default`, or `export { a as default }`.
+fn is_default_export(tree: &Tree, node: Node) -> bool {
+  if tree.is(node, SyntaxKind::ExportSpecifier) {
+    return tree.text(tree.name(node)).is(NAME_DEFAULT);
+  }
+  return has_modifier(tree, node, MODIFIER_DEFAULT);
+}
+
+/// A variable and assignments to its members can share a symbol, whatever else it is.
+fn is_assignment_to_variable(b: &Binder, symbol: Symbol, flags: i32) -> bool {
+  let is_assignment = flags & SYMBOL_ASSIGNMENT != 0 && b.symbols.has_flag(symbol, SYMBOL_VARIABLE);
+  return is_assignment || flags & SYMBOL_VARIABLE != 0 && b.symbols.has_flag(symbol, SYMBOL_ASSIGNMENT);
+}
+
+/// Gives a declaration a symbol that no scope has.
+pkg fn declare_unnamed(b: &mut Binder, node: Node, flags: i32, name: Name) -> void {
+  let symbol = b.symbols.add(flags, name);
+  if flags & (SYMBOL_ENUM_MEMBER | SYMBOL_CLASS_MEMBER) != 0 {
+    b.symbols.set_parent(symbol, b.nodes.symbol(b.container));
+  }
+  add_declaration(b, symbol, node, flags);
+}
+
+pkg fn add_declaration(b: &mut Binder, symbol: Symbol, node: Node, flags: i32) -> void {
+  b.symbols.add_flags(symbol, flags);
+  b.nodes.set_symbol(node, symbol);
+  b.symbols.add_declaration(symbol, node);
+  if b.symbols.has_flag(symbol, SYMBOL_CONST_ENUM_ONLY_MODULE) && b.symbols.has_flag(symbol, SYMBOL_FUNCTION | SYMBOL_CLASS | SYMBOL_REGULAR_ENUM) {
+    note_values(b, symbol);
+  }
+  if flags & SYMBOL_VALUE != 0 {
+    set_value_declaration(b, symbol, node);
+  }
+}
+
+/// Notes that a namespace has more than constant enums in it, or shares its name with something that
+/// is a value.
+pkg fn note_values(b: &mut Binder, symbol: Symbol) -> void {
+  let flags = b.symbols.flags(symbol);
+  b.symbols.set_flags(symbol, flags & (SYMBOL_CONST_ENUM_ONLY_MODULE ^ -1));
+  b.value_namespaces.push(symbol);
+}
+
+/// Makes `node` the declaration that says what value the symbol is, unless there is a better one.
+pkg fn set_value_declaration(b: &mut Binder, symbol: Symbol, node: Node) -> void {
+  let old = b.symbols.value_declaration(symbol);
+  let old_kind = b.file.tree.kind(old);
+  let kind = b.file.tree.kind(node);
+  let is_better = is_assigned(old_kind) && !is_assigned(kind) || old_kind != kind && (old_kind == SyntaxKind::ModuleDeclaration || old_kind == SyntaxKind::Identifier);
+  if !old.exists() || is_better {
+    b.symbols.set_value_declaration(symbol, node);
+  }
+}
+
+/// Whether the declaration is an assignment or a call.
+fn is_assigned(kind: SyntaxKind) -> bool {
+  return kind == SyntaxKind::BinaryExpression || is_access(kind) || kind == SyntaxKind::Identifier || kind == SyntaxKind::CallExpression;
+}
+
+/// The name of the symbol of a declaration. The name in the source must not be a computed one.
+pkg fn declared_name(b: &mut Binder, node: Node) -> Name {
+  let kind = b.file.tree.kind(node);
+  if kind == SyntaxKind::ExportAssignment {
+    let is_equals = b.file.tree.has_detail(node, EXPORT_EQUALS);
+    return Name::at(if is_equals { NAME_EXPORT_EQUALS } else { NAME_DEFAULT });
+  }
+  let name = name_of_declaration(&b.file.tree, node);
+  if !name.exists() {
+    return Name::at(made_up_name(kind));
+  }
+  if is_ambient_module(&b.file.tree, node) {
+    return module_name(b, node, name);
+  }
+  return match b.file.tree.kind(name) {
+    SyntaxKind::PrivateIdentifier => {
+      private_name(b, node, name)
+    },
+    SyntaxKind::ComputedPropertyName => {
+      name_in_brackets(b, name)
+    },
+    SyntaxKind::Identifier => {
+      b.file.tree.text(name)
+    },
+    SyntaxKind::JsxNamespacedName => {
+      jsx_name(b, name)
+    },
+    _ => {
+      if is_string_or_number(b.file.tree.kind(name)) {
+        b.file.tree.text(name)
+      } else {
+        Name::at(NAME_FOR_MISSING)
+      }
+    }
+  };
+}
+
+/// The number of the name for a declaration that has none in the source.
+fn made_up_name(kind: SyntaxKind) -> i32 {
+  return match kind {
+    SyntaxKind::Constructor => {
+      NAME_FOR_CONSTRUCTOR
+    },
+    SyntaxKind::FunctionType => {
+      NAME_FOR_CALL
+    },
+    SyntaxKind::CallSignature => {
+      NAME_FOR_CALL
+    },
+    SyntaxKind::ConstructorType => {
+      NAME_FOR_NEW
+    },
+    SyntaxKind::ConstructSignature => {
+      NAME_FOR_NEW
+    },
+    SyntaxKind::IndexSignature => {
+      NAME_FOR_INDEX
+    },
+    SyntaxKind::ExportDeclaration => {
+      NAME_FOR_EXPORT_STAR
+    },
+    SyntaxKind::SourceFile => {
+      NAME_EXPORT_EQUALS
+    },
+    SyntaxKind::BinaryExpression => {
+      NAME_EXPORT_EQUALS
+    },
+    _ => {
+      NAME_FOR_MISSING
+    }
+  };
+}
+
+/// A module is called `"name"`, with the quotes, so that no other name is equal to it. One that is
+/// for several modules and says more about them in `with { .. }` has a name that no other one has.
+fn module_name(b: &mut Binder, node: Node, name: Node) -> Name {
+  if is_global_augmentation(&b.file.tree, node) {
+    return Name::at(NAME_FOR_GLOBAL);
+  }
+  let written = b.file.names.bytes(b.file.tree.text(name));
+  let attributes = b.file.tree.attributes(node);
+  let is_unique = attributes.exists() && count_asterisks(&written) == 1;
+  let mut text = Vec<u8>::new();
+  if is_unique {
+    text.push(MADE_UP_NAME_MARK as u8);
+  }
+  text.push(DOUBLE_QUOTE as u8);
+  push_range(&mut text, &written, 0, written.len());
+  text.push(DOUBLE_QUOTE as u8);
+  if is_unique {
+    push_text(&mut text, &String::from_literal("pattern@"));
+    push_decimal(&mut text, attributes.index() as u64, 1);
+  }
+  return b.file.names.intern_all(&text);
+}
+
+pkg fn count_asterisks(text: &Vec<u8>) -> i32 {
+  let mut count = 0;
+  for i in 0..text.len() {
+    if text[i] as i32 == ASTERISK {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+/// The name of a `#member`, which is not the same as that of a `#member` of another class.
+fn private_name(b: &mut Binder, node: Node, name: Node) -> Name {
+  let class = class_around(&b.file.tree, node);
+  if !class.exists() {
+    return Name::at(NAME_FOR_MISSING);
+  }
+  let written = b.file.names.bytes(b.file.tree.text(name));
+  let mut text = Vec<u8>::new();
+  text.push(MADE_UP_NAME_MARK as u8);
+  text.push(HASH as u8);
+  push_decimal(&mut text, b.nodes.symbol(class).index() as u64, 1);
+  text.push(AT as u8);
+  push_range(&mut text, &written, 0, written.len());
+  return b.file.names.intern_all(&text);
+}
+
+/// The name in `["name"]`, `[1]` or `[-1]`.
+fn name_in_brackets(b: &mut Binder, name: Node) -> Name {
+  let value = b.file.tree.expression(name);
+  if is_signed_number(&b.file.tree, value) {
+    let number = b.file.names.bytes(b.file.tree.text(b.file.tree.operand(value)));
+    let mut text = Vec<u8>::new();
+    let is_negative = b.file.tree.token(value) == SyntaxKind::MinusToken;
+    text.push(if is_negative { MINUS as u8 } else { PLUS as u8 });
+    push_range(&mut text, &number, 0, number.len());
+    return b.file.names.intern_all(&text);
+  }
+  return b.file.tree.text(value);
+}
+
+/// `a:b`, as an attribute of a JSX element.
+fn jsx_name(b: &mut Binder, name: Node) -> Name {
+  let mut text = b.file.names.bytes(b.file.tree.text(b.file.tree.namespace(name)));
+  let local = b.file.names.bytes(b.file.tree.text(b.file.tree.name(name)));
+  text.push(COLON as u8);
+  push_range(&mut text, &local, 0, local.len());
+  return b.file.names.intern_all(&text);
+}
+
+/// What a declaration is called in an error.
+fn shown_name(b: &mut Binder, node: Node) -> Vec<u8> {
+  let name = b.file.tree.name(node);
+  if name.exists() {
+    return b.written_name(name);
+  }
+  let known = declared_name(b, node);
+  if known.is(NAME_FOR_MISSING) {
+    return String::from_literal("(Missing)").to_bytes();
+  }
+  return b.file.names.bytes(known);
+}
+
+/// The part of a declaration that an error about its name points to.
+fn name_or_node(tree: &Tree, node: Node) -> Node {
+  let name = name_of_declaration(tree, node);
+  return if name.exists() { name } else { node };
+}
+
+fn message_about(message: Message, range: TextRange, arguments: Vec<Vec<u8>>) -> Diagnostic {
+  let length = range.end - range.start;
+  return if arguments.len() == 0 {
+    Diagnostic::new(message, range.start, length)
+  } else {
+    Diagnostic::with(message, range.start, length, arguments)
+  };
+}
+
+/// Reports that `node` declares a name that the declarations of `symbol` already use for something
+/// else, at `node` and at each of those.
+fn report_conflict(b: &mut Binder, node: Node, symbol: Symbol, flags: i32) -> void {
+  let is_default = b.file.tree.is(node, SyntaxKind::ExportAssignment) && !b.file.tree.has_detail(node, EXPORT_EQUALS) || is_default_export(&b.file.tree, node);
+  let has_two_defaults = is_default && b.symbols.first_declaration(symbol).exists();
+  let mut has_name = false;
+  let mut message = Message::A_module_cannot_have_multiple_default_exports;
+  if !has_two_defaults {
+    if (flags | b.symbols.flags(symbol)) & SYMBOL_ENUM != 0 {
+      message = Message::Enum_declarations_can_only_merge_with_namespace_or_other_enum_declarations;
+    } else {
+      has_name = true;
+      message = if b.symbols.has_flag(symbol, SYMBOL_BLOCK_SCOPED_VARIABLE) {
+        Message::Cannot_redeclare_block_scoped_variable_0
+      } else {
+        Message::Duplicate_identifier_0
+      };
+    }
+  }
+  let range = b.range_of(name_or_node(&b.file.tree, node));
+  let mut error = message_about(message, range, shown_names(b, node, has_name));
+  if is_type_export_without_braces(b, node) && b.symbols.has_flag(symbol, SYMBOL_ALIAS | SYMBOL_TYPE | SYMBOL_NAMESPACE) {
+    error.relate(suggest_braces(b, node));
+  }
+  let mut declarations = Vec<Node>::new();
+  for declaration in b.symbols.declarations(symbol) {
+    declarations.push(declaration);
+  }
+  for i in 0..declarations.len() {
+    let declaration = declarations[i];
+    let other_range = b.range_of(name_or_node(&b.file.tree, declaration));
+    let mut other = message_about(message, other_range, shown_names(b, declaration, has_name));
+    if has_two_defaults {
+      let hint = if i == 0 { Message::Another_export_default_is_here } else { Message::X_and_here };
+      other.relate(Diagnostic::new(hint, range.start, range.end - range.start));
+      error.relate(Diagnostic::new(
+        Message::The_first_export_default_is_here,
+        other_range.start,
+        other_range.end - other_range.start
+      ));
+    }
+    b.errors.push(other);
+  }
+  b.errors.push(error);
+  // A `get`, something else and then a `set` with one name are all in conflict with each other.
+  let accessors = b.symbols.flags(symbol) & SYMBOL_ACCESSOR;
+  if accessors != 0 && accessors != flags & SYMBOL_ACCESSOR {
+    b.symbols.add_flags(symbol, SYMBOL_ACCESSOR);
+  }
+}
+
+/// The name of a declaration, as the list of arguments of a message, if the message has a `{0}`.
+fn shown_names(b: &mut Binder, node: Node, has_name: bool) -> Vec<Vec<u8>> {
+  let mut names = Vec<Vec<u8>>::new();
+  if has_name {
+    names.push(shown_name(b, node));
+  }
+  return names;
+}
+
+/// `export type T;`, where `export type { T };` may be meant.
+fn is_type_export_without_braces(b: &Binder, node: Node) -> bool {
+  let tree = &b.file.tree;
+  return tree.is(node, SyntaxKind::TypeAliasDeclaration) && tree.is_missing(tree.type_node(node)) && has_modifier(tree, node, MODIFIER_EXPORT);
+}
+
+fn suggest_braces(b: &Binder, node: Node) -> Diagnostic {
+  let name = b.file.names.bytes(b.file.tree.text(b.file.tree.name(node)));
+  let mut text = String::from_literal("export type { ").to_bytes();
+  push_range(&mut text, &name, 0, name.len());
+  push_text(&mut text, &String::from_literal(" }"));
+  let range = b.range_of(node);
+  return Diagnostic::about(Message::Did_you_mean_0, range.start, range.end - range.start, text);
+}
+
+/// Declares something that the innermost container can hold: a member of a class, a name of a module
+/// or a variable of a function.
+pkg fn declare_here(b: &mut Binder, node: Node, flags: i32, conflicts: i32) -> Symbol {
+  let container = b.container;
+  let kind = b.file.tree.kind(container);
+  let is_file = kind == SyntaxKind::SourceFile;
+  if kind == SyntaxKind::ModuleDeclaration || is_file && b.is_module() {
+    return declare_in_module(b, node, flags, conflicts);
+  }
+  let symbol = b.nodes.symbol(container);
+  let has_exports = kind == SyntaxKind::EnumDeclaration || is_class(kind) && is_static(&b.file.tree, node);
+  if has_exports {
+    let scope = b.symbols.exports_for(symbol);
+    return declare(b, scope, symbol, node, flags, conflicts);
+  }
+  let has_members = is_class(kind) || kind == SyntaxKind::TypeLiteral || kind == SyntaxKind::ObjectLiteralExpression || kind == SyntaxKind::InterfaceDeclaration || kind == SyntaxKind::JsxAttributes;
+  if has_members {
+    let scope = b.symbols.members_for(symbol);
+    return declare(b, scope, symbol, node, flags, conflicts);
+  }
+  let locals = b.locals_for(container);
+  return declare(b, locals, Symbol::none(), node, flags, conflicts);
+}
+
+/// Declares something in the module or namespace that is the container.
+///
+/// Something that is exported gets two symbols: one in the exports of the module, and one in its
+/// locals with only `SYMBOL_EXPORT_VALUE`, which leads to the first. So a name cannot be both a local
+/// and an export, and the compiler knows for each use of it where the name was found.
+pkg fn declare_in_module(b: &mut Binder, node: Node, flags: i32, conflicts: i32) -> Symbol {
+  let container = b.container;
+  let symbol = b.nodes.symbol(container);
+  let has_export = all_modifiers_of(&b.file.tree, node) & MODIFIER_EXPORT != 0 || is_type_from_comment(b, node);
+  if flags & SYMBOL_ALIAS != 0 {
+    let kind = b.file.tree.kind(node);
+    if kind == SyntaxKind::ExportSpecifier || kind == SyntaxKind::ImportEqualsDeclaration && has_export {
+      let exports = b.symbols.exports_for(symbol);
+      return declare(b, exports, symbol, node, flags, conflicts);
+    }
+  }
+  let is_exported = flags & SYMBOL_ALIAS == 0 && (has_export || b.file.tree.has_flag(container, NODE_EXPORT_CONTEXT));
+  let locals = b.locals_for(container);
+  if !is_exported || is_ambient_module(&b.file.tree, node) {
+    return declare(b, locals, Symbol::none(), node, flags, conflicts);
+  }
+  let exports = b.symbols.exports_for(symbol);
+  // `export default` of something without a name has no name in the module either.
+  if has_modifier(&b.file.tree, node, MODIFIER_DEFAULT) && declared_name(b, node).is(NAME_FOR_MISSING) {
+    return declare(b, exports, symbol, node, flags, conflicts);
+  }
+  let local_flags = if flags & SYMBOL_VALUE != 0 { SYMBOL_EXPORT_VALUE } else { SYMBOL_NONE };
+  let local = declare(b, locals, Symbol::none(), node, local_flags, conflicts);
+  let exported = declare(b, exports, symbol, node, flags, conflicts);
+  b.symbols.set_export_symbol(local, exported);
+  b.nodes.set_local_symbol(node, local);
+  return local;
+}
+
+/// Whether the type comes from a JSDoc comment in a module, which exports it.
+fn is_type_from_comment(b: &Binder, node: Node) -> bool {
+  let tree = &b.file.tree;
+  let is_in_module = tree.is(tree.parent(node), SyntaxKind::SourceFile) && (b.is_module() || b.file.commonjs_mark.exists());
+  let is_type = tree.is(node, SyntaxKind::JSTypeAliasDeclaration) || tree.is(node, SyntaxKind::ModuleDeclaration) && tree.has_flag(node, NODE_REPARSED);
+  return is_in_module && is_type;
+}
+
+/// Declares something that belongs to the innermost block, such as a class.
+pkg fn declare_in_block(b: &mut Binder, node: Node, flags: i32, conflicts: i32) -> void {
+  let kind = b.file.tree.kind(b.block);
+  if kind == SyntaxKind::ModuleDeclaration || kind == SyntaxKind::SourceFile && b.has_own_names() {
+    declare_in_module(b, node, flags, conflicts);
+    return;
+  }
+  let locals = b.locals_for(b.block);
+  declare(b, locals, Symbol::none(), node, flags, conflicts);
+}
