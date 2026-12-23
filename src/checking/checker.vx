@@ -22,7 +22,9 @@ import tsvx::checking::find_name;
 import tsvx::checking::flow_types;
 import tsvx::checking::inference;
 import tsvx::checking::iterations;
+import tsvx::checking::jsx_names;
 import tsvx::checking::late_members;
+import tsvx::checking::missing_properties;
 import tsvx::checking::resolve_alias;
 import tsvx::checking::resolve_name;
 import tsvx::checking::variances;
@@ -327,10 +329,17 @@ pub struct Checker {
   pub awaiting: Vec<Type>,
   // What is left to check in each file: bodies of functions, and places whose names may be unused.
   pub waiting: Vec<Vec<Node>>,
+  // What the options and each file say about the functions for JSX.
+  pub jsx_of_program: JsxOfProgram,
+  pub jsx_of_files: Vec<JsxOfFile>,
   pub names_to_check: Vec<Vec<Node>>,
   // Declarations whose names the helpers for older versions of JavaScript use, and names such as
   // `{ a: b }` in types.
   pub names_of_helpers: Vec<Node>,
+  // Errors that wait for the end of the file. Their texts need the whole type, which would lead to a
+  // circle while the type is being found out.
+  pub missing_properties: Vec<MissingProperty>,
+  pub not_iterable: Vec<NotIterable>,
   pub renamed_in_types: Vec<Node>,
   // Whether the statement that is being checked never runs.
   pub is_in_unreachable: bool,
@@ -364,8 +373,14 @@ pub struct Checker {
 
 /// The tables of a checker for the program, before it knows anything about it.
 pkg fn empty_checker(program: Program) -> Checker {
-  let whole = put_together(&program);
+  let mut whole = put_together(&program);
   let options = program.options;
+  let jsx_of_program = JsxOfProgram::of(&JsxNames::of(&program.settings), &mut whole.names);
+  let mut jsx_of_files = Vec<JsxOfFile>::new();
+  for i in 0..program.files.len() {
+    let file = program.files.get_ref(i);
+    jsx_of_files.push(JsxOfFile::of(&file.text, &file.bound.file.comments, &mut whole.names));
+  }
   let none = Type::none();
   return Checker {
     program: program,
@@ -561,8 +576,12 @@ pkg fn empty_checker(program: Program) -> Checker {
     made_argument_labels: Links<Node>::new(Node::none()),
     awaiting: Vec<Type>::new(),
     waiting: Vec<Vec<Node>>::new(),
+    jsx_of_program: jsx_of_program,
+    jsx_of_files: jsx_of_files,
     names_to_check: Vec<Vec<Node>>::new(),
     names_of_helpers: Vec<Node>::new(),
+    missing_properties: Vec<MissingProperty>::new(),
+    not_iterable: Vec<NotIterable>::new(),
     renamed_in_types: Vec<Node>::new(),
     is_in_unreachable: false,
     iteration_libraries: Vec<IterationLibrary>::new(),

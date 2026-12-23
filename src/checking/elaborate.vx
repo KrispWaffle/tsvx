@@ -14,9 +14,9 @@ import tsvx::checking::find_name;
 import tsvx::checking::index_infos;
 import tsvx::checking::indexed_access;
 import tsvx::checking::intersections;
+import tsvx::checking::jsx_errors;
 import tsvx::checking::keys;
 import tsvx::checking::late_members;
-import tsvx::checking::later;
 import tsvx::checking::literals;
 import tsvx::checking::matching_types;
 import tsvx::checking::optional_types;
@@ -93,7 +93,7 @@ fn is_open_conditional(c: &Checker, t: Type) -> bool {
 
 // Looks for the part of the expression that is wrong and adds the error for it. It gives false when it
 // finds none.
-fn explain_value(
+pub fn explain_value(
   c: &mut Checker,
   node: Node,
   source: Type,
@@ -174,13 +174,15 @@ fn push_first(errors: &mut Vec<Diagnostic>, found: &Vec<Diagnostic>, place: Diag
 }
 
 // A part of a value: a property of an object literal or an element of an array literal.
-struct Part {
+pub struct PartOfValue {
   // Where the error goes.
-  place: Node,
+  pub place: Node,
   // The expression, or none for a method and the like.
-  value: Node,
-  key: Type,
-  message: Option<Message>,
+  pub value: Node,
+  pub key: Type,
+  pub message: Option<Message>,
+  // The error to report in any case, if there is a better one than what the types say.
+  pub error: Option<Diagnostic>,
 }
 
 fn explain_object(
@@ -202,7 +204,7 @@ fn explain_object(
       continue;
     }
     let name = c.tree.name(property);
-    let mut part = Part { place: name, value: Node::none(), key: key, message: Option<Message>::None };
+    let mut part = PartOfValue { place: name, value: Node::none(), key: key, message: Option<Message>::None, error: Option<Diagnostic>::None };
     if c.tree.is(property, SyntaxKind::PropertyAssignment) {
       part.value = c.tree.initializer(property);
       if is_computed_name(&c.tree, name) {
@@ -245,26 +247,26 @@ fn explain_array(
     }
     let key = number_literal_type(c, place as f64);
     let value = value_of_argument(&c.tree, element);
-    let part = Part { place: value, value: value, key: key, message: Option<Message>::None };
+    let part = PartOfValue { place: value, value: value, key: key, message: Option<Message>::None, error: Option<Diagnostic>::None };
     is_found = explain_part(c, source, target, relation, part, errors) || is_found;
   }
   return is_found;
 }
 
-fn explain_part(
+pub fn explain_part(
   c: &mut Checker,
   source: Type,
   target: Type,
   relation: Relation,
-  part: Part,
+  part: PartOfValue,
   errors: &mut Vec<Diagnostic>
 ) -> bool {
   let key = part.key;
-  let mut wanted = type_of_part_in(c, source, target, key);
+  let wanted = type_of_part_in(c, source, target, key);
   if !wanted.exists() || c.types.is(wanted, TYPE_INDEXED_ACCESS) {
     return false;
   }
-  let mut own = plain_access(c, source, key);
+  let own = plain_access(c, source, key);
   if !own.exists() || is_related_to(c, own, wanted, relation) {
     return false;
   }
@@ -278,25 +280,12 @@ fn explain_part(
     stop_expecting(c);
   }
   let mut found = Vec<Diagnostic>::new();
-  if c.exact_optional_property_types && may_be(c, specific, TYPE_UNDEFINED) && contains_missing_type(c, wanted) {
-    let first = type_text(c, specific);
-    let second = type_text(c, wanted);
-    found.push(message_at(c, part.place, Message::Type_0_is_not_assignable_to_type_1_with_exactOptionalPropertyTypes_Colon_true_Consider_adding_undefined_to_the_type_of_the_target, texts2(first, second)));
-  } else {
-    let mut can_be_missing = false;
-    let mut is_optional = false;
-    if can_name_property(c, key) {
-      let name = property_name_of(c, key);
-      let own_property = property_of_type(c, target, name);
-      can_be_missing = c.symbols.has_flag(own_property, SYMBOL_OPTIONAL);
-      let property = property_of_type(c, source, name);
-      is_optional = c.symbols.has_flag(property, SYMBOL_OPTIONAL);
-    }
-    wanted = remove_missing_type(c, wanted, can_be_missing);
-    own = remove_missing_type(c, own, can_be_missing && is_optional);
-    let fits = compare_and_explain(c, specific, wanted, relation, part.place, part.message, &mut found);
-    if fits && specific != own {
-      compare_and_explain(c, own, wanted, relation, part.place, part.message, &mut found);
+  match &part.error {
+    Option::Some(error) => {
+      found.push(error.copy());
+    },
+    Option::None => {
+      explain_types(c, source, target, relation, &part, Mismatch { own: own, specific: specific, wanted: wanted }, &mut found);
     }
   }
   if found.is_empty() {
@@ -314,11 +303,54 @@ fn explain_part(
   return true;
 }
 
-fn plain_access(c: &mut Checker, t: Type, key: Type) -> Type {
+/// The types of a part that do not fit.
+pub struct Mismatch {
+  // The type of the part in the type of the whole value.
+  pub own: Type,
+  // The type of the expression.
+  pub specific: Type,
+  pub wanted: Type,
+}
+
+/// Adds the reason why the part does not fit to `errors`. `target` is the type of the whole.
+pub fn explain_types(
+  c: &mut Checker,
+  source: Type,
+  target: Type,
+  relation: Relation,
+  part: &PartOfValue,
+  types: Mismatch,
+  errors: &mut Vec<Diagnostic>
+) -> void {
+  let specific = types.specific;
+  if c.exact_optional_property_types && may_be(c, specific, TYPE_UNDEFINED) && contains_missing_type(c, types.wanted) {
+    let first = type_text(c, specific);
+    let second = type_text(c, types.wanted);
+    errors.push(message_at(c, part.place, Message::Type_0_is_not_assignable_to_type_1_with_exactOptionalPropertyTypes_Colon_true_Consider_adding_undefined_to_the_type_of_the_target, texts2(first, second)));
+    return;
+  }
+  let mut can_be_missing = false;
+  let mut is_optional = false;
+  if can_name_property(c, part.key) {
+    let name = property_name_of(c, part.key);
+    let wanted_property = property_of_type(c, target, name);
+    can_be_missing = c.symbols.has_flag(wanted_property, SYMBOL_OPTIONAL);
+    let property = property_of_type(c, source, name);
+    is_optional = c.symbols.has_flag(property, SYMBOL_OPTIONAL);
+  }
+  let wanted = remove_missing_type(c, types.wanted, can_be_missing);
+  let own = remove_missing_type(c, types.own, can_be_missing && is_optional);
+  let fits = compare_and_explain(c, specific, wanted, relation, part.place, part.message, errors);
+  if fits && specific != own {
+    compare_and_explain(c, own, wanted, relation, part.place, part.message, errors);
+  }
+}
+
+pub fn plain_access(c: &mut Checker, t: Type, key: Type) -> Type {
   return indexed_access_or_none(c, t, key, ACCESS_NONE, Node::none(), TypeAlias::none());
 }
 
-fn type_of_part_in(c: &mut Checker, source: Type, target: Type, key: Type) -> Type {
+pub fn type_of_part_in(c: &mut Checker, source: Type, target: Type, key: Type) -> Type {
   let found = plain_access(c, target, key);
   if found.exists() || !c.types.is(target, TYPE_UNION) {
     return found;

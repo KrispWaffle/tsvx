@@ -1,0 +1,268 @@
+// The types that a library has for JSX: the members of a namespace `JSX`, such as `JSX.Element`.
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::declared_types;
+import tsvx::checking::global_types;
+import tsvx::checking::identifiers;
+import tsvx::checking::late_members;
+import tsvx::checking::merge_symbols;
+import tsvx::checking::module_names;
+import tsvx::checking::outer_parameters;
+import tsvx::checking::properties;
+import tsvx::checking::resolve_alias;
+import tsvx::checking::resolve_name;
+import tsvx::checking::type_references;
+import tsvx::checking::unions;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::kind;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::text::bytes;
+import tsvx::text::names;
+import tsvx::types::cache;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+
+/// The namespace `JSX` that counts at the place, or none.
+pub fn jsx_namespace(c: &mut Checker, place: Node) -> Symbol {
+  let key = key1(CACHED_JSX_NAMESPACE, place.index());
+  if c.cache.has(key) {
+    return Symbol::at(c.cache.number(key));
+  }
+  let mut found = own_jsx_namespace(c, place);
+  if !found.exists() {
+    let name = name_of(c, "JSX");
+    let global = global_symbol(c, name, SYMBOL_NAMESPACE, false);
+    found = resolved_or_none(c, global);
+  }
+  c.cache.put_number(key, found.index());
+  return found;
+}
+
+// The namespace in the module or the object with the functions, such as `React.JSX`.
+fn own_jsx_namespace(c: &mut Checker, place: Node) -> Symbol {
+  let mut owner = jsx_module(c, place);
+  if !owner.exists() {
+    let name = jsx_owner(c, place);
+    owner = resolve_name(c, place, name, SYMBOL_NAMESPACE).symbol;
+  }
+  let holder = resolved_or_none(c, owner);
+  if !holder.exists() {
+    return holder;
+  }
+  let exports = exports_of_symbol(c, holder);
+  let name = name_of(c, "JSX");
+  let member = symbol_in(c, exports, name, SYMBOL_NAMESPACE);
+  return resolved_or_none(c, member);
+}
+
+fn resolved_or_none(c: &mut Checker, symbol: Symbol) -> Symbol {
+  if !symbol.exists() {
+    return symbol;
+  }
+  let target = resolve_symbol(c, symbol);
+  return if target == c.unknown_symbol { Symbol::none() } else { target };
+}
+
+/// The first name in the function that makes the element or the fragment at `place`: `React`.
+pub fn jsx_owner(c: &Checker, place: Node) -> Name {
+  let file = file_of(c, place);
+  if c.tree.is(place, SyntaxKind::JsxOpeningFragment) {
+    if !c.jsx_of_files.get_ref(file).fragment_factory.is_empty() {
+      return c.jsx_of_files.get_ref(file).fragment_factory[0];
+    }
+    if !c.jsx_of_program.fragment_factory.is_empty() {
+      return c.jsx_of_program.fragment_factory[0];
+    }
+  } else if !c.jsx_of_files.get_ref(file).factory.is_empty() {
+    return c.jsx_of_files.get_ref(file).factory[0];
+  }
+  return c.jsx_of_program.factory[0];
+}
+
+/// The names in the function that makes the elements of the file, such as `React.createElement`.
+pub fn jsx_factory(c: &Checker, place: Node) -> Vec<Name> {
+  let own = &c.jsx_of_files.get_ref(file_of(c, place)).factory;
+  let factory = if own.is_empty() { &c.jsx_of_program.factory } else { own };
+  let mut names = Vec<Name>::new();
+  for name in factory.iter() {
+    names.push(*name);
+  }
+  return names;
+}
+
+/// The module from which the output imports the functions, or none.
+pub fn jsx_module(c: &mut Checker, place: Node) -> Symbol {
+  let file = file_of(c, place);
+  if c.jsx_of_files.get_ref(file).is_module_known {
+    return c.jsx_of_files.get_ref(file).module;
+  }
+  let name = copy_bytes(&c.program.files.get_ref(file).jsx_module);
+  let mut module = Symbol::none();
+  if !name.is_empty() {
+    let first = first_jsx(&c.tree, c.files.get_ref(file).root);
+    let message = Message::This_JSX_tag_requires_the_module_path_0_to_exist_but_none_could_be_found_Make_sure_you_have_types_for_the_appropriate_package_installed;
+    let found = module_with_name(c, if first.exists() { first } else { place }, name, message);
+    let target = resolved_or_none(c, found);
+    if target.exists() {
+      module = merged_symbol(c, target);
+    }
+  }
+  c.jsx_of_files[file].module = module;
+  c.jsx_of_files[file].is_module_known = true;
+  return module;
+}
+
+// The first tag of the file. Of a fragment it is only `<>`.
+fn first_jsx(tree: &Tree, node: Node) -> Node {
+  let kind = tree.kind(node);
+  if kind == SyntaxKind::JsxElement || kind == SyntaxKind::JsxSelfClosingElement {
+    return node;
+  }
+  if kind == SyntaxKind::JsxFragment {
+    return tree.opening_fragment(node);
+  }
+  for child in child_nodes(tree, node).iter() {
+    let found = first_jsx(tree, *child);
+    if found.exists() {
+      return found;
+    }
+  }
+  return Node::none();
+}
+
+/// The type `JSX.word`, or none.
+pub fn jsx_type(c: &mut Checker, word: *const i8, place: Node) -> Type {
+  let namespace = jsx_namespace(c, place);
+  if !namespace.exists() {
+    return Type::none();
+  }
+  let exports = exports_of_symbol(c, namespace);
+  let name = name_of(c, word);
+  let symbol = symbol_in(c, exports, name, SYMBOL_TYPE);
+  if !symbol.exists() {
+    return Type::none();
+  }
+  let t = declared_type_of_symbol(c, symbol);
+  return if is_error_type(c, t) { Type::none() } else { t };
+}
+
+/// `JSX.Element`, or the error type.
+pub fn jsx_element_type(c: &mut Checker, place: Node) -> Type {
+  let t = jsx_type(c, "Element", place);
+  return if t.exists() { t } else { c.error_type };
+}
+
+/// The type that says what can be the name of a tag, `JSX.ElementType`, or none.
+pub fn jsx_tag_limit(c: &mut Checker, place: Node) -> Type {
+  let symbol = own_type_in(c, jsx_namespace(c, place), "ElementType");
+  if !symbol.exists() {
+    return Type::none();
+  }
+  let t = with_defaults(c, symbol, &Vec<Type>::new(), c.tree.has_flag(place, NODE_JAVASCRIPT_FILE));
+  return if t.exists() && is_error_type(c, t) { Type::none() } else { t };
+}
+
+fn own_type_in(c: &mut Checker, namespace: Symbol, word: *const i8) -> Symbol {
+  if !namespace.exists() {
+    return namespace;
+  }
+  let name = name_of(c, word);
+  let exports = c.symbols.exports(namespace);
+  return symbol_in(c, exports, name, SYMBOL_TYPE);
+}
+
+/// The type of the attributes with what the library changes in it: `JSX.LibraryManagedAttributes<C, P>`.
+/// `tag` is the type of the function or class.
+pub fn managed_attributes(c: &mut Checker, place: Node, tag: Type, attributes: Type) -> Type {
+  let symbol = own_type_in(c, jsx_namespace(c, place), "LibraryManagedAttributes");
+  let arguments = both_types(tag, attributes);
+  let t = with_defaults(c, symbol, &arguments, c.tree.has_flag(place, NODE_JAVASCRIPT_FILE));
+  return if t.exists() { t } else { attributes };
+}
+
+/// Whether the library changes the types of attributes.
+pub fn has_managed_attributes(c: &mut Checker, place: Node) -> bool {
+  return own_type_in(c, jsx_namespace(c, place), "LibraryManagedAttributes").exists();
+}
+
+// The alias or interface with these type arguments. It is none when it has fewer parameters.
+fn with_defaults(c: &mut Checker, symbol: Symbol, arguments: &Vec<Type>, is_javascript: bool) -> Type {
+  let declared = declared_type_of_symbol(c, symbol);
+  if c.symbols.has_flag(symbol, SYMBOL_TYPE_ALIAS) {
+    let parameters = own_type_parameters(c, symbol);
+    if parameters.len() >= arguments.len() {
+      if parameters.is_empty() {
+        return declared;
+      }
+      let all = fill_type_arguments(c, arguments, &parameters, is_javascript);
+      return alias_instance(c, symbol, &all, TypeAlias::none());
+    }
+  }
+  if !c.types.is_object(declared, OBJECT_CLASS_OR_INTERFACE) {
+    return Type::none();
+  }
+  let parameters = parameters_of(c, declared);
+  if parameters.len() < arguments.len() {
+    return Type::none();
+  }
+  if parameters.is_empty() {
+    return declared;
+  }
+  let all = fill_type_arguments(c, arguments, &parameters, is_javascript);
+  return type_reference(c, declared, &all);
+}
+
+/// What an interface in the namespace says about the name of a property.
+pub enum JsxMember {
+  // There is no such interface.
+  Missing,
+  // The interface has no members.
+  Empty,
+  Named(Name),
+}
+
+/// The name of the property of a class that has the attributes, such as `props`.
+pub fn jsx_attributes_member(c: &mut Checker, place: Node) -> JsxMember {
+  return member_named_by(c, jsx_namespace(c, place), "ElementAttributesProperty");
+}
+
+/// The name of the attribute that gets what is between the tags, or the empty name if there is none.
+pub fn jsx_children_name(c: &mut Checker, place: Node) -> Name {
+  if c.options.imports_jsx_functions() {
+    return name_of(c, "children");
+  }
+  return match member_named_by(c, jsx_namespace(c, place), "ElementChildrenAttribute") {
+    JsxMember::Named(name) => {
+      name
+    },
+    _ => {
+      Name::empty()
+    }
+  };
+}
+
+fn member_named_by(c: &mut Checker, namespace: Symbol, word: *const i8) -> JsxMember {
+  let symbol = own_type_in(c, namespace, word);
+  if !symbol.exists() {
+    return JsxMember::Missing;
+  }
+  let t = declared_type_of_symbol(c, symbol);
+  let properties = properties_of_type(c, t);
+  let count = c.symbol_lists.count(properties);
+  if count == 0 {
+    return JsxMember::Empty;
+  }
+  if count == 1 {
+    return JsxMember::Named(c.symbols.name(c.symbol_lists.at(properties, 0)));
+  }
+  let declaration = c.symbols.first_declaration(symbol);
+  if declaration.exists() {
+    error1(c, declaration, Message::The_global_type_JSX_0_may_not_have_more_than_one_property, bytes_of(word));
+  }
+  return JsxMember::Missing;
+}

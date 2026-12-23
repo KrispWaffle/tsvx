@@ -1,0 +1,523 @@
+// Checks JSX: elements, fragments and what is between their tags.
+import core::option;
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::arrays;
+import tsvx::checking::calls;
+import tsvx::checking::check_element;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::combined_members;
+import tsvx::checking::each_type;
+import tsvx::checking::elaborate;
+import tsvx::checking::expressions;
+import tsvx::checking::find_name;
+import tsvx::checking::function_grammar;
+import tsvx::checking::identifiers;
+import tsvx::checking::index_infos;
+import tsvx::checking::jsx_attributes;
+import tsvx::checking::jsx_namespace;
+import tsvx::checking::late_members;
+import tsvx::checking::literals;
+import tsvx::checking::made_nodes;
+import tsvx::checking::members;
+import tsvx::checking::overloads;
+import tsvx::checking::properties;
+import tsvx::checking::reduced_types;
+import tsvx::checking::relations;
+import tsvx::checking::resolve_alias;
+import tsvx::checking::signature_instances;
+import tsvx::checking::signatures;
+import tsvx::checking::symbol_types;
+import tsvx::checking::unions;
+import tsvx::diagnostics::diagnostic;
+import tsvx::diagnostics::messages;
+import tsvx::options::compiler_options;
+import tsvx::syntax::file_comments;
+import tsvx::syntax::jsx_settings;
+import tsvx::syntax::kind;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::text::bytes;
+import tsvx::text::characters;
+import tsvx::text::names;
+import tsvx::text::number;
+import tsvx::types::cache;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+import tsvx::types::relation;
+import tsvx::types::type_flags;
+import tsvx::types::types;
+
+/// The type of `<a>..</a>` or `<a />`. What is in it is checked later.
+pub fn check_jsx_element(c: &mut Checker, node: Node, _mode: i32) -> Type {
+  check_later(c, node);
+  return jsx_element_type(c, node);
+}
+
+/// Checks the tags of an element, its attributes and what is between the tags.
+pub fn check_jsx_inside(c: &mut Checker, node: Node) -> void {
+  if c.tree.is(node, SyntaxKind::JsxSelfClosingElement) {
+    check_jsx_tag(c, node);
+    return;
+  }
+  check_jsx_tag(c, c.tree.opening_element(node));
+  let closing = c.tree.closing_element(node);
+  let name = c.tree.tag_name(closing);
+  if is_intrinsic_tag(c, name) {
+    attributes_of_intrinsic(c, closing);
+  } else {
+    check_expression(c, name);
+  }
+  check_jsx_children(c, node, MODE_NORMAL);
+}
+
+/// The type of `{ value }` in JSX.
+pub fn check_jsx_expression(c: &mut Checker, node: Node, mode: i32) -> Type {
+  let value = c.tree.expression(node);
+  if !value.exists() {
+    return c.error_type;
+  }
+  if binary_operator(&c.tree, value) == SyntaxKind::CommaToken {
+    grammar_error(c, value, Message::JSX_expressions_may_not_use_the_comma_operator_Did_you_mean_to_write_an_array);
+  }
+  let t = check_expression_with(c, value, mode);
+  if c.tree.dot_dot_dot_token(node).exists() && t != c.any_type && !is_array_type(c, t) {
+    error(c, node, Message::JSX_spread_child_must_be_an_array_type);
+  }
+  return t;
+}
+
+/// The type of `<>..</>`.
+pub fn check_jsx_fragment(c: &mut Checker, node: Node) -> Type {
+  check_jsx_tag(c, c.tree.opening_fragment(node));
+  let file = file_of(c, node);
+  let has_factory = c.jsx_of_program.has_factory_option || has_jsx_comment(c, file, true);
+  let has_fragment_factory = c.jsx_of_program.has_fragment_option || has_jsx_comment(c, file, false);
+  if c.options.replaces_jsx() && has_factory && !has_fragment_factory {
+    error(c, node, if c.jsx_of_program.has_factory_option {
+      Message::The_jsxFragmentFactory_compiler_option_must_be_provided_to_use_JSX_fragments_with_the_jsxFactory_compiler_option
+    } else {
+      Message::An_jsxFrag_pragma_is_required_when_using_an_jsx_pragma_with_JSX_fragments
+    });
+  }
+  check_jsx_children(c, node, MODE_NORMAL);
+  let t = jsx_element_type(c, node);
+  return if is_error_type(c, t) { c.any_type } else { t };
+}
+
+fn has_jsx_comment(c: &Checker, file: i32, is_factory: bool) -> bool {
+  for comment in c.program.files.get_ref(file).bound.file.comments.jsx.iter() {
+    let fits = match comment.setting {
+      JsxSetting::Factory => {
+        is_factory
+      },
+      JsxSetting::FragmentFactory => {
+        !is_factory
+      },
+      _ => {
+        false
+      }
+    };
+    if fits {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// Checks `<a b={1}>`, `<a b={1} />` or `<>`.
+fn check_jsx_tag(c: &mut Checker, node: Node) -> void {
+  let is_fragment = c.tree.is(node, SyntaxKind::JsxOpeningFragment);
+  if !is_fragment {
+    check_jsx_grammar(c, node);
+  }
+  let has_jsx = match c.options.jsx {
+    JsxOutput::Off => {
+      false
+    },
+    _ => {
+      true
+    }
+  };
+  if !has_jsx {
+    error(c, node, Message::Cannot_use_JSX_unless_the_jsx_flag_is_provided);
+  }
+  note_jsx_functions(c, node);
+  let signature = resolved_signature(c, node);
+  if is_fragment {
+    return;
+  }
+  let name = c.tree.tag_name(node);
+  let limit = jsx_tag_limit(c, node);
+  let mut errors = Vec<Diagnostic>::new();
+  if limit.exists() {
+    let t = if is_intrinsic_tag(c, name) {
+      let text = text_of_tag(c, name);
+      string_literal_type(c, text)
+    } else {
+      check_expression(c, name)
+    };
+    let message = Option<Message>::Some(Message::Its_type_0_is_not_a_valid_JSX_element_type);
+    compare_and_explain(c, t, limit, Relation::Assignable, name, message, &mut errors);
+  } else {
+    compare_result(c, node, signature, name, &mut errors);
+  }
+  if !errors.is_empty() {
+    let text = text_of_node(c, name);
+    add_error(c, errors.get_ref(0).under(Message::X_0_cannot_be_used_as_a_JSX_component, texts1(text)));
+  }
+}
+
+// Whether the function gives an element, or the class makes one.
+fn compare_result(c: &mut Checker, node: Node, signature: Signature, name: Node, errors: &mut Vec<Diagnostic>) -> void {
+  let result = return_type_of(c, signature);
+  let kind = kind_of_tag(c, node);
+  let null = c.null_type;
+  let element = jsx_element_type(c, node);
+  let of_function = union_of_two(c, element, null);
+  let of_class = jsx_type(c, "ElementClass", node);
+  let mut limit = of_function;
+  let mut message = Message::Its_return_type_0_is_not_a_valid_JSX_element;
+  match kind {
+    TagKind::Function => {},
+    TagKind::Component => {
+      limit = of_class;
+      message = Message::Its_instance_type_0_is_not_a_valid_JSX_element;
+    },
+    TagKind::Mixed => {
+      limit = if of_class.exists() { union_of_two(c, of_function, of_class) } else { of_class };
+      message = Message::Its_element_type_0_is_not_a_valid_JSX_element;
+    }
+  }
+  if limit.exists() {
+    compare_and_explain(c, result, limit, Relation::Assignable, name, Option<Message>::Some(message), errors);
+  }
+}
+
+fn check_jsx_grammar(c: &mut Checker, node: Node) -> bool {
+  let tag = c.tree.tag_name(node);
+  let owner = if c.tree.is(tag, SyntaxKind::PropertyAccessExpression) { c.tree.expression(tag) } else { Node::none() };
+  if c.tree.is(owner, SyntaxKind::JsxNamespacedName) {
+    grammar_error(c, owner, Message::JSX_property_access_expressions_cannot_include_JSX_namespace_names);
+  } else if c.tree.is(tag, SyntaxKind::JsxNamespacedName) && c.options.replaces_jsx() {
+    let first = text_of(c, c.tree.text(c.tree.namespace(tag)));
+    if !is_intrinsic_name(&first) {
+      grammar_error(c, tag, Message::React_components_cannot_include_JSX_namespace_names);
+    }
+  }
+  check_type_arguments_grammar(c, node);
+  let mut seen = Vec<Name>::new();
+  for attribute in c.tree.nodes_of(c.tree.properties(c.tree.attributes(node))) {
+    if c.tree.is(attribute, SyntaxKind::JsxSpreadAttribute) {
+      continue;
+    }
+    let name = c.tree.name(attribute);
+    let text = text_of_tag(c, name);
+    for other in seen.iter() {
+      if *other == text {
+        return grammar_error(c, name, Message::JSX_elements_cannot_have_multiple_attributes_with_the_same_name);
+      }
+    }
+    seen.push(text);
+    let value = c.tree.initializer(attribute);
+    if c.tree.is(value, SyntaxKind::JsxExpression) && !c.tree.expression(value).exists() {
+      return grammar_error(c, value, Message::JSX_attributes_must_only_be_assigned_a_non_empty_expression);
+    }
+  }
+  return false;
+}
+
+/// Notes that the code uses the functions that make elements, so that nobody calls their import unused.
+fn note_jsx_functions(c: &mut Checker, node: Node) -> void {
+  if jsx_module(c, node).exists() {
+    return;
+  }
+  let is_fragment = c.tree.is(node, SyntaxKind::JsxOpeningFragment);
+  let place = if is_fragment { node } else { c.tree.tag_name(node) };
+  let owner = jsx_owner(c, node);
+  let null = name_of(c, "null");
+  if !is_fragment || owner != null {
+    let symbol = find_jsx_owner(c, place, owner);
+    if symbol.exists() {
+      let known = c.references.edit(symbol);
+      *known = -1;
+    }
+  }
+  if is_fragment {
+    let factory = jsx_factory(c, node);
+    find_jsx_owner(c, place, factory[0]);
+  }
+}
+
+fn find_jsx_owner(c: &mut Checker, place: Node, name: Name) -> Symbol {
+  let flags = if c.options.keeps_jsx() { SYMBOL_VALUE ^ SYMBOL_ENUM } else { SYMBOL_VALUE };
+  let needs_it = match c.options.jsx {
+    JsxOutput::React => {
+      true
+    },
+    _ => {
+      false
+    }
+  };
+  if needs_it {
+    return find_name_or_report(c, place, name, flags, Message::This_JSX_tag_requires_0_to_be_in_scope_but_it_could_not_be_found);
+  }
+  return find_name(c, place, name, flags);
+}
+
+// The tags.
+
+/// What the name of a tag stands for.
+pub enum TagKind {
+  Component,
+  Function,
+  // An element such as `div`, or something that has no signatures.
+  Mixed,
+}
+
+/// Whether the name of a tag is one of an element that the library lists, such as `div`.
+pub fn is_intrinsic_tag(c: &Checker, name: Node) -> bool {
+  if c.tree.is(name, SyntaxKind::JsxNamespacedName) {
+    return true;
+  }
+  return c.tree.is(name, SyntaxKind::Identifier) && is_intrinsic_name(&text_of(c, c.tree.text(name)));
+}
+
+/// The name of a tag or an attribute, `a` or `a:b`.
+pub fn text_of_tag(c: &mut Checker, name: Node) -> Name {
+  if !c.tree.is(name, SyntaxKind::JsxNamespacedName) {
+    return c.tree.text(name);
+  }
+  let mut text = text_of(c, c.tree.text(c.tree.namespace(name)));
+  text.push(COLON as u8);
+  let local = text_of(c, c.tree.text(c.tree.name(name)));
+  push_all(&mut text, &local);
+  return c.names.intern_all(&text);
+}
+
+pub fn kind_of_tag(c: &mut Checker, node: Node) -> TagKind {
+  let name = c.tree.tag_name(node);
+  if is_intrinsic_tag(c, name) {
+    return TagKind::Mixed;
+  }
+  let t = check_expression(c, name);
+  let apparent = apparent_type(c, t);
+  let constructs = signatures_of_type(c, apparent, true);
+  if !c.signature_lists.is_empty(constructs) {
+    return TagKind::Component;
+  }
+  let calls = signatures_of_type(c, apparent, false);
+  return if c.signature_lists.is_empty(calls) { TagKind::Mixed } else { TagKind::Function };
+}
+
+/// The type of the attributes of an element such as `div`: the one of `JSX.IntrinsicElements["div"]`.
+pub fn attributes_of_intrinsic(c: &mut Checker, node: Node) -> Type {
+  let key = key1(CACHED_JSX_ATTRIBUTES, node.index());
+  let known = c.cache.get(key);
+  if known.exists() {
+    return known;
+  }
+  let found = find_attributes_of_intrinsic(c, node);
+  c.cache.put(key, found);
+  return found;
+}
+
+fn find_attributes_of_intrinsic(c: &mut Checker, node: Node) -> Type {
+  let all = jsx_type(c, "IntrinsicElements", node);
+  let wrong = c.error_type;
+  if !all.exists() {
+    if c.no_implicit_any {
+      error1(c, node, Message::JSX_element_implicitly_has_type_any_because_no_interface_JSX_0_exists, bytes_of("IntrinsicElements"));
+    }
+    return wrong;
+  }
+  let name = text_of_tag(c, c.tree.tag_name(node));
+  let property = property_of_type(c, all, name);
+  if property.exists() {
+    return type_of_symbol(c, property);
+  }
+  let info = info_for_name(c, all, name);
+  if info.exists() {
+    return c.types.info(info).value;
+  }
+  let text = text_of(c, name);
+  error2(c, node, Message::Property_0_does_not_exist_on_type_1, text, bytes_of("JSX.IntrinsicElements"));
+  return wrong;
+}
+
+// The attributes for a variable that has the name of an element: `let tag: "div"`. None if there is no such
+// element.
+fn attributes_of_named(c: &mut Checker, t: Type, place: Node) -> Type {
+  let all = jsx_type(c, "IntrinsicElements", place);
+  if !all.exists() {
+    return c.any_type;
+  }
+  let name = property_name_of(c, t);
+  let property = property_of_type(c, all, name);
+  if property.exists() {
+    return type_of_symbol(c, property);
+  }
+  let string = c.string_type;
+  let info = info_of_type(c, all, string);
+  return if info.exists() { c.types.info(info).value } else { Type::none() };
+}
+
+/// The signature of an element such as `div`: `(props: attributes) => JSX.Element`.
+fn signature_of_intrinsic(c: &mut Checker, node: Node, attributes: Type) -> Signature {
+  let parameter = named_parameter(c, "props", attributes);
+  let result = jsx_element_type(c, node);
+  let mut record = no_signature();
+  record.parameters = c.symbol_lists.one(parameter);
+  record.min_count = 1;
+  record.return_type = result;
+  return c.types.add_signature(record);
+}
+
+/// The type of the function or class that the tag names.
+pub fn type_of_tag(c: &mut Checker, node: Node) -> Type {
+  if c.tree.is(node, SyntaxKind::JsxOpeningFragment) {
+    return fragment_type(c, node);
+  }
+  let name = c.tree.tag_name(node);
+  let mut attributes = Type::none();
+  if is_intrinsic_tag(c, name) {
+    attributes = attributes_of_intrinsic(c, node);
+  } else {
+    let t = check_expression_cached(c, name);
+    if !c.types.is(t, TYPE_STRING_LITERAL) {
+      return t;
+    }
+    attributes = attributes_of_named(c, t, node);
+    if !attributes.exists() {
+      return c.error_type;
+    }
+  }
+  let signature = signature_of_intrinsic(c, node, attributes);
+  return type_of_signature(c, signature);
+}
+
+// The type of what makes a fragment, such as `React.Fragment`.
+fn fragment_type(c: &mut Checker, node: Node) -> Type {
+  let file = file_of(c, node);
+  let known = c.jsx_of_files.get_ref(file).fragment_type;
+  if known.exists() {
+    return known;
+  }
+  let found = find_fragment_type(c, node);
+  c.jsx_of_files[file].fragment_type = found;
+  return found;
+}
+
+fn find_fragment_type(c: &mut Checker, node: Node) -> Type {
+  let name = jsx_owner(c, node);
+  let null = name_of(c, "null");
+  let is_react = match c.options.jsx {
+    JsxOutput::React => {
+      true
+    },
+    _ => {
+      false
+    }
+  };
+  if name == null || !is_react && !c.jsx_of_program.has_fragment_option {
+    return c.any_type;
+  }
+  let mut owner = jsx_module(c, node);
+  if !owner.exists() {
+    let flags = if c.options.keeps_jsx() { SYMBOL_VALUE ^ SYMBOL_ENUM } else { SYMBOL_VALUE };
+    owner = find_name_or_report(c, node, name, flags, Message::Using_JSX_fragments_requires_fragment_factory_0_to_be_in_scope_but_it_could_not_be_found);
+  }
+  if !owner.exists() {
+    return c.error_type;
+  }
+  let word = name_of(c, "Fragment");
+  if c.symbols.name(owner) == word {
+    return type_of_symbol(c, owner);
+  }
+  let holder = resolve_symbol(c, owner);
+  let exports = exports_of_symbol(c, holder);
+  let member = symbol_in(c, exports, word, SYMBOL_BLOCK_SCOPED_VARIABLE);
+  return if member.exists() { type_of_symbol(c, member) } else { c.error_type };
+}
+
+/// The signature that makes the element of the tag.
+pub fn resolve_jsx(c: &mut Checker, node: Node, mode: i32) -> Signature {
+  let is_fragment = c.tree.is(node, SyntaxKind::JsxOpeningFragment);
+  let name = if is_fragment { node } else { c.tree.tag_name(node) };
+  if !is_fragment && is_intrinsic_tag(c, name) {
+    return resolve_intrinsic(c, node, name);
+  }
+  let t = if is_fragment { fragment_type(c, node) } else { check_expression(c, name) };
+  let apparent = apparent_type(c, t);
+  if is_error_type(c, apparent) {
+    return resolve_wrong(c, node);
+  }
+  let signatures = signatures_of_tag(c, t, node);
+  let list = signature_list(c, &signatures);
+  if is_untyped_function(c, t, apparent, list, SignatureList::none()) {
+    return resolve_untyped(c, node);
+  }
+  if signatures.is_empty() {
+    let text = text_of_node(c, name);
+    error1(c, name, Message::JSX_element_type_0_does_not_have_any_construct_or_call_signatures, text);
+    return resolve_wrong(c, node);
+  }
+  return resolve_call(c, node, &signatures, SIGNATURE_NONE, Option<Message>::None, mode);
+}
+
+fn resolve_intrinsic(c: &mut Checker, node: Node, name: Node) -> Signature {
+  let wanted = attributes_of_intrinsic(c, node);
+  let signature = signature_of_intrinsic(c, node, wanted);
+  let attributes = c.tree.attributes(node);
+  let expected = first_type_of_jsx_signature(c, signature, node);
+  let t = check_expression_in_context(c, attributes, expected, InferenceContext::none(), MODE_NORMAL);
+  check_value_assignable(c, t, wanted, name, attributes, Option<Message>::None);
+  let list = c.tree.type_arguments(node);
+  let count = c.tree.count(list);
+  if count > 0 {
+    for argument in c.tree.nodes_of(list) {
+      check_element(c, argument);
+    }
+    let start = c.tree.start(c.tree.first(list));
+    let mut number = Vec<u8>::new();
+    push_decimal(&mut number, count as u64, 1);
+    add_error(c, message_in(c, node, start, c.tree.list_end(list), Message::Expected_0_type_arguments_but_got_1, texts2(bytes_of("0"), number)));
+  }
+  return signature;
+}
+
+fn signatures_of_tag(c: &mut Checker, t: Type, node: Node) -> Vec<Signature> {
+  let mut signatures = Vec<Signature>::new();
+  if c.types.is(t, TYPE_STRING) {
+    signatures.push(c.any_signature);
+    return signatures;
+  }
+  if c.types.is(t, TYPE_STRING_LITERAL) {
+    let attributes = attributes_of_named(c, t, node);
+    if attributes.exists() {
+      signatures.push(signature_of_intrinsic(c, node, attributes));
+    } else {
+      let text = text_of(c, property_name_of(c, t));
+      error2(c, node, Message::Property_0_does_not_exist_on_type_1, text, bytes_of("JSX.IntrinsicElements"));
+    }
+    return signatures;
+  }
+  let apparent = apparent_type(c, t);
+  // A class comes first.
+  let mut list = signatures_of_type(c, apparent, true);
+  if c.signature_lists.is_empty(list) {
+    list = signatures_of_type(c, apparent, false);
+  }
+  if c.signature_lists.is_empty(list) && c.types.is(apparent, TYPE_UNION) {
+    // Each of the types can be a class or a function.
+    let mut lists = Vec<SignatureList>::new();
+    for part in parts_of(c, apparent) {
+      let own = signatures_of_tag(c, part, node);
+      lists.push(signature_list(c, &own));
+    }
+    list = signatures_of_union(c, &lists);
+  }
+  return c.signature_lists.elements(list);
+}

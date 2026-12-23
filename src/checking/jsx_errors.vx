@@ -1,0 +1,189 @@
+// Finds the attribute, or what is between the tags, that does not fit to what the tag expects.
+import core::option;
+import std::vec;
+import tsvx::checking::array_literals;
+import tsvx::checking::arrays;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::contextual_types;
+import tsvx::checking::each_type;
+import tsvx::checking::elaborate;
+import tsvx::checking::global_types;
+import tsvx::checking::indexed_access;
+import tsvx::checking::iterations;
+import tsvx::checking::jsx_attributes;
+import tsvx::checking::jsx_elements;
+import tsvx::checking::jsx_namespace;
+import tsvx::checking::literals;
+import tsvx::checking::pattern_types;
+import tsvx::checking::related_types;
+import tsvx::checking::relations;
+import tsvx::checking::tuples;
+import tsvx::checking::type_text;
+import tsvx::checking::unions;
+import tsvx::diagnostics::diagnostic;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::kind;
+import tsvx::syntax::tree;
+import tsvx::text::names;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+import tsvx::types::relation;
+import tsvx::types::type_flags;
+
+/// Adds an error for each part of the attributes that is wrong. It gives false when it finds none.
+pub fn explain_jsx_attributes(
+  c: &mut Checker,
+  node: Node,
+  source: Type,
+  target: Type,
+  relation: Relation,
+  errors: &mut Vec<Diagnostic>
+) -> bool {
+  let mut is_found = false;
+  for attribute in c.tree.nodes_of(c.tree.properties(node)) {
+    if c.tree.is(attribute, SyntaxKind::JsxSpreadAttribute) {
+      continue;
+    }
+    let name = c.tree.name(attribute);
+    let text = text_of_tag(c, name);
+    // Nobody checks an attribute such as `data-a`.
+    if has_hyphen(c, text) {
+      continue;
+    }
+    let key = string_literal_type(c, text);
+    let part = PartOfValue { place: name, value: c.tree.initializer(attribute), key: key, message: Option<Message>::None, error: Option<Diagnostic>::None };
+    is_found = explain_part(c, source, target, relation, part, errors) || is_found;
+  }
+  let tag = c.tree.parent(node);
+  let element = c.tree.parent(tag);
+  if !c.tree.is(tag, SyntaxKind::JsxOpeningElement) || !c.tree.is(element, SyntaxKind::JsxElement) {
+    return is_found;
+  }
+  return explain_children(c, element, source, target, relation, errors) || is_found;
+}
+
+fn explain_children(
+  c: &mut Checker,
+  element: Node,
+  source: Type,
+  target: Type,
+  relation: Relation,
+  errors: &mut Vec<Diagnostic>
+) -> bool {
+  let children = real_children(&c.tree, element);
+  if children.is_empty() {
+    return false;
+  }
+  let known = jsx_children_name(c, element);
+  let name = if known == Name::empty() { name_of(c, "children") } else { known };
+  let key = string_literal_type(c, name);
+  let wanted = indexed_access_type(c, target, key);
+  let has_many = children.len() > 1;
+  let fitting = parts_for_children(c, wanted, has_many);
+  if fitting == c.never_type {
+    let own = indexed_access_type(c, source, key);
+    if is_related_to(c, own, wanted, relation) {
+      return false;
+    }
+    let place = c.tree.tag_name(c.tree.opening_element(element));
+    let text = text_of(c, name);
+    let limit = type_text(c, wanted);
+    let message = if has_many {
+      Message::This_JSX_tag_s_0_prop_expects_a_single_child_of_type_1_but_multiple_children_were_provided
+    } else {
+      Message::This_JSX_tag_s_0_prop_expects_type_1_which_requires_multiple_children_but_only_a_single_child_was_provided
+    };
+    errors.push(message_at(c, place, message, texts2(text, limit)));
+    return true;
+  }
+  if !has_many {
+    let part = part_for_child(c, element, children[0], key, name, wanted);
+    return explain_part(c, source, target, relation, part, errors);
+  }
+  let types = check_jsx_children(c, element, MODE_NORMAL);
+  let own = tuple_type(c, &types);
+  let mut is_found = false;
+  for i in 0..children.len() {
+    let place = number_literal_type(c, i as f64);
+    let part = part_for_child(c, element, children[i], place, name, wanted);
+    is_found = explain_child(c, own, fitting, relation, part, errors) || is_found;
+  }
+  return is_found;
+}
+
+// The types in `wanted` that several values can have, or those that one can have.
+fn parts_for_children(c: &mut Checker, wanted: Type, is_list: bool) -> Type {
+  if library_generic(c, "Iterable", 3) == c.empty_generic_type {
+    return filter_type(c, wanted, |k: &mut Checker, part: Type| is_array_or_tuple_like(k, part) == is_list);
+  }
+  let list = iterable_of_any(c);
+  return filter_type(c, wanted, |k: &mut Checker, part: Type| is_type_assignable_to(k, part, list) == is_list);
+}
+
+fn is_array_or_tuple_like(c: &mut Checker, t: Type) -> bool {
+  return is_array_like_type(c, t) || is_tuple_like(c, t);
+}
+
+fn part_for_child(c: &mut Checker, element: Node, child: Node, key: Type, name: Name, wanted: Type) -> PartOfValue {
+  let mut part = PartOfValue { place: child, value: child, key: key, message: Option<Message>::None, error: Option<Diagnostic>::None };
+  if c.tree.is(child, SyntaxKind::JsxExpression) {
+    part.value = c.tree.expression(child);
+  }
+  if c.tree.is(child, SyntaxKind::JsxText) {
+    part.value = Node::none();
+    let tag = text_of_node(c, c.tree.tag_name(c.tree.opening_element(element)));
+    let limit = type_text(c, wanted);
+    let texts = texts3(tag, text_of(c, name), limit);
+    part.error = Option<Diagnostic>::Some(message_at(c, child, Message::X_0_components_don_t_accept_text_as_child_elements_Text_in_JSX_has_the_type_string_but_the_expected_type_of_1_is_2, texts));
+  }
+  return part;
+}
+
+// Explains one of several children. `target` are the types of lists that are possible for all of them.
+fn explain_child(
+  c: &mut Checker,
+  source: Type,
+  target: Type,
+  relation: Relation,
+  part: PartOfValue,
+  errors: &mut Vec<Diagnostic>
+) -> bool {
+  let lists = filter_type(c, target, |k: &mut Checker, one: Type| is_array_or_tuple_like(k, one));
+  let others = filter_type(c, target, |k: &mut Checker, one: Type| !is_array_or_tuple_like(k, one));
+  let never = c.never_type;
+  let mut wanted = Type::none();
+  if others != never {
+    let nothing = c.undefined_type;
+    wanted = iterated_type(c, ITERATION_FOR_OF, others, nothing, Node::none(), false);
+  }
+  if lists != never {
+    let indexed = type_of_part_in(c, source, lists, part.key);
+    if indexed.exists() && !c.types.is(indexed, TYPE_INDEXED_ACCESS) {
+      wanted = if wanted.exists() { union_of_two(c, wanted, indexed) } else { indexed };
+    }
+  }
+  let own = plain_access(c, source, part.key);
+  if !wanted.exists() || !own.exists() || is_related_to(c, own, wanted, relation) {
+    return false;
+  }
+  if part.value.exists() && explain_value(c, part.value, own, wanted, relation, Option<Message>::None, errors) {
+    return true;
+  }
+  match &part.error {
+    Option::Some(error) => {
+      errors.push(error.copy());
+      return true;
+    },
+    Option::None => {
+    }
+  }
+  let mut specific = own;
+  if part.value.exists() {
+    expect_type(c, part.value, own);
+    specific = check_mutable_value(c, part.value, MODE_CONTEXTUAL);
+    stop_expecting(c);
+  }
+  explain_types(c, source, lists, relation, &part, Mismatch { own: own, specific: specific, wanted: wanted }, errors);
+  return true;
+}

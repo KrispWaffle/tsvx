@@ -1,0 +1,622 @@
+// The attributes of JSX: their types, and the types that the function or class of the tag expects.
+import core::option;
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::array_literals;
+import tsvx::checking::arrays;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::combined_properties;
+import tsvx::checking::comparison;
+import tsvx::checking::contextual_functions;
+import tsvx::checking::contextual_members;
+import tsvx::checking::contextual_types;
+import tsvx::checking::each_type;
+import tsvx::checking::elaborate;
+import tsvx::checking::entity_names;
+import tsvx::checking::expressions;
+import tsvx::checking::indexed_access;
+import tsvx::checking::infer_types;
+import tsvx::checking::inference;
+import tsvx::checking::instantiate;
+import tsvx::checking::intersections;
+import tsvx::checking::jsx_elements;
+import tsvx::checking::jsx_namespace;
+import tsvx::checking::late_members;
+import tsvx::checking::literals;
+import tsvx::checking::made_nodes;
+import tsvx::checking::mappers;
+import tsvx::checking::matching_types;
+import tsvx::checking::members;
+import tsvx::checking::merge_symbols;
+import tsvx::checking::object_literals;
+import tsvx::checking::outer_parameters;
+import tsvx::checking::parameters;
+import tsvx::checking::properties;
+import tsvx::checking::reduced_types;
+import tsvx::checking::resolve_alias;
+import tsvx::checking::resolve_name;
+import tsvx::checking::signatures;
+import tsvx::checking::spread;
+import tsvx::checking::symbol_at;
+import tsvx::checking::symbol_types;
+import tsvx::checking::tuples;
+import tsvx::checking::type_references;
+import tsvx::checking::unions;
+import tsvx::checking::widening;
+import tsvx::diagnostics::diagnostic;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::kind;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::tree;
+import tsvx::text::bytes;
+import tsvx::text::characters;
+import tsvx::text::names;
+import tsvx::text::number;
+import tsvx::types::cache;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+import tsvx::types::relation;
+import tsvx::types::type_flags;
+
+/// The type of an object with all attributes, and with what is between the tags as one more.
+pub fn check_jsx_attributes(c: &mut Checker, node: Node, mode: i32) -> Type {
+  return attributes_type(c, c.tree.parent(node), mode);
+}
+
+/// The type of the value in `name={value}`.
+pub fn check_jsx_attribute(c: &mut Checker, node: Node, mode: i32) -> Type {
+  let value = c.tree.initializer(node);
+  // `<a b />` means `<a b={true} />`.
+  return if value.exists() { check_mutable_value(c, value, mode) } else { c.true_type };
+}
+
+/// The types of what is between the tags.
+pub fn check_jsx_children(c: &mut Checker, node: Node, mode: i32) -> Vec<Type> {
+  let mut types = Vec<Type>::new();
+  for child in real_children(&c.tree, node).iter() {
+    let is_text = c.tree.is(*child, SyntaxKind::JsxText);
+    types.push(if is_text { c.string_type } else { check_mutable_value(c, *child, mode) });
+  }
+  return types;
+}
+
+/// What is between the tags, without `{}` and without text that is only there to format the code.
+pub fn real_children(tree: &Tree, node: Node) -> Vec<Node> {
+  let mut children = Vec<Node>::new();
+  for child in tree.items(tree.jsx_children(node)) {
+    let is_empty = match tree.kind(child) {
+      SyntaxKind::JsxExpression => {
+        !tree.expression(child).exists()
+      },
+      SyntaxKind::JsxText => {
+        tree.has_detail(child, ONLY_WHITE_SPACE)
+      },
+      _ => {
+        false
+      }
+    };
+    if !is_empty {
+      children.push(child);
+    }
+  }
+  return children;
+}
+
+// The attributes since the last `{...a}`.
+struct AttributePart {
+  // The symbol of all attributes of the tag, or none for a fragment.
+  symbol: Symbol,
+  flags: i32,
+  scope: Scope,
+  count: i32,
+}
+
+impl AttributePart {
+  fn object(self: &AttributePart) -> SpreadObject {
+    return SpreadObject { symbol: self.symbol, flags: self.flags, is_readonly: false };
+  }
+}
+
+fn type_of_attribute_part(c: &mut Checker, part: &mut AttributePart) -> Type {
+  part.flags |= OBJECT_FRESH_LITERAL;
+  let made = anonymous_type(c, part.symbol, only_properties(part.scope));
+  c.types.add_object_flags(made, part.flags | OBJECT_OBJECT_LITERAL | OBJECT_CONTAINS_OBJECT_OR_ARRAY_LITERAL);
+  return made;
+}
+
+// The type of the attributes of `<a b={1}>`, `<a b={1} />` or `<>`.
+fn attributes_type(c: &mut Checker, tag: Node, mode: i32) -> Type {
+  let is_fragment = c.tree.is(tag, SyntaxKind::JsxOpeningFragment);
+  let attributes = if is_fragment { Node::none() } else { c.tree.attributes(tag) };
+  let mut part = AttributePart {
+    symbol: if is_fragment { Symbol::none() } else { c.nodes.symbol(attributes) },
+    flags: OBJECT_JSX_ATTRIBUTES,
+    scope: c.symbols.add_scope(),
+    count: 0
+  };
+  let nothing = c.empty_jsx_object_type;
+  let children_name = jsx_children_name(c, tag);
+  let all = c.symbols.add_scope();
+  let mut spread = nothing;
+  let mut has_any = false;
+  let mut has_children_attribute = false;
+  // What is spread but is no object.
+  let mut others = Type::none();
+  if !is_fragment {
+    let wanted = contextual_type(c, attributes, CONTEXT_NONE);
+    for node in c.tree.nodes_of(c.tree.properties(attributes)) {
+      if c.tree.is(node, SyntaxKind::JsxAttribute) {
+        let made = add_attribute(c, &mut part, node, all, mode);
+        let name = c.symbols.name(made);
+        has_children_attribute = has_children_attribute || children_name != Name::empty() && name == children_name;
+        if wanted.exists() {
+          let t = c.values.get(made).resolved;
+          note_attribute_for_inference(c, attributes, node, t, mode);
+        }
+        continue;
+      }
+      if part.count > 0 {
+        spread = add_attribute_part(c, &mut part, spread);
+      }
+      let value = c.tree.expression(node);
+      let own = check_expression_with(c, value, mode & MODE_INFERENTIAL);
+      let t = reduced_type(c, own);
+      has_any = has_any || c.types.is(t, TYPE_ANY);
+      if is_valid_spread_type(c, t) {
+        spread = spread_type(c, spread, t, part.object());
+        if c.strict_null_checks {
+          check_overwritten(c, t, all, node);
+        }
+      } else {
+        error(c, value, Message::Spread_types_may_only_be_created_from_object_types);
+        others = intersection_of_known(c, others, t);
+      }
+    }
+    if !has_any && part.count > 0 {
+      spread = add_attribute_part(c, &mut part, spread);
+    }
+  }
+  let element = c.tree.parent(tag);
+  let has_children = !c.tree.is(tag, SyntaxKind::JsxSelfClosingElement) && !real_children(&c.tree, element).is_empty();
+  if has_children {
+    let types = check_jsx_children(c, element, mode);
+    if !has_any && children_name != Name::empty() {
+      let place = if is_fragment { tag } else { attributes };
+      // What is between the tags takes the place of an attribute.
+      if has_children_attribute {
+        let text = text_of(c, children_name);
+        error1(c, place, Message::X_0_are_specified_twice_The_attribute_named_0_will_be_overwritten, text);
+      }
+      let children = children_object(c, tag, place, children_name, part.symbol, &types);
+      let mut object = part.object();
+      object.flags |= propagating_flags(c, &types, 0);
+      spread = spread_type(c, spread, children, object);
+    }
+  }
+  if has_any {
+    return c.any_type;
+  }
+  if others.exists() {
+    return if spread == nothing { others } else { intersection_of_two(c, others, spread) };
+  }
+  return if spread == nothing { type_of_attribute_part(c, &mut part) } else { spread };
+}
+
+// Adds the attribute to the part, as a property.
+fn add_attribute(c: &mut Checker, part: &mut AttributePart, node: Node, all: Scope, mode: i32) -> Symbol {
+  let member = c.nodes.symbol(node);
+  let t = check_jsx_attribute(c, node, mode);
+  part.flags |= c.types.object_flags(t) & OBJECT_PROPAGATING_FLAGS;
+  let made = c.symbols.add_like(member, c.symbols.flags(member) | SYMBOL_PROPERTY);
+  let links = c.values.edit(made);
+  links.set_resolved(t);
+  links.set_target(member);
+  let name = c.symbols.name(made);
+  c.symbols.put(part.scope, name, made);
+  if c.strict_null_checks {
+    c.symbols.put(all, name, made);
+  }
+  part.count += 1;
+  return made;
+}
+
+// What is known of this attribute can already say something about type parameters in the next ones.
+fn note_attribute_for_inference(c: &mut Checker, attributes: Node, node: Node, t: Type, mode: i32) -> void {
+  let can_infer = mode & MODE_INFERENTIAL != 0 && mode & MODE_SKIP_CONTEXT_SENSITIVE == 0;
+  if !can_infer || !is_context_sensitive(c, node) {
+    return;
+  }
+  let context = inference_around(c, attributes);
+  let value = c.tree.expression(c.tree.initializer(node));
+  add_inference_site(c, context, value, t);
+}
+
+fn add_attribute_part(c: &mut Checker, part: &mut AttributePart, spread: Type) -> Type {
+  let own = type_of_attribute_part(c, part);
+  let joined = spread_type(c, spread, own, part.object());
+  let scope = c.symbols.add_scope();
+  part.scope = scope;
+  part.count = 0;
+  return joined;
+}
+
+// An object with only the attribute for what is between the tags.
+fn children_object(
+  c: &mut Checker,
+  tag: Node,
+  place: Node,
+  name: Name,
+  symbol: Symbol,
+  types: &Vec<Type>
+) -> Type {
+  let mut wanted = Type::none();
+  if c.tree.is(tag, SyntaxKind::JsxOpeningElement) {
+    let expected = expected_type(c, c.tree.attributes(tag), CONTEXT_NONE);
+    if expected.exists() {
+      wanted = type_of_contextual_property(c, expected, name);
+    }
+  }
+  let property = new_symbol(c, SYMBOL_PROPERTY, name);
+  let t = if types.len() == 1 {
+    types[0]
+  } else if wanted.exists() && some_type(c, wanted, |k: &mut Checker, one: Type| is_tuple_like(k, one)) {
+    tuple_type(c, types)
+  } else {
+    let element = union_type(c, types);
+    array_type(c, element)
+  };
+  c.values.edit(property).set_resolved(t);
+  let declaration = add_node(c, SyntaxKind::PropertySignature);
+  c.tree.set_parent(declaration, place);
+  c.symbols.set_value_declaration(property, declaration);
+  let scope = c.symbols.add_scope();
+  c.symbols.put(scope, name, property);
+  return anonymous_type(c, symbol, only_properties(scope));
+}
+
+// What the function or class expects.
+
+/// The type of the attributes for a signature of the tag: the first parameter of a function, or the type of
+/// a property such as `props` of a class.
+pub fn first_type_of_jsx_signature(c: &mut Checker, signature: Signature, node: Node) -> Type {
+  if !c.tree.is(node, SyntaxKind::JsxOpeningFragment) {
+    match kind_of_tag(c, node) {
+      TagKind::Component => {
+        return attributes_of_class(c, signature, node);
+      },
+      _ => {
+      }
+    }
+  }
+  let own = first_parameter_or_unknown(c, signature);
+  let attributes = with_managed(c, node, own);
+  let common = jsx_type(c, "IntrinsicAttributes", node);
+  return intersection_of_known(c, common, attributes);
+}
+
+fn first_parameter_or_unknown(c: &mut Checker, signature: Signature) -> Type {
+  let parameters = c.types.signature(signature).parameters;
+  return if c.symbol_lists.is_empty(parameters) { c.unknown_type } else { type_at(c, signature, 0) };
+}
+
+fn with_managed(c: &mut Checker, node: Node, attributes: Type) -> Type {
+  if !has_managed_attributes(c, node) {
+    return attributes;
+  }
+  let tag = type_of_tag(c, node);
+  return managed_attributes(c, node, tag, attributes);
+}
+
+fn attributes_of_class(c: &mut Checker, signature: Signature, node: Node) -> Type {
+  let own = match jsx_attributes_member(c, node) {
+    JsxMember::Missing => {
+      first_parameter_or_unknown(c, signature)
+    },
+    JsxMember::Empty => {
+      return_type_of(c, signature)
+    },
+    JsxMember::Named(name) => {
+      let found = type_of_result_member(c, signature, name);
+      if !found.exists() && c.tree.count(c.tree.properties(c.tree.attributes(node))) > 0 {
+        let text = text_of(c, name);
+        error1(c, node, Message::JSX_element_class_does_not_support_attributes_because_it_does_not_have_a_0_property, text);
+      }
+      found
+    }
+  };
+  if !own.exists() {
+    return c.unknown_type;
+  }
+  let managed = with_managed(c, node, own);
+  if c.types.is(managed, TYPE_ANY) {
+    return managed;
+  }
+  let of_class = intrinsic_attributes_of_class(c, signature, node);
+  let with_class = intersection_of_known(c, of_class, managed);
+  let common = jsx_type(c, "IntrinsicAttributes", node);
+  return intersection_of_known(c, common, with_class);
+}
+
+// `JSX.IntrinsicClassAttributes<C>` for the type `C` that the signature makes, or none.
+fn intrinsic_attributes_of_class(c: &mut Checker, signature: Signature, node: Node) -> Type {
+  let t = jsx_type(c, "IntrinsicClassAttributes", node);
+  if !t.exists() {
+    return t;
+  }
+  let parameters = own_type_parameters(c, c.types.symbol(t));
+  if parameters.is_empty() {
+    return t;
+  }
+  let mut given = Vec<Type>::new();
+  given.push(return_type_of(c, signature));
+  let arguments = fill_type_arguments(c, &given, &parameters, c.tree.has_flag(node, NODE_JAVASCRIPT_FILE));
+  let sources = c.lists.list(&parameters);
+  let targets = c.lists.list(&arguments);
+  let mapper = type_mapper(c, sources, targets);
+  return instantiate_type(c, t, mapper);
+}
+
+// The type of a member of what the signature makes. For several signatures in one, the attributes have to
+// fit to each.
+fn type_of_result_member(c: &mut Checker, signature: Signature, name: Name) -> Type {
+  let composite = c.types.signature(signature).composite;
+  let mut signatures = c.signature_lists.elements(composite);
+  if signatures.is_empty() {
+    signatures.push(signature);
+  }
+  let mut types = Vec<Type>::new();
+  for one in signatures.iter() {
+    let instance = return_type_of(c, *one);
+    if c.types.is(instance, TYPE_ANY) {
+      return instance;
+    }
+    let t = type_of_property(c, instance, name);
+    if !t.exists() {
+      return t;
+    }
+    types.push(t);
+  }
+  return if types.len() == 1 { types[0] } else { intersection_type(c, &types) };
+}
+
+/// Finds the type arguments of the function or class from the attributes.
+pub fn infer_jsx_type_arguments(
+  c: &mut Checker,
+  node: Node,
+  signature: Signature,
+  mode: i32,
+  context: InferenceContext
+) -> Vec<Type> {
+  let wanted = first_type_of_jsx_signature(c, signature, node);
+  let t = check_expression_in_context(c, c.tree.attributes(node), wanted, context, mode);
+  infer_types(c, context, t, wanted, INFERENCE_NONE);
+  return inferred_types(c, context);
+}
+
+/// Whether the attributes fit to the signature. With `reports`, `errors` gets the reason why not.
+pub fn compare_jsx_attributes(
+  c: &mut Checker,
+  node: Node,
+  signature: Signature,
+  relation: Relation,
+  mode: i32,
+  reports: bool,
+  errors: &mut Vec<Diagnostic>
+) -> bool {
+  let is_fragment = c.tree.is(node, SyntaxKind::JsxOpeningFragment);
+  let wanted = first_type_of_jsx_signature(c, signature, node);
+  let attributes = if is_fragment { Node::none() } else { c.tree.attributes(node) };
+  let own = if is_fragment {
+    attributes_type(c, node, MODE_NORMAL)
+  } else {
+    check_expression_in_context(c, attributes, wanted, InferenceContext::none(), mode)
+  };
+  let t = if mode & MODE_SKIP_CONTEXT_SENSITIVE != 0 { regular_object_type(c, own) } else { own };
+  if !is_fragment && !can_factory_take(c, node, reports, errors) {
+    return false;
+  }
+  let place = if !reports {
+    Node::none()
+  } else if is_fragment {
+    node
+  } else {
+    c.tree.tag_name(node)
+  };
+  let how = Wanted { relation: relation, node: place, value: attributes, message: Option<Message>::None };
+  return compare_value(c, t, wanted, how, errors);
+}
+
+// Whether the function that makes elements can take a function with as many parameters as the one of the tag.
+fn can_factory_take(c: &mut Checker, node: Node, reports: bool, errors: &mut Vec<Diagnostic>) -> bool {
+  let name = c.tree.tag_name(node);
+  if jsx_module(c, node).exists() || is_intrinsic_tag(c, name) {
+    return true;
+  }
+  let t = check_expression(c, name);
+  let calls = signatures_of_type(c, t, false);
+  if c.signature_lists.is_empty(calls) {
+    return true;
+  }
+  let factory = jsx_factory(c, node);
+  let most = most_parameters_of_factory(c, node, &factory);
+  if most < 0 {
+    return true;
+  }
+  let mut least = -1;
+  for signature in c.signature_lists.elements(calls) {
+    let count = least_arguments(c, signature);
+    if least < 0 || count < least {
+      least = count;
+    }
+  }
+  if least <= most {
+    return true;
+  }
+  if reports {
+    let mut path = Vec<u8>::new();
+    for part in factory.iter() {
+      if !path.is_empty() {
+        path.push(DOT as u8);
+      }
+      push_all(&mut path, &text_of(c, *part));
+    }
+    let tag = dotted_text(c, name);
+    let mut texts = texts3(copy_bytes(&tag), decimal(least), path);
+    texts.push(decimal(most));
+    let mut found = message_at(c, name, Message::Tag_0_expects_at_least_1_arguments_but_the_JSX_factory_2_provides_at_most_3, texts);
+    let symbol = symbol_at(c, name);
+    let declaration = c.symbols.value_declaration(symbol);
+    if declaration.exists() {
+      found.relate(message_at(c, declaration, Message::X_0_is_declared_here, texts1(tag)));
+    }
+    errors.push(found);
+  }
+  return false;
+}
+
+fn decimal(number: i32) -> Vec<u8> {
+  let mut text = Vec<u8>::new();
+  push_decimal(&mut text, number as u64, 1);
+  return text;
+}
+
+// The most parameters that a function can have which the factory takes first, or -1 if that is not known.
+fn most_parameters_of_factory(c: &mut Checker, node: Node, factory: &Vec<Name>) -> i32 {
+  let mut symbol = resolve_name(c, node, factory[0], if factory.len() == 1 { SYMBOL_VALUE } else { SYMBOL_NAMESPACE }).symbol;
+  for i in 1..factory.len() {
+    if !symbol.exists() {
+      return -1;
+    }
+    let owner = resolve_symbol(c, symbol);
+    let exports = exports_of_symbol(c, owner);
+    symbol = symbol_in(c, exports, factory[i], if i == factory.len() - 1 { SYMBOL_VALUE } else { SYMBOL_NAMESPACE });
+  }
+  if !symbol.exists() {
+    return -1;
+  }
+  let target = resolve_symbol(c, symbol);
+  let t = type_of_symbol(c, target);
+  let calls = signatures_of_type(c, t, false);
+  let mut most = -1;
+  for signature in c.signature_lists.elements(calls) {
+    let first = type_at(c, signature, 0);
+    let taken = signatures_of_type(c, first, false);
+    for one in c.signature_lists.elements(taken) {
+      if takes_any_count(c, one) {
+        return -1;
+      }
+      let count = parameter_count(c, one);
+      if count > most {
+        most = count;
+      }
+    }
+  }
+  return most;
+}
+
+// What is expected of a value.
+
+/// The type that is expected of the value in `{ value }`.
+pub fn type_for_jsx_expression(c: &mut Checker, node: Node, flags: i32) -> Type {
+  return match c.tree.kind(c.tree.parent(node)) {
+    SyntaxKind::JsxAttribute => {
+      contextual_type(c, node, flags)
+    },
+    SyntaxKind::JsxSpreadAttribute => {
+      contextual_type(c, node, flags)
+    },
+    SyntaxKind::JsxElement => {
+      type_for_child(c, node, flags)
+    },
+    _ => {
+      Type::none()
+    }
+  };
+}
+
+/// The type that is expected of the value of an attribute, or of what is spread into the attributes.
+pub fn type_for_jsx_attribute(c: &mut Checker, node: Node, flags: i32) -> Type {
+  let attributes = c.tree.parent(node);
+  if c.tree.is(node, SyntaxKind::JsxSpreadAttribute) {
+    return contextual_type(c, attributes, flags);
+  }
+  let whole = expected_type(c, attributes, flags);
+  if !whole.exists() || c.types.is(whole, TYPE_ANY) {
+    return Type::none();
+  }
+  let name = text_of_tag(c, c.tree.name(node));
+  return type_of_contextual_property(c, whole, name);
+}
+
+/// The type that is expected of all attributes of a tag.
+pub fn type_for_jsx_attributes(c: &mut Checker, node: Node, flags: i32) -> Type {
+  if c.tree.is(node, SyntaxKind::JsxOpeningElement) && flags != CONTEXT_IGNORE_NODE_INFERENCES {
+    // While the signature is not known, the type belongs to the whole element, for what is between the tags.
+    let element = c.tree.parent(node);
+    let chosen = chosen_type(c, element, flags);
+    if chosen.is_known {
+      return chosen.t;
+    }
+  }
+  return type_for_argument_at(c, node, 0);
+}
+
+// The type that is expected of something between the tags.
+fn type_for_child(c: &mut Checker, node: Node, flags: i32) -> Type {
+  let element = c.tree.parent(node);
+  let whole = expected_type(c, c.tree.attributes(c.tree.opening_element(element)), flags);
+  let name = jsx_children_name(c, element);
+  if !whole.exists() || c.types.is(whole, TYPE_ANY) || name == Name::empty() {
+    return Type::none();
+  }
+  let t = type_of_contextual_property(c, whole, name);
+  let children = real_children(&c.tree, element);
+  if !t.exists() || children.len() == 1 {
+    return t;
+  }
+  let mut place = -1;
+  for i in 0..children.len() {
+    if children[i] == node {
+      place = i;
+    }
+  }
+  let key = number_literal_type(c, place as f64);
+  return map_type_with(c, t, |k: &mut Checker, one: Type| {
+    if is_array_like_type(k, one) {
+      return indexed_access_type(k, one, key);
+    }
+    return one;
+  }, REDUCE_NOTHING);
+}
+
+/// The types of an expected union that the attributes can have, as far as their simple values tell.
+pub fn type_for_jsx_values(c: &mut Checker, node: Node, t: Type) -> Type {
+  let key = key2(CACHED_TYPE_FOR_LITERAL, node, t);
+  let known = c.cache.get(key);
+  if known.exists() {
+    return known;
+  }
+  let mut discriminants = Vec<Discriminant>::new();
+  for attribute in c.tree.nodes_of(c.tree.properties(node)) {
+    let symbol = c.nodes.symbol(attribute);
+    if !symbol.exists() || !c.tree.is(attribute, SyntaxKind::JsxAttribute) {
+      continue;
+    }
+    let value = c.tree.initializer(attribute);
+    let name = c.symbols.name(symbol);
+    if value.exists() && !is_simple_value(&c.tree, value) || !is_discriminant(c, t, name) {
+      continue;
+    }
+    let own = if value.exists() { context_free_type(c, value) } else { c.true_type };
+    discriminants.push(Discriminant { name: name, value: own });
+  }
+  let element = c.tree.parent(c.tree.parent(node));
+  let has_children = c.tree.is(element, SyntaxKind::JsxElement) && c.tree.opening_element(element) == c.tree.parent(node) && !real_children(&c.tree, element).is_empty();
+  let except = if has_children { jsx_children_name(c, node) } else { Name::empty() };
+  add_missing_discriminants(c, node, t, except, &mut discriminants);
+  let found = types_with_discriminants(c, Comparison::by(Relation::Assignable), t, &discriminants);
+  c.cache.put(key, found);
+  return found;
+}
