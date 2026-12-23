@@ -1,0 +1,302 @@
+// Gives functions and classes without a name the `name` that JavaScript would give them, when the new
+// code has them in another place.
+//
+// In `let a = class {}` the class has the name `a`. When the code becomes `a = b(class {})` it has
+// none, so the class gets `static { __setFunctionName(this, "a"); }`.
+import core::cmp;
+import core::marker;
+import std::vec;
+import tsvx::output::draft;
+import tsvx::output::helpers;
+import tsvx::output::make;
+import tsvx::output::outer_expressions;
+import tsvx::output::print_flags;
+import tsvx::output::rewrite;
+import tsvx::syntax::declarations;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::known_names;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::text::names;
+
+/// The only statement of a `static` block, or none.
+fn block_statement(tree: &Tree, block: Node) -> Node {
+  if !tree.is(block, SyntaxKind::ClassStaticBlockDeclaration) {
+    return Node::none();
+  }
+  let statements = tree.statements(tree.body(block));
+  let is_one = tree.count(statements) == 1 && tree.is(tree.first(statements), SyntaxKind::ExpressionStatement);
+  return if is_one { tree.expression(tree.first(statements)) } else { Node::none() };
+}
+
+/// Whether the member is `static { __setFunctionName(this, name); }`.
+pub fn is_name_block(d: &Draft, member: Node) -> bool {
+  let call = block_statement(&d.tree, member);
+  if !d.tree.is(call, SyntaxKind::CallExpression) || !d.has_print_flag(d.tree.expression(call), HELPER_NAME) {
+    return false;
+  }
+  let arguments = d.tree.arguments(call);
+  let name = d.assigned_name(member);
+  return name.exists() && d.tree.count(arguments) >= 2 && d.tree.item(arguments, 1) == name;
+}
+
+/// Whether the member is `static { _classThis = this; }`.
+pub fn is_class_variable_block(d: &Draft, member: Node) -> bool {
+  let assignment = block_statement(&d.tree, member);
+  if binary_operator(&d.tree, assignment) != SyntaxKind::EqualsToken {
+    return false;
+  }
+  let target = d.tree.left(assignment);
+  let is_set = d.tree.is(target, SyntaxKind::Identifier) && d.class_name(member) == target;
+  return is_set && d.tree.is(d.tree.right(assignment), SyntaxKind::ThisKeyword);
+}
+
+pub fn has_name_block(d: &Draft, class: Node) -> bool {
+  if !d.assigned_name(class).exists() {
+    return false;
+  }
+  for member in d.tree.items(d.tree.members(class)) {
+    if is_name_block(d, member) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// Whether the class has a name, or a block that gives it one.
+pub fn has_class_name(d: &Draft, class: Node) -> bool {
+  return d.tree.name(class).exists() || has_name_block(d, class);
+}
+
+/// Whether the expression is a function or class that has no name of its own.
+pub fn is_unnamed(d: &Draft, expression: Node) -> bool {
+  let inner = skip_outer(&d.tree, expression);
+  return match d.tree.kind(inner) {
+    SyntaxKind::ClassExpression => {
+      !has_class_name(d, inner)
+    },
+    SyntaxKind::FunctionExpression => {
+      !d.tree.name(inner).exists()
+    },
+    SyntaxKind::ArrowFunction => {
+      true
+    },
+    _ => {
+      false
+    }
+  };
+}
+
+/// The value that gets its name from the node: `b` in `a = b`, `a: b` and so on. None when the value
+/// gets no name there.
+pub fn named_value(tree: &Tree, node: Node) -> Node {
+  let kind = tree.kind(node);
+  let is_name = tree.part_number(node, Field::Name) >= 0 && tree.is(tree.name(node), SyntaxKind::Identifier);
+  let gives_name = match kind {
+    SyntaxKind::PropertyAssignment => {
+      !is_proto(tree, tree.name(node))
+    },
+    SyntaxKind::ShorthandPropertyAssignment => {
+      true
+    },
+    SyntaxKind::VariableDeclaration => {
+      is_name
+    },
+    SyntaxKind::Parameter => {
+      is_name && !tree.dot_dot_dot_token(node).exists()
+    },
+    SyntaxKind::BindingElement => {
+      is_name && !tree.dot_dot_dot_token(node).exists()
+    },
+    SyntaxKind::PropertyDeclaration => {
+      true
+    },
+    SyntaxKind::BinaryExpression => {
+      let operator = binary_operator(tree, node);
+      let is_assignment = operator == SyntaxKind::EqualsToken || is_logical_assignment(operator);
+      is_assignment && tree.is(tree.left(node), SyntaxKind::Identifier)
+    },
+    SyntaxKind::ExportAssignment => {
+      true
+    },
+    _ => {
+      false
+    }
+  };
+  return if gives_name {
+    tree.part(node, tree.part_number(node, value_field(kind))).node()
+  } else {
+    Node::none()
+  };
+}
+
+fn value_field(kind: SyntaxKind) -> Field {
+  return match kind {
+    SyntaxKind::ShorthandPropertyAssignment => {
+      Field::ObjectAssignmentInitializer
+    },
+    SyntaxKind::BinaryExpression => {
+      Field::Right
+    },
+    SyntaxKind::ExportAssignment => {
+      Field::Expression
+    },
+    _ => {
+      Field::Initializer
+    }
+  };
+}
+
+/// `__proto__: a` sets the prototype, and names nothing.
+fn is_proto(tree: &Tree, name: Node) -> bool {
+  let is_text = tree.is(name, SyntaxKind::Identifier) || tree.is(name, SyntaxKind::StringLiteral);
+  return is_text && tree.text(name).is(NAME_PROTO);
+}
+
+/// Whether the node gives its name to a function or class that has none.
+pub fn gives_name(d: &Draft, node: Node) -> bool {
+  let value = named_value(&d.tree, node);
+  return value.exists() && is_unnamed(d, value);
+}
+
+/// Changes a node for which `gives_name` is true, so that its value keeps the name wherever it goes.
+/// `text` is the name when it is not empty. With `skips_empty` nothing sets an empty name.
+pub fn keep_name(work: &mut Rewrite, node: Node, skips_empty: bool, text: Name) -> Node {
+  let kind = work.draft.tree.kind(node);
+  let value = named_value(work.tree(), node);
+  let mut change = Change::of(node);
+  let mut name = Node::none();
+  if text != Name::empty() {
+    name = new_string(&mut work.draft, text);
+  } else if kind == SyntaxKind::PropertyAssignment || kind == SyntaxKind::PropertyDeclaration {
+    let member = member_name(work, work.draft.tree.name(node));
+    change.set(&mut work.draft, Field::Name, member.name);
+    name = member.value;
+  } else if kind == SyntaxKind::ExportAssignment {
+    let is_equals = work.draft.tree.has_detail(node, EXPORT_EQUALS);
+    name = new_string(&mut work.draft, if is_equals {
+      Name::empty()
+    } else {
+      Name::at(NAME_DEFAULT)
+    });
+  } else if is_default_export(&work.draft, value) {
+    name = new_string(&mut work.draft, Name::at(NAME_DEFAULT));
+  } else {
+    let target = if kind == SyntaxKind::BinaryExpression {
+      work.draft.tree.left(node)
+    } else {
+      work.draft.tree.name(node)
+    };
+    name = new_string_from(&mut work.draft, target);
+  }
+  let named = with_name(work, value, name, skips_empty);
+  change.set(&mut work.draft, value_field(kind), named);
+  return change.result();
+}
+
+/// Whether the value was `export default class {}` or `export default function () {}`.
+fn is_default_export(d: &Draft, value: Node) -> bool {
+  let original = d.first_original(skip_outer(&d.tree, value));
+  let kind = d.tree.kind(original);
+  let is_declaration = kind == SyntaxKind::ClassDeclaration || kind == SyntaxKind::FunctionDeclaration;
+  return is_declaration && !d.tree.name(original).exists() && has_modifier(&d.tree, original, MODIFIER_DEFAULT);
+}
+
+struct MemberName {
+  name: Node,
+  // The name as an expression that can be used again.
+  value: Node,
+}
+
+/// The name of a member and its value. A computed name goes to a variable, as in `[_a = __propKey(b)]`.
+fn member_name(work: &mut Rewrite, name: Node) -> MemberName {
+  let kind = work.draft.tree.kind(name);
+  if kind != SyntaxKind::ComputedPropertyName {
+    return MemberName {
+      name: name,
+      value: new_string_from(&mut work.draft, name)
+    };
+  }
+  let key = work.draft.tree.expression(name);
+  if is_string_or_number(work.draft.tree.kind(key)) {
+    return MemberName {
+      name: name,
+      value: new_string_from(&mut work.draft, key)
+    };
+  }
+  let variable = new_name_of(&mut work.draft, name);
+  work.declare(variable);
+  let call = work.new_helper_call(Helper::PropertyKey, &one(key));
+  let assignment = new_assignment(&mut work.draft, variable, call);
+  let mut change = Change::of(name);
+  change.set(&mut work.draft, Field::Expression, assignment);
+  return MemberName { name: change.result(), value: variable };
+}
+
+fn with_name(work: &mut Rewrite, value: Node, name: Node, skips_empty: bool) -> Node {
+  let is_empty = work.draft.tree.is(name, SyntaxKind::StringLiteral) && work.draft.tree.text(name) == Name::empty();
+  if skips_empty && is_empty {
+    return value;
+  }
+  let inner = skip_outer(work.tree(), value);
+  let named = if work.draft.tree.is(inner, SyntaxKind::ClassExpression) {
+    add_name_block(work, inner, name, Node::none())
+  } else {
+    work.new_helper_call(Helper::SetFunctionName, &two(inner, name))
+  };
+  return with_outer(&mut work.draft, value, named);
+}
+
+/// `static { __setFunctionName(this, name); }`. `this_value` is what comes there for `this`, or none.
+pub fn new_name_block(work: &mut Rewrite, name: Node, this_value: Node) -> Node {
+  let class = if this_value.exists() {
+    this_value
+  } else {
+    work.draft.add(SyntaxKind::ThisKeyword)
+  };
+  let call = work.new_helper_call(Helper::SetFunctionName, &two(class, name));
+  let d = &mut work.draft;
+  let body = new_block_of(d, new_around(d, SyntaxKind::ExpressionStatement, call), false);
+  let block = d.add(SyntaxKind::ClassStaticBlockDeclaration);
+  d.tree.attach(block, Field::Body, body);
+  d.set_assigned_name(block, name);
+  return block;
+}
+
+/// Puts such a block at the start of a class, or after the one that keeps the class in a variable.
+pub fn add_name_block(work: &mut Rewrite, class: Node, name: Node, this_value: Node) -> Node {
+  if has_name_block(&work.draft, class) {
+    return class;
+  }
+  let block = new_name_block(work, name, this_value);
+  let class_identifier = work.draft.tree.name(class);
+  if class_identifier.exists() {
+    let statement = work.draft.tree.first(work.draft.tree.statements(work.draft.tree.body(block)));
+    work.draft.set_map_place(statement, work.draft.place(class_identifier));
+  }
+  let old = work.draft.tree.members(class);
+  let members = nodes_of(work.tree(), old);
+  let mut first = 0;
+  for i in 0..members.len() {
+    if is_class_variable_block(&work.draft, members[i]) {
+      first = i + 1;
+      break;
+    }
+  }
+  let mut all = Vec<Node>::with_capacity(members.len() + 1);
+  push_nodes(&mut all, &members, 0, first);
+  all.push(block);
+  push_nodes(&mut all, &members, first, members.len());
+  let list = work.draft.add_list_at(&all, old);
+  let mut change = Change::of(class);
+  change.set_list(&mut work.draft, Field::Members, list);
+  let named = change.result();
+  work.draft.set_assigned_name(named, name);
+  let variable = work.draft.class_name(class);
+  if variable.exists() {
+    work.draft.set_class_name(named, variable);
+  }
+  return named;
+}

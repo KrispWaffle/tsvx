@@ -1,0 +1,586 @@
+// The code for `using a = b;`, which disposes of `a` at the end of the block:
+//
+//   const env_1 = { stack: [], error: void 0, hasError: false };
+//   try {
+//     const a = __addDisposableResource(env_1, b, false);
+//     ..
+//   }
+//   catch (e_1) {
+//     env_1.error = e_1;
+//     env_1.hasError = true;
+//   }
+//   finally {
+//     __disposeResources(env_1);
+//   }
+//
+// Imports, exports and functions of a file cannot be inside of `try`. So in a file the declarations
+// after the first `using` stay outside, and only their values are worked out inside.
+import core::marker;
+import std::string;
+import std::vec;
+import tsvx::output::declared_names;
+import tsvx::output::draft;
+import tsvx::output::es_module;
+import tsvx::output::facts;
+import tsvx::output::function_names;
+import tsvx::output::helpers;
+import tsvx::output::make;
+import tsvx::output::outer_expressions;
+import tsvx::output::pattern_values;
+import tsvx::output::print_flags;
+import tsvx::output::rewrite;
+import tsvx::output::visit;
+import tsvx::syntax::declarations;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::known_names;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::token_flags;
+import tsvx::syntax::tree;
+import tsvx::text::names;
+
+struct UsingChange {
+  work: Rewrite,
+  // The file after its first `using`: what stays outside of `try`, and what is exported there.
+  outside: Vec<Node>,
+  export_specifiers: Vec<Node>,
+  export_variables: Vec<Node>,
+  // The variables for `export default` and `export =`, or none.
+  default_name: Node,
+  equals_name: Node,
+}
+
+/// Which `using` declarations there are. With `await using` the code has to wait at the end.
+struct UsingKind {
+  is_using: bool,
+  is_async: bool,
+}
+
+impl Copy for UsingKind {}
+
+/// Replaces `using` everywhere in `file`, and gives the new file.
+pub fn replace_using(work: Rewrite, file: Node) -> (Rewrite, Node) {
+  let mut change = UsingChange {
+    work: work,
+    outside: Vec<Node>::new(),
+    export_specifiers: Vec<Node>::new(),
+    export_variables: Vec<Node>::new(),
+    default_name: Node::none(),
+    equals_name: Node::none()
+  };
+  let changed = change.visit(file);
+  return (change.work, changed);
+}
+
+impl Transform for UsingChange {
+  fn visit(self: &mut UsingChange, node: Node) -> Node {
+    if !self.work.has(node, HAS_USING) {
+      return node;
+    }
+    return match self.work.draft.tree.kind(node) {
+      SyntaxKind::SourceFile => {
+        self.replace_file(node)
+      },
+      SyntaxKind::Block => {
+        self.replace_block(node)
+      },
+      SyntaxKind::ForStatement => {
+        self.replace_for(node)
+      },
+      SyntaxKind::ForOfStatement => {
+        self.replace_for_of(node)
+      },
+      _ => {
+        visit_children(self, node)
+      }
+    };
+  }
+}
+
+fn kind_of_list(tree: &Tree, list: Node) -> UsingKind {
+  if !tree.is(list, SyntaxKind::VariableDeclarationList) {
+    return UsingKind { is_using: false, is_async: false };
+  }
+  let flags = tree.flags(list) & NODE_BLOCK_SCOPED;
+  return UsingKind {
+    is_using: flags == NODE_USING || flags == NODE_AWAIT_USING,
+    is_async: flags == NODE_AWAIT_USING
+  };
+}
+
+fn kind_of_statement(tree: &Tree, statement: Node) -> UsingKind {
+  let is_variable = tree.is(statement, SyntaxKind::VariableStatement);
+  return kind_of_list(tree, if is_variable {
+    tree.declaration_list(statement)
+  } else {
+    Node::none()
+  });
+}
+
+fn kind_of_statements(tree: &Tree, statements: NodeList) -> UsingKind {
+  let mut kind = UsingKind { is_using: false, is_async: false };
+  for statement in tree.items(statements) {
+    let next = kind_of_statement(tree, statement);
+    kind.is_using = kind.is_using || next.is_using;
+    kind.is_async = kind.is_async || next.is_async;
+  }
+  return kind;
+}
+
+impl UsingChange {
+  /// Visits the statements from `start` to `end`, and adds them to `all`.
+  fn push_range_of(
+    self: &mut UsingChange,
+    all: &mut Vec<Node>,
+    statements: &Vec<Node>,
+    start: i32,
+    end: i32
+  ) -> void {
+    for i in start..end {
+      let visited = self.visit(statements[i]);
+      push_visited(self.work.tree(), all, visited);
+    }
+  }
+
+  fn new_environment(self: &mut UsingChange) -> Node {
+    let text = self.work.draft.names.intern_all(&String::from_literal("env").to_bytes());
+    return new_numbered_name(&mut self.work.draft, text);
+  }
+
+  fn replace_block(self: &mut UsingChange, node: Node) -> Node {
+    let old = self.work.draft.tree.statements(node);
+    let kind = kind_of_statements(self.work.tree(), old);
+    if !kind.is_using {
+      return visit_children(self, node);
+    }
+    let statements = nodes_of(self.work.tree(), old);
+    let first = count_directives(self.work.tree(), &statements);
+    let environment = self.new_environment();
+    let mut all = Vec<Node>::new();
+    self.push_range_of(&mut all, &statements, 0, first);
+    let body = self.replace_statements(&statements, first, environment, false);
+    self.push_try(&mut all, &body, environment, kind.is_async);
+    let list = self.work.draft.add_list_at(&all, old);
+    let mut change = Change::of(node);
+    change.set_list(&mut self.work.draft, Field::Statements, list);
+    return change.result();
+  }
+
+  fn replace_file(self: &mut UsingChange, node: Node) -> Node {
+    let old = self.work.draft.tree.statements(node);
+    let kind = kind_of_statements(self.work.tree(), old);
+    if !kind.is_using {
+      return visit_children(self, node);
+    }
+    self.work.open_function();
+    let statements = nodes_of(self.work.tree(), old);
+    let mut first = count_directives(self.work.tree(), &statements);
+    while !kind_of_statement(self.work.tree(), statements[first]).is_using {
+      first += 1;
+    }
+    let mut all = Vec<Node>::new();
+    self.push_range_of(&mut all, &statements, 0, first);
+    let environment = self.new_environment();
+    let body = self.replace_statements(&statements, first, environment, true);
+    push_nodes(&mut all, &self.outside, 0, self.outside.len());
+    if !self.export_specifiers.is_empty() {
+      all.push(new_export_of(&mut self.work.draft, &self.export_specifiers));
+    }
+    let variables = self.work.close_function();
+    push_nodes(&mut all, &variables, 0, variables.len());
+    if !self.export_variables.is_empty() {
+      let statement = new_variable_statement(&mut self.work.draft, &self.export_variables, NODE_LET);
+      let keyword = self.work.draft.add(SyntaxKind::ExportKeyword);
+      let modifiers = self.work.draft.add_list(&one(keyword));
+      self.work.draft.tree.attach_list(statement, Field::Modifiers, modifiers);
+      all.push(statement);
+    }
+    self.push_try(&mut all, &body, environment, kind.is_async);
+    if self.equals_name.exists() {
+      let export = new_around(&mut self.work.draft, SyntaxKind::ExportAssignment, self.equals_name);
+      self.work.draft.tree.set_details(export, EXPORT_EQUALS);
+      all.push(export);
+    }
+    let list = self.work.draft.add_list(&all);
+    let mut change = Change::of(node);
+    change.set_list(&mut self.work.draft, Field::Statements, list);
+    return change.result();
+  }
+
+  /// `for (using a = b; ..) ..` becomes `{ using a = b; for (; ..) .. }`.
+  fn replace_for(self: &mut UsingChange, node: Node) -> Node {
+    let list = self.work.draft.tree.initializer(node);
+    if !kind_of_list(self.work.tree(), list).is_using {
+      return visit_children(self, node);
+    }
+    let d = &mut self.work.draft;
+    let variables = d.add(SyntaxKind::VariableStatement);
+    d.tree.attach(variables, Field::DeclarationList, list);
+    let mut change = Change::of(node);
+    change.set(d, Field::Initializer, Node::none());
+    let statements = d.add_list(&two(variables, change.result()));
+    let block = new_block(d, statements, false);
+    return visit_node(self, block);
+  }
+
+  /// `for (using a of b) ..` becomes `for (const a_1 of b) { using a = a_1; .. }`.
+  fn replace_for_of(self: &mut UsingChange, node: Node) -> Node {
+    let list = self.work.draft.tree.initializer(node);
+    let kind = kind_of_list(self.work.tree(), list);
+    if !kind.is_using {
+      return visit_children(self, node);
+    }
+    let d = &mut self.work.draft;
+    let mut variable = d.tree.first(d.tree.declarations(list));
+    if !variable.exists() {
+      variable = new_variable(d, new_short_name(d), Node::none());
+    }
+    let name = new_name_of(d, d.tree.name(variable));
+    let mut change = Change::of(variable);
+    change.set(d, Field::ExclamationToken, Node::none());
+    change.set(d, Field::Type, Node::none());
+    change.set(d, Field::Initializer, name);
+    let flags = if kind.is_async { NODE_AWAIT_USING } else { NODE_USING };
+    let first = new_variable_statement(d, &one(change.result()), flags);
+    let body = d.tree.statement(node);
+    let mut block = Node::none();
+    if d.tree.is(body, SyntaxKind::Block) {
+      let mut statements = one(first);
+      for statement in d.tree.items(d.tree.statements(body)) {
+        statements.push(statement);
+      }
+      let new_list = d.add_list(&statements);
+      let mut block_change = Change::of(body);
+      block_change.set_list(d, Field::Statements, new_list);
+      block = block_change.result();
+    } else {
+      block = new_block(d, d.add_list(&two(first, body)), true);
+    }
+    let loop_variable = new_variable(d, name, Node::none());
+    let loop_list = new_variable_list(d, &one(loop_variable), NODE_CONST);
+    let mut new_loop = Change::of(node);
+    new_loop.set(d, Field::Initializer, loop_list);
+    new_loop.set(d, Field::Statement, block);
+    return visit_node(self, new_loop.result());
+  }
+
+  /// The statements for the `try` block. In a file, declarations go to `outside`.
+  fn replace_statements(
+    self: &mut UsingChange,
+    statements: &Vec<Node>,
+    first: i32,
+    environment: Node,
+    is_file: bool
+  ) -> Vec<Node> {
+    let mut all = Vec<Node>::new();
+    for i in first..statements.len() {
+      let mut new = Vec<Node>::new();
+      let declared = self.replace_declaration(statements[i], environment);
+      if declared.exists() {
+        new.push(declared);
+      } else {
+        self.push_range_of(&mut new, statements, i, i + 1);
+      }
+      for j in 0..new.len() {
+        let kept = if is_file { self.move_outside(new[j]) } else { new[j] };
+        if kept.exists() {
+          all.push(kept);
+        }
+      }
+    }
+    return all;
+  }
+
+  /// `const a = __addDisposableResource(env_1, b, false);` for `using a = b;`. None for all other
+  /// statements, and for a `using` with a pattern, which is an error.
+  fn replace_declaration(self: &mut UsingChange, statement: Node, environment: Node) -> Node {
+    let kind = kind_of_statement(self.work.tree(), statement);
+    if !kind.is_using {
+      return Node::none();
+    }
+    let old_list = self.work.draft.tree.declaration_list(statement);
+    let old = self.work.draft.tree.declarations(old_list);
+    let mut variables = Vec<Node>::new();
+    for i in 0..self.work.draft.tree.count(old) {
+      let mut variable = self.work.draft.tree.item(old, i);
+      if !self.work.draft.tree.is(self.work.draft.tree.name(variable), SyntaxKind::Identifier) {
+        return Node::none();
+      }
+      if gives_name(&self.work.draft, variable) {
+        variable = keep_name(&mut self.work, variable, false, Name::empty());
+      }
+      let mut value = visit_node(self, self.work.draft.tree.initializer(variable));
+      if !value.exists() {
+        value = new_void_zero(&mut self.work.draft);
+      }
+      let waits = self.work.draft.add(if kind.is_async {
+        SyntaxKind::TrueKeyword
+      } else {
+        SyntaxKind::FalseKeyword
+      });
+      let mut arguments = two(environment, value);
+      arguments.push(waits);
+      let call = self.work.new_helper_call(Helper::AddResource, &arguments);
+      let mut change = Change::of(variable);
+      change.set(&mut self.work.draft, Field::Initializer, call);
+      variables.push(change.result());
+    }
+    if variables.is_empty() {
+      return Node::none();
+    }
+    let list = new_variable_list(&mut self.work.draft, &variables, NODE_CONST);
+    self.work.draft.set_original(list, old_list);
+    self.work.draft.put_at(list, old_list);
+    let mut change = Change::of(statement);
+    change.set_list(&mut self.work.draft, Field::Modifiers, NodeList::none());
+    change.set(&mut self.work.draft, Field::DeclarationList, list);
+    return change.result();
+  }
+
+  /// Takes a declaration of the file out of `try`, and gives the statement that stays there or none.
+  fn move_outside(self: &mut UsingChange, statement: Node) -> Node {
+    let kind = self.work.draft.tree.kind(statement);
+    let is_import = kind == SyntaxKind::ImportDeclaration || kind == SyntaxKind::ImportEqualsDeclaration;
+    if is_import || kind == SyntaxKind::ExportDeclaration || kind == SyntaxKind::FunctionDeclaration {
+      self.outside.push(statement);
+      return Node::none();
+    }
+    return match kind {
+      SyntaxKind::ExportAssignment => {
+        self.move_export(statement)
+      },
+      SyntaxKind::ClassDeclaration => {
+        self.move_class(statement)
+      },
+      SyntaxKind::VariableStatement => {
+        self.move_variables(statement)
+      },
+      _ => {
+        statement
+      }
+    };
+  }
+
+  fn new_default_name(self: &mut UsingChange) -> Node {
+    let mut info = MadeUpName::new(NameStyle::Numbered);
+    info.is_kept_free_inside = true;
+    info.can_be_plain = true;
+    info.is_for_file = true;
+    let name = new_identifier_of(&mut self.work.draft, String::from_literal("_default"));
+    self.work.draft.make_up_name(name, info);
+    return name;
+  }
+
+  /// `export default a;` becomes `export { _default as default }; var _default;`, and `_default = a;`
+  /// in the `try` block. A second one is an error, and stays as it is.
+  fn move_export(self: &mut UsingChange, statement: Node) -> Node {
+    let is_equals = self.work.draft.tree.has_detail(statement, EXPORT_EQUALS);
+    if is_equals && self.equals_name.exists() || !is_equals && self.default_name.exists() {
+      return statement;
+    }
+    let mut value = self.work.draft.tree.expression(statement);
+    let name = self.new_default_name();
+    if is_equals {
+      self.equals_name = name;
+      self.work.declare(name);
+    } else {
+      self.declare_default(name, statement);
+      let inner = skip_outer(self.work.tree(), value);
+      if gives_name(&self.work.draft, inner) {
+        let named = keep_name(&mut self.work, inner, false, Name::at(NAME_DEFAULT));
+        value = with_outer(&mut self.work.draft, value, named);
+      }
+    }
+    let assignment = new_assignment(&mut self.work.draft, name, value);
+    return new_around(&mut self.work.draft, SyntaxKind::ExpressionStatement, assignment);
+  }
+
+  fn declare_default(self: &mut UsingChange, name: Node, original: Node) -> void {
+    self.default_name = name;
+    let outer_name = new_identifier(&mut self.work.draft, Name::at(NAME_DEFAULT));
+    self.export_as(name, outer_name, original);
+    self.work.declare(name);
+  }
+
+  /// Exports `name` as `outer_name`. `name` is none when they are the same.
+  fn export_as(self: &mut UsingChange, name: Node, outer_name: Node, original: Node) -> void {
+    let specifier = new_specifier(&mut self.work.draft, SyntaxKind::ExportSpecifier, name, outer_name);
+    self.work.draft.set_original(specifier, original);
+    self.export_specifiers.push(specifier);
+  }
+
+  /// `class A {}` becomes `var A;`, and `A = class A {};` in the `try` block.
+  fn move_class(self: &mut UsingChange, statement: Node) -> Node {
+    let has_name = self.work.draft.tree.name(statement).exists();
+    if !has_name && self.default_name.exists() {
+      return statement;
+    }
+    let is_default = has_modifier(self.work.tree(), statement, MODIFIER_DEFAULT);
+    let is_exported = has_modifier(self.work.tree(), statement, MODIFIER_EXPORT);
+    let mut value = new_class_expression(&mut self.work, statement);
+    if has_name {
+      let local = new_declared_name(&mut self.work.draft, statement, LOCAL_NAME | NO_COMMENTS | NOT_IN_MAP);
+      if is_exported && !is_default {
+        self.export_as(Node::none(), local, statement);
+      }
+      self.work.declare(local);
+      let target = new_declared_name(&mut self.work.draft, statement, NO_COMMENTS | NOT_IN_MAP);
+      value = new_assignment(&mut self.work.draft, target, value);
+      self.work.draft.set_original(value, statement);
+      let place = self.work.draft.place(statement);
+      self.work.draft.set_map_place(value, place);
+      self.work.draft.set_comment_place(value, place);
+    }
+    if is_default && !self.default_name.exists() {
+      let name = self.new_default_name();
+      self.declare_default(name, statement);
+      value = new_assignment(&mut self.work.draft, name, value);
+      self.work.draft.set_original(value, statement);
+      if gives_name(&self.work.draft, value) {
+        value = keep_name(&mut self.work, value, false, Name::at(NAME_DEFAULT));
+      }
+    }
+    return new_around(&mut self.work.draft, SyntaxKind::ExpressionStatement, value);
+  }
+
+  /// `let a = b;` becomes `var a;`, and `a = b;` in the `try` block.
+  fn move_variables(self: &mut UsingChange, statement: Node) -> Node {
+    let is_exported = has_modifier(self.work.tree(), statement, MODIFIER_EXPORT);
+    let variables = self.work.draft.tree.declarations(self.work.draft.tree.declaration_list(statement));
+    let mut values = Vec<Node>::new();
+    for i in 0..self.work.draft.tree.count(variables) {
+      let variable = self.work.draft.tree.item(variables, i);
+      self.move_names(variable, is_exported, variable);
+      let value = self.work.draft.tree.initializer(variable);
+      if value.exists() {
+        values.push(self.new_value_assignment(variable, value));
+      }
+    }
+    if values.is_empty() {
+      return Node::none();
+    }
+    let all = new_sequence(&mut self.work.draft, &values);
+    let assignments = new_around(&mut self.work.draft, SyntaxKind::ExpressionStatement, all);
+    self.take_place(assignments, statement);
+    return assignments;
+  }
+
+  fn new_value_assignment(self: &mut UsingChange, variable: Node, value: Node) -> Node {
+    let name = self.work.draft.tree.name(variable);
+    let target = if self.work.draft.tree.is(name, SyntaxKind::Identifier) {
+      new_copy(&mut self.work.draft, name)
+    } else {
+      new_target(&mut self.work.draft, name)
+    };
+    let assignment = new_assignment(&mut self.work.draft, target, value);
+    self.take_place(assignment, variable);
+    return assignment;
+  }
+
+  fn take_place(self: &mut UsingChange, node: Node, original: Node) -> void {
+    self.work.draft.set_original(node, original);
+    let place = self.work.draft.place(original);
+    self.work.draft.set_map_place(node, place);
+    self.work.draft.set_comment_place(node, place);
+  }
+
+  fn move_names(
+    self: &mut UsingChange,
+    declaration: Node,
+    is_exported: bool,
+    original: Node
+  ) -> void {
+    let name = self.work.draft.tree.name(declaration);
+    if is_binding_pattern(self.work.draft.tree.kind(name)) {
+      let elements = self.work.draft.tree.elements(name);
+      for i in 0..self.work.draft.tree.count(elements) {
+        self.move_names(self.work.draft.tree.item(elements, i), is_exported, original);
+      }
+    } else if name.exists() {
+      let mut new_name = name;
+      if !self.work.draft.has_made_up_name(name) {
+        new_name = new_copy(&mut self.work.draft, name);
+      }
+      if is_exported {
+        let variable = new_variable(&mut self.work.draft, new_name, Node::none());
+        self.work.draft.set_original(variable, original);
+        self.export_variables.push(variable);
+      } else {
+        self.work.declare(new_name);
+      }
+    }
+  }
+
+  /// Adds `const env_1 = ..; try { .. } catch (e_1) { .. } finally { .. }`.
+  fn push_try(
+    self: &mut UsingChange,
+    all: &mut Vec<Node>,
+    body: &Vec<Node>,
+    environment: Node,
+    is_async: bool
+  ) -> void {
+    let call = self.work.new_helper_call(Helper::DisposeResources, &one(environment));
+    let d = &mut self.work.draft;
+    let nothing = new_void_zero(d);
+    let mut properties = Vec<Node>::new();
+    let stack = new_array(d, &Vec<Node>::new());
+    properties.push(new_property(d, new_identifier_of(d, String::from_literal("stack")), stack));
+    properties.push(new_property(d, new_identifier_of(d, String::from_literal("error")), nothing));
+    let no = d.add(SyntaxKind::FalseKeyword);
+    properties.push(new_property(d, new_identifier_of(d, String::from_literal("hasError")), no));
+    let variable = new_variable(d, environment, new_object(d, &properties));
+    all.push(new_variable_statement(d, &one(variable), NODE_CONST));
+    let block = new_block(d, d.add_list(body), true);
+    let clause = new_error_catch(d, environment);
+    let last = if is_async {
+      new_waiting_end(d, call)
+    } else {
+      new_block_of(d, new_around(d, SyntaxKind::ExpressionStatement, call), true)
+    };
+    all.push(new_try(d, block, clause, last));
+  }
+}
+
+/// `catch (e_1) { env_1.error = e_1; env_1.hasError = true; }`
+fn new_error_catch(d: &mut Draft, environment: Node) -> Node {
+  let text = d.names.intern_all(&String::from_literal("e").to_bytes());
+  let error = new_numbered_name(d, text);
+  let target = new_member_of(d, environment, String::from_literal("error"));
+  let keep = new_around(d, SyntaxKind::ExpressionStatement, new_assignment(d, target, error));
+  let mark = new_member_of(d, environment, String::from_literal("hasError"));
+  let yes = d.add(SyntaxKind::TrueKeyword);
+  let note = new_around(d, SyntaxKind::ExpressionStatement, new_assignment(d, mark, yes));
+  let block = new_block(d, d.add_list(&two(keep, note)), true);
+  let variable = new_variable(d, error, Node::none());
+  let clause = d.add(SyntaxKind::CatchClause);
+  d.tree.attach(clause, Field::VariableDeclaration, variable);
+  d.tree.attach(clause, Field::Block, block);
+  return clause;
+}
+
+/// `{ const result_1 = call; if (result_1) await result_1; }`
+fn new_waiting_end(d: &mut Draft, call: Node) -> Node {
+  let text = d.names.intern_all(&String::from_literal("result").to_bytes());
+  let result = new_numbered_name(d, text);
+  let variable = new_variable(d, result, call);
+  let first = new_variable_statement(d, &one(variable), NODE_CONST);
+  let wait = new_around(d, SyntaxKind::AwaitExpression, result);
+  let second = new_if(d, result, new_around(d, SyntaxKind::ExpressionStatement, wait));
+  return new_block(d, d.add_list(&two(first, second)), true);
+}
+
+/// `class A {}` as an expression.
+pub fn new_class_expression(work: &mut Rewrite, declaration: Node) -> Node {
+  let modifiers = work.modifiers_without(declaration, MODIFIER_EXPORT_DEFAULT);
+  let d = &mut work.draft;
+  let class = d.add(SyntaxKind::ClassExpression);
+  d.tree.attach_list(class, Field::Modifiers, modifiers);
+  d.tree.attach(class, Field::Name, d.tree.name(declaration));
+  d.tree.attach_list(class, Field::HeritageClauses, d.tree.heritage_clauses(declaration));
+  d.tree.attach_list(class, Field::Members, d.tree.members(declaration));
+  d.set_original(class, declaration);
+  d.put_at(class, declaration);
+  return class;
+}
