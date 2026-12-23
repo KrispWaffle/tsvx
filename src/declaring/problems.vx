@@ -1,0 +1,327 @@
+// Turns what the writer of types notes into errors of the declaration file, and into statements that the
+// file must have.
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::aliases;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::late_members;
+import tsvx::checking::properties;
+import tsvx::checking::resolve_name;
+import tsvx::checking::symbol_types;
+import tsvx::checking::visibility;
+import tsvx::checking::writer_notes;
+import tsvx::declaring::declarer;
+import tsvx::declaring::guesses;
+import tsvx::declaring::hidden_names;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::declarations;
+import tsvx::syntax::kind;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::text::bytes;
+import tsvx::text::names;
+
+/// Handles the notes that the writer has made since the last time.
+pub fn settle(c: &mut Checker, d: &mut Declarer) -> void {
+  let mut i = 0;
+  while i < d.w.notes.len() {
+    let note = d.w.notes[i];
+    match note {
+      WriterNote::Needs(statement) => {
+        need_statement(c, d, statement);
+      },
+      WriterNote::Hidden(hidden) => {
+        report_hidden_name(c, d, &hidden);
+      },
+      WriterNote::HiddenThis => {
+        report_hidden_kind(c, d, "this");
+      },
+      WriterNote::HiddenUniqueSymbol => {
+        report_hidden_kind(c, d, "unique symbol");
+      },
+      WriterNote::Circle => {
+        let name = name_in_errors(c, d);
+        report(
+          c,
+          d,
+          Message::The_inferred_type_of_0_references_a_type_with_a_cyclic_structure_which_cannot_be_trivially_serialized_A_type_annotation_is_necessary,
+          texts1(name)
+        );
+      },
+      WriterNote::TooLong => {
+        report_too_long(c, d);
+      },
+      WriterNote::ImportsUnsafely(found) => {
+        report_unsafe_import(c, d, found);
+      },
+      WriterNote::Unwritable(name) => {
+        report(
+          c,
+          d,
+          Message::The_type_of_this_node_cannot_be_serialized_because_its_property_0_cannot_be_serialized,
+          texts1(c.names.bytes(name))
+        );
+      },
+      WriterNote::Private(name) => {
+        report_private_member(c, d, name);
+      },
+      WriterNote::Guessed(node) => {
+        report_guess(c, d, node);
+      },
+    }
+    i += 1;
+  }
+  d.w.notes.clear();
+}
+
+/// Ends the writing of a type, and gives its node, or none if there is no way to write it.
+pub fn finish_writing(c: &mut Checker, d: &mut Declarer, node: Node) -> Node {
+  let is_too_long = d.w.is_too_long;
+  let has_failed = d.w.has_failed;
+  settle(c, d);
+  if is_too_long {
+    report_too_long(c, d);
+  }
+  return if has_failed { Node::none() } else { node };
+}
+
+/// Notes that a statement must be in the declaration file. One of another file is not up to this one.
+fn need_statement(c: &Checker, d: &mut Declarer, statement: Node) -> void {
+  if file_of(c, statement) != d.file {
+    return;
+  }
+  for i in 0..d.waiting.len() {
+    if d.waiting[i] == statement {
+      return;
+    }
+  }
+  d.waiting.push(statement);
+}
+
+/// Checks that the names in `a.b` can be used in the declaration file.
+pub fn check_written_name(c: &mut Checker, d: &mut Declarer, name: Node) -> void {
+  let naming = naming_of_entity(c, name, d.place, true);
+  note_naming(c, &mut d.w, &naming);
+  settle(c, d);
+}
+
+/// Where errors about a type are: at the name of the declaration, or at the declaration.
+fn error_place(d: &Declarer) -> Node {
+  if d.named.exists() {
+    return d.named;
+  }
+  return if d.fallbacks.is_empty() { Node::none() } else { d.fallbacks[d.fallbacks.len() - 1] };
+}
+
+fn name_in_errors(c: &Checker, d: &Declarer) -> Vec<u8> {
+  if d.named.exists() {
+    return written_name(c, d.named);
+  }
+  let place = error_place(d);
+  if !place.exists() {
+    return written_name(c, place);
+  }
+  let name = name_of_declaration(&c.tree, place);
+  if !name.exists() && c.tree.is(place, SyntaxKind::ExportAssignment) {
+    return if c.tree.has_detail(place, EXPORT_EQUALS) {
+      bytes_of("export=")
+    } else {
+      bytes_of("default")
+    };
+  }
+  return written_name(c, name);
+}
+
+fn report(c: &Checker, d: &mut Declarer, message: Message, texts: Vec<Vec<u8>>) -> void {
+  let place = error_place(d);
+  if place.exists() {
+    d.errors.push(message_at(c, place, message, texts));
+  }
+}
+
+fn report_too_long(c: &Checker, d: &mut Declarer) -> void {
+  report(
+    c,
+    d,
+    Message::The_inferred_type_of_this_node_exceeds_the_maximum_length_the_compiler_will_serialize_An_explicit_type_annotation_is_needed,
+    Vec<Vec<u8>>::new()
+  );
+}
+
+fn report_hidden_kind(c: &Checker, d: &mut Declarer, kind: *const i8) -> void {
+  let name = name_in_errors(c, d);
+  report(
+    c,
+    d,
+    Message::The_inferred_type_of_0_references_an_inaccessible_1_type_A_type_annotation_is_necessary,
+    texts2(name, bytes_of(kind))
+  );
+}
+
+fn report_unsafe_import(c: &Checker, d: &mut Declarer, found: UnsafeImport) -> void {
+  let name = name_in_errors(c, d);
+  let specifier = c.names.bytes(found.specifier);
+  if found.symbol == Name::empty() {
+    report(
+      c,
+      d,
+      Message::The_inferred_type_of_0_cannot_be_named_without_a_reference_to_1_This_is_likely_not_portable_A_type_annotation_is_necessary,
+      texts2(name, specifier)
+    );
+    return;
+  }
+  report(
+    c,
+    d,
+    Message::The_inferred_type_of_0_cannot_be_named_without_a_reference_to_2_from_1_This_is_likely_not_portable_A_type_annotation_is_necessary,
+    texts3(name, specifier, c.names.bytes(found.symbol))
+  );
+}
+
+fn report_private_member(c: &Checker, d: &mut Declarer, name: Name) -> void {
+  let place = error_place(d);
+  if !place.exists() {
+    return;
+  }
+  let message = Message::Property_0_of_exported_anonymous_class_type_may_not_be_private_or_protected;
+  let mut error = message_at(c, place, message, texts1(c.names.bytes(name)));
+  if c.tree.is(c.tree.parent(place), SyntaxKind::VariableDeclaration) {
+    let variable = name_in_errors(c, d);
+    error.relate(message_at(c, place, Message::Add_a_type_annotation_to_the_variable_0, texts1(variable)));
+  }
+  d.errors.push(error);
+}
+
+/// Reports a name that the declaration file cannot have.
+fn report_hidden_name(c: &Checker, d: &mut Declarer, hidden: &HiddenName) -> void {
+  let subject = d.subject;
+  let problem = match subject {
+    Subject::None => {
+      return;
+    },
+    Subject::Whole(node) => {
+      problem_of_type(&c.tree, node, hidden)
+    },
+    Subject::NameOf(node) => {
+      problem_of_name(&c.tree, node, hidden)
+    },
+    Subject::DefaultExport(node) => {
+      let message = Message::Default_export_of_the_module_has_or_is_using_private_name_0;
+      TypeProblem {
+        message: message,
+        node: node,
+        name: Node::none(),
+        has_name: false
+      }
+    },
+    Subject::BaseOf(node) => {
+      let message = Message::X_extends_clause_of_exported_class_0_has_or_is_using_private_name_1;
+      let class = class_around(&c.tree, node);
+      let name = c.tree.name(class);
+      TypeProblem {
+        message: message,
+        node: node,
+        name: name,
+        has_name: name.exists()
+      }
+    }
+  };
+  let mut texts = Vec<Vec<u8>>::new();
+  if problem.has_name {
+    texts.push(text_of_node(c, problem.name));
+  }
+  texts.push(c.names.bytes(hidden.name));
+  texts.push(c.names.bytes(hidden.module));
+  let place = if hidden.node.exists() { hidden.node } else { problem.node };
+  d.errors.push(message_at(c, place, problem.message, texts));
+}
+
+/// Reports a type that is not clear from the code of the file alone, if the settings ask for that.
+pub fn report_guess(c: &mut Checker, d: &mut Declarer, node: Node) -> void {
+  if !d.is_isolated || c.tree.start(node) < 0 || file_of(c, node) != d.file {
+    return;
+  }
+  if has_added_members(c, node) {
+    report_added_members(c, d, node);
+  }
+  if !is_in_added_member(c, node) {
+    let error = guess_error(c, node);
+    d.errors.push(error);
+  }
+}
+
+/// The assignments that add members to a function, such as `f.a = 1`.
+fn added_members_of(c: &mut Checker, node: Node) -> Vec<Node> {
+  let mut found = Vec<Node>::new();
+  let symbol = if c.tree.start(node) < 0 { Symbol::none() } else { symbol_of(c, node) };
+  if !symbol.exists() {
+    return found;
+  }
+  let t = type_of_symbol(c, symbol);
+  let properties = properties_of_type(c, t);
+  for property in c.symbol_lists.elements(properties).iter() {
+    let declaration = c.symbols.value_declaration(*property);
+    if c.tree.is(declaration, SyntaxKind::BinaryExpression) {
+      found.push(declaration);
+    }
+  }
+  return found;
+}
+
+pub fn has_added_members(c: &mut Checker, node: Node) -> bool {
+  return !added_members_of(c, node).is_empty();
+}
+
+/// Reports the members that are added to a function, which are not clear from the code of the file alone.
+pub fn report_added_members(c: &mut Checker, d: &mut Declarer, node: Node) -> void {
+  if !d.is_isolated {
+    return;
+  }
+  let message = Message::Assigning_properties_to_functions_without_declaring_them_is_not_supported_with_isolatedDeclarations_Add_an_explicit_declaration_for_the_properties_assigned_to_this_function;
+  let members = added_members_of(c, node);
+  for i in 0..members.len() {
+    d.errors.push(message_at(c, c.tree.left(members[i]), message, Vec<Vec<u8>>::new()));
+  }
+}
+
+/// Whether the node is in an assignment that adds a member to a function. Those have an error already.
+fn is_in_added_member(c: &mut Checker, node: Node) -> bool {
+  let mut around = node;
+  while around.exists() && !c.tree.is(around, SyntaxKind::SourceFile) && !c.tree.is(around, SyntaxKind::Block) {
+    if c.tree.is(around, SyntaxKind::BinaryExpression) && c.tree.is(c.tree.left(around), SyntaxKind::PropertyAccessExpression) {
+      let object = accessed_object(&c.tree, c.tree.left(around));
+      if c.tree.is(object, SyntaxKind::Identifier) {
+        let host = declaration_of_value(c, object);
+        if host.exists() && has_added_members(c, host) {
+          return true;
+        }
+      }
+    }
+    around = c.tree.parent(around);
+  }
+  return false;
+}
+
+/// `a` in `a.b["c"].d`
+pub fn accessed_object(tree: &Tree, node: Node) -> Node {
+  let mut object = node;
+  while is_access(tree.kind(object)) {
+    object = tree.expression(object);
+  }
+  return object;
+}
+
+/// The declaration of the value that a name stands for, or none.
+pub fn declaration_of_value(c: &mut Checker, name: Node) -> Node {
+  let mut symbol = c.node_links.get(name).symbol;
+  if !symbol.exists() {
+    let meaning = SYMBOL_EXPORT_VALUE | SYMBOL_VALUE | SYMBOL_ALIAS;
+    symbol = resolve_name(c, name, c.tree.text(name), meaning).symbol;
+  }
+  if !symbol.exists() {
+    return Node::none();
+  }
+  return c.symbols.value_declaration(exported_symbol(&c.symbols, symbol));
+}

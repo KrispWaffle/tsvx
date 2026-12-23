@@ -3,6 +3,7 @@
 // A text is UTF-8 bytes. A character is an `i32`: its code point, or `END_OF_TEXT` past the end.
 // Vx has no character literals, so the ones that the compiler looks for have a name here.
 import core::convert;
+import core::ptr;
 import core::result;
 import std::string;
 import std::unicode;
@@ -20,6 +21,7 @@ pub const LINE_FEED : i32 = 10;
 pub const VERTICAL_TAB : i32 = 11;
 pub const FORM_FEED : i32 = 12;
 pub const CARRIAGE_RETURN : i32 = 13;
+pub const ESCAPE : i32 = 27;
 pub const SPACE : i32 = 32;
 pub const EXCLAMATION : i32 = 33;
 pub const DOUBLE_QUOTE : i32 = 34;
@@ -80,6 +82,8 @@ pub const TILDE : i32 = 126;
 /// The first character that takes more than one byte.
 pub const FIRST_NON_ASCII : i32 = 128;
 pub const NEXT_LINE : i32 = 133;
+// The first byte of all surrogates.
+const SURROGATE_BYTE : i32 = 237;
 pub const BYTE_ORDER_MARK : i32 = 65279;
 
 /// A character and how many bytes it takes. The size is 0 at the end of the text.
@@ -116,6 +120,18 @@ pub fn character_at(text: &Vec<u8>, at: i32) -> Character {
       return Character { code : REPLACEMENT, size : 1 };
     }
   }
+}
+
+/// The character at byte `at` in the value of a string. Such a value can have half of a surrogate pair, which
+/// UTF-8 does not allow. It takes three bytes, like the characters around it.
+pub fn value_character_at(text: &Vec<u8>, at: i32) -> Character {
+  let is_surrogate = at + 2 < text.len() && i32::from(text[at]) == SURROGATE_BYTE && i32::from(text[at + 1]) >= 160;
+  if !is_surrogate {
+    return character_at(text, at);
+  }
+  let high = i32::from(text[at + 1]) & 63;
+  let low = i32::from(text[at + 2]) & 63;
+  return Character { code : 53248 | high << 6 | low, size : 3 };
 }
 
 /// The character that ends just before byte `at`.
@@ -157,9 +173,12 @@ pub fn push_character(out: &mut Vec<u8>, code: i32) -> void {
 
 /// Adds bytes `from` to `to` of `text` to `out`.
 pub fn push_range(out: &mut Vec<u8>, text: &Vec<u8>, from: i32, to: i32) -> void {
-  out.reserve(to - from);
-  for i in from..to {
-    out.push(text[i]);
+  if from < 0 || from > to || to > text.len() {
+    panic("push_range: the text does not have these bytes");
+  }
+  // The bytes are there, and `out` is another vector because it can be changed.
+  unsafe {
+    out.extend_from_raw(offset(text.as_mut_ptr() as *const u8, i64::from(from)), to - from);
   }
 }
 
@@ -244,6 +263,25 @@ pub fn is_low_surrogate(code: i32) -> bool {
 /// The character that two halves of a surrogate pair stand for.
 pub fn join_surrogates(high: i32, low: i32) -> i32 {
   return (high - 55296 << 10) + (low - 56320) + 65536;
+}
+
+/// The value of a string in which both halves of a surrogate pair, when they are next to each other, are one
+/// character. That can happen when two values are put together.
+pub fn with_joined_surrogates(text: &Vec<u8>) -> Vec<u8> {
+  let mut joined = Vec<u8>::with_capacity(text.len());
+  let mut at = 0;
+  while at < text.len() {
+    let first = value_character_at(text, at);
+    let second = value_character_at(text, at + first.size);
+    if is_high_surrogate(first.code) && is_low_surrogate(second.code) {
+      push_character(&mut joined, join_surrogates(first.code, second.code));
+      at += first.size + second.size;
+    } else {
+      push_range(&mut joined, text, at, at + first.size);
+      at += first.size;
+    }
+  }
+  return joined;
 }
 
 pub fn is_identifier_start(code: i32) -> bool {

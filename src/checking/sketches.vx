@@ -1,0 +1,950 @@
+// What the code of a declaration says about its type, without checking anything: "a function with these
+// parameters", "the type that is written here", "a string". A declaration file has the type in this form,
+// when the checker finds that the type is the same.
+import core::cmp;
+import core::marker;
+import core::option;
+import std::vec;
+import tsvx::checking::checker;
+import tsvx::checking::find_name;
+import tsvx::syntax::declarations;
+import tsvx::syntax::function_contents;
+import tsvx::syntax::kind;
+import tsvx::syntax::known_names;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+
+/// The number of a sketch. 0 is none.
+pub struct Sketch {
+  number: i32,
+}
+
+impl Copy for Sketch {}
+
+impl Sketch {
+  pub fn none() -> Sketch {
+    return Sketch { number: 0 };
+  }
+
+  pub fn exists(self: Sketch) -> bool {
+    return self.number != 0;
+  }
+}
+
+pub enum SketchKind {
+  // The type that `node` is.
+  Written,
+  // The type of the expression `node`. It is not clear from the code alone.
+  Inferred,
+  // What the function `node` gives back. It is not clear from the code alone.
+  InferredResult,
+  // The type of the declaration `node`. It is not clear from the code alone.
+  Unknown,
+  // The type `narrow` when the expression `node` is constant, and `wide` otherwise.
+  Constant,
+  Union,
+  Undefined,
+  Null,
+  String,
+  Number,
+  BigInt,
+  Boolean,
+  False,
+  True,
+  // The function `node`, which gives back `wide`.
+  Function,
+  Tuple,
+  ObjectLiteral,
+  // The literal `node`.
+  Literal,
+}
+
+impl Copy for SketchKind {}
+
+impl SketchKind {
+  fn code(self: SketchKind) -> i32 {
+    return match self {
+      SketchKind::Written => {
+        0
+      },
+      SketchKind::Inferred => {
+        1
+      },
+      SketchKind::InferredResult => {
+        2
+      },
+      SketchKind::Unknown => {
+        3
+      },
+      SketchKind::Constant => {
+        4
+      },
+      SketchKind::Union => {
+        5
+      },
+      SketchKind::Undefined => {
+        6
+      },
+      SketchKind::Null => {
+        7
+      },
+      SketchKind::String => {
+        8
+      },
+      SketchKind::Number => {
+        9
+      },
+      SketchKind::BigInt => {
+        10
+      },
+      SketchKind::Boolean => {
+        11
+      },
+      SketchKind::False => {
+        12
+      },
+      SketchKind::True => {
+        13
+      },
+      SketchKind::Function => {
+        14
+      },
+      SketchKind::Tuple => {
+        15
+      },
+      SketchKind::ObjectLiteral => {
+        16
+      },
+      SketchKind::Literal => {
+        17
+      }
+    };
+  }
+}
+
+impl PartialEq for SketchKind {
+  fn eq(self: &SketchKind, other: &SketchKind) -> bool {
+    return self.code() == other.code();
+  }
+}
+
+struct SketchRecord {
+  kind: SketchKind,
+  node: Node,
+  wide: Sketch,
+  narrow: Sketch,
+  // Where its parts, parameters, members or problems are in their table.
+  first: i32,
+  count: i32,
+}
+
+impl Copy for SketchRecord {}
+
+pub struct ParameterSketch {
+  pub name: Node,
+  pub is_rest: bool,
+  pub is_optional: bool,
+  pub t: Sketch,
+}
+
+impl Copy for ParameterSketch {}
+
+pub enum MemberKind {
+  Method,
+  Property,
+  Getter,
+  Setter,
+}
+
+impl Copy for MemberKind {}
+
+/// A member of an object literal.
+pub struct MemberSketch {
+  pub kind: MemberKind,
+  pub name: Node,
+  pub is_optional: bool,
+  pub is_readonly: bool,
+  // The type of a property or a getter, and a function for a method or a setter.
+  pub t: Sketch,
+  // The method or accessor, or none.
+  pub function: Node,
+}
+
+impl Copy for MemberSketch {}
+
+pub struct Sketches {
+  records: Vec<SketchRecord>,
+  parts: Vec<Sketch>,
+  parameters: Vec<ParameterSketch>,
+  members: Vec<MemberSketch>,
+  // The nodes that a declaration would need a type for.
+  problems: Vec<Node>,
+}
+
+impl Sketches {
+  pub fn new() -> Sketches {
+    return Sketches {
+      records: Vec<SketchRecord>::new(),
+      parts: Vec<Sketch>::new(),
+      parameters: Vec<ParameterSketch>::new(),
+      members: Vec<MemberSketch>::new(),
+      problems: Vec<Node>::new()
+    };
+  }
+
+  pub fn kind(self: &Sketches, sketch: Sketch) -> SketchKind {
+    return self.records[sketch.number - 1].kind;
+  }
+
+  pub fn node(self: &Sketches, sketch: Sketch) -> Node {
+    return self.records[sketch.number - 1].node;
+  }
+
+  pub fn wide(self: &Sketches, sketch: Sketch) -> Sketch {
+    return self.records[sketch.number - 1].wide;
+  }
+
+  pub fn narrow(self: &Sketches, sketch: Sketch) -> Sketch {
+    return self.records[sketch.number - 1].narrow;
+  }
+
+  /// How many parts, parameters, members or problems it has.
+  pub fn count(self: &Sketches, sketch: Sketch) -> i32 {
+    return self.records[sketch.number - 1].count;
+  }
+
+  pub fn part(self: &Sketches, sketch: Sketch, i: i32) -> Sketch {
+    return self.parts[self.records[sketch.number - 1].first + i];
+  }
+
+  pub fn parameter(self: &Sketches, sketch: Sketch, i: i32) -> ParameterSketch {
+    return self.parameters[self.records[sketch.number - 1].first + i];
+  }
+
+  pub fn member(self: &Sketches, sketch: Sketch, i: i32) -> MemberSketch {
+    return self.members[self.records[sketch.number - 1].first + i];
+  }
+
+  pub fn problem(self: &Sketches, sketch: Sketch, i: i32) -> Node {
+    return self.problems[self.records[sketch.number - 1].first + i];
+  }
+
+  fn add(self: &mut Sketches, record: SketchRecord) -> Sketch {
+    self.records.push(record);
+    return Sketch { number: self.records.len() };
+  }
+
+  fn plain(self: &mut Sketches, kind: SketchKind, node: Node) -> Sketch {
+    let none = Sketch::none();
+    return self.add(SketchRecord {
+      kind: kind,
+      node: node,
+      wide: none,
+      narrow: none,
+      first: 0,
+      count: 0
+    });
+  }
+
+  fn constant(self: &mut Sketches, node: Node, narrow: Sketch, wide: SketchKind) -> Sketch {
+    let wide_sketch = self.plain(wide, Node::none());
+    return self.add(SketchRecord {
+      kind: SketchKind::Constant,
+      node: node,
+      wide: wide_sketch,
+      narrow: narrow,
+      first: 0,
+      count: 0
+    });
+  }
+
+  fn with_parts(self: &mut Sketches, kind: SketchKind, parts: &Vec<Sketch>) -> Sketch {
+    let first = self.parts.len();
+    for i in 0..parts.len() {
+      self.parts.push(parts[i]);
+    }
+    let none = Sketch::none();
+    let count = parts.len();
+    return self.add(SketchRecord {
+      kind: kind,
+      node: Node::none(),
+      wide: none,
+      narrow: none,
+      first: first,
+      count: count
+    });
+  }
+
+  /// A type that is not clear, with the nodes that would need a type.
+  fn with_problems(
+    self: &mut Sketches,
+    kind: SketchKind,
+    node: Node,
+    problems: &Vec<Node>
+  ) -> Sketch {
+    let first = self.problems.len();
+    for i in 0..problems.len() {
+      self.problems.push(problems[i]);
+    }
+    let none = Sketch::none();
+    let count = problems.len();
+    return self.add(SketchRecord {
+      kind: kind,
+      node: node,
+      wide: none,
+      narrow: none,
+      first: first,
+      count: count
+    });
+  }
+
+  fn with_problem(self: &mut Sketches, kind: SketchKind, node: Node, problem: Node) -> Sketch {
+    let mut problems = Vec<Node>::new();
+    problems.push(problem);
+    return self.with_problems(kind, node, &problems);
+  }
+
+  fn function(
+    self: &mut Sketches,
+    node: Node,
+    parameters: &Vec<ParameterSketch>,
+    result: Sketch
+  ) -> Sketch {
+    let first = self.parameters.len();
+    for i in 0..parameters.len() {
+      self.parameters.push(parameters[i]);
+    }
+    let none = Sketch::none();
+    let count = parameters.len();
+    return self.add(SketchRecord {
+      kind: SketchKind::Function,
+      node: node,
+      wide: result,
+      narrow: none,
+      first: first,
+      count: count
+    });
+  }
+
+  fn object(self: &mut Sketches, node: Node, members: &Vec<MemberSketch>) -> Sketch {
+    let first = self.members.len();
+    for i in 0..members.len() {
+      self.members.push(members[i]);
+    }
+    let none = Sketch::none();
+    let count = members.len();
+    return self.add(SketchRecord {
+      kind: SketchKind::ObjectLiteral,
+      node: node,
+      wide: none,
+      narrow: none,
+      first: first,
+      count: count
+    });
+  }
+
+  /// Whether the type of an expression is unclear, and no node in it is to blame.
+  fn is_unclear(self: &Sketches, sketch: Sketch) -> bool {
+    let record = self.records[sketch.number - 1];
+    let is_inferred = record.kind == SketchKind::Inferred || record.kind == SketchKind::InferredResult;
+    return is_inferred && record.count == 0;
+  }
+}
+
+/// The type of a variable, a parameter, a property or another declaration.
+pub fn sketch_of_declaration(c: &Checker, s: &mut Sketches, node: Node) -> Sketch {
+  let tree = &c.tree;
+  let kind = tree.kind(node);
+  if kind == SyntaxKind::Parameter {
+    return sketch_of_parameter(c, s, node);
+  }
+  if kind == SyntaxKind::VariableDeclaration {
+    return sketch_of_variable(c, s, node);
+  }
+  if kind == SyntaxKind::ExportAssignment {
+    return sketch_of_expression(c, s, tree.expression(node));
+  }
+  if kind == SyntaxKind::BindingElement || kind == SyntaxKind::CallExpression {
+    return s.plain(SketchKind::Unknown, node);
+  }
+  let type_node = tree.type_node(node);
+  if type_node.exists() {
+    return s.plain(SketchKind::Written, type_node);
+  }
+  if kind == SyntaxKind::PropertyDeclaration {
+    return sketch_of_property(c, s, node);
+  }
+  if kind == SyntaxKind::PropertyAssignment && tree.initializer(node).exists() {
+    let value = sketch_of_expression(c, s, tree.initializer(node));
+    if !s.is_unclear(value) {
+      return value;
+    }
+  }
+  return s.plain(SketchKind::Unknown, node);
+}
+
+fn sketch_of_property(c: &Checker, s: &mut Sketches, node: Node) -> Sketch {
+  let tree = &c.tree;
+  let value = tree.initializer(node);
+  let is_template = has_modifier(tree, node, MODIFIER_READONLY) && tree.is(value, SyntaxKind::TemplateExpression);
+  if value.exists() && !is_template && !has_context(tree, node) {
+    let sketch = sketch_of_expression(c, s, value);
+    if !s.is_unclear(sketch) {
+      let is_optional = tree.is(tree.postfix_token(node), SyntaxKind::QuestionToken);
+      return if is_optional && s.kind(sketch) != SketchKind::Written {
+        or_undefined(c, s, sketch)
+      } else {
+        sketch
+      };
+    }
+  }
+  return s.plain(SketchKind::Unknown, node);
+}
+
+fn sketch_of_variable(c: &Checker, s: &mut Sketches, node: Node) -> Sketch {
+  let tree = &c.tree;
+  let type_node = tree.type_node(node);
+  if type_node.exists() {
+    return s.plain(SketchKind::Written, type_node);
+  }
+  let value = tree.initializer(node);
+  if value.exists() && is_only_variable(c, node) && !has_context(tree, node) {
+    let is_constant = all_flags_of(tree, node) & NODE_BLOCK_SCOPED == NODE_CONST;
+    if !is_constant || !tree.is(value, SyntaxKind::TemplateExpression) {
+      let sketch = sketch_of_expression(c, s, value);
+      if !s.is_unclear(sketch) {
+        return sketch;
+      }
+    }
+  }
+  return s.plain(SketchKind::Unknown, node);
+}
+
+/// Whether no other `var` declares the same variable.
+fn is_only_variable(c: &Checker, node: Node) -> bool {
+  let symbol = c.nodes.symbol(node);
+  if !symbol.exists() {
+    return false;
+  }
+  let mut count = 0;
+  let mut variables = 0;
+  for declaration in c.symbols.declarations(symbol) {
+    count += 1;
+    if c.tree.is(declaration, SyntaxKind::VariableDeclaration) {
+      variables += 1;
+    }
+  }
+  return count == 1 || variables == 1;
+}
+
+// Accessors.
+
+struct AccessorPair {
+  getter: Node,
+  setter: Node,
+  first: Node,
+  // None when there is only one.
+  second: Node,
+}
+
+impl Copy for AccessorPair {}
+
+fn pair_of(c: &Checker, accessor: Node) -> AccessorPair {
+  let tree = &c.tree;
+  let is_getter = tree.is(accessor, SyntaxKind::GetAccessor);
+  let other_kind = if is_getter { SyntaxKind::SetAccessor } else { SyntaxKind::GetAccessor };
+  let mut other = Node::none();
+  for declaration in c.symbols.declarations(c.nodes.symbol(accessor)) {
+    if !other.exists() && tree.kind(declaration) == other_kind {
+      other = declaration;
+    }
+  }
+  let is_other_first = other.exists() && tree.start(other) < tree.start(accessor);
+  return AccessorPair {
+    getter: if is_getter { accessor } else { other },
+    setter: if is_getter { other } else { accessor },
+    first: if is_other_first { other } else { accessor },
+    second: if is_other_first { accessor } else { other }
+  };
+}
+
+/// The type that is written for an accessor, or none.
+pub fn written_type_of_accessor(tree: &Tree, accessor: Node) -> Node {
+  if tree.is(accessor, SyntaxKind::GetAccessor) {
+    return tree.type_node(accessor);
+  }
+  if tree.count(tree.parameters(accessor)) == 0 {
+    return Node::none();
+  }
+  return tree.type_node(tree.first(tree.parameters(accessor)));
+}
+
+/// The type of a getter or a setter. The other one can have it.
+pub fn sketch_of_accessor(c: &Checker, s: &mut Sketches, accessor: Node) -> Sketch {
+  let tree = &c.tree;
+  let pair = pair_of(c, accessor);
+  let mut type_node = written_type_of_accessor(tree, accessor);
+  if !type_node.exists() {
+    type_node = written_type_of_accessor(tree, pair.first);
+  }
+  if !type_node.exists() && pair.second.exists() {
+    type_node = written_type_of_accessor(tree, pair.second);
+  }
+  if type_node.exists() && !tree.is(type_node, SyntaxKind::TypePredicate) {
+    return s.plain(SketchKind::Written, type_node);
+  }
+  if !pair.getter.exists() {
+    return s.plain(SketchKind::Unknown, accessor);
+  }
+  let result = result_of_function(c, s, pair.getter);
+  if !s.is_unclear(result) {
+    return result;
+  }
+  let mut problems = Vec<Node>::new();
+  problems.push(pair.getter);
+  if pair.setter.exists() {
+    problems.push(pair.setter);
+  }
+  let kind = s.kind(result);
+  let node = s.node(result);
+  return s.with_problems(kind, node, &problems);
+}
+
+// Functions.
+
+/// What a function gives back.
+pub fn sketch_of_result(c: &Checker, s: &mut Sketches, function: Node) -> Sketch {
+  if c.tree.is(function, SyntaxKind::GetAccessor) {
+    return sketch_of_accessor(c, s, function);
+  }
+  return result_of_function(c, s, function);
+}
+
+fn result_of_function(c: &Checker, s: &mut Sketches, function: Node) -> Sketch {
+  let tree = &c.tree;
+  let type_node = tree.type_node(function);
+  if type_node.exists() {
+    return s.plain(SketchKind::Written, type_node);
+  }
+  let kind = tree.kind(function);
+  let is_declared = kind == SyntaxKind::MethodDeclaration || kind == SyntaxKind::FunctionDeclaration || kind == SyntaxKind::Constructor;
+  if !is_declared && !is_function_value(kind) && !is_accessor(kind) {
+    return s.plain(SketchKind::Unknown, function);
+  }
+  if !tree.is_missing(tree.body(function)) && !is_generator(tree, function) && !is_async_function(tree, function) {
+    let value = only_result(tree, tree.body(function));
+    if value.exists() {
+      if !has_context(tree, value) {
+        return sketch_of_expression(c, s, value);
+      }
+      if is_type_assertion(tree.kind(value)) && !is_const_reference(tree, tree.type_node(value)) {
+        return s.plain(SketchKind::Written, tree.type_node(value));
+      }
+    }
+  }
+  return s.plain(SketchKind::InferredResult, function);
+}
+
+/// The value of the only `return` in the body of a function, or none when it is not that simple.
+fn only_result(tree: &Tree, body: Node) -> Node {
+  if !tree.is(body, SyntaxKind::Block) {
+    return body;
+  }
+  let mut value = Node::none();
+  for statement in return_statements(tree, body).iter() {
+    if tree.parent(*statement) != body || value.exists() {
+      return Node::none();
+    }
+    value = tree.expression(*statement);
+  }
+  return value;
+}
+
+fn sketch_of_parameter(c: &Checker, s: &mut Sketches, node: Node) -> Sketch {
+  let tree = &c.tree;
+  let parameters = tree.parameters(tree.parent(node));
+  let last = last_required(tree, parameters);
+  let mut place = 0;
+  while place < tree.count(parameters) && tree.item(parameters, place) != node {
+    place += 1;
+  }
+  return sketch_of_parameter_at(c, s, node, place, last);
+}
+
+/// How many parameters there are up to the last one that must have an argument.
+fn last_required(tree: &Tree, parameters: NodeList) -> i32 {
+  let mut i = tree.count(parameters) - 1;
+  while i >= 0 {
+    let parameter = tree.item(parameters, i);
+    let can_be_left_out = tree.dot_dot_dot_token(parameter).exists() || tree.initializer(parameter).exists() || tree.question_token(parameter).exists();
+    if !can_be_left_out {
+      return i + 1;
+    }
+    i -= 1;
+  }
+  return 0;
+}
+
+fn sketch_of_parameter_at(
+  c: &Checker,
+  s: &mut Sketches,
+  node: Node,
+  place: i32,
+  last: i32
+) -> Sketch {
+  let tree = &c.tree;
+  let function = tree.parent(node);
+  if tree.is(function, SyntaxKind::SetAccessor) {
+    return sketch_of_accessor(c, s, function);
+  }
+  let value = tree.initializer(node);
+  // A default value does not make the parameter optional when it has a required one after it.
+  let needs_undefined = c.strict_null_checks && value.exists() && place < last - 1;
+  let type_node = tree.type_node(node);
+  if type_node.exists() {
+    let written = s.plain(SketchKind::Written, type_node);
+    return if needs_undefined { or_undefined(c, s, written) } else { written };
+  }
+  if !value.exists() || !tree.is(tree.name(node), SyntaxKind::Identifier) || has_context(tree, node) {
+    return s.plain(SketchKind::Unknown, node);
+  }
+  let mut sketch = sketch_of_expression(c, s, value);
+  if s.is_unclear(sketch) && s.kind(sketch) == SketchKind::Inferred {
+    sketch = s.with_problem(SketchKind::Inferred, s.node(sketch), node);
+  }
+  return if needs_undefined { or_undefined(c, s, sketch) } else { sketch };
+}
+
+fn sketches_of_parameters(
+  c: &Checker,
+  s: &mut Sketches,
+  parameters: NodeList
+) -> Vec<ParameterSketch> {
+  let tree = &c.tree;
+  let mut found = Vec<ParameterSketch>::new();
+  let last = last_required(tree, parameters);
+  for i in 0..tree.count(parameters) {
+    let node = tree.item(parameters, i);
+    let is_optional = tree.question_token(node).exists() || tree.initializer(node).exists() && i >= last - 1;
+    let t = sketch_of_parameter_at(c, s, node, i, last);
+    found.push(ParameterSketch {
+      name: tree.name(node),
+      is_rest: tree.dot_dot_dot_token(node).exists(),
+      is_optional: is_optional,
+      t: t
+    });
+  }
+  return found;
+}
+
+fn sketch_of_function(c: &Checker, s: &mut Sketches, node: Node) -> Sketch {
+  let whole = c.tree.full_signature(node);
+  if whole.exists() {
+    return s.plain(SketchKind::Written, whole);
+  }
+  let result = result_of_function(c, s, node);
+  let parameters = sketches_of_parameters(c, s, c.tree.parameters(node));
+  return s.function(node, &parameters, result);
+}
+
+// Expressions.
+
+/// The type of an expression.
+pub fn sketch_of_expression(c: &Checker, s: &mut Sketches, node: Node) -> Sketch {
+  let tree = &c.tree;
+  let kind = tree.kind(node);
+  if kind == SyntaxKind::OmittedExpression {
+    return s.plain(SketchKind::Undefined, node);
+  }
+  if kind == SyntaxKind::ParenthesizedExpression {
+    return sketch_of_expression(c, s, tree.expression(node));
+  }
+  if kind == SyntaxKind::Identifier && tree.text(node).is(NAME_UNDEFINED) {
+    return s.plain(SketchKind::Undefined, node);
+  }
+  if kind == SyntaxKind::NullKeyword {
+    return s.plain(SketchKind::Null, node);
+  }
+  if is_function_value(kind) {
+    return sketch_of_function(c, s, node);
+  }
+  if is_type_assertion(kind) {
+    let type_node = tree.type_node(node);
+    if is_const_reference(tree, type_node) {
+      return sketch_of_expression(c, s, tree.expression(node));
+    }
+    return s.plain(SketchKind::Written, type_node);
+  }
+  if kind == SyntaxKind::ArrayLiteralExpression {
+    return sketch_of_array(c, s, node);
+  }
+  if kind == SyntaxKind::ObjectLiteralExpression {
+    return sketch_of_object(c, s, node);
+  }
+  if kind == SyntaxKind::ClassExpression {
+    return s.with_problem(SketchKind::Inferred, node, node);
+  }
+  if kind == SyntaxKind::TemplateExpression {
+    let inferred = s.plain(SketchKind::Inferred, node);
+    return if is_written_const(tree, node) {
+      inferred
+    } else {
+      s.constant(node, inferred, SketchKind::String)
+    };
+  }
+  if kind == SyntaxKind::TrueKeyword {
+    let narrow = s.plain(SketchKind::True, node);
+    return s.constant(node, narrow, SketchKind::Boolean);
+  }
+  if kind == SyntaxKind::FalseKeyword {
+    let narrow = s.plain(SketchKind::False, node);
+    return s.constant(node, narrow, SketchKind::Boolean);
+  }
+  return sketch_of_literal(tree, s, node);
+}
+
+/// A text or a number, which can have a sign.
+fn sketch_of_literal(tree: &Tree, s: &mut Sketches, node: Node) -> Sketch {
+  let sign = if tree.is(node, SyntaxKind::PrefixUnaryExpression) {
+    tree.token(node)
+  } else {
+    SyntaxKind::Unknown
+  };
+  let has_minus = sign == SyntaxKind::MinusToken;
+  let has_plus = sign == SyntaxKind::PlusToken;
+  let value = if has_minus || has_plus { tree.operand(node) } else { node };
+  let kind = tree.kind(value);
+  // `+1` has the type `1`.
+  let written = if has_plus { value } else { node };
+  if kind == SyntaxKind::NumericLiteral {
+    let number = s.plain(SketchKind::Literal, written);
+    return s.constant(node, number, SketchKind::Number);
+  }
+  if kind == SyntaxKind::BigIntLiteral && !has_plus {
+    let big = s.plain(SketchKind::Literal, written);
+    return s.constant(node, big, SketchKind::BigInt);
+  }
+  if value == node && (kind == SyntaxKind::StringLiteral || kind == SyntaxKind::NoSubstitutionTemplateLiteral) {
+    let text = s.plain(SketchKind::Literal, node);
+    return s.constant(node, text, SketchKind::String);
+  }
+  return s.plain(SketchKind::Inferred, node);
+}
+
+fn sketch_of_array(c: &Checker, s: &mut Sketches, node: Node) -> Sketch {
+  let tree = &c.tree;
+  if !is_written_const(tree, node) {
+    return s.with_problem(SketchKind::Inferred, node, node);
+  }
+  for element in tree.items(tree.elements(node)) {
+    if tree.is(element, SyntaxKind::SpreadElement) {
+      return s.with_problem(SketchKind::Inferred, node, element);
+    }
+  }
+  if has_context(tree, node) {
+    return s.plain(SketchKind::Inferred, node);
+  }
+  let mut parts = Vec<Sketch>::new();
+  for element in tree.items(tree.elements(node)) {
+    let part = sketch_of_expression(c, s, element);
+    parts.push(part);
+  }
+  return s.with_parts(SketchKind::Tuple, &parts);
+}
+
+fn sketch_of_object(c: &Checker, s: &mut Sketches, node: Node) -> Sketch {
+  let tree = &c.tree;
+  let problems = unclear_properties(tree, node);
+  if !problems.is_empty() {
+    return s.with_problems(SketchKind::Inferred, node, &problems);
+  }
+  let mut members = Vec<MemberSketch>::new();
+  for property in tree.items(tree.properties(node)) {
+    let kind = tree.kind(property);
+    if is_accessor(kind) {
+      match member_of_accessor(c, s, property) {
+        Option::Some(member) => {
+          members.push(member);
+        },
+        Option::None => {}
+      }
+    } else {
+      let is_method = kind == SyntaxKind::MethodDeclaration;
+      let is_whole = is_method && tree.full_signature(property).exists();
+      let t = if is_method {
+        sketch_of_function(c, s, property)
+      } else {
+        sketch_of_expression(c, s, tree.initializer(property))
+      };
+      let is_function = is_method && !is_whole;
+      members.push(MemberSketch {
+        kind: if is_function { MemberKind::Method } else { MemberKind::Property },
+        name: tree.name(property),
+        is_optional: tree.is(tree.postfix_token(property), SyntaxKind::QuestionToken),
+        is_readonly: false,
+        t: t,
+        function: if is_function { property } else { Node::none() }
+      });
+    }
+  }
+  return s.object(node, &members);
+}
+
+/// The parts of an object literal whose type or name is not clear from the code.
+fn unclear_properties(tree: &Tree, node: Node) -> Vec<Node> {
+  let mut problems = Vec<Node>::new();
+  for property in tree.items(tree.properties(node)) {
+    let kind = tree.kind(property);
+    let name = tree.name(property);
+    let is_short = kind == SyntaxKind::ShorthandPropertyAssignment || kind == SyntaxKind::SpreadAssignment;
+    if is_short || tree.has_flag(property, NODE_THIS_NODE_HAS_ERROR) || tree.is(name, SyntaxKind::PrivateIdentifier) {
+      problems.push(property);
+    } else if tree.has_flag(name, NODE_THIS_NODE_HAS_ERROR) {
+      problems.push(name);
+    } else if tree.is(name, SyntaxKind::ComputedPropertyName) && !is_plain_value(tree, tree.expression(name)) {
+      problems.push(name);
+    }
+  }
+  return problems;
+}
+
+/// Whether an expression is `true`, `false`, a text or a number, but not a big one.
+pub fn is_plain_value(tree: &Tree, node: Node) -> bool {
+  let kind = tree.kind(node);
+  if kind == SyntaxKind::PrefixUnaryExpression {
+    let has_sign = tree.token(node) == SyntaxKind::MinusToken || tree.token(node) == SyntaxKind::PlusToken;
+    return has_sign && tree.is(tree.operand(node), SyntaxKind::NumericLiteral);
+  }
+  return kind == SyntaxKind::TrueKeyword || kind == SyntaxKind::FalseKeyword || kind == SyntaxKind::NumericLiteral || kind == SyntaxKind::StringLiteral || kind == SyntaxKind::NoSubstitutionTemplateLiteral;
+}
+
+/// Both accessors stay when both have a type, because these can differ. Otherwise they are one property.
+fn member_of_accessor(c: &Checker, s: &mut Sketches, accessor: Node) -> Option<MemberSketch> {
+  let tree = &c.tree;
+  let pair = pair_of(c, accessor);
+  let is_getter = accessor == pair.getter;
+  let name = tree.name(accessor);
+  let has_both = pair.getter.exists() && pair.setter.exists() && tree.type_node(pair.getter).exists() && written_type_of_accessor(tree, pair.setter).exists();
+  if has_both && !is_getter {
+    let parameters = sketches_of_parameters(c, s, tree.parameters(accessor));
+    let function = s.function(accessor, &parameters, Sketch::none());
+    return Option<MemberSketch>::Some(MemberSketch {
+      kind: MemberKind::Setter,
+      name: name,
+      is_optional: false,
+      is_readonly: false,
+      t: function,
+      function: accessor
+    });
+  }
+  if !has_both && accessor != pair.first {
+    return Option<MemberSketch>::None;
+  }
+  let t = sketch_of_accessor(c, s, accessor);
+  return Option<MemberSketch>::Some(MemberSketch {
+    kind: if has_both { MemberKind::Getter } else { MemberKind::Property },
+    name: name,
+    is_optional: false,
+    is_readonly: !has_both && is_getter && !pair.second.exists(),
+    t: t,
+    function: if has_both { accessor } else { Node::none() }
+  });
+}
+
+/// Whether an expression is in `as const`, going by the code alone.
+pub fn is_written_const(tree: &Tree, node: Node) -> bool {
+  let mut around = tree.parent(node);
+  while around.exists() && passes_const_on(tree.kind(around)) {
+    around = tree.parent(around);
+  }
+  return is_type_assertion(tree.kind(around)) && is_const_reference(tree, tree.type_node(around));
+}
+
+fn passes_const_on(kind: SyntaxKind) -> bool {
+  let is_literal = kind == SyntaxKind::ArrayLiteralExpression || kind == SyntaxKind::ObjectLiteralExpression;
+  let is_property = kind == SyntaxKind::PropertyAssignment || kind == SyntaxKind::ShorthandPropertyAssignment;
+  return is_literal || is_property || kind == SyntaxKind::ParenthesizedExpression || kind == SyntaxKind::SpreadElement || kind == SyntaxKind::TemplateSpan || kind == SyntaxKind::PrefixUnaryExpression;
+}
+
+/// Whether something around the node can change the type of an expression in it.
+fn has_context(tree: &Tree, node: Node) -> bool {
+  let mut around = tree.parent(node);
+  while around.exists() {
+    let kind = tree.kind(around);
+    if kind == SyntaxKind::CallExpression || kind == SyntaxKind::SatisfiesExpression || kind == SyntaxKind::JsxElement || kind == SyntaxKind::JsxExpression {
+      return true;
+    }
+    let is_declaration = kind == SyntaxKind::VariableDeclaration || kind == SyntaxKind::Parameter || kind == SyntaxKind::PropertySignature || kind == SyntaxKind::PropertyDeclaration;
+    if is_declaration && tree.type_node(around).exists() {
+      return true;
+    }
+    if is_type_assertion(kind) && !is_const_reference(tree, tree.type_node(around)) {
+      return true;
+    }
+    around = tree.parent(around);
+  }
+  return false;
+}
+
+// `undefined`.
+
+/// The type with `undefined`, unless that can be in it.
+fn or_undefined(c: &Checker, s: &mut Sketches, sketch: Sketch) -> Sketch {
+  if can_have_undefined(c, s, sketch) {
+    return sketch;
+  }
+  return with_undefined(s, sketch);
+}
+
+/// The type of the sketch or `undefined`.
+pub fn with_undefined(s: &mut Sketches, sketch: Sketch) -> Sketch {
+  let mut parts = Vec<Sketch>::new();
+  parts.push(sketch);
+  let undefined = s.plain(SketchKind::Undefined, Node::none());
+  parts.push(undefined);
+  return s.with_parts(SketchKind::Union, &parts);
+}
+
+/// Whether the type may have `undefined` in it, as far as the code shows.
+pub fn can_have_undefined(c: &Checker, s: &Sketches, sketch: Sketch) -> bool {
+  let kind = s.kind(sketch);
+  if kind == SketchKind::Unknown || kind == SketchKind::Inferred || kind == SketchKind::InferredResult || kind == SketchKind::Undefined {
+    return true;
+  }
+  if kind == SketchKind::Constant {
+    return can_have_undefined(c, s, s.wide(sketch));
+  }
+  if kind == SketchKind::Written {
+    return can_mean_undefined(&c.tree, s.node(sketch));
+  }
+  if kind == SketchKind::Union {
+    for i in 0..s.count(sketch) {
+      if can_have_undefined(c, s, s.part(sketch, i)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+fn can_mean_undefined(tree: &Tree, type_node: Node) -> bool {
+  let kind = tree.kind(type_node);
+  if kind == SyntaxKind::ParenthesizedType {
+    return can_mean_undefined(tree, tree.type_node(type_node));
+  }
+  if kind == SyntaxKind::UnionType || kind == SyntaxKind::IntersectionType {
+    let is_union = kind == SyntaxKind::UnionType;
+    for part in tree.items(tree.types(type_node)) {
+      if can_mean_undefined(tree, part) == is_union {
+        return is_union;
+      }
+    }
+    return !is_union;
+  }
+  let is_name = kind == SyntaxKind::TypeReference || kind == SyntaxKind::TypeQuery || kind == SyntaxKind::ImportType;
+  let is_part = kind == SyntaxKind::IndexedAccessType || kind == SyntaxKind::OptionalType || kind == SyntaxKind::RestType;
+  let is_other = kind == SyntaxKind::ConditionalType || kind == SyntaxKind::TypeOperator || kind == SyntaxKind::TypePredicate;
+  return is_name || is_part || is_other || kind == SyntaxKind::UndefinedKeyword;
+}

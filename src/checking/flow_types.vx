@@ -1,0 +1,769 @@
+// The types that references have at a place in the code, after everything that the code before it says
+// about them. This follows the flow of control backwards from the place: to assignments, to the
+// conditions that led there and to calls of functions such as `assert`.
+import core::marker;
+import std::vec;
+import tsvx::binding::flow;
+import tsvx::binding::symbols;
+import tsvx::checking::arrays;
+import tsvx::checking::assigned_types;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::each_type;
+import tsvx::checking::effects;
+import tsvx::checking::expressions;
+import tsvx::checking::facts_of_types;
+import tsvx::checking::flow_references;
+import tsvx::checking::indexed_access;
+import tsvx::checking::literals;
+import tsvx::checking::names_in_code;
+import tsvx::checking::narrow_switch;
+import tsvx::checking::narrowing;
+import tsvx::checking::reachable;
+import tsvx::checking::related_types;
+import tsvx::checking::relations;
+import tsvx::checking::signatures;
+import tsvx::checking::unions;
+import tsvx::checking::widening;
+import tsvx::diagnostics::messages;
+import tsvx::modules::found;
+import tsvx::syntax::assignments;
+import tsvx::syntax::declarations;
+import tsvx::syntax::kind;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::numbered;
+import tsvx::syntax::tree;
+import tsvx::text::bytes;
+import tsvx::text::characters;
+import tsvx::text::names;
+import tsvx::text::number;
+import tsvx::types::cache;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+import tsvx::types::type_facts;
+import tsvx::types::type_flags;
+
+/// A search for the type of one reference.
+pub struct FlowSearch {
+  pub reference: Node,
+  pub declared: Type,
+  // The type at the start of the function.
+  pub first: Type,
+  // The function in which the reference is. The search goes on in the functions around the others.
+  container: Node,
+  // What tells the reference apart from others, when that was asked for already.
+  key: Name,
+  has_key: bool,
+  depth: i32,
+  shared_start: i32,
+  // The labels of `finally` blocks that are looked at for only some of the ways that lead to them.
+  pkg reduced: Vec<Flow>,
+}
+
+/// What a reference can be at a step. In a loop that is not known in full while the search goes around it.
+pub struct FlowAnswer {
+  pub t: Type,
+  pub is_incomplete: bool,
+}
+
+impl Copy for FlowAnswer {}
+
+impl FlowAnswer {
+  pub fn none() -> FlowAnswer {
+    return FlowAnswer { t: Type::none(), is_incomplete: false };
+  }
+
+  pub fn of(t: Type) -> FlowAnswer {
+    return FlowAnswer { t: t, is_incomplete: false };
+  }
+
+  pub fn exists(self: FlowAnswer) -> bool {
+    return self.t.exists();
+  }
+}
+
+/// The type of a step that several ways lead through, for the search that is going on.
+pub struct SharedFlow {
+  pub flow: Flow,
+  pub answer: FlowAnswer,
+}
+
+/// A loop that a search is going around, and the types that it has found so far.
+pub struct OpenLoop {
+  pub flow: Flow,
+  pub key: Name,
+  pub types: TypeList,
+}
+
+// A search that takes more steps than this at once is given up.
+const MANY_STEPS : i32 = 2000;
+
+/// The type that a reference has at its place, or after `flow` if that is not none. It starts with the
+/// type `first`.
+pub fn narrowed_type_from(
+  c: &mut Checker,
+  node: Node,
+  declared: Type,
+  first: Type,
+  container: Node,
+  flow: Flow
+) -> Type {
+  if c.is_flow_given_up {
+    return c.error_type;
+  }
+  let start = if flow.exists() { flow } else { c.nodes.flow(node) };
+  if !start.exists() {
+    return declared;
+  }
+  let mut search = FlowSearch {
+    reference: node,
+    declared: declared,
+    first: first,
+    container: container,
+    key: Name::empty(),
+    has_key: false,
+    depth: 0,
+    shared_start: c.shared_flows.len(),
+    reduced: Vec<Flow>::new(),
+  };
+  c.flow_searches += 1;
+  let found = type_at_flow(c, &mut search, start).t;
+  c.shared_flows.truncate(search.shared_start);
+  let is_growing = c.types.has(found, OBJECT_EVOLVING_ARRAY) && is_growing_array(c, node);
+  let t = if is_growing { c.auto_array_type } else { finished_array(c, found) };
+  if t == c.unreachable_never_type {
+    return declared;
+  }
+  // `a!` where nothing else than `undefined` is left
+  if c.tree.is(c.tree.parent(node), SyntaxKind::NonNullExpression) && !c.types.is(t, TYPE_NEVER) {
+    let present = type_with_facts(c, t, FACTS_NE_UNDEFINED_OR_NULL);
+    if c.types.is(present, TYPE_NEVER) {
+      return declared;
+    }
+  }
+  return t;
+}
+
+/// An answer with a type that is not known in full. `never` can still become something else then.
+pub fn answer_of(c: &Checker, t: Type, is_incomplete: bool) -> FlowAnswer {
+  let is_open = is_incomplete && c.types.is(t, TYPE_NEVER);
+  return FlowAnswer {
+    t: if is_open { c.silent_never_type } else { t },
+    is_incomplete: is_incomplete
+  };
+}
+
+/// What the reference can be after the step `start`.
+pub fn type_at_flow(c: &mut Checker, s: &mut FlowSearch, start: Flow) -> FlowAnswer {
+  if s.depth == MANY_STEPS {
+    c.is_flow_given_up = true;
+    report_long_flow(c, s.reference);
+    return FlowAnswer::of(c.error_type);
+  }
+  s.depth += 1;
+  let mut flow = start;
+  let mut shared = Flow::none();
+  let mut answer = FlowAnswer::none();
+  loop {
+    if c.flows.flags(flow) & FLOW_SHARED != 0 {
+      let known = known_shared_flow(c, s, flow);
+      if known.exists() {
+        s.depth -= 1;
+        return known;
+      }
+      shared = flow;
+    }
+    let next = next_flow(c, s, flow);
+    if next.exists() {
+      flow = next;
+      continue;
+    }
+    answer = type_after_step(c, s, flow);
+    if answer.exists() {
+      break;
+    }
+    flow = c.flows.before(flow);
+  }
+  if shared.exists() {
+    c.shared_flows.push(SharedFlow { flow: shared, answer: answer });
+  }
+  s.depth -= 1;
+  return answer;
+}
+
+fn known_shared_flow(c: &Checker, s: &FlowSearch, flow: Flow) -> FlowAnswer {
+  for i in s.shared_start..c.shared_flows.len() {
+    let shared = c.shared_flows.get_ref(i);
+    if shared.flow == flow {
+      return shared.answer;
+    }
+  }
+  return FlowAnswer::none();
+}
+
+// The step to go to for steps that say nothing about any reference: labels that only one way leads to,
+// and the start of functions that are in the function of the reference.
+fn next_flow(c: &Checker, s: &FlowSearch, flow: Flow) -> Flow {
+  let flags = c.flows.flags(flow);
+  if flags & FLOW_LABEL != 0 {
+    let ways = if flags & FLOW_BRANCH_LABEL != 0 {
+      ways_to_label(c, s, flow)
+    } else {
+      c.flows.ways(flow)
+    };
+    let is_single = ways.exists() && !c.flows.rest(ways).exists();
+    return if is_single { c.flows.first(ways) } else { Flow::none() };
+  }
+  if flags & FLOW_START == 0 {
+    return Flow::none();
+  }
+  let container = c.flows.node(flow);
+  let kind = c.tree.kind(s.reference);
+  if !container.exists() || container == s.container || is_access(kind) {
+    return Flow::none();
+  }
+  if kind == SyntaxKind::ThisKeyword && !c.tree.is(container, SyntaxKind::ArrowFunction) {
+    return Flow::none();
+  }
+  return c.nodes.flow(container);
+}
+
+/// The ways that lead to a label, or only some of them if it is the start of a `finally` block that is
+/// looked at for these.
+pub fn ways_to_label(c: &Checker, s: &FlowSearch, label: Flow) -> FlowList {
+  return ways_among(c, &s.reduced, label);
+}
+
+/// The same for the steps `reduced`.
+pub fn ways_among(c: &Checker, reduced: &Vec<Flow>, label: Flow) -> FlowList {
+  let mut i = reduced.len();
+  while i > 0 {
+    i -= 1;
+    if c.flows.label(reduced[i]) == label {
+      return c.flows.ways(reduced[i]);
+    }
+  }
+  return c.flows.ways(label);
+}
+
+// What the reference can be after the step, or none if the step does not change it.
+fn type_after_step(c: &mut Checker, s: &mut FlowSearch, flow: Flow) -> FlowAnswer {
+  let flags = c.flows.flags(flow);
+  if flags & FLOW_ASSIGNMENT != 0 {
+    return type_after_assignment(c, s, flow);
+  }
+  if flags & FLOW_CALL != 0 {
+    return type_after_call(c, s, flow);
+  }
+  if flags & FLOW_CONDITION != 0 {
+    return type_after_condition(c, s, flow);
+  }
+  if flags & FLOW_SWITCH_CLAUSE != 0 {
+    let before = type_at_flow(c, s, c.flows.before(flow));
+    let t = type_in_switch_clause(c, s, flow, before.t);
+    return answer_of(c, t, before.is_incomplete);
+  }
+  if flags & FLOW_BRANCH_LABEL != 0 {
+    return type_after_branches(c, s, flow);
+  }
+  if flags & FLOW_LOOP_LABEL != 0 {
+    return type_in_loop(c, s, flow);
+  }
+  if flags & FLOW_ARRAY_MUTATION != 0 {
+    return type_after_mutation(c, s, flow);
+  }
+  if flags & FLOW_REDUCE_LABEL != 0 {
+    s.reduced.push(flow);
+    let answer = type_at_flow(c, s, c.flows.before(flow));
+    s.reduced.pop();
+    return answer;
+  }
+  if flags & FLOW_START != 0 {
+    return FlowAnswer::of(s.first);
+  }
+  // Nothing gets there.
+  return FlowAnswer::of(without_automatic(c, s.declared));
+}
+
+/// The type without the mark that it comes from the assignments.
+pub fn without_automatic(c: &Checker, t: Type) -> Type {
+  if t == c.auto_type {
+    return c.any_type;
+  }
+  return if t == c.auto_array_type { c.any_array_type } else { t };
+}
+
+// Assignments.
+
+fn type_after_assignment(c: &mut Checker, s: &mut FlowSearch, flow: Flow) -> FlowAnswer {
+  let node = c.flows.node(flow);
+  if is_same_place(c, s.reference, node) {
+    if !is_reachable(c, flow) {
+      return FlowAnswer::of(c.unreachable_never_type);
+    }
+    return type_of_assignment_to(c, s, flow, node);
+  }
+  let is_variable = c.tree.is(node, SyntaxKind::VariableDeclaration);
+  if is_part_of_place(c, s.reference, node) {
+    if !is_reachable(c, flow) {
+      return FlowAnswer::of(c.unreachable_never_type);
+    }
+    // `const f = () => {}; f.a = 1;`
+    let is_fixed = is_variable && (c.tree.has_flag(node, NODE_JAVASCRIPT_FILE) || all_flags_of(&c.tree, node) & NODE_CONSTANT != 0);
+    if is_fixed && is_function_value(c.tree.kind(c.tree.initializer(node))) {
+      return type_at_flow(c, s, c.flows.before(flow));
+    }
+    return FlowAnswer::of(s.declared);
+  }
+  let statement = c.tree.parent(c.tree.parent(node));
+  if !is_variable || !c.tree.is(statement, SyntaxKind::ForInStatement) {
+    return FlowAnswer::none();
+  }
+  // In the body of `for (const key in object)` the object is there.
+  let object = c.tree.expression(statement);
+  if !is_same_place(c, s.reference, object) && !is_in_chain_of(c, object, s.reference) {
+    return FlowAnswer::none();
+  }
+  let before = type_at_flow(c, s, c.flows.before(flow));
+  let t = finished_array(c, before.t);
+  let may_be_missing = has_facts(c, t, FACTS_IS_UNDEFINED_OR_NULL);
+  return FlowAnswer::of(if may_be_missing { without_null(c, t) } else { t });
+}
+
+fn type_of_assignment_to(
+  c: &mut Checker,
+  s: &mut FlowSearch,
+  flow: Flow,
+  node: Node
+) -> FlowAnswer {
+  let assignment = assignment_to(&c.tree, node);
+  if assignment.exists() && !is_definite_assignment_target(&c.tree, node) {
+    // `a += 1`
+    let before = type_at_flow(c, s, c.flows.before(flow));
+    let t = base_type_of_literal(c, before.t);
+    return answer_of(c, t, before.is_incomplete);
+  }
+  if s.declared == c.auto_type || s.declared == c.auto_array_type {
+    if is_empty_array_given(&c.tree, node) {
+      let nothing = c.never_type;
+      return FlowAnswer::of(growing_array(c, nothing));
+    }
+    let given = given_type(c, s, node);
+    let assigned = widened_literal_type(c, given);
+    let fits = is_type_assignable_to(c, assigned, s.declared);
+    return FlowAnswer::of(if fits { assigned } else { c.any_array_type });
+  }
+  let t = if gets_calculation(&c.tree, node) {
+    base_type_of_literal(c, s.declared)
+  } else {
+    s.declared
+  };
+  if !c.types.is(t, TYPE_UNION) {
+    return FlowAnswer::of(t);
+  }
+  let value = given_type(c, s, node);
+  return FlowAnswer::of(type_after_giving(c, t, value));
+}
+
+fn given_type(c: &mut Checker, s: &FlowSearch, node: Node) -> Type {
+  let kind = c.tree.kind(node);
+  let is_declaration = kind == SyntaxKind::VariableDeclaration || kind == SyntaxKind::BindingElement;
+  let t = if is_declaration { first_type_of(c, node) } else { assigned_type_of(c, node) };
+  return type_at_reference(c, t, s.reference, MODE_NORMAL);
+}
+
+fn is_empty_array_given(tree: &Tree, node: Node) -> bool {
+  if tree.is(node, SyntaxKind::VariableDeclaration) && is_empty_array(tree, tree.initializer(node)) {
+    return true;
+  }
+  let parent = tree.parent(node);
+  return !tree.is(node, SyntaxKind::BindingElement) && tree.is(parent, SyntaxKind::BinaryExpression) && is_empty_array(tree, tree.right(parent));
+}
+
+fn is_empty_array(tree: &Tree, node: Node) -> bool {
+  return tree.is(node, SyntaxKind::ArrayLiteralExpression) && tree.count(tree.elements(node)) == 0;
+}
+
+// Calls and conditions.
+
+// A call of an assertion function, or of one that never returns.
+fn type_after_call(c: &mut Checker, s: &mut FlowSearch, flow: Flow) -> FlowAnswer {
+  let call = c.flows.node(flow);
+  let signature = effects_signature(c, call);
+  if !signature.exists() {
+    return FlowAnswer::none();
+  }
+  let predicate = predicate_of(c, signature);
+  if predicate.exists() && c.types.predicate(predicate).kind.is_assertion() {
+    let before = type_at_flow(c, s, c.flows.before(flow));
+    let t = finished_array(c, before.t);
+    let narrowed = type_after_assertion(c, s, t, predicate, call);
+    return if narrowed == t { before } else { answer_of(c, narrowed, before.is_incomplete) };
+  }
+  let result = return_type_of(c, signature);
+  return if c.types.is(result, TYPE_NEVER) {
+    FlowAnswer::of(c.unreachable_never_type)
+  } else {
+    FlowAnswer::none()
+  };
+}
+
+fn type_after_condition(c: &mut Checker, s: &mut FlowSearch, flow: Flow) -> FlowAnswer {
+  let before = type_at_flow(c, s, c.flows.before(flow));
+  if c.types.is(before.t, TYPE_NEVER) {
+    return before;
+  }
+  let is_true = c.flows.flags(flow) & FLOW_TRUE_CONDITION != 0;
+  let t = finished_array(c, before.t);
+  let narrowed = narrow(c, s, t, c.flows.node(flow), is_true);
+  return if narrowed == t { before } else { answer_of(c, narrowed, before.is_incomplete) };
+}
+
+// Labels.
+
+/// The types that lead to a label.
+struct FoundTypes {
+  types: Vec<Type>,
+  // Whether one of them is not a part of the type at the start, so that others may be a part of it.
+  needs_reduction: bool,
+  is_incomplete: bool,
+}
+
+impl FoundTypes {
+  fn new() -> FoundTypes {
+    return FoundTypes {
+      types: Vec<Type>::new(),
+      needs_reduction: false,
+      is_incomplete: false
+    };
+  }
+}
+
+fn note_type(c: &mut Checker, s: &FlowSearch, found: &mut FoundTypes, answer: FlowAnswer) -> void {
+  if index_of(&found.types, answer.t) < 0 {
+    found.types.push(answer.t);
+  }
+  if !is_subset_of(c, answer.t, s.first) {
+    found.needs_reduction = true;
+  }
+  if answer.is_incomplete {
+    found.is_incomplete = true;
+  }
+}
+
+fn type_after_branches(c: &mut Checker, s: &mut FlowSearch, label: Flow) -> FlowAnswer {
+  let mut found = FoundTypes::new();
+  // The way past a `switch` that has no `default`.
+  let mut bypass = Flow::none();
+  let is_plain = s.declared == s.first;
+  let mut ways = ways_to_label(c, s, label);
+  while ways.exists() {
+    let way = c.flows.first(ways);
+    ways = c.flows.rest(ways);
+    if !bypass.exists() && c.flows.flags(way) & FLOW_SWITCH_CLAUSE != 0 && c.flows.first_clause(way) == c.flows.end_clause(way) {
+      bypass = way;
+      continue;
+    }
+    let answer = type_at_flow(c, s, way);
+    if is_plain && answer.t == s.declared {
+      return FlowAnswer::of(answer.t);
+    }
+    note_type(c, s, &mut found, answer);
+  }
+  if bypass.exists() {
+    let answer = type_at_flow(c, s, bypass);
+    let is_new = !c.types.is(answer.t, TYPE_NEVER) && index_of(&found.types, answer.t) < 0;
+    if is_new && !is_exhaustive_switch(c, c.flows.node(bypass)) {
+      if is_plain && answer.t == s.declared {
+        return FlowAnswer::of(answer.t);
+      }
+      note_type(c, s, &mut found, answer);
+    }
+  }
+  let t = type_of_ways(c, s, &found);
+  return answer_of(c, t, found.is_incomplete);
+}
+
+fn type_of_ways(c: &mut Checker, s: &FlowSearch, found: &FoundTypes) -> Type {
+  return union_of_ways(c, s, &found.types, if found.needs_reduction {
+    REDUCE_SUBTYPES
+  } else {
+    REDUCE_LITERALS
+  });
+}
+
+fn union_of_ways(c: &mut Checker, s: &FlowSearch, types: &Vec<Type>, reduction: i32) -> Type {
+  if are_growing_arrays(c, types) {
+    let mut elements = Vec<Type>::new();
+    for t in types.iter() {
+      if c.types.has(*t, OBJECT_EVOLVING_ARRAY) {
+        elements.push(c.types.evolving_array(*t).element_type);
+      }
+    }
+    let all = union_type(c, &elements);
+    return growing_array(c, all);
+  }
+  let mut finished = Vec<Type>::new();
+  for t in types.iter() {
+    finished.push(finished_array(c, *t));
+  }
+  let whole = union_with(c, &finished, reduction, TypeAlias::none(), Type::none());
+  let t = if whole == c.unknown_union_type { c.unknown_type } else { whole };
+  let are_unions = c.types.is(t, TYPE_UNION) && c.types.is(s.declared, TYPE_UNION);
+  return if are_unions && c.types.types_of(t) == c.types.types_of(s.declared) {
+    s.declared
+  } else {
+    t
+  };
+}
+
+fn type_in_loop(c: &mut Checker, s: &mut FlowSearch, label: Flow) -> FlowAnswer {
+  if !s.has_key {
+    s.key = key_of_search(c, s);
+    s.has_key = true;
+  }
+  let mut ways = c.flows.ways(label);
+  if s.key == Name::empty() || !ways.exists() {
+    return FlowAnswer::of(s.declared);
+  }
+  let key = key2(CACHED_LOOP_TYPE, label.index(), s.key.index());
+  let known = c.cache.get(key);
+  if known.exists() {
+    return FlowAnswer::of(known);
+  }
+  // Around the loop again: that is all the types that were found before.
+  for i in c.flow_loop_start..c.flow_loops.len() {
+    let open = c.flow_loops.get_ref(i);
+    if open.flow == label && open.key == s.key && !c.lists.is_empty(open.types) {
+      let types = c.lists.elements(open.types);
+      let so_far = union_of_ways(c, s, &types, REDUCE_LITERALS);
+      return answer_of(c, so_far, true);
+    }
+  }
+  let mut found = FoundTypes::new();
+  let before = type_at_flow(c, s, c.flows.first(ways));
+  note_type(c, s, &mut found, before);
+  ways = c.flows.rest(ways);
+  let mut last = before.t;
+  while ways.exists() && last != s.declared {
+    let types = c.lists.list(&found.types);
+    c.flow_loops.push(OpenLoop { flow: label, key: s.key, types: types });
+    let generation = start_generation(c);
+    let answer = type_at_flow(c, s, c.flows.first(ways));
+    c.flow_generation = generation;
+    c.flow_loops.pop();
+    // Another search may have found it in the meantime.
+    let settled = c.cache.get(key);
+    if settled.exists() {
+      return FlowAnswer::of(settled);
+    }
+    note_type(c, s, &mut found, answer);
+    last = answer.t;
+    ways = c.flows.rest(ways);
+  }
+  let t = type_of_ways(c, s, &found);
+  if before.is_incomplete {
+    return answer_of(c, t, true);
+  }
+  c.cache.put(key, t);
+  return FlowAnswer::of(t);
+}
+
+// The types of expressions that depend on the flow of control are kept for each generation. In a loop
+// they are not final, so that a new generation starts there. Gives the one before, to go back to it.
+fn start_generation(c: &mut Checker) -> i32 {
+  let before = c.flow_generation;
+  c.last_flow_generation += 1;
+  c.flow_generation = c.last_flow_generation;
+  return before;
+}
+
+// The same references in two searches have the same key. It is empty for what cannot be told apart.
+fn key_of_search(c: &mut Checker, s: &FlowSearch) -> Name {
+  let mut key = Vec<u8>::new();
+  push_decimal(&mut key, s.declared.number() as u64, 1);
+  key.push(EQUALS as u8);
+  push_decimal(&mut key, s.first.number() as u64, 1);
+  key.push(AT as u8);
+  push_decimal(&mut key, (s.container.index() + 1) as u64, 1);
+  key.push(COLON as u8);
+  return if push_reference_key(c, &mut key, s.reference) {
+    c.names.intern_all(&key)
+  } else {
+    Name::empty()
+  };
+}
+
+// Arrays that get their type from what is added to them.
+
+/// The type of an array that has got elements of the type `element` so far.
+pub fn growing_array(c: &mut Checker, element: Type) -> Type {
+  let key = key1(CACHED_GROWING_ARRAY, element.number());
+  let known = c.cache.get(key);
+  if known.exists() {
+    return known;
+  }
+  let made = c.types.add_object(OBJECT_EVOLVING_ARRAY, Symbol::none());
+  let edited = c.types.edit_evolving_array(made);
+  edited.element_type = element;
+  c.cache.put(key, made);
+  return made;
+}
+
+fn are_growing_arrays(c: &Checker, types: &Vec<Type>) -> bool {
+  let mut has_one = false;
+  for t in types.iter() {
+    if c.types.has(*t, OBJECT_EVOLVING_ARRAY) {
+      has_one = true;
+    } else if !c.types.is(*t, TYPE_NEVER) {
+      return false;
+    }
+  }
+  return has_one;
+}
+
+/// The type itself, or that of the array if it is one that grows.
+pub fn finished_array(c: &mut Checker, t: Type) -> Type {
+  if !c.types.has(t, OBJECT_EVOLVING_ARRAY) {
+    return t;
+  }
+  let known = c.types.evolving_array(t).final_type;
+  if known.exists() {
+    return known;
+  }
+  let element = c.types.evolving_array(t).element_type;
+  let made = if c.types.is(element, TYPE_NEVER) {
+    c.auto_array_type
+  } else if c.types.is(element, TYPE_UNION) {
+    let reduced = union_with(c, &parts_of(c, element), REDUCE_SUBTYPES, TypeAlias::none(), Type::none());
+    array_type(c, reduced)
+  } else {
+    array_type(c, element)
+  };
+  let edited = c.types.edit_evolving_array(t);
+  edited.final_type = made;
+  return made;
+}
+
+// `a.push(1)`, `a.unshift(1)` and `a[0] = 1`
+fn type_after_mutation(c: &mut Checker, s: &mut FlowSearch, flow: Flow) -> FlowAnswer {
+  if s.declared != c.auto_type && s.declared != c.auto_array_type {
+    return FlowAnswer::none();
+  }
+  let node = c.flows.node(flow);
+  let is_call = c.tree.is(node, SyntaxKind::CallExpression);
+  let changed = if is_call { c.tree.expression(node) } else { c.tree.left(node) };
+  let array = place_of_value(&c.tree, c.tree.expression(changed));
+  if !is_same_place(c, s.reference, array) {
+    return FlowAnswer::none();
+  }
+  let before = type_at_flow(c, s, c.flows.before(flow));
+  if !c.types.has(before.t, OBJECT_EVOLVING_ARRAY) {
+    return before;
+  }
+  let mut t = before.t;
+  if is_call {
+    for argument in c.tree.nodes_of(c.tree.arguments(node)) {
+      t = with_element(c, t, argument);
+    }
+  } else {
+    let index = context_free_type(c, c.tree.argument_expression(changed));
+    if fits_to_kind(c, index, TYPE_NUMBER_LIKE) {
+      t = with_element(c, t, c.tree.right(node));
+    }
+  }
+  return answer_of(c, t, before.is_incomplete);
+}
+
+fn with_element(c: &mut Checker, array: Type, value: Node) -> Type {
+  let own = context_free_type(c, value);
+  let base = base_type_of_literal(c, own);
+  let added = regular_object_type(c, base);
+  let element = c.types.evolving_array(array).element_type;
+  if is_subset_of(c, added, element) {
+    return array;
+  }
+  let both = union_of_two(c, element, added);
+  return growing_array(c, both);
+}
+
+/// Whether the reference is an array that gets another element there, or only its length is asked for:
+/// `a.push(1)`, `a.length`, `a[0] = 1`
+pub fn is_growing_array(c: &mut Checker, node: Node) -> bool {
+  let root = whole_place(&c.tree, node);
+  let parent = c.tree.parent(root);
+  let outer = c.tree.parent(parent);
+  if c.tree.is(parent, SyntaxKind::PropertyAccessExpression) {
+    let name = c.tree.text(c.tree.name(parent));
+    let word = c.names.bytes(name);
+    return is_text(&word, "length") || c.tree.is(outer, SyntaxKind::CallExpression) && is_one_of(&word, "push unshift");
+  }
+  let is_element = c.tree.is(parent, SyntaxKind::ElementAccessExpression) && c.tree.expression(parent) == root;
+  if !is_element || binary_operator(&c.tree, outer) != SyntaxKind::EqualsToken || c.tree.left(outer) != parent || is_assignment_target(&c.tree, outer) {
+    return false;
+  }
+  let index = type_of_expression(c, c.tree.argument_expression(parent));
+  return fits_to_kind(c, index, TYPE_NUMBER_LIKE);
+}
+
+// The expression that has the value of the reference: `(a = b)` for `a`.
+fn whole_place(tree: &Tree, node: Node) -> Node {
+  let mut at = node;
+  loop {
+    let parent = tree.parent(at);
+    let operator = binary_operator(tree, parent);
+    let is_target = operator == SyntaxKind::EqualsToken && tree.left(parent) == at;
+    let is_last = operator == SyntaxKind::CommaToken && tree.right(parent) == at;
+    if !is_target && !is_last && !tree.is(parent, SyntaxKind::ParenthesizedExpression) {
+      return at;
+    }
+    at = parent;
+  }
+}
+
+fn report_long_flow(c: &mut Checker, node: Node) -> void {
+  let mut block = node;
+  while block.exists() && !is_function_or_module_block(&c.tree, block) {
+    block = c.tree.parent(block);
+  }
+  let start = c.tree.list_start(c.tree.statements(block));
+  grammar_error_in(c, block, start, start, Message::The_containing_function_or_module_body_is_too_large_for_control_flow_analysis);
+}
+
+fn is_function_or_module_block(tree: &Tree, node: Node) -> bool {
+  let kind = tree.kind(node);
+  return kind == SyntaxKind::SourceFile || kind == SyntaxKind::ModuleBlock || kind == SyntaxKind::Block && is_function_like(tree.kind(tree.parent(node)));
+}
+
+// Expressions in searches.
+
+/// Whether a search is going around a loop, so that types are not final.
+pub fn is_in_flow_loop(c: &Checker) -> bool {
+  return c.flow_loops.len() > c.flow_loop_start;
+}
+
+/// The type of an expression, also inside of a loop that a search is going around.
+pub fn check_expression_outside_loops(c: &mut Checker, node: Node) -> Type {
+  let start = c.flow_loop_start;
+  c.flow_loop_start = c.flow_loops.len();
+  let generation = start_generation(c);
+  let t = check_expression_with(c, node, MODE_NORMAL);
+  c.flow_generation = generation;
+  c.flow_loop_start = start;
+  return t;
+}
+
+/// The type of an expression that is looked at more than once. It is kept if a search was needed for it.
+pub fn check_expression_for_type(c: &mut Checker, node: Node) -> Type {
+  let known = c.cache.get(key2(CACHED_FLOW_TYPE, node.index(), c.flow_generation));
+  if known.exists() {
+    return known;
+  }
+  let searches = c.flow_searches;
+  let t = check_expression_with(c, node, MODE_TYPE_ONLY);
+  if c.flow_searches != searches {
+    c.cache.put(key2(CACHED_FLOW_TYPE, node.index(), c.flow_generation), t);
+  }
+  return t;
+}

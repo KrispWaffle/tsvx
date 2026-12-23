@@ -1,0 +1,196 @@
+// What the disk has around the files of a program, for the names that modules get in declaration files.
+//
+// The checker finds these names, and it does not read files. So everything that it can need is looked up
+// before it starts.
+import std::fs;
+import std::hash_set;
+import std::string;
+import std::vec;
+import tsvx::files::disk;
+import tsvx::files::path;
+import tsvx::modules::resolver;
+import tsvx::options::settings;
+import tsvx::program::output_paths;
+import tsvx::program::program;
+import tsvx::program::referenced_projects;
+import tsvx::text::bytes;
+import tsvx::text::characters;
+
+/// A folder that can be reached under another path.
+pub struct FolderLink {
+  pub real: Vec<u8>,
+  pub link: Vec<u8>,
+}
+
+/// The files that `typesVersions` gives for the names in a package.
+pub struct PackageMappings {
+  pub folder: Vec<u8>,
+  pub paths: Vec<PathMapping>,
+}
+
+pub struct ModulePlaces {
+  // It knows every `package.json` around the files.
+  pub resolver: Resolver,
+  pub mappings: Vec<PackageMappings>,
+  pub links: Vec<FolderLink>,
+  // The folders with a file beside them that has the same name, such as `a` when there is `a.ts`. An
+  // import of `a` leads to the file, and not to `a/index.ts`.
+  pub shadowed: Vec<Vec<u8>>,
+  // The folders whose `package.json` was looked for here.
+  visited: HashSet<Vec<u8>>,
+}
+
+/// Looks around the files of a program, when it writes declaration files.
+pub fn find_module_places(
+  files: &Files,
+  resolver: Resolver,
+  settings: &Settings,
+  referenced: &ReferencedProjects,
+  sources: &Vec<ProgramFile>
+) -> ModulePlaces {
+  let mut places = ModulePlaces {
+    resolver: resolver,
+    mappings: Vec<PackageMappings>::new(),
+    links: Vec<FolderLink>::new(),
+    shadowed: Vec<Vec<u8>>::new(),
+    visited: HashSet<Vec<u8>>::new()
+  };
+  if !has_declarations(settings) {
+    return places;
+  }
+  for i in 0..sources.len() {
+    let source = sources.get_ref(i);
+    if source.is_library {
+      continue;
+    }
+    look_around(files, &mut places, &source.path);
+    if referenced.source_of_declaration(&source.path).is_some() {
+      look_around(files, &mut places, &referenced.written_from(&source.path));
+    }
+    add_links(&mut places.links, &source.modules);
+    add_links(&mut places.links, &source.types);
+  }
+  // A link to a package leads to files whose packages were looked up by their real path only.
+  for i in 0..places.links.len() {
+    let folder = copy_bytes(&places.links.get_ref(i).link);
+    look_up_packages(files, &mut places, folder);
+  }
+  return places;
+}
+
+/// Looks up what is around one file.
+fn look_around(files: &Files, places: &mut ModulePlaces, path: &Vec<u8>) -> void {
+  let folder = folder_of(path);
+  if is_index(&base_name(path)) && has_file_for(files, &folder) {
+    places.shadowed.push(copy_bytes(&folder));
+  }
+  look_up_packages(files, places, folder);
+}
+
+/// Reads the `package.json` of a folder. Says whether that is new.
+fn add_package(files: &Files, places: &mut ModulePlaces, folder: &Vec<u8>) -> bool {
+  if places.visited.contains(folder) {
+    return false;
+  }
+  let _is_new = places.visited.insert(copy_bytes(folder));
+  places.resolver.learn_package(files, folder);
+  let package = places.resolver.known_package(folder);
+  if package.exists() {
+    let versions = places.resolver.version_paths_of(package);
+    if versions.is_there {
+      places.mappings.push(PackageMappings {
+        folder: copy_bytes(folder),
+        paths: versions.paths
+      });
+    }
+  }
+  return true;
+}
+
+/// Reads the `package.json` of a folder and of all those around it.
+fn look_up_packages(files: &Files, places: &mut ModulePlaces, start: Vec<u8>) -> void {
+  let mut folder = start;
+  loop {
+    if !add_package(files, places, &folder) {
+      return;
+    }
+    let above = folder_of(&folder);
+    if above == folder {
+      return;
+    }
+    folder = above;
+  }
+}
+
+fn is_index(name: &Vec<u8>) -> bool {
+  return starts_with(name, 0, &String::from_literal("index."));
+}
+
+/// Whether an import of `stem` leads to a file.
+fn has_file_for(files: &Files, stem: &Vec<u8>) -> bool {
+  let endings = split_at_code(&bytes_of(".ts .tsx .d.ts .js .jsx .cts .d.cts .cjs .mts .d.mts .mjs .node .json"), SPACE);
+  for i in 0..endings.len() {
+    let mut path = copy_bytes(stem);
+    push_all(&mut path, endings.get_ref(i));
+    if has_file(files, &path) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// Adds the folders that imports reached through a link.
+fn add_links(links: &mut Vec<FolderLink>, names: &Vec<ResolvedName>) -> void {
+  for i in 0..names.len() {
+    let found = &names.get_ref(i).answer.found;
+    if found.original_path.is_empty() || !found.has_file() {
+      continue;
+    }
+    let link = link_between(&found.path, &found.original_path);
+    if !link.link.is_empty() && !has_link(links, &link) {
+      links.push(link);
+    }
+  }
+}
+
+fn has_link(links: &Vec<FolderLink>, link: &FolderLink) -> bool {
+  for i in 0..links.len() {
+    if links.get_ref(i).link == link.link {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// The highest folders that the two paths of a file can have in place of each other.
+fn link_between(real: &Vec<u8>, other: &Vec<u8>) -> FolderLink {
+  let mut link = FolderLink {
+    real: copy_bytes(real),
+    link: copy_bytes(other)
+  };
+  let mut is_folder = false;
+  while base_name(&link.real) == base_name(&link.link) {
+    let real_above = folder_of(&link.real);
+    let link_above = folder_of(&link.link);
+    if real_above == link.real || link_above == link.link || holds_packages(&base_name(&real_above)) || holds_packages(&base_name(&link_above)) {
+      break;
+    }
+    link.real = real_above;
+    link.link = link_above;
+    is_folder = true;
+  }
+  if !is_folder || is_hidden_path(&link.link) {
+    link.link = Vec<u8>::new();
+  }
+  return link;
+}
+
+/// Whether a folder has packages in it, as `node_modules` and `@types` have.
+fn holds_packages(name: &Vec<u8>) -> bool {
+  return is_text(name, "node_modules") || code_at(name, 0) == AT;
+}
+
+/// Whether a path goes through a folder that only tools use.
+pub fn is_hidden_path(path: &Vec<u8>) -> bool {
+  return find_text(path, &bytes_of("/node_modules/."), 0) >= 0 || find_text(path, &bytes_of("/.git"), 0) >= 0 || find_text(path, &bytes_of(".#"), 0) >= 0;
+}

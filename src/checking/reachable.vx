@@ -1,0 +1,205 @@
+// Whether the code at a step in the flow of control can be reached.
+import std::vec;
+import tsvx::binding::flow;
+import tsvx::checking::checker;
+import tsvx::checking::effects;
+import tsvx::checking::flow_types;
+import tsvx::checking::narrow_switch;
+import tsvx::checking::signatures;
+import tsvx::syntax::kind;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::types::cache;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+import tsvx::types::types;
+
+/// Whether something leads to the step. It takes into account that some functions never return.
+pub fn is_reachable(c: &mut Checker, flow: Flow) -> bool {
+  let mut reduced = Vec<Flow>::new();
+  let answer = find_reachable(c, &mut reduced, flow, false);
+  c.last_flow = flow;
+  c.is_last_flow_reachable = answer;
+  return answer;
+}
+
+// `reduced` holds the `finally` blocks that are looked at for only some of the ways that lead to them.
+fn find_reachable(
+  c: &mut Checker,
+  reduced: &mut Vec<Flow>,
+  start: Flow,
+  skips_cache: bool
+) -> bool {
+  let mut flow = start;
+  let mut is_first = skips_cache;
+  loop {
+    if flow == c.last_flow {
+      return c.is_last_flow_reachable;
+    }
+    let flags = c.flows.flags(flow);
+    if flags & FLOW_SHARED != 0 {
+      if !is_first && reduced.is_empty() {
+        return is_shared_flow_reachable(c, reduced, flow);
+      }
+      is_first = false;
+    }
+    if flags & (FLOW_ASSIGNMENT | FLOW_CONDITION | FLOW_ARRAY_MUTATION) != 0 {
+      flow = c.flows.before(flow);
+    } else if flags & FLOW_CALL != 0 {
+      if ends_flow(c, c.flows.node(flow)) {
+        return false;
+      }
+      flow = c.flows.before(flow);
+    } else if flags & FLOW_BRANCH_LABEL != 0 {
+      return is_some_way_reachable(c, reduced, flow);
+    } else if flags & FLOW_LOOP_LABEL != 0 {
+      let ways = c.flows.ways(flow);
+      if !ways.exists() {
+        return false;
+      }
+      flow = c.flows.first(ways);
+    } else if flags & FLOW_SWITCH_CLAUSE != 0 {
+      let is_past = c.flows.first_clause(flow) == c.flows.end_clause(flow);
+      if is_past && is_exhaustive_switch(c, c.flows.node(flow)) {
+        return false;
+      }
+      flow = c.flows.before(flow);
+    } else if flags & FLOW_REDUCE_LABEL != 0 {
+      // What was found out before does not count for only some of the ways.
+      c.last_flow = Flow::none();
+      reduced.push(flow);
+      let answer = find_reachable(c, reduced, c.flows.before(flow), false);
+      reduced.pop();
+      return answer;
+    } else {
+      return flags & FLOW_UNREACHABLE == 0;
+    }
+  }
+}
+
+fn is_shared_flow_reachable(c: &mut Checker, reduced: &mut Vec<Flow>, flow: Flow) -> bool {
+  let key = key1(CACHED_REACHABLE, flow.index());
+  if c.cache.has(key) {
+    return c.cache.number(key) != 0;
+  }
+  let answer = find_reachable(c, reduced, flow, true);
+  c.cache.put_number(key, if answer { 1 } else { 0 });
+  return answer;
+}
+
+fn is_some_way_reachable(c: &mut Checker, reduced: &mut Vec<Flow>, label: Flow) -> bool {
+  let mut ways = ways_among(c, reduced, label);
+  while ways.exists() {
+    if find_reachable(c, reduced, c.flows.first(ways), false) {
+      return true;
+    }
+    ways = c.flows.rest(ways);
+  }
+  return false;
+}
+
+// Whether the call never returns: `fail()` and `assert(false)`.
+fn ends_flow(c: &mut Checker, call: Node) -> bool {
+  let signature = effects_signature(c, call);
+  if !signature.exists() {
+    return false;
+  }
+  let predicate = predicate_of(c, signature);
+  if predicate.exists() && is_plain_assertion(c, predicate) {
+    let arguments = c.tree.arguments(call);
+    let place = c.types.predicate(predicate).parameter;
+    if place >= 0 && place < c.tree.count(arguments) && is_always_false(&c.tree, c.tree.item(arguments, place)) {
+      return true;
+    }
+  }
+  let result = return_type_of(c, signature);
+  return c.types.is(result, TYPE_NEVER);
+}
+
+// `asserts x`
+fn is_plain_assertion(c: &Checker, predicate: TypePredicate) -> bool {
+  let is_about_parameter = match c.types.predicate(predicate).kind {
+    PredicateKind::AssertsIdentifier => {
+      true
+    },
+    _ => {
+      false
+    }
+  };
+  return is_about_parameter && !c.types.predicate(predicate).is_type.exists();
+}
+
+fn is_always_false(tree: &Tree, node: Node) -> bool {
+  let inner = skip_parentheses(tree, node);
+  if tree.is(inner, SyntaxKind::FalseKeyword) {
+    return true;
+  }
+  let operator = binary_operator(tree, inner);
+  if operator == SyntaxKind::AmpersandAmpersandToken {
+    return is_always_false(tree, tree.left(inner)) || is_always_false(tree, tree.right(inner));
+  }
+  return operator == SyntaxKind::BarBarToken && is_always_false(tree, tree.left(inner)) && is_always_false(tree, tree.right(inner));
+}
+
+/// Whether `super()` was called on all ways to the step.
+pub fn is_after_super_call(c: &mut Checker, flow: Flow) -> bool {
+  let mut reduced = Vec<Flow>::new();
+  return find_super_call(c, &mut reduced, flow, false);
+}
+
+fn find_super_call(
+  c: &mut Checker,
+  reduced: &mut Vec<Flow>,
+  start: Flow,
+  skips_cache: bool
+) -> bool {
+  let mut flow = start;
+  let mut is_first = skips_cache;
+  loop {
+    let flags = c.flows.flags(flow);
+    if flags & FLOW_SHARED != 0 {
+      if !is_first {
+        let key = key1(CACHED_AFTER_SUPER, flow.index());
+        if c.cache.has(key) {
+          return c.cache.number(key) != 0;
+        }
+        let answer = find_super_call(c, reduced, flow, true);
+        c.cache.put_number(key, if answer { 1 } else { 0 });
+        return answer;
+      }
+      is_first = false;
+    }
+    if flags & FLOW_CALL != 0 && c.tree.is(c.tree.expression(c.flows.node(flow)), SyntaxKind::SuperKeyword) {
+      return true;
+    }
+    if flags & (FLOW_ASSIGNMENT | FLOW_CONDITION | FLOW_ARRAY_MUTATION | FLOW_SWITCH_CLAUSE | FLOW_CALL) != 0 {
+      flow = c.flows.before(flow);
+    } else if flags & FLOW_BRANCH_LABEL != 0 {
+      return is_super_called_on_all_ways(c, reduced, flow);
+    } else if flags & FLOW_LOOP_LABEL != 0 {
+      let ways = c.flows.ways(flow);
+      if !ways.exists() {
+        return true;
+      }
+      flow = c.flows.first(ways);
+    } else if flags & FLOW_REDUCE_LABEL != 0 {
+      reduced.push(flow);
+      let answer = find_super_call(c, reduced, c.flows.before(flow), false);
+      reduced.pop();
+      return answer;
+    } else {
+      return flags & FLOW_UNREACHABLE != 0;
+    }
+  }
+}
+
+fn is_super_called_on_all_ways(c: &mut Checker, reduced: &mut Vec<Flow>, label: Flow) -> bool {
+  let mut ways = ways_among(c, reduced, label);
+  while ways.exists() {
+    if !find_super_call(c, reduced, c.flows.first(ways), false) {
+      return false;
+    }
+    ways = c.flows.rest(ways);
+  }
+  return true;
+}

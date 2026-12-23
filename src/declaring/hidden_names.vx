@@ -1,0 +1,443 @@
+// The messages for names that a declaration file cannot use, for each kind of declaration that has them.
+import tsvx::checking::writer_notes;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::declarations;
+import tsvx::syntax::kind;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::text::names;
+
+/// What to say about a hidden name.
+pub struct TypeProblem {
+  pub message: Message,
+  // Where the error is.
+  pub node: Node,
+  // The name of the declaration, which is the first text in the message. Not all messages have it.
+  pub name: Node,
+  pub has_name: bool,
+}
+
+/// Chooses a message by where the name comes from: a module that this file cannot name, a namespace that is
+/// hidden, or this file.
+fn choose(
+  hidden: &HiddenName,
+  from_module: Message,
+  from_namespace: Message,
+  own: Message
+) -> Message {
+  if hidden.module == Name::empty() {
+    return own;
+  }
+  return if hidden.is_out_of_reach { from_module } else { from_namespace };
+}
+
+fn choose_of_two(hidden: &HiddenName, from_namespace: Message, own: Message) -> Message {
+  return if hidden.module == Name::empty() { own } else { from_namespace };
+}
+
+fn is_in_class(tree: &Tree, node: Node) -> bool {
+  return tree.is(tree.parent(node), SyntaxKind::ClassDeclaration);
+}
+
+/// The problem with a name in the type of the declaration `node`.
+pub fn problem_of_type(tree: &Tree, node: Node, hidden: &HiddenName) -> TypeProblem {
+  let kind = tree.kind(node);
+  let name = name_of_declaration(tree, node);
+  if is_accessor(kind) {
+    return TypeProblem {
+      message: accessor_message(tree, node, hidden),
+      node: name,
+      name: name,
+      has_name: name.exists()
+    };
+  }
+  if kind == SyntaxKind::Parameter {
+    let is_hidden_property = is_parameter_property(tree, node) && has_modifier(tree, tree.parent(node), MODIFIER_PRIVATE);
+    let message = if is_hidden_property {
+      property_message(tree, node, hidden)
+    } else {
+      parameter_message(tree, node, hidden)
+    };
+    return TypeProblem {
+      message: message,
+      node: node,
+      name: name,
+      has_name: name.exists()
+    };
+  }
+  if kind == SyntaxKind::TypeParameter {
+    let message = type_parameter_message(tree, node);
+    return TypeProblem {
+      message: message,
+      node: node,
+      name: name,
+      has_name: name.exists()
+    };
+  }
+  if kind == SyntaxKind::ExpressionWithTypeArguments || kind == SyntaxKind::TypeReference {
+    return problem_of_base(tree, node);
+  }
+  if kind == SyntaxKind::ImportEqualsDeclaration {
+    let message = Message::Import_declaration_0_is_using_private_name_1;
+    return TypeProblem {
+      message: message,
+      node: node,
+      name: name,
+      has_name: name.exists()
+    };
+  }
+  if kind == SyntaxKind::TypeAliasDeclaration || kind == SyntaxKind::JSTypeAliasDeclaration {
+    let message = choose_of_two(
+      hidden,
+      Message::Exported_type_alias_0_has_or_is_using_private_name_1_from_module_2,
+      Message::Exported_type_alias_0_has_or_is_using_private_name_1
+    );
+    return TypeProblem {
+      message: message,
+      node: tree.type_node(node),
+      name: name,
+      has_name: true
+    };
+  }
+  if kind == SyntaxKind::CallExpression {
+    // `Object.defineProperty(exports, "name", ..)`
+    let key = tree.item(tree.arguments(node), 1);
+    return TypeProblem {
+      message: variable_message(hidden),
+      node: key,
+      name: key,
+      has_name: true
+    };
+  }
+  let is_variable = kind == SyntaxKind::VariableDeclaration || kind == SyntaxKind::BindingElement;
+  if is_variable {
+    return TypeProblem {
+      message: variable_message(hidden),
+      node: node,
+      name: name,
+      has_name: name.exists()
+    };
+  }
+  let is_property = kind == SyntaxKind::PropertyDeclaration || kind == SyntaxKind::PropertySignature || is_access(kind) || kind == SyntaxKind::BinaryExpression;
+  if is_property {
+    let message = property_message(tree, node, hidden);
+    return TypeProblem {
+      message: message,
+      node: node,
+      name: name,
+      has_name: name.exists()
+    };
+  }
+  let place = if name.exists() { name } else { node };
+  return TypeProblem {
+    message: result_message(tree, node, hidden),
+    node: place,
+    name: Node::none(),
+    has_name: false
+  };
+}
+
+/// The problem with a name in the computed name of the member `node`.
+pub fn problem_of_name(tree: &Tree, node: Node, hidden: &HiddenName) -> TypeProblem {
+  let kind = tree.kind(node);
+  let is_property = is_accessor(kind);
+  if !is_property && kind != SyntaxKind::MethodDeclaration && kind != SyntaxKind::MethodSignature {
+    return problem_of_type(tree, node, hidden);
+  }
+  let name = name_of_declaration(tree, node);
+  let message = if is_property {
+    property_message(tree, node, hidden)
+  } else {
+    method_message(tree, node, hidden)
+  };
+  return TypeProblem {
+    message: message,
+    node: node,
+    name: name,
+    has_name: name.exists()
+  };
+}
+
+/// The problem with the class or interface that a class or interface extends or implements.
+fn problem_of_base(tree: &Tree, node: Node) -> TypeProblem {
+  let clause = tree.parent(node);
+  let owner = tree.parent(clause);
+  let name = name_of_declaration(tree, owner);
+  let mut message = Message::X_extends_clause_of_exported_interface_0_has_or_is_using_private_name_1;
+  if tree.is(owner, SyntaxKind::ClassDeclaration) {
+    let implements = tree.is(clause, SyntaxKind::HeritageClause) && tree.token(clause) == SyntaxKind::ImplementsKeyword;
+    message = if implements {
+      if name.exists() {
+        Message::Implements_clause_of_exported_class_0_has_or_is_using_private_name_1
+      } else {
+        Message::Default_export_of_the_module_has_or_is_using_private_name_0
+      }
+    } else {
+      if name.exists() {
+        Message::X_extends_clause_of_exported_class_0_has_or_is_using_private_name_1
+      } else {
+        Message::X_extends_clause_of_exported_class_has_or_is_using_private_name_0
+      }
+    };
+  }
+  return TypeProblem {
+    message: message,
+    node: node,
+    name: name,
+    has_name: name.exists()
+  };
+}
+
+fn variable_message(hidden: &HiddenName) -> Message {
+  return choose(
+    hidden,
+    Message::Exported_variable_0_has_or_is_using_name_1_from_external_module_2_but_cannot_be_named,
+    Message::Exported_variable_0_has_or_is_using_name_1_from_private_module_2,
+    Message::Exported_variable_0_has_or_is_using_private_name_1
+  );
+}
+
+fn property_message(tree: &Tree, node: Node, hidden: &HiddenName) -> Message {
+  if is_static(tree, node) {
+    return choose(
+      hidden,
+      Message::Public_static_property_0_of_exported_class_has_or_is_using_name_1_from_external_module_2_but_cannot_be_named,
+      Message::Public_static_property_0_of_exported_class_has_or_is_using_name_1_from_private_module_2,
+      Message::Public_static_property_0_of_exported_class_has_or_is_using_private_name_1
+    );
+  }
+  if is_in_class(tree, node) || tree.is(node, SyntaxKind::Parameter) {
+    return choose(
+      hidden,
+      Message::Public_property_0_of_exported_class_has_or_is_using_name_1_from_external_module_2_but_cannot_be_named,
+      Message::Public_property_0_of_exported_class_has_or_is_using_name_1_from_private_module_2,
+      Message::Public_property_0_of_exported_class_has_or_is_using_private_name_1
+    );
+  }
+  return choose_of_two(
+    hidden,
+    Message::Property_0_of_exported_interface_has_or_is_using_name_1_from_private_module_2,
+    Message::Property_0_of_exported_interface_has_or_is_using_private_name_1
+  );
+}
+
+fn method_message(tree: &Tree, node: Node, hidden: &HiddenName) -> Message {
+  if is_static(tree, node) {
+    return choose(
+      hidden,
+      Message::Public_static_method_0_of_exported_class_has_or_is_using_name_1_from_external_module_2_but_cannot_be_named,
+      Message::Public_static_method_0_of_exported_class_has_or_is_using_name_1_from_private_module_2,
+      Message::Public_static_method_0_of_exported_class_has_or_is_using_private_name_1
+    );
+  }
+  if is_in_class(tree, node) {
+    return choose(
+      hidden,
+      Message::Public_method_0_of_exported_class_has_or_is_using_name_1_from_external_module_2_but_cannot_be_named,
+      Message::Public_method_0_of_exported_class_has_or_is_using_name_1_from_private_module_2,
+      Message::Public_method_0_of_exported_class_has_or_is_using_private_name_1
+    );
+  }
+  return choose_of_two(
+    hidden,
+    Message::Method_0_of_exported_interface_has_or_is_using_name_1_from_private_module_2,
+    Message::Method_0_of_exported_interface_has_or_is_using_private_name_1
+  );
+}
+
+fn accessor_message(tree: &Tree, node: Node, hidden: &HiddenName) -> Message {
+  let is_in_static = is_static(tree, node);
+  if tree.is(node, SyntaxKind::SetAccessor) {
+    if is_in_static {
+      return choose_of_two(
+        hidden,
+        Message::Parameter_type_of_public_static_setter_0_from_exported_class_has_or_is_using_name_1_from_private_module_2,
+        Message::Parameter_type_of_public_static_setter_0_from_exported_class_has_or_is_using_private_name_1
+      );
+    }
+    return choose_of_two(
+      hidden,
+      Message::Parameter_type_of_public_setter_0_from_exported_class_has_or_is_using_name_1_from_private_module_2,
+      Message::Parameter_type_of_public_setter_0_from_exported_class_has_or_is_using_private_name_1
+    );
+  }
+  if is_in_static {
+    return choose(
+      hidden,
+      Message::Return_type_of_public_static_getter_0_from_exported_class_has_or_is_using_name_1_from_external_module_2_but_cannot_be_named,
+      Message::Return_type_of_public_static_getter_0_from_exported_class_has_or_is_using_name_1_from_private_module_2,
+      Message::Return_type_of_public_static_getter_0_from_exported_class_has_or_is_using_private_name_1
+    );
+  }
+  return choose(
+    hidden,
+    Message::Return_type_of_public_getter_0_from_exported_class_has_or_is_using_name_1_from_external_module_2_but_cannot_be_named,
+    Message::Return_type_of_public_getter_0_from_exported_class_has_or_is_using_name_1_from_private_module_2,
+    Message::Return_type_of_public_getter_0_from_exported_class_has_or_is_using_private_name_1
+  );
+}
+
+/// For what a function, a method or a signature gives back.
+fn result_message(tree: &Tree, node: Node, hidden: &HiddenName) -> Message {
+  let kind = tree.kind(node);
+  if kind == SyntaxKind::ConstructSignature {
+    return choose_of_two(
+      hidden,
+      Message::Return_type_of_constructor_signature_from_exported_interface_has_or_is_using_name_0_from_private_module_1,
+      Message::Return_type_of_constructor_signature_from_exported_interface_has_or_is_using_private_name_0
+    );
+  }
+  if kind == SyntaxKind::CallSignature {
+    return choose_of_two(
+      hidden,
+      Message::Return_type_of_call_signature_from_exported_interface_has_or_is_using_name_0_from_private_module_1,
+      Message::Return_type_of_call_signature_from_exported_interface_has_or_is_using_private_name_0
+    );
+  }
+  if kind == SyntaxKind::IndexSignature {
+    return choose_of_two(
+      hidden,
+      Message::Return_type_of_index_signature_from_exported_interface_has_or_is_using_name_0_from_private_module_1,
+      Message::Return_type_of_index_signature_from_exported_interface_has_or_is_using_private_name_0
+    );
+  }
+  if kind == SyntaxKind::FunctionDeclaration {
+    return choose(
+      hidden,
+      Message::Return_type_of_exported_function_has_or_is_using_name_0_from_external_module_1_but_cannot_be_named,
+      Message::Return_type_of_exported_function_has_or_is_using_name_0_from_private_module_1,
+      Message::Return_type_of_exported_function_has_or_is_using_private_name_0
+    );
+  }
+  if is_static(tree, node) {
+    return choose(
+      hidden,
+      Message::Return_type_of_public_static_method_from_exported_class_has_or_is_using_name_0_from_external_module_1_but_cannot_be_named,
+      Message::Return_type_of_public_static_method_from_exported_class_has_or_is_using_name_0_from_private_module_1,
+      Message::Return_type_of_public_static_method_from_exported_class_has_or_is_using_private_name_0
+    );
+  }
+  if is_in_class(tree, node) {
+    return choose(
+      hidden,
+      Message::Return_type_of_public_method_from_exported_class_has_or_is_using_name_0_from_external_module_1_but_cannot_be_named,
+      Message::Return_type_of_public_method_from_exported_class_has_or_is_using_name_0_from_private_module_1,
+      Message::Return_type_of_public_method_from_exported_class_has_or_is_using_private_name_0
+    );
+  }
+  return choose_of_two(
+    hidden,
+    Message::Return_type_of_method_from_exported_interface_has_or_is_using_name_0_from_private_module_1,
+    Message::Return_type_of_method_from_exported_interface_has_or_is_using_private_name_0
+  );
+}
+
+fn parameter_message(tree: &Tree, node: Node, hidden: &HiddenName) -> Message {
+  let function = tree.parent(node);
+  let kind = tree.kind(function);
+  if kind == SyntaxKind::Constructor {
+    return choose(
+      hidden,
+      Message::Parameter_0_of_constructor_from_exported_class_has_or_is_using_name_1_from_external_module_2_but_cannot_be_named,
+      Message::Parameter_0_of_constructor_from_exported_class_has_or_is_using_name_1_from_private_module_2,
+      Message::Parameter_0_of_constructor_from_exported_class_has_or_is_using_private_name_1
+    );
+  }
+  if kind == SyntaxKind::ConstructSignature || kind == SyntaxKind::ConstructorType {
+    return choose_of_two(
+      hidden,
+      Message::Parameter_0_of_constructor_signature_from_exported_interface_has_or_is_using_name_1_from_private_module_2,
+      Message::Parameter_0_of_constructor_signature_from_exported_interface_has_or_is_using_private_name_1
+    );
+  }
+  if kind == SyntaxKind::CallSignature {
+    return choose_of_two(
+      hidden,
+      Message::Parameter_0_of_call_signature_from_exported_interface_has_or_is_using_name_1_from_private_module_2,
+      Message::Parameter_0_of_call_signature_from_exported_interface_has_or_is_using_private_name_1
+    );
+  }
+  if kind == SyntaxKind::IndexSignature {
+    return choose_of_two(
+      hidden,
+      Message::Parameter_0_of_index_signature_from_exported_interface_has_or_is_using_name_1_from_private_module_2,
+      Message::Parameter_0_of_index_signature_from_exported_interface_has_or_is_using_private_name_1
+    );
+  }
+  if is_accessor(kind) {
+    return choose(
+      hidden,
+      Message::Parameter_0_of_accessor_has_or_is_using_name_1_from_external_module_2_but_cannot_be_named,
+      Message::Parameter_0_of_accessor_has_or_is_using_name_1_from_private_module_2,
+      Message::Parameter_0_of_accessor_has_or_is_using_private_name_1
+    );
+  }
+  if kind != SyntaxKind::MethodDeclaration && kind != SyntaxKind::MethodSignature {
+    return choose(
+      hidden,
+      Message::Parameter_0_of_exported_function_has_or_is_using_name_1_from_external_module_2_but_cannot_be_named,
+      Message::Parameter_0_of_exported_function_has_or_is_using_name_1_from_private_module_2,
+      Message::Parameter_0_of_exported_function_has_or_is_using_private_name_1
+    );
+  }
+  if is_static(tree, function) {
+    return choose(
+      hidden,
+      Message::Parameter_0_of_public_static_method_from_exported_class_has_or_is_using_name_1_from_external_module_2_but_cannot_be_named,
+      Message::Parameter_0_of_public_static_method_from_exported_class_has_or_is_using_name_1_from_private_module_2,
+      Message::Parameter_0_of_public_static_method_from_exported_class_has_or_is_using_private_name_1
+    );
+  }
+  if is_in_class(tree, function) {
+    return choose(
+      hidden,
+      Message::Parameter_0_of_public_method_from_exported_class_has_or_is_using_name_1_from_external_module_2_but_cannot_be_named,
+      Message::Parameter_0_of_public_method_from_exported_class_has_or_is_using_name_1_from_private_module_2,
+      Message::Parameter_0_of_public_method_from_exported_class_has_or_is_using_private_name_1
+    );
+  }
+  return choose_of_two(
+    hidden,
+    Message::Parameter_0_of_method_from_exported_interface_has_or_is_using_name_1_from_private_module_2,
+    Message::Parameter_0_of_method_from_exported_interface_has_or_is_using_private_name_1
+  );
+}
+
+/// The user writes the constraint of a type parameter, so there is always a way to name what is in it.
+fn type_parameter_message(tree: &Tree, node: Node) -> Message {
+  let owner = tree.parent(node);
+  let kind = tree.kind(owner);
+  if kind == SyntaxKind::ClassDeclaration {
+    return Message::Type_parameter_0_of_exported_class_has_or_is_using_private_name_1;
+  }
+  if kind == SyntaxKind::InterfaceDeclaration {
+    return Message::Type_parameter_0_of_exported_interface_has_or_is_using_private_name_1;
+  }
+  if kind == SyntaxKind::MappedType {
+    return Message::Type_parameter_0_of_exported_mapped_object_type_is_using_private_name_1;
+  }
+  if kind == SyntaxKind::ConstructorType || kind == SyntaxKind::ConstructSignature {
+    return Message::Type_parameter_0_of_constructor_signature_from_exported_interface_has_or_is_using_private_name_1;
+  }
+  if kind == SyntaxKind::CallSignature {
+    return Message::Type_parameter_0_of_call_signature_from_exported_interface_has_or_is_using_private_name_1;
+  }
+  if kind == SyntaxKind::InferType {
+    return Message::Extends_clause_for_inferred_type_0_has_or_is_using_private_name_1;
+  }
+  if kind == SyntaxKind::TypeAliasDeclaration || kind == SyntaxKind::JSTypeAliasDeclaration {
+    return Message::Type_parameter_0_of_exported_type_alias_has_or_is_using_private_name_1;
+  }
+  if kind != SyntaxKind::MethodDeclaration && kind != SyntaxKind::MethodSignature {
+    return Message::Type_parameter_0_of_exported_function_has_or_is_using_private_name_1;
+  }
+  if is_static(tree, owner) {
+    return Message::Type_parameter_0_of_public_static_method_from_exported_class_has_or_is_using_private_name_1;
+  }
+  return if is_in_class(tree, owner) {
+    Message::Type_parameter_0_of_public_method_from_exported_class_has_or_is_using_private_name_1
+  } else {
+    Message::Type_parameter_0_of_method_from_exported_interface_has_or_is_using_private_name_1
+  };
+}

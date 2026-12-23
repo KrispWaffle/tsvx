@@ -1,0 +1,266 @@
+// The types of properties that assignments declare: `f.a = 1` for a function `f`, and in JavaScript also
+// `this.a = 1`, `exports.a = 1` and `Object.defineProperty(..)`.
+import core::marker;
+import std::vec;
+import tsvx::binding::symbols;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::declaration_types;
+import tsvx::checking::each_type;
+import tsvx::checking::elaborate;
+import tsvx::checking::expressions;
+import tsvx::checking::find_name;
+import tsvx::checking::flow_fields;
+import tsvx::checking::flow_references;
+import tsvx::checking::implicit_any;
+import tsvx::checking::late_members;
+import tsvx::checking::literals;
+import tsvx::checking::parameters;
+import tsvx::checking::properties;
+import tsvx::checking::property_access;
+import tsvx::checking::signatures;
+import tsvx::checking::type_nodes;
+import tsvx::checking::unions;
+import tsvx::checking::widening;
+import tsvx::syntax::assigned_members;
+import tsvx::syntax::kind;
+import tsvx::syntax::kind_groups;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+
+/// Where the type of a property comes from that only assignments to `this.a` declare.
+enum OwnField {
+  // It is no such property.
+  Other,
+  // One of the assignments has this type.
+  Typed(Node),
+  // The constructor gives the property its first value.
+  Constructor(Node),
+  // Only methods assign to it.
+  Method,
+}
+
+impl Copy for OwnField {}
+
+fn own_field_of(c: &Checker, property: Symbol) -> OwnField {
+  if !c.tree.is(c.symbols.value_declaration(property), SyntaxKind::BinaryExpression) {
+    return OwnField::Other;
+  }
+  let mut written = Node::none();
+  let mut constructor = Node::none();
+  for declaration in c.symbols.all_declarations(property).iter() {
+    let node = *declaration;
+    if !c.tree.is(node, SyntaxKind::BinaryExpression) || assigned_member(&c.tree, node) != AssignedMember::OfThis {
+      return OwnField::Other;
+    }
+    let target = c.tree.left(node);
+    if c.tree.is(target, SyntaxKind::ElementAccessExpression) && !is_string_or_number(c.tree.kind(c.tree.argument_expression(target))) {
+      return OwnField::Other;
+    }
+    if c.tree.type_node(node).exists() {
+      written = c.tree.type_node(node);
+    }
+    if !constructor.exists() {
+      constructor = constructor_around(&c.tree, node);
+    }
+  }
+  if written.exists() {
+    return OwnField::Typed(written);
+  }
+  return if constructor.exists() { OwnField::Constructor(constructor) } else { OwnField::Method };
+}
+
+// The constructor whose `this` the code at the node uses, or none.
+fn constructor_around(tree: &Tree, node: Node) -> Node {
+  let container = this_container(tree, node, false, false);
+  return if tree.is(container, SyntaxKind::Constructor) { container } else { Node::none() };
+}
+
+/// Whether the node is `this.a` in the constructor that gives the property `a` its type. Its type there
+/// comes from the assignments before it.
+pub fn is_own_access_in_constructor(c: &Checker, node: Node, property: Symbol) -> bool {
+  let mut constructor = Node::none();
+  match own_field_of(c, property) {
+    OwnField::Constructor(place) => {
+      constructor = place;
+    },
+    _ => {
+      let declaration = c.symbols.value_declaration(property);
+      if is_member_of_this(&c.tree, node) && is_auto_typed_field(c, declaration) {
+        constructor = constructor_around(&c.tree, declaration);
+      }
+    }
+  }
+  return constructor.exists() && this_container(&c.tree, node, true, false) == constructor;
+}
+
+/// The type of a property that assignments declare.
+pub fn type_of_assigned_property(c: &mut Checker, property: Symbol) -> Type {
+  let field = own_field_of(c, property);
+  let mut is_of_method = false;
+  let mut t = Type::none();
+  match field {
+    OwnField::Typed(node) => {
+      t = type_from_node(c, node);
+    },
+    OwnField::Constructor(node) => {
+      let mut places = Vec<Node>::new();
+      places.push(node);
+      t = flow_type_in_places(c, property, &places);
+    },
+    OwnField::Method => {
+      is_of_method = true;
+      t = type_in_base_class(c, property);
+    },
+    OwnField::Other => {},
+  }
+  if !t.exists() {
+    t = type_of_assignments(c, property, is_of_method);
+  }
+  t = widened_type(c, t);
+  let declaration = c.symbols.value_declaration(property);
+  if !declaration.exists() || !c.tree.has_flag(declaration, NODE_JAVASCRIPT_FILE) {
+    return t;
+  }
+  let is_only_missing = every_type(
+    c,
+    t,
+    |k: &mut Checker, part: Type| {
+      return k.types.is(part, TYPE_NULLABLE | TYPE_NEVER);
+    }
+  );
+  if is_only_missing {
+    let any = c.any_type;
+    report_implicit_any(c, declaration, any, AnySource::Declaration);
+    return any;
+  }
+  return t;
+}
+
+// The type that one of the assignments has, or that of all values together.
+fn type_of_assignments(c: &mut Checker, property: Symbol, is_of_method: bool) -> Type {
+  let declarations = c.symbols.all_declarations(property);
+  let mut types = Vec<Type>::new();
+  for i in 0..declarations.len() {
+    let node = declarations[i];
+    if c.tree.is(node, SyntaxKind::BinaryExpression) && c.tree.type_node(node).exists() {
+      return type_from_node(c, c.tree.type_node(node));
+    }
+    let t = type_of_assignment(c, node);
+    // `exports.a = undefined` before the real assignment does not count.
+    let is_first_of_many = i == 0 && declarations.len() > 1 && assigned_member(&c.tree, node) == AssignedMember::Export;
+    let is_nothing = !t.exists() || is_first_of_many && c.types.is(t, TYPE_UNDEFINED);
+    if !is_nothing && index_of(&types, t) < 0 {
+      types.push(t);
+    }
+  }
+  if types.is_empty() {
+    return c.any_type;
+  }
+  let missing = c.undefined_or_missing_type;
+  if is_of_method && c.strict_null_checks && index_of(&types, missing) < 0 {
+    types.push(missing);
+  }
+  return union_type(c, &types);
+}
+
+// The type of the value of one assignment, or none.
+fn type_of_assignment(c: &mut Checker, node: Node) -> Type {
+  if c.tree.is(node, SyntaxKind::CallExpression) {
+    return type_of_described_property(c, c.tree.item(c.tree.arguments(node), 2));
+  }
+  if !c.tree.is(node, SyntaxKind::BinaryExpression) {
+    return Type::none();
+  }
+  let member = assigned_member(&c.tree, node);
+  let value = c.tree.right(node);
+  let mut t = Type::none();
+  if member == AssignedMember::ModuleExports || member == AssignedMember::Export {
+    let last = check_expression_cached(c, last_value(&c.tree, node));
+    t = regular_type(c, last);
+  } else {
+    if member == AssignedMember::OfThis && mentions_place(c, c.tree.left(node), value) {
+      return Type::none();
+    }
+    t = check_mutable_value(c, value, MODE_NORMAL);
+  }
+  if is_empty_array_literal_type(c, t) && !is_in_typed_function(c, c.nodes.symbol(node)) {
+    let any = c.any_array_type;
+    report_implicit_any(c, node, any, AnySource::Declaration);
+    return any;
+  }
+  return t;
+}
+
+// The value `c` in `a = b = c`.
+fn last_value(tree: &Tree, node: Node) -> Node {
+  let mut value = node;
+  while tree.is(value, SyntaxKind::BinaryExpression) && is_assignment_operator(binary_operator(tree, value)) && is_left_hand_side(tree.kind(tree.left(value))) {
+    value = tree.right(value);
+  }
+  return value;
+}
+
+// Whether the code in `node`, except for functions in it, uses the same place as `place`.
+fn mentions_place(c: &mut Checker, place: Node, node: Node) -> bool {
+  if is_same_place(c, place, node) {
+    return true;
+  }
+  if is_function_like(c.tree.kind(node)) {
+    return false;
+  }
+  for part in child_nodes(&c.tree, node).iter() {
+    if mentions_place(c, place, *part) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Whether the property is of a function in a declaration with a type.
+fn is_in_typed_function(c: &mut Checker, property: Symbol) -> bool {
+  let owner = c.symbols.value_declaration(c.symbols.parent(property));
+  if !owner.exists() || !is_function_value(c.tree.kind(owner)) {
+    return false;
+  }
+  let around = symbol_of(c, c.tree.parent(owner));
+  let declaration = c.symbols.value_declaration(around);
+  return declaration.exists() && c.tree.type_node(declaration).exists();
+}
+
+// The type of a property from its descriptor: `{ value: 1 }`, or `{ get() { .. } }`.
+fn type_of_described_property(c: &mut Checker, node: Node) -> Type {
+  let t = check_expression_cached(c, node);
+  let of_value = type_of_word(c, t, "value");
+  if of_value.exists() {
+    return of_value;
+  }
+  let getter = type_of_word(c, t, "get");
+  if getter.exists() {
+    let signature = single_call_signature(c, getter);
+    if signature.exists() {
+      return return_type_of(c, signature);
+    }
+  }
+  let setter = type_of_word(c, t, "set");
+  if setter.exists() {
+    let signature = single_call_signature(c, setter);
+    if signature.exists() {
+      return if c.symbol_lists.is_empty(c.types.signature(signature).parameters) {
+        c.never_type
+      } else {
+        type_at(c, signature, 0)
+      };
+    }
+  }
+  return c.any_type;
+}
+
+fn type_of_word(c: &mut Checker, t: Type, word: *const i8) -> Type {
+  let name = name_of(c, word);
+  return type_of_property(c, t, name);
+}

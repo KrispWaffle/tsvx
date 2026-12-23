@@ -9,7 +9,9 @@ import tsvx::checking::checker;
 import tsvx::checking::checker_errors;
 import tsvx::checking::declared_before_use;
 import tsvx::checking::declared_types;
+import tsvx::checking::each_type;
 import tsvx::checking::entity_names;
+import tsvx::checking::flow_fields;
 import tsvx::checking::indexed_access;
 import tsvx::checking::late_members;
 import tsvx::checking::library_features;
@@ -25,6 +27,7 @@ import tsvx::diagnostics::messages;
 import tsvx::modules::found;
 import tsvx::options::option_table;
 import tsvx::syntax::assigned_members;
+import tsvx::syntax::assignments;
 import tsvx::syntax::declarations;
 import tsvx::syntax::decorators;
 import tsvx::syntax::kind;
@@ -38,6 +41,7 @@ import tsvx::text::bytes;
 import tsvx::text::characters;
 import tsvx::text::names;
 import tsvx::text::spelling;
+import tsvx::types::numbers;
 import tsvx::types::type_flags;
 
 /// What `name` stands for at `place`, among what has one of the `SYMBOL_..` flags, or none.
@@ -46,14 +50,20 @@ pub fn find_name(c: &mut Checker, place: Node, name: Name, flags: i32) -> Symbol
   return if has_type_problem(&found) { Symbol::none() } else { found.symbol };
 }
 
+/// What to say when there is nothing with a name.
+pub enum MissingName {
+  // The usual message for the name in this node, which can be about the library that has it.
+  Usual(Node),
+  Special(Message),
+}
+
 /// The same. When there is no such thing, or it cannot be used at `place`, this is reported.
-/// `not_found` is the usual message for that.
 pub fn find_name_or_report(
   c: &mut Checker,
   place: Node,
   name: Name,
   flags: i32,
-  not_found: Message
+  not_found: MissingName
 ) -> Symbol {
   let found = search(c, place, name, flags);
   if has_type_problem(&found) {
@@ -92,7 +102,15 @@ pub fn find_name_or_report(
   if found.symbol.exists() {
     check_found_name(c, place, &found, flags);
   } else {
-    report_unknown_name(c, place, name, flags, not_found);
+    let message = match not_found {
+      MissingName::Usual(node) => {
+        message_for_missing_name(c, node)
+      },
+      MissingName::Special(special) => {
+        special
+      }
+    };
+    report_unknown_name(c, place, name, flags, message);
   }
   return found.symbol;
 }
@@ -119,7 +137,8 @@ fn search(c: &mut Checker, place: Node, name: Name, flags: i32) -> FoundName {
     let new_symbol = c.require_symbol;
     found.symbol = new_symbol;
   }
-  if found.symbol.exists() && !found.is_in_itself {
+  // `a = 1` is no use of `a`.
+  if found.symbol.exists() && !found.is_in_itself && !is_only_written(&c.tree, place) {
     let known = c.references.edit(found.symbol);
     *known = *known | flags;
   }
@@ -146,7 +165,7 @@ fn check_enum_file(c: &mut Checker, place: Node, name: Name, found: &FoundName) 
 }
 
 /// The message for a name that nothing in the program has.
-pub fn message_for_missing_name(c: &Checker, node: Node) -> Message {
+fn message_for_missing_name(c: &Checker, node: Node) -> Message {
   let text = c.names.bytes(c.tree.text(node));
   let has_all = has_all_types(c);
   if is_one_of(&text, "document console") {
@@ -482,7 +501,8 @@ fn heritage_name(tree: &Tree, node: Node) -> Node {
   return if is_name { tree.expression(at) } else { Node::none() };
 }
 
-fn report_extended_interface(c: &mut Checker, place: Node) -> bool {
+/// Reports `extends` before the name of an interface in a class. The answer is whether it did.
+pub fn report_extended_interface(c: &mut Checker, place: Node) -> bool {
   let name = heritage_name(&c.tree, place);
   if !name.exists() || !look_up_entity(c, name, SYMBOL_INTERFACE, false, Node::none()).exists() {
     return false;
@@ -606,7 +626,7 @@ fn can_be_mapped_type(c: &mut Checker, node: Node, symbol: Symbol) -> bool {
     return false;
   }
   let t = declared_type_of_symbol(c, symbol);
-  return c.types.is(t, TYPE_UNION) && fits_to_kind_with(c, t, TYPE_STRING_OR_NUMBER_LITERAL, true);
+  return c.types.is(t, TYPE_UNION) && every_type(c, t, |k: &mut Checker, part: Type| fits_to_kind_with(k, part, TYPE_STRING_OR_NUMBER_LITERAL, true));
 }
 
 fn report_value_as_type(c: &mut Checker, place: Node, name: Name, flags: i32) -> bool {
@@ -770,7 +790,41 @@ pub fn is_before_use(c: &mut Checker, declaration: Node, usage: Node) -> bool {
   if c.tree.has_flag(usage, NODE_JSDOC) || is_in_type_query(&c.tree, usage) || is_in_ambient_or_type(&c.tree, usage) {
     return true;
   }
-  return is_declared_before_use(&c.tree, &c.options, declaration, usage);
+  if is_declared_before_use(&c.tree, &c.options, declaration, usage) {
+    return true;
+  }
+  if !is_set_in_static_block(c, declaration, usage) {
+    return false;
+  }
+  return !c.options.has_class_fields() || !is_used_in_declaration(&c.tree, declaration, usage, true);
+}
+
+// Whether a static block sets the field `declaration` before the static field with `usage` in it gets its
+// value.
+fn is_set_in_static_block(c: &mut Checker, declaration: Node, usage: Node) -> bool {
+  let name = c.tree.name(declaration);
+  let has_word = c.tree.is(name, SyntaxKind::Identifier) || c.tree.is(name, SyntaxKind::PrivateIdentifier);
+  if !c.tree.is(declaration, SyntaxKind::PropertyDeclaration) || !has_word {
+    return false;
+  }
+  let class = c.tree.parent(declaration);
+  let mut value = usage;
+  while value.exists() && !c.tree.is(c.tree.parent(value), SyntaxKind::PropertyDeclaration) {
+    value = c.tree.parent(value);
+  }
+  let field = c.tree.parent(value);
+  if !value.exists() || c.tree.initializer(field) != value || !is_static(&c.tree, field) || c.tree.parent(field) != class {
+    return false;
+  }
+  let symbol = symbol_of(c, declaration);
+  let t = type_of_symbol(c, symbol);
+  for member in c.tree.nodes_of(c.tree.members(class)) {
+    let is_before = c.tree.start(member) <= c.tree.start(value);
+    if is_before && c.tree.is(member, SyntaxKind::ClassStaticBlockDeclaration) && is_set_at_end(c, name, t, member) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /// Whether a part of a name is in `typeof a.b` as a type.

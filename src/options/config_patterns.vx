@@ -1,14 +1,14 @@
 // The lists `files`, `include` and `exclude` of `tsconfig.json`, and the files that they mean.
 import core::convert;
-import std::fs;
-import std::hash_map;
+import core::option;
+import std::string;
 import std::vec;
 import tsvx::diagnostics::messages;
-import tsvx::files::disk;
 import tsvx::files::kinds;
 import tsvx::files::path;
 import tsvx::files::pattern;
 import tsvx::options::compiler_options;
+import tsvx::options::config_folder;
 import tsvx::options::option_table;
 import tsvx::options::settings;
 import tsvx::text::bytes;
@@ -37,6 +37,13 @@ pub struct WrongPattern {
   // The name of the property that has it.
   pub list: Vec<u8>,
   pub pattern: Vec<u8>,
+}
+
+/// A folder in which new files can belong to a project.
+pub struct PatternFolder {
+  pub path: Vec<u8>,
+  // Whether the files can also be in the folders in it.
+  pub is_deep: bool,
 }
 
 impl PatternList {
@@ -70,6 +77,15 @@ impl PatternList {
       });
     }
     self.set(texts);
+  }
+
+  fn copy(self: &PatternList) -> PatternList {
+    return PatternList {
+      is_given: self.is_given,
+      is_list: self.is_list,
+      texts: copy_texts(&self.texts),
+      written: copy_texts(&self.written)
+    };
   }
 
   /// The list as JSON.
@@ -133,6 +149,59 @@ impl ConfigPatterns {
     };
   }
 
+  pub fn copy(self: &ConfigPatterns) -> ConfigPatterns {
+    return ConfigPatterns {
+      files: self.files.copy(),
+      include: self.include.copy(),
+      exclude: self.exclude.copy(),
+      includes_all: self.includes_all
+    };
+  }
+
+  /// The folders in which new files can belong to the project in `folder`.
+  pub fn folders(self: &ConfigPatterns, folder: &Vec<u8>) -> Vec<PatternFolder> {
+    let mut folders = Vec<PatternFolder>::new();
+    for i in 0..self.include.texts.len() {
+      match folder_of_pattern(&absolute(self.include.texts.get_ref(i), folder)) {
+        Option::Some(found) => {
+          folders.push(found);
+        },
+        Option::None => {}
+      }
+    }
+    return folders;
+  }
+
+  /// Whether the project in `folder` never has files in the folder at `path`.
+  pub fn leaves_out(self: &ConfigPatterns, folder: &Vec<u8>, path: &Vec<u8>) -> bool {
+    return !self.exclude.texts.is_empty() && FilePatterns::to_leave_out(&self.exclude.texts, folder).has_folder(path);
+  }
+
+  /// Whether a file belongs to the project in `folder` when it is there.
+  pub fn means(
+    self: &ConfigPatterns,
+    settings: &Settings,
+    folder: &Vec<u8>,
+    path: &Vec<u8>
+  ) -> bool {
+    for i in 0..self.files.texts.len() {
+      if &absolute(self.files.texts.get_ref(i), folder) == path {
+        return true;
+      }
+    }
+    if self.include.texts.is_empty() || !FilePatterns::new(&self.include.texts, folder).has(path) {
+      return false;
+    }
+    let options = CompilerOptions::of(settings);
+    let extension = part_of(path, stem_length(path), path.len());
+    let mut is_source = options.resolve_json && is_text(&extension, ".json");
+    let groups = extension_groups(options.allow_js);
+    for i in 0..groups.len() {
+      is_source = is_source || has_text(groups.get_ref(i), &extension);
+    }
+    return is_source && !FilePatterns::to_leave_out(&self.exclude.texts, folder).has(path);
+  }
+
   /// Takes over the lists of an extended file in `from`, for a file in `folder`.
   pub fn extend(
     self: &mut ConfigPatterns,
@@ -175,6 +244,31 @@ impl ConfigPatterns {
     self.files.take_out_wrong("files", folder, &mut wrong);
     return wrong;
   }
+}
+
+/// The folder in which the files are that a pattern means, or none when it means one file.
+fn folder_of_pattern(pattern: &Vec<u8>) -> Option<PatternFolder> {
+  let parts = split_at_code(pattern, SLASH);
+  let last = parts.len() - 1;
+  let mut size = 0;
+  for i in 0..parts.len() {
+    let part = parts.get_ref(i);
+    let is_folder = i == last && find_code(part, 0, DOT) < 0;
+    if find_code(part, 0, ASTERISK) >= 0 || find_code(part, 0, QUESTION) >= 0 {
+      return Option<PatternFolder>::Some(PatternFolder {
+        path: if size <= 1 { bytes_of("/") } else { part_of(pattern, 0, size - 1) },
+        is_deep: i < last
+      });
+    }
+    if is_folder {
+      return Option<PatternFolder>::Some(PatternFolder {
+        path: copy_bytes(pattern),
+        is_deep: true
+      });
+    }
+    size += part.len() + 1;
+  }
+  return Option<PatternFolder>::None;
 }
 
 fn problem_of(list: &Vec<u8>, pattern: &Vec<u8>, folder: &Vec<u8>) -> Option<Message> {

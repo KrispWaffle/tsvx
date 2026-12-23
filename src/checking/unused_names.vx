@@ -1,0 +1,435 @@
+// Notes which names are used, and reports the others.
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::check_element;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::late_members;
+import tsvx::checking::merge_symbols;
+import tsvx::checking::module_values;
+import tsvx::checking::properties;
+import tsvx::checking::type_text;
+import tsvx::diagnostics::diagnostic;
+import tsvx::diagnostics::messages;
+import tsvx::options::option_table;
+import tsvx::syntax::assignments;
+import tsvx::syntax::declarations;
+import tsvx::syntax::kind;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::syntax::trivia;
+import tsvx::text::bytes;
+import tsvx::text::characters;
+import tsvx::types::checker_flags;
+
+/// Notes that a private member of a class is used at `node`. Only giving it a value does not count, and
+/// neither does the use in the member itself for `is_self`.
+pub fn mark_property_as_used(c: &mut Checker, property: Symbol, node: Node, is_self: bool) -> void {
+  let declaration = c.symbols.value_declaration(property);
+  if !declaration.exists() || !c.symbols.has_flag(property, SYMBOL_CLASS_MEMBER) {
+    return;
+  }
+  if !has_modifier(&c.tree, declaration, MODIFIER_PRIVATE) && !c.tree.is(c.tree.name(declaration), SyntaxKind::PrivateIdentifier) {
+    return;
+  }
+  if node.exists() && is_only_written(&c.tree, node) && !c.symbols.has_flag(property, SYMBOL_SET_ACCESSOR) {
+    return;
+  }
+  if is_self {
+    let mut around = node;
+    while around.exists() && !is_function_declaration(c.tree.kind(around)) {
+      around = c.tree.parent(around);
+    }
+    if around.exists() && c.nodes.symbol(around) == property {
+      return;
+    }
+  }
+  let used = if made_flags(c, property) & MADE_INSTANTIATED != 0 {
+    target_symbol(c, property)
+  } else {
+    property
+  };
+  let edited = c.references.edit(used);
+  *edited = SYMBOL_ALL;
+}
+
+// Reports.
+
+/// Reports the names of the file that nothing uses, as the options ask for it.
+pub fn check_unused_names(c: &mut Checker, file: i32) -> void {
+  let checks_locals = c.program.settings.is_on(OPTION_NO_UNUSED_LOCALS);
+  let checks_parameters = c.program.settings.is_on(OPTION_NO_UNUSED_PARAMETERS);
+  if !checks_locals && !checks_parameters {
+    return;
+  }
+  let count = c.names_to_check.get_ref(file).len();
+  for i in 0..count {
+    let node = node_in(&c.names_to_check, file, i);
+    let kind = c.tree.kind(node);
+    if is_class(kind) {
+      check_unused_members(c, node);
+      check_unused_type_parameters(c, node);
+    } else if kind == SyntaxKind::InferType {
+      let parameter = c.tree.type_parameter(node);
+      if is_unused_type_parameter(c, parameter) {
+        report_unused_type_parameter(c, node, c.tree.name(parameter), parameter);
+      }
+    } else if is_function_declaration(kind) {
+      if c.tree.body(node).exists() {
+        check_unused_locals(c, node);
+      }
+      check_unused_type_parameters(c, node);
+    } else if has_own_names(kind) {
+      check_unused_locals(c, node);
+    } else {
+      check_unused_type_parameters(c, node);
+    }
+  }
+}
+
+fn has_own_names(kind: SyntaxKind) -> bool {
+  let is_block = kind == SyntaxKind::Block || kind == SyntaxKind::CaseBlock || kind == SyntaxKind::ClassStaticBlockDeclaration;
+  return is_block || kind == SyntaxKind::SourceFile || kind == SyntaxKind::ModuleDeclaration || kind == SyntaxKind::ForStatement || is_for_in_or_of(kind);
+}
+
+fn is_used(c: &Checker, symbol: Symbol) -> bool {
+  return c.references.get(symbol) != 0;
+}
+
+// Reports something unused at `place`, unless the code around it has errors or is only a declaration.
+fn report_unused(
+  c: &mut Checker,
+  place: Node,
+  is_parameter: bool,
+  name: Node,
+  message: Message,
+  texts: Vec<Vec<u8>>
+) -> void {
+  let option = if is_parameter { OPTION_NO_UNUSED_PARAMETERS } else { OPTION_NO_UNUSED_LOCALS };
+  let is_left_out = c.tree.has_flag(place, NODE_AMBIENT | NODE_THIS_NODE_OR_ANY_CHILD_HAS_ERROR);
+  if !is_left_out && c.program.settings.is_on(option) {
+    error_with(c, name, message, texts);
+  }
+}
+
+// Members of classes.
+
+fn check_unused_members(c: &mut Checker, class: Node) -> void {
+  for member in c.tree.nodes_of(c.tree.members(class)) {
+    let kind = c.tree.kind(member);
+    if kind == SyntaxKind::Constructor {
+      check_unused_fields_of_constructor(c, member);
+      continue;
+    }
+    let is_checked = kind == SyntaxKind::MethodDeclaration || kind == SyntaxKind::PropertyDeclaration || is_accessor(kind);
+    // The getter is reported for both.
+    let has_getter = kind == SyntaxKind::SetAccessor && c.symbols.has_flag(c.nodes.symbol(member), SYMBOL_GET_ACCESSOR);
+    if !is_checked || has_getter {
+      continue;
+    }
+    let name = c.tree.name(member);
+    let symbol = symbol_of(c, member);
+    let is_private = has_modifier(&c.tree, member, MODIFIER_PRIVATE) || c.tree.is(name, SyntaxKind::PrivateIdentifier);
+    if is_private && !is_used(c, symbol) && !c.tree.has_flag(member, NODE_AMBIENT) {
+      let text = symbol_text(c, symbol);
+      report_unused(c, member, false, name, Message::X_0_is_declared_but_its_value_is_never_read, texts1(text));
+    }
+  }
+}
+
+fn check_unused_fields_of_constructor(c: &mut Checker, node: Node) -> void {
+  for parameter in c.tree.nodes_of(c.tree.parameters(node)) {
+    let symbol = c.nodes.symbol(parameter);
+    if has_modifier(&c.tree, parameter, MODIFIER_PRIVATE) && !is_used(c, symbol) {
+      let text = text_of(c, c.symbols.name(symbol));
+      let name = c.tree.name(parameter);
+      report_unused(c, parameter, false, name, Message::Property_0_is_declared_but_its_value_is_never_read, texts1(text));
+    }
+  }
+}
+
+// Type parameters.
+
+fn check_unused_type_parameters(c: &mut Checker, node: Node) -> void {
+  let list = c.tree.type_parameters(node);
+  if c.tree.is_empty(list) || !is_all_in_one_file(c, symbol_of(c, node)) {
+    return;
+  }
+  let nodes = c.tree.nodes_of(list);
+  let mut unused = Vec<Node>::new();
+  for parameter in nodes.iter() {
+    if is_unused_type_parameter(c, *parameter) {
+      unused.push(*parameter);
+    }
+  }
+  if nodes.len() == 1 || unused.len() < nodes.len() {
+    for parameter in unused.iter() {
+      report_unused_type_parameter(c, node, *parameter, *parameter);
+    }
+    return;
+  }
+  let is_left_out = c.tree.has_flag(node, NODE_AMBIENT | NODE_THIS_NODE_OR_ANY_CHILD_HAS_ERROR);
+  if !is_left_out && c.program.settings.is_on(OPTION_NO_UNUSED_PARAMETERS) {
+    let text = &c.program.files.get_ref(file_of(c, node)).text;
+    let end = skip_trivia(text, c.tree.list_end(list)) + 1;
+    let start = c.tree.list_start(list) - 1;
+    // In a comment the range starts with the space in front of the first tag.
+    let mut report = Diagnostic::new(Message::All_type_parameters_are_unused, start, end - start);
+    report.set_file(file_of(c, node));
+    add_error(c, report);
+  }
+}
+
+fn report_unused_type_parameter(
+  c: &mut Checker,
+  owner: Node,
+  place: Node,
+  parameter: Node
+) -> void {
+  let text = text_of(c, c.tree.text(c.tree.name(parameter)));
+  report_unused(c, owner, true, place, Message::X_0_is_declared_but_never_used, texts1(text));
+}
+
+fn is_unused_type_parameter(c: &Checker, node: Node) -> bool {
+  let symbol = merged_symbol(c, c.nodes.symbol(node));
+  return c.references.get(symbol) & SYMBOL_TYPE_PARAMETER == 0 && !starts_with_underscore(c, c.tree.name(node));
+}
+
+fn is_all_in_one_file(c: &Checker, symbol: Symbol) -> bool {
+  let nodes = c.symbols.all_declarations(symbol);
+  for node in nodes.iter() {
+    if file_of(c, *node) != file_of(c, nodes[0]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn starts_with_underscore(c: &Checker, name: Node) -> bool {
+  return c.tree.is(name, SyntaxKind::Identifier) && code_at(&c.names.bytes(c.tree.text(name)), 0) == UNDERSCORE;
+}
+
+// Variables, parameters, functions, types and imports.
+
+fn check_unused_locals(c: &mut Checker, node: Node) -> void {
+  // The lists of variables, functions and imports that have something unused in them.
+  let mut owners = Vec<Node>::new();
+  let mut imports = Vec<Node>::new();
+  for binding in c.symbols.bindings(c.nodes.locals(node)).iter() {
+    let symbol = binding.symbol;
+    if is_local_used(c, symbol) {
+      continue;
+    }
+    for declaration in c.symbols.all_declarations(symbol).iter() {
+      let kind = c.tree.kind(*declaration);
+      if kind == SyntaxKind::VariableDeclaration || kind == SyntaxKind::Parameter || kind == SyntaxKind::BindingElement {
+        push_once(&mut owners, c.tree.parent(root_declaration(&c.tree, *declaration)));
+      } else if kind == SyntaxKind::ImportClause || kind == SyntaxKind::ImportSpecifier || kind == SyntaxKind::NamespaceImport {
+        if !starts_with_underscore(c, c.tree.name(*declaration)) {
+          imports.push(*declaration);
+        }
+      } else if kind != SyntaxKind::TypeParameter && !is_ambient_module(&c.tree, *declaration) {
+        report_unused_local(c, *declaration, text_of(c, c.symbols.name(symbol)));
+      }
+    }
+  }
+  for owner in owners.iter() {
+    let is_list = c.tree.is(*owner, SyntaxKind::VariableDeclarationList);
+    let nodes = c.tree.nodes_of(if is_list {
+      c.tree.declarations(*owner)
+    } else {
+      c.tree.parameters(*owner)
+    });
+    if is_list && nodes.len() > 1 && are_all_unused(c, &nodes) {
+      report_unused(c, *owner, false, *owner, Message::All_variables_are_unused, Vec<Vec<u8>>::new());
+    } else {
+      report_unused_variables(c, &nodes);
+    }
+  }
+  report_unused_imports(c, &imports);
+}
+
+fn push_once(nodes: &mut Vec<Node>, node: Node) -> void {
+  for known in nodes.iter() {
+    if *known == node {
+      return;
+    }
+  }
+  nodes.push(node);
+}
+
+fn is_local_used(c: &Checker, symbol: Symbol) -> bool {
+  let used = c.references.get(symbol);
+  if c.symbols.has_flag(symbol, SYMBOL_TYPE_PARAMETER) {
+    return !c.symbols.has_flag(symbol, SYMBOL_VARIABLE) || used & SYMBOL_VARIABLE != 0;
+  }
+  return used != 0 || c.symbols.export_symbol(symbol).exists() || c.symbols.has_flag(symbol, SYMBOL_MODULE_EXPORTS);
+}
+
+fn report_unused_local(c: &mut Checker, node: Node, text: Vec<u8>) -> void {
+  let message = if declares_type(&c.tree, node) {
+    Message::X_0_is_declared_but_never_used
+  } else {
+    Message::X_0_is_declared_but_its_value_is_never_read
+  };
+  let name = c.tree.name(node);
+  report_unused(c, node, false, if name.exists() { name } else { node }, message, texts1(text));
+}
+
+fn declares_type(tree: &Tree, node: Node) -> bool {
+  let kind = tree.kind(node);
+  if kind == SyntaxKind::ImportClause {
+    return is_type_only_import(tree, node) && tree.name(node).exists();
+  }
+  if kind == SyntaxKind::ImportSpecifier {
+    return is_type_only_import(tree, tree.parent(tree.parent(node)));
+  }
+  let is_named_type = kind == SyntaxKind::InterfaceDeclaration || kind == SyntaxKind::TypeAliasDeclaration || kind == SyntaxKind::JSTypeAliasDeclaration;
+  return is_named_type || kind == SyntaxKind::TypeParameter || kind == SyntaxKind::ClassDeclaration || kind == SyntaxKind::EnumDeclaration;
+}
+
+fn report_unused_variables(c: &mut Checker, nodes: &Vec<Node>) -> void {
+  for node in nodes.iter() {
+    let name = c.tree.name(*node);
+    if !name.exists() || is_parameter_property(&c.tree, *node) || is_this_parameter(&c.tree, *node) {
+      continue;
+    }
+    if is_binding_pattern(c.tree.kind(name)) {
+      let elements = c.tree.nodes_of(c.tree.elements(name));
+      if elements.len() > 1 && are_all_unused(c, &elements) {
+        report_unused_variable(c, *node, name, Message::All_destructured_elements_are_unused, Vec<Vec<u8>>::new());
+      } else {
+        report_unused_variables(c, &elements);
+      }
+    } else if is_unused_variable(c, *node) {
+      let text = text_of(c, c.tree.text(name));
+      report_unused_variable(c, *node, name, Message::X_0_is_declared_but_its_value_is_never_read, texts1(text));
+    }
+  }
+}
+
+fn report_unused_variable(
+  c: &mut Checker,
+  node: Node,
+  name: Node,
+  message: Message,
+  texts: Vec<Vec<u8>>
+) -> void {
+  let mut place = node;
+  while c.tree.is(place, SyntaxKind::BindingElement) || is_binding_pattern(c.tree.kind(place)) {
+    place = c.tree.parent(place);
+  }
+  report_unused(c, place, c.tree.is(place, SyntaxKind::Parameter), name, message, texts);
+}
+
+fn are_all_unused(c: &mut Checker, nodes: &Vec<Node>) -> bool {
+  for node in nodes.iter() {
+    if !is_unused_variable(c, *node) {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn is_unused_variable(c: &mut Checker, node: Node) -> bool {
+  let name = c.tree.name(node);
+  if !name.exists() {
+    return true;
+  }
+  if is_binding_pattern(c.tree.kind(name)) {
+    return are_all_unused(c, &c.tree.nodes_of(c.tree.elements(name)));
+  }
+  let symbol = symbol_of(c, node);
+  if c.references.get(symbol) & SYMBOL_VARIABLE != 0 {
+    return false;
+  }
+  let parent = c.tree.parent(node);
+  let kind = c.tree.kind(node);
+  let is_in_object = kind == SyntaxKind::BindingElement && c.tree.is(parent, SyntaxKind::ObjectBindingPattern);
+  if is_in_object {
+    // `{ a, ...rest }` leaves `a` out of `rest`.
+    let last = c.tree.last(c.tree.elements(parent));
+    if last != node && c.tree.dot_dot_dot_token(last).exists() {
+      return false;
+    }
+  }
+  if !starts_with_underscore(c, name) {
+    return true;
+  }
+  // `_` at the start says that the name is there only because something has to be there.
+  if kind == SyntaxKind::VariableDeclaration {
+    let is_using = all_flags_of(&c.tree, node) & NODE_USING != 0;
+    return !is_using && !is_for_in_or_of(c.tree.kind(c.tree.parent(parent)));
+  }
+  return is_in_object && !c.tree.property_name(node).exists();
+}
+
+fn clause_of_import(tree: &Tree, node: Node) -> Node {
+  let kind = tree.kind(node);
+  if kind == SyntaxKind::ImportClause {
+    return node;
+  }
+  let parent = tree.parent(node);
+  return if kind == SyntaxKind::NamespaceImport { parent } else { tree.parent(parent) };
+}
+
+fn report_unused_imports(c: &mut Checker, imports: &Vec<Node>) -> void {
+  let mut clauses = Vec<Node>::new();
+  for node in imports.iter() {
+    push_once(&mut clauses, clause_of_import(&c.tree, *node));
+  }
+  for clause in clauses.iter() {
+    let mut unused = Vec<Node>::new();
+    for node in imports.iter() {
+      if clause_of_import(&c.tree, *node) == *clause {
+        unused.push(*node);
+      }
+    }
+    let count = count_of_names(&c.tree, *clause);
+    if count > 1 && count == unused.len() {
+      let statement = c.tree.parent(*clause);
+      report_unused(c, *clause, false, statement, Message::All_imports_in_import_declaration_are_unused, Vec<Vec<u8>>::new());
+      continue;
+    }
+    for node in unused.iter() {
+      report_unused_local(c, *node, text_of(c, c.tree.text(c.tree.name(*node))));
+    }
+  }
+}
+
+fn count_of_names(tree: &Tree, clause: Node) -> i32 {
+  let first = if tree.name(clause).exists() { 1 } else { 0 };
+  let bindings = tree.named_bindings(clause);
+  if !bindings.exists() {
+    return first;
+  }
+  return first + if tree.is(bindings, SyntaxKind::NamespaceImport) {
+    1
+  } else {
+    tree.count(tree.elements(bindings))
+  };
+}
+
+/// Reports `{ a: b }` in the parameters of a type, where `b` is a new name and not the type of `a`.
+pub fn check_unused_renames(c: &mut Checker) -> void {
+  for i in 0..c.renamed_in_types.len() {
+    let node = c.renamed_in_types[i];
+    if is_used(c, symbol_of(c, node)) {
+      continue;
+    }
+    let name = c.tree.name(node);
+    let own = written_name(c, name);
+    let property = written_name(c, c.tree.property_name(node));
+    let number = error2(c, name, Message::X_0_is_an_unused_renaming_of_1_Did_you_intend_to_use_it_as_a_type_annotation, own, copy_bytes(&property));
+    let parameter = root_declaration(&c.tree, node);
+    if !c.tree.type_node(parameter).exists() {
+      let end = c.tree.end(parameter);
+      let more = message_in(c, parameter, end, end, Message::We_can_only_write_a_type_for_0_by_adding_a_type_for_the_entire_parameter_here, texts1(property));
+      relate_error(c, number, more);
+    }
+  }
+  c.renamed_in_types.clear();
+}

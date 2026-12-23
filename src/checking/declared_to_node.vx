@@ -1,0 +1,317 @@
+// Writes the types of declarations. When the code says what the type is, it is written like that: a
+// parameter `a: Name` keeps the name, although the checker knows what it stands for.
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::declaration_types;
+import tsvx::checking::identifiers;
+import tsvx::checking::instantiate;
+import tsvx::checking::late_members;
+import tsvx::checking::literals;
+import tsvx::checking::merge_symbols;
+import tsvx::checking::module_formats;
+import tsvx::checking::optional_types;
+import tsvx::checking::signature_to_node;
+import tsvx::checking::signatures;
+import tsvx::checking::sketch_to_node;
+import tsvx::checking::sketches;
+import tsvx::checking::symbol_types;
+import tsvx::checking::type_nodes;
+import tsvx::checking::type_to_node;
+import tsvx::checking::type_writer;
+import tsvx::checking::writer_notes;
+import tsvx::output::make_types;
+import tsvx::syntax::declarations;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+import tsvx::types::types;
+
+/// Gives a node the comments of the declaration that it is for, if that is in the file of the writer.
+pub fn keep_comments(c: &Checker, w: &mut TypeWriter, node: Node, original: Node) -> void {
+  if !w.has_flag(WRITE_DECLARATION) || !original.exists() || c.tree.start(original) < 0 {
+    return;
+  }
+  if file_of(c, original) == w.file {
+    let place = w.draft.comment_place(own_node(c, original));
+    w.draft.set_comment_place(node, place);
+  }
+}
+
+/// The type of a declaration. `uses_code` says that it can be written like in the code.
+pub fn declared_type_to_node(
+  c: &mut Checker,
+  w: &mut TypeWriter,
+  node: Node,
+  uses_code: bool
+) -> Node {
+  let symbol = symbol_of(c, node);
+  let mut t = w.type_of(symbol);
+  if !symbol.exists() {
+    t = type_of_variable_like(c, node, false, 0);
+  } else if !t.exists() {
+    if c.symbols.has_flag(symbol, SYMBOL_ACCESSOR) && c.tree.is(node, SyntaxKind::SetAccessor) {
+      t = write_type_of_symbol(c, symbol);
+    } else {
+      let found = type_of_symbol(c, symbol);
+      t = widened_literal_type(c, found);
+    }
+    if w.mapper.exists() {
+      t = instantiate_type(c, t, w.mapper);
+    }
+  }
+  return type_of_declaration_to_node(c, w, symbol, node, t, uses_code);
+}
+
+/// The type `t` of a parameter, a variable or a property. `node` is its declaration, or none for the one that
+/// the symbol has. `uses_code` says that it can be written like in the code.
+pub fn type_of_declaration_to_node(
+  c: &mut Checker,
+  w: &mut TypeWriter,
+  symbol: Symbol,
+  node: Node,
+  t: Type,
+  uses_code: bool
+) -> Node {
+  let mut declaration = node;
+  if !declaration.exists() {
+    let value = c.symbols.value_declaration(symbol);
+    declaration = if value.exists() { value } else { c.symbols.first_declaration(symbol) };
+  }
+  let is_parameter = c.tree.is(declaration, SyntaxKind::Parameter);
+  let is_property = c.tree.is(declaration, SyntaxKind::PropertySignature) || c.tree.is(declaration, SyntaxKind::PropertyDeclaration);
+  // A parameter with a default value before one that callers must give can be `undefined`.
+  let adds_undefined = is_parameter && takes_undefined(c, declaration, w.place) || is_property && is_undefined_mapped(c, symbol, declaration);
+  let shown = if adds_undefined && is_parameter { optional_type(c, t, false) } else { t };
+  let old_flags = w.flags;
+  if c.types.is(shown, TYPE_UNIQUE_SYMBOL) && c.types.symbol(shown) == symbol && is_in_file(c, w, symbol) {
+    w.flags |= WRITE_UNIQUE_SYMBOLS;
+  }
+  let mut found = Node::none();
+  if uses_code && w.place.exists() && can_use_code(c, declaration, shown) {
+    let is_optional = !adds_undefined && (is_parameter || is_property) && has_question(&c.tree, declaration);
+    w.symbol_types.push(TypeOfSymbol { symbol: symbol, t: shown });
+    found = written_type_to_node(c, w, symbol, declaration, shown, adds_undefined, is_optional);
+    w.symbol_types.pop();
+  }
+  if !found.exists() {
+    found = type_to_node(c, w, shown);
+  }
+  w.flags = old_flags;
+  return found;
+}
+
+/// Whether the symbol is declared in the file of the writer, if it has one.
+fn is_in_file(c: &Checker, w: &TypeWriter, symbol: Symbol) -> bool {
+  if !w.place.exists() {
+    return true;
+  }
+  for node in c.symbols.declarations(symbol) {
+    if file_of(c, node) == w.file {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// Whether the declaration is one whose code can say what the type is.
+fn can_use_code(c: &Checker, node: Node, t: Type) -> bool {
+  let kind = c.tree.kind(node);
+  if is_accessor(kind) {
+    return true;
+  }
+  let is_variable = kind == SyntaxKind::Parameter || kind == SyntaxKind::VariableDeclaration || kind == SyntaxKind::BindingElement;
+  let is_property = kind == SyntaxKind::PropertySignature || kind == SyntaxKind::PropertyDeclaration || kind == SyntaxKind::PropertyAssignment || kind == SyntaxKind::ShorthandPropertyAssignment;
+  let is_access = kind == SyntaxKind::PropertyAccessExpression || kind == SyntaxKind::ElementAccessExpression;
+  let is_value = is_access || kind == SyntaxKind::BinaryExpression || kind == SyntaxKind::CallExpression || kind == SyntaxKind::ExportAssignment;
+  return (is_variable || is_property || is_value) && c.tree.start(node) >= 0 && !c.types.has(t, OBJECT_REQUIRES_WIDENING);
+}
+
+/// The type as the code of its declaration says it, or none if the checker has another type.
+fn written_type_to_node(
+  c: &mut Checker,
+  w: &mut TypeWriter,
+  symbol: Symbol,
+  node: Node,
+  t: Type,
+  adds_undefined: bool,
+  is_optional: bool
+) -> Node {
+  let mut sketch = if is_accessor(c.tree.kind(node)) {
+    sketch_of_accessor(c, &mut w.sketches, node)
+  } else {
+    sketch_of_declaration(c, &mut w.sketches, node)
+  };
+  if c.tree.is(node, SyntaxKind::BinaryExpression) && w.sketches.kind(sketch) == SketchKind::Unknown {
+    // The first assignment with a type gives it to all others.
+    let typed = typed_declaration(c, symbol);
+    if typed.exists() {
+      sketch = sketch_of_declaration(c, &mut w.sketches, typed);
+    }
+  }
+  let reports = !w.has_flag(WRITE_GUESSES);
+  if is_type_of_sketch(c, w, sketch, t, is_optional, reports) {
+    let own = type_of_sketch(c, w, sketch);
+    if own.exists() && adds_undefined && has_plain_undefined(c, t) && !has_plain_undefined(c, own) {
+      sketch = with_undefined(&mut w.sketches, sketch);
+    }
+    return sketched_type_to_node(c, w, sketch, t);
+  }
+  if adds_undefined {
+    let own = type_of_sketch(c, w, sketch);
+    let lacks_undefined = if own.exists() {
+      !has_plain_undefined(c, own)
+    } else {
+      !can_have_undefined(c, &w.sketches, sketch)
+    };
+    if lacks_undefined {
+      let wider = with_undefined(&mut w.sketches, sketch);
+      if is_type_of_sketch(c, w, wider, t, false, reports) {
+        return sketched_type_to_node(c, w, wider, t);
+      }
+    }
+  }
+  let is_inferred = w.sketches.kind(sketch) == SketchKind::Inferred || w.sketches.kind(sketch) == SketchKind::InferredResult;
+  if reports && is_inferred && w.sketches.count(sketch) > 0 {
+    // The nodes that are to blame are noted already.
+    return guessed_type_to_node(c, w, t);
+  }
+  return Node::none();
+}
+
+/// A declaration of the symbol that has a type, or none.
+fn typed_declaration(c: &Checker, symbol: Symbol) -> Node {
+  for node in c.symbols.declarations(symbol) {
+    let is_alias = c.tree.is(node, SyntaxKind::TypeAliasDeclaration) || c.tree.is(node, SyntaxKind::JSTypeAliasDeclaration);
+    if !is_alias && c.tree.child(node, Field::Type).exists() {
+      return node;
+    }
+  }
+  return Node::none();
+}
+
+/// Whether the type has `undefined`, and not only because a property can be missing.
+fn has_plain_undefined(c: &Checker, t: Type) -> bool {
+  let first = if c.types.is(t, TYPE_UNION) { c.lists.at(c.types.types_of(t), 0) } else { t };
+  return c.types.is(first, TYPE_UNDEFINED) && first != c.missing_type;
+}
+
+/// Whether the parameter can be given `undefined` although its type does not say so. `place` is where the type
+/// will be, or none.
+pub fn takes_undefined(c: &mut Checker, node: Node, place: Node) -> bool {
+  if c.tree.start(node) < 0 || !c.strict_null_checks {
+    return false;
+  }
+  let has_value = c.tree.initializer(node).exists();
+  let is_property = is_parameter_property(&c.tree, node);
+  let is_optional = is_optional_parameter(c, node);
+  let mut is_needed = is_optional && !has_value && is_property;
+  if !is_optional && has_value {
+    is_needed = !is_property || place.exists() && is_function_declaration(c.tree.kind(place));
+  }
+  let written = c.tree.type_node(node);
+  if !is_needed || !written.exists() {
+    return is_needed;
+  }
+  let t = type_from_node(c, written);
+  return !is_error_type(c, t) && !may_be(c, t, TYPE_UNDEFINED);
+}
+
+/// Whether an optional property of a reverse mapped type has `undefined` besides being optional.
+fn is_undefined_mapped(c: &mut Checker, symbol: Symbol, node: Node) -> bool {
+  let is_optional = c.symbols.has_flag(symbol, SYMBOL_PROPERTY) && c.symbols.has_flag(symbol, SYMBOL_OPTIONAL) && has_question(&c.tree, node);
+  if !is_optional || made_flags(c, symbol) & MADE_REVERSE_MAPPED == 0 {
+    return false;
+  }
+  let t = type_of_symbol(c, symbol);
+  return has_plain_undefined(c, t);
+}
+
+// Results.
+
+/// What a signature gives back: a type, or `a is T`. `uses_code` says that it can be written like in the code.
+pub fn result_to_node(
+  c: &mut Checker,
+  w: &mut TypeWriter,
+  signature: Signature,
+  uses_code: bool
+) -> Node {
+  let declaration = c.types.signature(signature).declaration;
+  let is_in_code = declaration.exists() && c.tree.start(declaration) >= 0;
+  let mut symbol = Symbol::none();
+  let mut t = Type::none();
+  if is_in_code {
+    symbol = symbol_of(c, declaration);
+    t = w.type_of(symbol);
+  }
+  if !t.exists() {
+    t = return_type_of(c, signature);
+    if is_in_code && w.mapper.exists() {
+      t = instantiate_type(c, t, w.mapper);
+    }
+  }
+  let mut found = Node::none();
+  if uses_code && is_in_code && w.place.exists() {
+    w.symbol_types.push(TypeOfSymbol { symbol: symbol, t: t });
+    found = written_result_to_node(c, w, signature, declaration, t);
+    w.symbol_types.pop();
+  }
+  if found.exists() {
+    return found;
+  }
+  let predicate = predicate_of(c, signature);
+  if !predicate.exists() {
+    return guessed_type_to_node(c, w, t);
+  }
+  let old_flags = w.flags;
+  w.flags |= WRITE_GUESSES;
+  let node = predicate_to_node(c, w, predicate);
+  w.flags = old_flags;
+  return node;
+}
+
+fn written_result_to_node(
+  c: &mut Checker,
+  w: &mut TypeWriter,
+  signature: Signature,
+  declaration: Node,
+  t: Type
+) -> Node {
+  let sketch = sketch_of_result(c, &mut w.sketches, declaration);
+  let reports = !w.has_flag(WRITE_GUESSES);
+  if !is_type_of_sketch(c, w, sketch, t, false, reports) {
+    return Node::none();
+  }
+  let predicate = predicate_of(c, signature);
+  if predicate.exists() && !is_predicate_of_sketch(c, w, sketch, predicate) {
+    // The checker has found out that the function is a type guard.
+    if reports {
+      note_guess(w, declaration);
+    }
+    return Node::none();
+  }
+  return sketched_type_to_node(c, w, sketch, t);
+}
+
+/// `asserts name is T`
+pub fn predicate_to_node(c: &mut Checker, w: &mut TypeWriter, predicate: TypePredicate) -> Node {
+  let record = c.types.predicate(predicate);
+  let is_named = record.kind == PredicateKind::Identifier || record.kind == PredicateKind::AssertsIdentifier;
+  let name = if is_named {
+    new_name_of_text(&mut w.draft, &c.names.bytes(record.name))
+  } else {
+    w.draft.add(SyntaxKind::ThisType)
+  };
+  let mut type_node = Node::none();
+  if record.is_type.exists() {
+    let is_mapped = w.mapper.exists();
+    let t = if is_mapped { instantiate_type(c, record.is_type, w.mapper) } else { record.is_type };
+    type_node = type_to_node(c, w, t);
+  }
+  return new_type_predicate(&mut w.draft, record.kind.is_assertion(), name, type_node);
+}

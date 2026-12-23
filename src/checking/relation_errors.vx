@@ -15,12 +15,14 @@ import tsvx::checking::checker_errors;
 import tsvx::checking::compare_types;
 import tsvx::checking::comparison;
 import tsvx::checking::constraints;
+import tsvx::checking::contextual_functions;
 import tsvx::checking::each_type;
+import tsvx::checking::find_name;
 import tsvx::checking::global_types;
 import tsvx::checking::instances;
 import tsvx::checking::instantiate;
 import tsvx::checking::intersections;
-import tsvx::checking::later;
+import tsvx::checking::jsx_namespace;
 import tsvx::checking::literals;
 import tsvx::checking::mappers;
 import tsvx::checking::properties;
@@ -32,12 +34,14 @@ import tsvx::checking::simplified_types;
 import tsvx::checking::symbol_types;
 import tsvx::checking::type_text;
 import tsvx::checking::type_writer;
+import tsvx::checking::unions;
 import tsvx::diagnostics::messages;
 import tsvx::syntax::kind;
 import tsvx::syntax::node_groups;
 import tsvx::syntax::tree;
 import tsvx::text::bytes;
 import tsvx::text::characters;
+import tsvx::text::number;
 import tsvx::text::spelling;
 import tsvx::types::numbers;
 import tsvx::types::type_flags;
@@ -191,11 +195,28 @@ pub fn report_difference(
   } else if is_object && source == c.global_object_type {
     let hint = Message::The_Object_type_is_assignable_to_very_few_other_types_Did_you_mean_to_use_the_any_type_instead;
     report_reason(c, how, hint, Vec<Vec<u8>>::new());
+  } else if c.types.has(source, OBJECT_JSX_ATTRIBUTES) && c.types.is(target, TYPE_INTERSECTION) {
+    if takes_attributes_of_all(c, how, target) {
+      // The names of the types that every element takes would only be confusing.
+      return;
+    }
   } else if c.types.is(original_target, TYPE_INTERSECTION) && c.types.has(original_target, OBJECT_IS_NEVER_INTERSECTION) {
     report_impossible(c, how, original_target);
   }
   report_relation(c, how, message, source, target);
   report_missing_constraint(c, how, source, target);
+}
+
+// Whether one part of the intersection is for the attributes that all elements or all classes take.
+fn takes_attributes_of_all(c: &mut Checker, how: Comparison, target: Type) -> bool {
+  let place = node_of_run(c, how);
+  let of_all = jsx_type(c, "IntrinsicAttributes", place);
+  let of_classes = jsx_type(c, "IntrinsicClassAttributes", place);
+  if !of_all.exists() || !of_classes.exists() {
+    return false;
+  }
+  let parts = members_of(c, target);
+  return index_of(&parts, of_all) >= 0 || index_of(&parts, of_classes) >= 0;
 }
 
 // Whether the type was written with a name.
@@ -587,7 +608,13 @@ pub fn report_unknown_property(
     if c.tree.is(written, SyntaxKind::JsxAttribute) && file_of(c, node) == file_of(c, name) {
       c.runs[how.run].node = name;
     }
-    report_reason(c, how, Message::Property_0_does_not_exist_on_type_1, texts2(own_text, target_text));
+    let similar = similar_attribute(c, shown, &own_text);
+    if similar.exists() {
+      let texts = texts3(own_text, target_text, symbol_text(c, similar));
+      report_reason(c, how, Message::Property_0_does_not_exist_on_type_1_Did_you_mean_2, texts);
+    } else {
+      report_reason(c, how, Message::Property_0_does_not_exist_on_type_1, texts2(own_text, target_text));
+    }
     return;
   }
   let literal = c.symbols.first_declaration(c.types.symbol(source));
@@ -607,11 +634,27 @@ pub fn report_unknown_property(
   }
 }
 
+// The attribute that somebody who wrote `text` probably meant. React has other names for two attributes of HTML.
+fn similar_attribute(c: &mut Checker, t: Type, text: &Vec<u8>) -> Symbol {
+  let list = properties_of_type(c, t);
+  let properties = c.symbol_lists.elements(list);
+  let is_for = is_text(text, "for");
+  if is_for || is_text(text, "class") {
+    let known = name_of(c, if is_for { "htmlFor" } else { "className" });
+    for property in properties.iter() {
+      if c.symbols.name(*property) == known {
+        return *property;
+      }
+    }
+  }
+  return similar_symbol(c, text, &properties, SYMBOL_VALUE);
+}
+
 fn is_jsx_place(tree: &Tree, node: Node) -> bool {
   return tree.is(node, SyntaxKind::JsxAttributes) || is_jsx_opening(tree.kind(node)) || is_jsx_opening(tree.kind(tree.parent(node)));
 }
 
-fn is_jsx_opening(kind: SyntaxKind) -> bool {
+pub fn is_jsx_opening(kind: SyntaxKind) -> bool {
   return kind == SyntaxKind::JsxOpeningElement || kind == SyntaxKind::JsxSelfClosingElement;
 }
 

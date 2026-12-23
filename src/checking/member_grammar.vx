@@ -1,0 +1,346 @@
+// The rules for classes, interfaces, their fields and object literals.
+import core::option;
+import std::hash_map;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::declaration_types;
+import tsvx::checking::expressions;
+import tsvx::checking::function_grammar;
+import tsvx::checking::identifiers;
+import tsvx::checking::late_members;
+import tsvx::checking::modifier_grammar;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::declarations;
+import tsvx::syntax::kind;
+import tsvx::syntax::known_names;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::text::bytes;
+import tsvx::text::names;
+import tsvx::types::type_flags;
+
+// What a class or interface extends.
+
+/// Checks the modifiers of a class and what it extends and implements.
+pub fn check_class_grammar(c: &mut Checker, node: Node) -> bool {
+  if check_modifiers_grammar(c, node) {
+    return true;
+  }
+  let mut has_extends = false;
+  let mut has_implements = false;
+  for clause in c.tree.nodes_of(c.tree.heritage_clauses(node)) {
+    if c.tree.token(clause) != SyntaxKind::ExtendsKeyword {
+      if has_implements {
+        return grammar_error_at_token(c, clause, Message::X_implements_clause_already_seen);
+      }
+      has_implements = true;
+    } else {
+      if has_extends {
+        return grammar_error_at_token(c, clause, Message::X_extends_clause_already_seen);
+      }
+      if has_implements {
+        return grammar_error_at_token(c, clause, Message::X_extends_clause_must_precede_implements_clause);
+      }
+      let types = c.tree.types(clause);
+      if c.tree.count(types) > 1 {
+        return grammar_error_at_token(c, c.tree.item(types, 1), Message::Classes_can_only_extend_a_single_class);
+      }
+      has_extends = true;
+    }
+    check_clause_grammar(c, clause);
+  }
+  return check_type_parameters_grammar(c, node);
+}
+
+/// Checks what an interface extends.
+pub fn check_interface_grammar(c: &mut Checker, node: Node) -> bool {
+  let mut has_extends = false;
+  for clause in c.tree.nodes_of(c.tree.heritage_clauses(node)) {
+    if c.tree.token(clause) != SyntaxKind::ExtendsKeyword {
+      return grammar_error_at_token(c, clause, Message::Interface_declaration_cannot_have_implements_clause);
+    }
+    if has_extends {
+      return grammar_error_at_token(c, clause, Message::X_extends_clause_already_seen);
+    }
+    has_extends = true;
+    check_clause_grammar(c, clause);
+  }
+  return false;
+}
+
+fn check_clause_grammar(c: &mut Checker, clause: Node) -> bool {
+  let types = c.tree.types(clause);
+  if has_wrong_last_comma(c, types, Message::Trailing_comma_not_allowed) {
+    return true;
+  }
+  if c.tree.is_empty(types) {
+    if has_syntax_errors(c, clause) {
+      return false;
+    }
+    let word = c.tree.token(clause).text().to_bytes();
+    let start = c.tree.list_start(types);
+    let report = empty_message(c, clause, start, Message::X_0_list_cannot_be_empty, texts1(word));
+    add_error(c, report);
+    return true;
+  }
+  for node in c.tree.nodes_of(types) {
+    if check_extended_type_grammar(c, node) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// Checks the type arguments of `extends C<T>`.
+pub fn check_extended_type_grammar(c: &mut Checker, node: Node) -> bool {
+  let is_import = c.tree.is(node, SyntaxKind::ExpressionWithTypeArguments) && c.tree.is(c.tree.expression(node), SyntaxKind::ImportKeyword);
+  if is_import && c.tree.type_arguments(node).exists() {
+    return grammar_error(c, node, Message::This_use_of_import_is_invalid_import_calls_can_be_written_but_they_must_have_parentheses_and_cannot_have_type_arguments);
+  }
+  return check_type_arguments_grammar(c, node);
+}
+
+// Fields.
+
+/// Checks `[a]` as the name of a member.
+pub fn check_computed_name_grammar(c: &mut Checker, name: Node) -> bool {
+  if !c.tree.is(name, SyntaxKind::ComputedPropertyName) {
+    return false;
+  }
+  let value = c.tree.expression(name);
+  let has_comma = c.tree.is(value, SyntaxKind::BinaryExpression) && c.tree.is(c.tree.operator_token(value), SyntaxKind::CommaToken);
+  return has_comma && grammar_error(c, value, Message::A_comma_expression_is_not_allowed_in_a_computed_property_name);
+}
+
+/// Checks a field of a class, an interface or a type.
+pub fn check_property_grammar(c: &mut Checker, node: Node) -> bool {
+  let name = c.tree.name(node);
+  let holder = c.tree.parent(node);
+  let kind = c.tree.kind(holder);
+  let value = c.tree.initializer(node);
+  if c.tree.is(name, SyntaxKind::ComputedPropertyName) && is_in_expression(&c.tree, c.tree.expression(name)) {
+    return grammar_error(c, c.tree.first(c.tree.members(holder)), Message::A_mapped_type_may_not_declare_properties_or_methods);
+  }
+  if is_class(kind) {
+    if c.tree.is(name, SyntaxKind::StringLiteral) && is_text(&text_of(c, c.tree.text(name)), "constructor") {
+      return grammar_error(c, name, Message::Classes_may_not_have_a_field_named_constructor);
+    }
+    if is_wrong_computed_name(c, name, Message::A_computed_property_name_in_a_class_property_declaration_must_have_a_simple_literal_type_or_a_unique_symbol_type) {
+      return true;
+    }
+    if has_modifier(&c.tree, node, MODIFIER_ACCESSOR) && has_wrong_question_mark(c, node, Message::An_accessor_property_cannot_be_declared_optional) {
+      return true;
+    }
+  } else if kind == SyntaxKind::InterfaceDeclaration {
+    if is_wrong_computed_name(c, name, Message::A_computed_property_name_in_an_interface_must_refer_to_an_expression_whose_type_is_a_literal_type_or_a_unique_symbol_type) {
+      return true;
+    }
+    if value.exists() {
+      return grammar_error(c, value, Message::An_interface_property_cannot_have_an_initializer);
+    }
+  } else if kind == SyntaxKind::TypeLiteral {
+    if is_wrong_computed_name(c, name, Message::A_computed_property_name_in_a_type_literal_must_refer_to_an_expression_whose_type_is_a_literal_type_or_a_unique_symbol_type) {
+      return true;
+    }
+    if value.exists() {
+      return grammar_error(c, value, Message::A_type_literal_property_cannot_have_an_initializer);
+    }
+  }
+  if c.tree.has_flag(node, NODE_AMBIENT) {
+    check_ambient_value(c, node);
+  }
+  return c.tree.is(node, SyntaxKind::PropertyDeclaration) && check_exclamation_mark(c, node);
+}
+
+fn is_in_expression(tree: &Tree, node: Node) -> bool {
+  return tree.is(node, SyntaxKind::BinaryExpression) && tree.is(tree.operator_token(node), SyntaxKind::InKeyword);
+}
+
+// Checks the `!` in `a!: T`.
+fn check_exclamation_mark(c: &mut Checker, node: Node) -> bool {
+  let mark = c.tree.postfix_token(node);
+  if !mark.exists() || !c.tree.is(mark, SyntaxKind::ExclamationToken) {
+    return false;
+  }
+  if c.tree.initializer(node).exists() {
+    return grammar_error(c, mark, Message::Declarations_with_initializers_cannot_also_have_definite_assignment_assertions);
+  }
+  if !c.tree.type_node(node).exists() {
+    return grammar_error(c, mark, Message::Declarations_with_definite_assignment_assertions_must_also_have_type_annotations);
+  }
+  let is_in_class = is_class(c.tree.kind(c.tree.parent(node)));
+  let is_wrong = !is_in_class || c.tree.has_flag(node, NODE_AMBIENT) || has_modifier(&c.tree, node, MODIFIER_STATIC | MODIFIER_ABSTRACT);
+  return is_wrong && grammar_error(c, mark, Message::A_definite_assignment_assertion_is_not_permitted_in_this_context);
+}
+
+// Values where nothing runs.
+
+/// Checks the value of a variable or field that is only declared: a constant can have a literal.
+pub fn check_ambient_value(c: &mut Checker, node: Node) -> bool {
+  let value = c.tree.initializer(node);
+  if !value.exists() {
+    return false;
+  }
+  let is_constant = is_readonly_declaration(&c.tree, node) || c.tree.is(node, SyntaxKind::VariableDeclaration) && is_constant_variable(&c.tree, node);
+  if !is_constant || c.tree.type_node(node).exists() {
+    return grammar_error(c, value, Message::Initializers_are_not_allowed_in_ambient_contexts);
+  }
+  return !is_simple_value(c, value) && grammar_error(c, value, Message::A_const_initializer_in_an_ambient_context_must_be_a_string_or_numeric_literal_or_literal_enum_reference);
+}
+
+// Whether the variable is from `const`, `using` or `await using`.
+fn is_constant_variable(tree: &Tree, node: Node) -> bool {
+  let flags = all_flags_of(tree, node) & NODE_BLOCK_SCOPED;
+  return flags != 0 && flags != NODE_LET;
+}
+
+fn is_simple_value(c: &mut Checker, value: Node) -> bool {
+  let kind = c.tree.kind(value);
+  if kind == SyntaxKind::TrueKeyword || kind == SyntaxKind::FalseKeyword || kind == SyntaxKind::BigIntLiteral || is_text_or_number(&c.tree, value) {
+    return true;
+  }
+  if kind == SyntaxKind::PrefixUnaryExpression {
+    return c.tree.token(value) == SyntaxKind::MinusToken && c.tree.is(c.tree.operand(value), SyntaxKind::BigIntLiteral);
+  }
+  let is_member = kind == SyntaxKind::PropertyAccessExpression || kind == SyntaxKind::ElementAccessExpression && is_text_or_number(&c.tree, c.tree.argument_expression(value)) && is_dotted_name(&c.tree, c.tree.expression(value));
+  if !is_member {
+    return false;
+  }
+  let t = check_expression_cached(c, value);
+  return c.types.is(t, TYPE_ENUM_LIKE);
+}
+
+fn is_text_or_number(tree: &Tree, node: Node) -> bool {
+  if is_string_or_number(tree.kind(node)) {
+    return true;
+  }
+  return tree.is(node, SyntaxKind::PrefixUnaryExpression) && tree.token(node) == SyntaxKind::MinusToken && tree.is(tree.operand(node), SyntaxKind::NumericLiteral);
+}
+
+// Object literals.
+
+const HAS_GETTER: i32 = 1;
+const HAS_SETTER: i32 = 2;
+const HAS_ACCESSORS: i32 = 3;
+const HAS_VALUE: i32 = 4;
+const HAS_METHOD: i32 = 8;
+
+/// Checks the members of `{ .. }`. With `is_pattern` something is assigned to it.
+pub fn check_object_literal_grammar(c: &mut Checker, node: Node, is_pattern: bool) -> bool {
+  let mut seen = HashMap<Name, i32>::new();
+  for member in c.tree.nodes_of(c.tree.properties(node)) {
+    if c.tree.is(member, SyntaxKind::SpreadAssignment) {
+      let value = c.tree.expression(member);
+      let inner = c.tree.kind(skip_parentheses(&c.tree, value));
+      if is_pattern && (inner == SyntaxKind::ArrayLiteralExpression || inner == SyntaxKind::ObjectLiteralExpression) {
+        return grammar_error(c, value, Message::A_rest_element_cannot_contain_a_binding_pattern);
+      }
+      continue;
+    }
+    check_object_member_grammar(c, member, is_pattern);
+    if !is_pattern && is_repeated_member(c, member, &mut seen) {
+      return true;
+    }
+  }
+  return false;
+}
+
+fn check_object_member_grammar(c: &mut Checker, member: Node, is_pattern: bool) -> void {
+  let name = c.tree.name(member);
+  let kind = c.tree.kind(member);
+  check_computed_name_grammar(c, name);
+  if kind == SyntaxKind::ShorthandPropertyAssignment && !is_pattern && c.tree.object_assignment_initializer(member).exists() {
+    // This names the last thing before the value, which is the `=`.
+    let equals = c.tree.equals_token(member);
+    grammar_error_at_token(c, if equals.exists() {
+      equals
+    } else {
+      name
+    }, Message::Did_you_mean_to_use_a_Colon_An_can_only_follow_a_property_name_when_the_containing_object_literal_is_part_of_a_destructuring_pattern);
+  }
+  if c.tree.is(name, SyntaxKind::PrivateIdentifier) {
+    grammar_error(c, name, Message::Private_identifiers_are_not_allowed_outside_class_bodies);
+  }
+  for modifier in c.tree.nodes_of(c.tree.modifiers(member)) {
+    let word = c.tree.kind(modifier);
+    let is_fine = word == SyntaxKind::Decorator || word == SyntaxKind::AsyncKeyword && kind == SyntaxKind::MethodDeclaration;
+    if !is_fine {
+      grammar_error1(c, modifier, Message::X_0_modifier_cannot_be_used_here);
+    }
+  }
+  if kind == SyntaxKind::PropertyAssignment || kind == SyntaxKind::ShorthandPropertyAssignment {
+    has_wrong_exclamation_mark(c, member, Message::A_definite_assignment_assertion_is_not_permitted_in_this_context);
+    has_wrong_question_mark(c, member, Message::An_object_member_cannot_be_declared_optional);
+    if c.tree.is(name, SyntaxKind::BigIntLiteral) {
+      error(c, name, Message::A_bigint_literal_cannot_be_used_as_a_property_name);
+    }
+  }
+}
+
+fn member_meaning(kind: SyntaxKind) -> i32 {
+  return match kind {
+    SyntaxKind::MethodDeclaration => {
+      HAS_METHOD
+    },
+    SyntaxKind::GetAccessor => {
+      HAS_GETTER
+    },
+    SyntaxKind::SetAccessor => {
+      HAS_SETTER
+    },
+    _ => {
+      HAS_VALUE
+    },
+  };
+}
+
+// Reports a second member with the same name. It gives true when the rest is not looked at.
+fn is_repeated_member(c: &mut Checker, member: Node, seen: &mut HashMap<Name, i32>) -> bool {
+  let node = c.tree.name(member);
+  let name = known_name_of(c, node);
+  if name.is(NAME_FOR_MISSING) {
+    return false;
+  }
+  let meaning = member_meaning(c.tree.kind(member));
+  let before = match seen.get(&name) {
+    Option::Some(found) => {
+      *found
+    },
+    Option::None => {
+      0
+    },
+  };
+  if before == 0 {
+    seen.insert(name, meaning);
+    return false;
+  }
+  if meaning == HAS_METHOD && before == HAS_METHOD {
+    grammar_error1(c, node, Message::Duplicate_identifier_0);
+    return false;
+  }
+  if meaning == HAS_VALUE && before == HAS_VALUE {
+    grammar_error1(c, node, Message::An_object_literal_cannot_have_multiple_properties_with_the_same_name);
+    return false;
+  }
+  if meaning & HAS_ACCESSORS == 0 || before & HAS_ACCESSORS == 0 {
+    return grammar_error(c, node, Message::An_object_literal_cannot_have_property_and_accessor_with_the_same_name);
+  }
+  if before == HAS_ACCESSORS || before == meaning {
+    return grammar_error(c, node, Message::An_object_literal_cannot_have_multiple_get_Slashset_accessors_with_the_same_name);
+  }
+  seen.insert(name, before | meaning);
+  return false;
+}
+
+/// The name of a property, also when it is `[a]` with a constant `a`. It is `NAME_FOR_MISSING` when only
+/// the running program knows it.
+fn known_name_of(c: &mut Checker, node: Node) -> Name {
+  let written = text_of_property_name(c, node);
+  if !written.is(NAME_FOR_MISSING) {
+    return written;
+  }
+  let t = type_of_expression(c, c.tree.expression(node));
+  return if can_name_property(c, t) { property_name_of(c, t) } else { written };
+}

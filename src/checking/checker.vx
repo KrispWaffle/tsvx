@@ -17,9 +17,15 @@ import tsvx::binding::node_tables;
 import tsvx::binding::symbols;
 import tsvx::checking::comparison;
 import tsvx::checking::constants;
+import tsvx::checking::contextual_types;
 import tsvx::checking::find_name;
+import tsvx::checking::flow_types;
 import tsvx::checking::inference;
+import tsvx::checking::iterations;
+import tsvx::checking::jsx_names;
 import tsvx::checking::late_members;
+import tsvx::checking::members;
+import tsvx::checking::missing_properties;
 import tsvx::checking::resolve_alias;
 import tsvx::checking::resolve_name;
 import tsvx::checking::variances;
@@ -104,6 +110,9 @@ pub struct Resolving {
 }
 
 impl Copy for Resolving {}
+
+/// How many types can be written inside of each other, because writing one finds errors in another one.
+pub const DEEPEST_WRITING : i32 = 2;
 
 pub struct Checker {
   // The files as they were read, for what does not depend on the tables below.
@@ -275,6 +284,8 @@ pub struct Checker {
   pub pattern_targets: Scope,
   // What the checker is finding out right now, to notice when something depends on itself.
   pub resolutions: Vec<Resolving>,
+  // The calls whose signature is being chosen.
+  pub open_calls: Vec<Node>,
   pub resolution_start: i32,
   // The types of which it is making instances, and the mappers for those.
   pub instantiating: Vec<Type>,
@@ -285,6 +296,8 @@ pub struct Checker {
   pub conditional_depth: i32,
   // How many types are being written for messages, one because of another.
   pub writing_depth: i32,
+  // The classes and interfaces whose members are being put together.
+  pub resolving_objects: Vec<ResolvingObject>,
   // The comparisons of types that are going on, which start at 1, and records that are not in use.
   pub runs: Vec<Run>,
   pub run_count: i32,
@@ -309,6 +322,55 @@ pub struct Checker {
   pub contextual_patterns: Vec<Node>,
   // The pattern that a type was made for.
   pub type_patterns: Links<Node>,
+  // The types that are expected of the expressions that are being checked, and the searches for type
+  // arguments that they take part in.
+  pub expected_types: Vec<ExpectedType>,
+  pub inference_places: Vec<InferencePlace>,
+  // The types that expressions have when nothing is expected of them.
+  pub context_free_types: Links<Type>,
+  // The type of an argument that is not written in the code, and the declaration that gives it a name.
+  pub made_argument_types: Links<Type>,
+  pub made_argument_labels: Links<Node>,
+  // The types whose promises are being looked up, one because of another.
+  pub awaiting: Vec<Type>,
+  // What is left to check in each file: bodies of functions, and places whose names may be unused.
+  pub waiting: Vec<Vec<Node>>,
+  // What the options and each file say about the functions for JSX.
+  pub jsx_of_program: JsxOfProgram,
+  pub jsx_of_files: Vec<JsxOfFile>,
+  pub names_to_check: Vec<Vec<Node>>,
+  // Declarations whose names the helpers for older versions of JavaScript use, and names such as
+  // `{ a: b }` in types.
+  pub names_of_helpers: Vec<Node>,
+  // Errors that wait for the end of the file. Their texts need the whole type, which would lead to a
+  // circle while the type is being found out.
+  pub missing_properties: Vec<MissingProperty>,
+  pub not_iterable: Vec<NotIterable>,
+  pub renamed_in_types: Vec<Node>,
+  // Whether the statement that is being checked never runs.
+  pub is_in_unreachable: bool,
+  // The names of the library for loops, for `for` and for `for await`, and the answers about loops.
+  pub iteration_libraries: Vec<IterationLibrary>,
+  pub iterations: Vec<IterationTypes>,
+  // Searches through the flow of control: how many there were, and whether the last one was so long that no
+  // others are made.
+  pub flow_searches: i32,
+  pub is_flow_given_up: bool,
+  // The types at places that several ways lead through, for the searches that are going on.
+  pub shared_flows: Vec<SharedFlow>,
+  // The loops that they are going around, and where those start that count now.
+  pub flow_loops: Vec<OpenLoop>,
+  pub flow_loop_start: i32,
+  // The types that are kept belong to one of these generations, and are only good for that one.
+  pub flow_generation: i32,
+  pub last_flow_generation: i32,
+  // The last step that was asked for, and whether it can be reached.
+  pub last_flow: Flow,
+  pub is_last_flow_reachable: bool,
+  // How deep constants with conditions are nested that are being looked into.
+  pub constant_depth: i32,
+  // The symbols whose written types are being looked up, one because of another.
+  pub open_written_types: Vec<Symbol>,
   // The statement or expression that is being checked.
   pub current_node: Node,
   // `COMPARED_..` flags for whether the last answers say something about all instances of a type.
@@ -317,8 +379,14 @@ pub struct Checker {
 
 /// The tables of a checker for the program, before it knows anything about it.
 pkg fn empty_checker(program: Program) -> Checker {
-  let whole = put_together(&program);
+  let mut whole = put_together(&program);
   let options = program.options;
+  let jsx_of_program = JsxOfProgram::of(&JsxNames::of(&program.settings), &mut whole.names);
+  let mut jsx_of_files = Vec<JsxOfFile>::new();
+  for i in 0..program.files.len() {
+    let file = program.files.get_ref(i);
+    jsx_of_files.push(JsxOfFile::of(&file.text, &file.bound.file.comments, &mut whole.names));
+  }
   let none = Type::none();
   return Checker {
     program: program,
@@ -485,6 +553,7 @@ pkg fn empty_checker(program: Program) -> Checker {
     pattern_additions: Scope::none(),
     pattern_targets: Scope::none(),
     resolutions: Vec<Resolving>::new(),
+    open_calls: Vec<Node>::new(),
     resolution_start: 0,
     instantiating: Vec<Type>::new(),
     instantiation_count: 0,
@@ -492,6 +561,7 @@ pkg fn empty_checker(program: Program) -> Checker {
     active_mapper_count: 0,
     conditional_depth: 0,
     writing_depth: 0,
+    resolving_objects: Vec<ResolvingObject>::new(),
     runs: Vec<Run>::new(),
     run_count: 0,
     inference_contexts: started(no_inference_record()),
@@ -506,6 +576,34 @@ pkg fn empty_checker(program: Program) -> Checker {
     variance_start: 0,
     contextual_patterns: Vec<Node>::new(),
     type_patterns: Links<Node>::new(Node::none()),
+    expected_types: Vec<ExpectedType>::new(),
+    inference_places: Vec<InferencePlace>::new(),
+    context_free_types: Links<Type>::new(none),
+    made_argument_types: Links<Type>::new(none),
+    made_argument_labels: Links<Node>::new(Node::none()),
+    awaiting: Vec<Type>::new(),
+    waiting: Vec<Vec<Node>>::new(),
+    jsx_of_program: jsx_of_program,
+    jsx_of_files: jsx_of_files,
+    names_to_check: Vec<Vec<Node>>::new(),
+    names_of_helpers: Vec<Node>::new(),
+    missing_properties: Vec<MissingProperty>::new(),
+    not_iterable: Vec<NotIterable>::new(),
+    renamed_in_types: Vec<Node>::new(),
+    is_in_unreachable: false,
+    iteration_libraries: Vec<IterationLibrary>::new(),
+    iterations: Vec<IterationTypes>::new(),
+    flow_searches: 0,
+    is_flow_given_up: false,
+    shared_flows: Vec<SharedFlow>::new(),
+    flow_loops: Vec<OpenLoop>::new(),
+    flow_loop_start: 0,
+    flow_generation: 0,
+    last_flow_generation: 0,
+    last_flow: Flow::none(),
+    is_last_flow_reachable: false,
+    constant_depth: 0,
+    open_written_types: Vec<Symbol>::new(),
     current_node: Node::none(),
     reliability: 0
   };

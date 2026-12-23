@@ -1,0 +1,896 @@
+// The values that `for`, `...`, `yield*` and patterns such as `[a, b]` take out of an object, and what
+// generators give and take.
+import core::marker;
+import core::option;
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::arrays;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::each_type;
+import tsvx::checking::facts_of_types;
+import tsvx::checking::global_types;
+import tsvx::checking::index_infos;
+import tsvx::checking::intersections;
+import tsvx::checking::late_members;
+import tsvx::checking::mappers;
+import tsvx::checking::parameters;
+import tsvx::checking::promises;
+import tsvx::checking::properties;
+import tsvx::checking::reduced_types;
+import tsvx::checking::relations;
+import tsvx::checking::signatures;
+import tsvx::checking::symbol_types;
+import tsvx::checking::type_references;
+import tsvx::checking::type_text;
+import tsvx::checking::unions;
+import tsvx::diagnostics::diagnostic;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::kind;
+import tsvx::syntax::known_names;
+import tsvx::syntax::tree;
+import tsvx::text::bytes;
+import tsvx::text::names;
+import tsvx::types::cache;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+import tsvx::types::relation;
+import tsvx::types::type_facts;
+import tsvx::types::type_flags;
+
+/// The types of an iterator, each of which can be none.
+pub struct IterationTypes {
+  // The values, the result at the end, and what `next` takes.
+  pub given: Type,
+  pub result: Type,
+  pub sent: Type,
+}
+
+impl Copy for IterationTypes {}
+
+impl IterationTypes {
+  pub fn none() -> IterationTypes {
+    return IterationTypes {
+      given: Type::none(),
+      result: Type::none(),
+      sent: Type::none()
+    };
+  }
+
+  pub fn all(t: Type) -> IterationTypes {
+    return IterationTypes { given: t, result: t, sent: t };
+  }
+
+  pub fn exist(self: IterationTypes) -> bool {
+    return self.given.exists() || self.result.exists() || self.sent.exists();
+  }
+}
+
+/// The types of the library for iterators, or for async ones.
+pub struct IterationLibrary {
+  is_async: bool,
+  iterator: Type,
+  iterable: Type,
+  iterable_iterator: Type,
+  iterator_object: Type,
+  generator: Type,
+  // Those of arrays, maps and so on, which only have a type parameter for the values.
+  first_builtin: Type,
+  second_builtin: Type,
+  third_builtin: Type,
+  fourth_builtin: Type,
+}
+
+impl Copy for IterationLibrary {}
+
+fn find_library(c: &mut Checker, is_async: bool) -> IterationLibrary {
+  if is_async {
+    return IterationLibrary {
+      is_async: true,
+      iterator: library_generic(c, "AsyncIterator", 3),
+      iterable: library_generic(c, "AsyncIterable", 3),
+      iterable_iterator: library_generic(c, "AsyncIterableIterator", 3),
+      iterator_object: library_generic(c, "AsyncIteratorObject", 3),
+      generator: library_generic(c, "AsyncGenerator", 3),
+      first_builtin: library_generic(c, "ReadableStreamAsyncIterator", 1),
+      second_builtin: Type::none(),
+      third_builtin: Type::none(),
+      fourth_builtin: Type::none()
+    };
+  }
+  return IterationLibrary {
+    is_async: false,
+    iterator: library_generic(c, "Iterator", 3),
+    iterable: library_generic(c, "Iterable", 3),
+    iterable_iterator: library_generic(c, "IterableIterator", 3),
+    iterator_object: library_generic(c, "IteratorObject", 3),
+    generator: library_generic(c, "Generator", 3),
+    first_builtin: library_generic(c, "ArrayIterator", 1),
+    second_builtin: library_generic(c, "MapIterator", 1),
+    third_builtin: library_generic(c, "SetIterator", 1),
+    fourth_builtin: library_generic(c, "StringIterator", 1)
+  };
+}
+
+fn library_for(c: &mut Checker, is_async: bool) -> IterationLibrary {
+  if c.iteration_libraries.is_empty() {
+    let plain = find_library(c, false);
+    let waiting = find_library(c, true);
+    c.iteration_libraries.push(plain);
+    c.iteration_libraries.push(waiting);
+  }
+  return c.iteration_libraries[if is_async {
+    1
+  } else {
+    0
+  }];
+}
+
+impl IterationLibrary {
+  fn is_builtin(self: &IterationLibrary, target: Type) -> bool {
+    return target == self.first_builtin || target == self.second_builtin || target == self.third_builtin || target == self.fourth_builtin;
+  }
+
+  fn message_for_missing_next(self: &IterationLibrary) -> Message {
+    return if self.is_async {
+      Message::An_async_iterator_must_have_a_next_method
+    } else {
+      Message::An_iterator_must_have_a_next_method
+    };
+  }
+
+  fn message_for_no_method(self: &IterationLibrary) -> Message {
+    return if self.is_async {
+      Message::The_0_property_of_an_async_iterator_must_be_a_method
+    } else {
+      Message::The_0_property_of_an_iterator_must_be_a_method
+    };
+  }
+
+  fn message_for_no_value(self: &IterationLibrary) -> Message {
+    return if self.is_async {
+      Message::The_type_returned_by_the_0_method_of_an_async_iterator_must_be_a_promise_for_a_type_with_a_value_property
+    } else {
+      Message::The_type_returned_by_the_0_method_of_an_iterator_must_have_a_value_property
+    };
+  }
+}
+
+// What an async iterator gives is awaited. It is none for something that can not be.
+fn settled(c: &mut Checker, library: &IterationLibrary, t: Type, node: Node) -> Type {
+  if !library.is_async {
+    return t;
+  }
+  let message = Message::Type_of_await_operand_must_either_be_a_valid_promise_or_must_not_contain_a_callable_then_member;
+  return awaited_type_at(c, t, AwaitPlace::at(node, message));
+}
+
+fn or_any(c: &Checker, t: Type) -> Type {
+  return if t.exists() { t } else { c.any_type };
+}
+
+// Values.
+
+/// The type of the values in an object of type `t`, or `any` with a report. `sent` is what `next` of its
+/// iterator gets.
+pub fn check_iterated_type(c: &mut Checker, how: i32, t: Type, sent: Type, node: Node) -> Type {
+  if c.types.is(t, TYPE_ANY) {
+    return t;
+  }
+  let given = iterated_type(c, how, t, sent, node, true);
+  return or_any(c, given);
+}
+
+/// The type of the values in an object of type `t`, or none. `how` are `ITERATION_..` flags.
+pub fn iterated_type(
+  c: &mut Checker,
+  how: i32,
+  t: Type,
+  sent: Type,
+  node: Node,
+  checks_sent: bool
+) -> Type {
+  let is_async = how & ITERATION_ASYNC != 0;
+  if t == c.never_type {
+    if node.exists() {
+      report_not_iterable(c, node, t, is_async);
+    }
+    return Type::none();
+  }
+  let has_iterables = library_for(c, false).iterable != c.empty_generic_type;
+  if has_iterables || is_async {
+    let types = iteration_types_of(c, t, how, if has_iterables { node } else { Node::none() });
+    if checks_sent && types.sent.exists() {
+      check_sent_type(c, how, sent, types.sent, node);
+    }
+    if types.given.exists() {
+      return maybe_missing_value(c, how, types.given);
+    }
+    if has_iterables {
+      return types.given;
+    }
+  }
+  return type_of_array_values(c, how, t, node);
+}
+
+fn check_sent_type(c: &mut Checker, how: i32, sent: Type, wanted: Type, node: Node) -> void {
+  let message = if how & ITERATION_OF_FOR != 0 {
+    Message::Cannot_iterate_value_because_the_next_method_of_its_iterator_expects_type_1_but_for_of_will_always_send_0
+  } else if how & ITERATION_OF_SPREAD != 0 {
+    Message::Cannot_iterate_value_because_the_next_method_of_its_iterator_expects_type_1_but_array_spread_will_always_send_0
+  } else if how & ITERATION_OF_PATTERN != 0 {
+    Message::Cannot_iterate_value_because_the_next_method_of_its_iterator_expects_type_1_but_array_destructuring_will_always_send_0
+  } else {
+    Message::Cannot_delegate_iteration_to_value_because_the_next_method_of_its_iterator_expects_type_1_but_the_containing_generator_will_always_send_0
+  };
+  if how & (ITERATION_OF_FOR | ITERATION_OF_SPREAD | ITERATION_OF_PATTERN | ITERATION_OF_YIELD) != 0 {
+    check_assignable_with(c, sent, wanted, node, message);
+  }
+}
+
+/// The type with `undefined` if the options say that an index can be wrong.
+pub fn with_unchecked_undefined(c: &mut Checker, t: Type) -> Type {
+  if !t.exists() || !c.no_unchecked_indexed_access {
+    return t;
+  }
+  return union_of_two(c, t, c.missing_type);
+}
+
+fn maybe_missing_value(c: &mut Checker, how: i32, t: Type) -> Type {
+  return if how & ITERATION_POSSIBLY_OUT_OF_BOUNDS != 0 {
+    with_unchecked_undefined(c, t)
+  } else {
+    t
+  };
+}
+
+// Without iterators in the library, only arrays and texts have values.
+fn type_of_array_values(c: &mut Checker, how: i32, t: Type, node: Node) -> Type {
+  let mut array = t;
+  if how & ITERATION_TEXT != 0 {
+    array = filter_type(c, t, |k: &mut Checker, part: Type| !k.types.is(part, TYPE_STRING_LIKE));
+  }
+  let has_text = array != t;
+  let string_type = c.string_type;
+  if has_text && c.types.is(array, TYPE_NEVER) {
+    return maybe_missing_value(c, how, string_type);
+  }
+  if !is_array_like_type(c, array) {
+    if node.exists() {
+      report_no_array(c, how, t, array, how & ITERATION_TEXT != 0 && !has_text, node);
+    }
+    return if has_text { maybe_missing_value(c, how, string_type) } else { Type::none() };
+  }
+  let element = type_of_index(c, array, c.number_type);
+  if !has_text || !element.exists() {
+    return maybe_missing_value(c, how, element);
+  }
+  if c.types.is(element, TYPE_STRING_LIKE) && !c.no_unchecked_indexed_access {
+    return string_type;
+  }
+  let mut types = both_types(element, string_type);
+  if c.no_unchecked_indexed_access && how & ITERATION_POSSIBLY_OUT_OF_BOUNDS != 0 {
+    types.push(c.undefined_type);
+  }
+  return union_with(c, &types, REDUCE_SUBTYPES, TypeAlias::none(), Type::none());
+}
+
+fn report_no_array(
+  c: &mut Checker,
+  how: i32,
+  t: Type,
+  array: Type,
+  takes_text: bool,
+  node: Node
+) -> void {
+  let given = iteration_types_of(c, t, how, Node::none()).given;
+  let symbol = c.types.symbol(t);
+  let needs_library = Message::Type_0_can_only_be_iterated_through_when_using_the_downlevelIteration_flag_or_with_a_target_of_es2015_or_higher;
+  let is_known = symbol.exists() && is_iterable_of_library(&text_of(c, c.symbols.name(symbol)));
+  let message = if given.exists() || is_known {
+    needs_library
+  } else if takes_text {
+    Message::Type_0_is_not_an_array_type_or_a_string_type
+  } else {
+    Message::Type_0_is_not_an_array_type
+  };
+  let misses_await = !given.exists() && awaited_type_of_promise(c, array).exists();
+  let text = type_text(c, array);
+  let report = error1(c, node, message, text);
+  if misses_await {
+    suggest_await(c, report, node);
+  }
+}
+
+fn is_iterable_of_library(name: &Vec<u8>) -> bool {
+  return is_text(name, "Float32Array") || is_text(name, "Float64Array") || is_text(name, "Int16Array") || is_text(name, "Int32Array") || is_text(name, "Int8Array") || is_text(name, "NodeList") || is_text(name, "Uint16Array") || is_text(name, "Uint32Array") || is_text(name, "Uint8Array") || is_text(name, "Uint8ClampedArray");
+}
+
+pub fn suggest_await(c: &mut Checker, report: ErrorNumber, node: Node) -> void {
+  relate(c, report, node, Message::Did_you_forget_to_use_await, Vec<Vec<u8>>::new());
+}
+
+/// An error that `report_not_iterables` reports.
+pub struct NotIterable {
+  node: Node,
+  t: Type,
+  is_async: bool,
+  reasons: Vec<Diagnostic>,
+}
+
+fn note_not_iterable(
+  c: &mut Checker,
+  node: Node,
+  t: Type,
+  is_async: bool,
+  reasons: Vec<Diagnostic>
+) -> void {
+  c.not_iterable.push(NotIterable {
+    node: node,
+    t: t,
+    is_async: is_async,
+    reasons: reasons
+  });
+}
+
+/// Reports, after everything in the file, the values that nothing can go through.
+pub fn report_not_iterables(c: &mut Checker) -> void {
+  // Writing the types can find more of them, which are not reported.
+  for i in 0..c.not_iterable.len() {
+    let found = c.not_iterable.get_ref(i);
+    let node = found.node;
+    let t = found.t;
+    let is_async = found.is_async;
+    let count = found.reasons.len();
+    let report = report_not_iterable(c, node, t, is_async);
+    for k in 0..count {
+      let reason = reason_of(c, i, k);
+      relate_error(c, report, reason);
+    }
+  }
+  c.not_iterable.clear();
+}
+
+fn reason_of(c: &Checker, index: i32, reason: i32) -> Diagnostic {
+  return c.not_iterable.get_ref(index).reasons.get_ref(reason).copy();
+}
+
+fn report_not_iterable(c: &mut Checker, node: Node, t: Type, is_async: bool) -> ErrorNumber {
+  let message = if is_async {
+    Message::Type_0_must_have_a_Symbol_asyncIterator_method_that_returns_an_async_iterator
+  } else {
+    Message::Type_0_must_have_a_Symbol_iterator_method_that_returns_an_iterator
+  };
+  let misses_await = awaited_type_of_promise(c, t).exists() || !is_async && is_async_in_for(c, node, t);
+  let text = type_text(c, t);
+  let report = error1(c, node, message, text);
+  if misses_await {
+    suggest_await(c, report, node);
+  }
+  return report;
+}
+
+// Whether `for await` would go through the values.
+fn is_async_in_for(c: &mut Checker, node: Node, t: Type) -> bool {
+  let around = c.tree.parent(node);
+  if !c.tree.is(around, SyntaxKind::ForOfStatement) || c.tree.expression(around) != node {
+    return false;
+  }
+  let iterable = library_for(c, true).iterable;
+  if iterable == c.empty_generic_type {
+    return false;
+  }
+  let any = c.any_type;
+  let wanted = three_arguments(c, iterable, IterationTypes::all(any));
+  return is_type_assignable_to(c, t, wanted);
+}
+
+fn three_arguments(c: &mut Checker, target: Type, types: IterationTypes) -> Type {
+  let mut arguments = Vec<Type>::with_capacity(3);
+  arguments.push(types.given);
+  arguments.push(types.result);
+  arguments.push(types.sent);
+  return global_reference_with(c, target, &arguments);
+}
+
+// Iterables.
+
+/// What an object gives when something goes through it.
+pub fn iteration_types_of(c: &mut Checker, original: Type, how: i32, node: Node) -> IterationTypes {
+  let t = reduced_type(c, original);
+  if c.types.is(t, TYPE_ANY) {
+    return IterationTypes::all(c.any_type);
+  }
+  let key = key1(CACHED_ITERATION + (how & ITERATION_CACHED), t);
+  let known = c.cache.number(key);
+  let is_known = c.cache.has(key);
+  if is_known && (!node.exists() || c.iterations[known].exist()) {
+    return c.iterations[known];
+  }
+  let types = find_iteration_types(c, t, how, node);
+  if !is_known {
+    let number = c.iterations.len();
+    c.iterations.push(types);
+    c.cache.put_number(key, number);
+  }
+  return types;
+}
+
+fn find_iteration_types(c: &mut Checker, t: Type, how: i32, node: Node) -> IterationTypes {
+  let is_async = how & ITERATION_ASYNC != 0;
+  if c.types.is(t, TYPE_UNION) {
+    let mut all = Vec<IterationTypes>::new();
+    for part in members_of(c, t).iter() {
+      let types = find_iteration_types(c, *part, how, Node::none());
+      if !types.exist() {
+        if node.exists() {
+          note_not_iterable(c, node, t, is_async, Vec<Diagnostic>::new());
+        }
+        return types;
+      }
+      all.push(types);
+    }
+    return combined_iteration_types(c, &all);
+  }
+  let mut errors = Vec<Diagnostic>::new();
+  if is_async {
+    let quick = types_of_library_iterable(c, t, true);
+    if quick.exist() {
+      return if how & ITERATION_OF_FOR != 0 {
+        awaited_iteration_types(c, quick, node)
+      } else {
+        quick
+      };
+    }
+    let types = types_of_iterator_method(c, t, true, node, &mut errors);
+    if types.exist() {
+      add_errors(c, &errors);
+      return types;
+    }
+  }
+  if how & ITERATION_SYNC != 0 {
+    let mut types = types_of_library_iterable(c, t, false);
+    if !types.exist() {
+      types = types_of_iterator_method(c, t, false, node, &mut errors);
+      if types.exist() {
+        add_errors(c, &errors);
+      }
+    }
+    if types.exist() {
+      return if is_async { awaited_iteration_types(c, types, node) } else { types };
+    }
+  }
+  if node.exists() {
+    note_not_iterable(c, node, t, is_async, errors);
+  }
+  return IterationTypes::none();
+}
+
+fn combined_iteration_types(c: &mut Checker, all: &Vec<IterationTypes>) -> IterationTypes {
+  let mut given = Vec<Type>::new();
+  let mut results = Vec<Type>::new();
+  let mut sent = Vec<Type>::new();
+  for types in all.iter() {
+    if types.given.exists() {
+      given.push(types.given);
+    }
+    if types.result.exists() {
+      results.push(types.result);
+    }
+    if types.sent.exists() {
+      sent.push(types.sent);
+    }
+  }
+  return IterationTypes {
+    given: union_or_none(c, &given),
+    result: union_or_none(c, &results),
+    sent: union_or_none(c, &sent)
+  };
+}
+
+fn union_or_none(c: &mut Checker, types: &Vec<Type>) -> Type {
+  return if types.is_empty() { Type::none() } else { union_type(c, types) };
+}
+
+// `for await` also takes the values of a plain iterable, and awaits each of them.
+fn awaited_iteration_types(c: &mut Checker, types: IterationTypes, node: Node) -> IterationTypes {
+  let any = c.any_type;
+  if types.given == any && types.result == any && types.sent == any {
+    return types;
+  }
+  let message = AwaitPlace::nowhere().message;
+  let given = awaited_type_at(c, types.given, AwaitPlace::at(node, message));
+  let result = awaited_type_at(c, types.result, AwaitPlace::at(node, message));
+  return IterationTypes {
+    given: or_any(c, given),
+    result: or_any(c, result),
+    sent: types.sent
+  };
+}
+
+// Instances of the types that the library has for this.
+fn types_of_library_iterable(c: &mut Checker, t: Type, is_async: bool) -> IterationTypes {
+  let library = library_for(c, is_async);
+  let iterable = library.iterable;
+  return types_in_library(c, t, &library, iterable);
+}
+
+fn types_in_library(
+  c: &mut Checker,
+  t: Type,
+  library: &IterationLibrary,
+  also: Type
+) -> IterationTypes {
+  if !c.types.is_object(t, OBJECT_REFERENCE) {
+    return IterationTypes::none();
+  }
+  let target = reference_target(c, t);
+  let has_three = target == also || target == library.iterator_object || target == library.iterable_iterator || target == library.generator;
+  if !has_three && !library.is_builtin(target) || target == c.empty_generic_type {
+    return IterationTypes::none();
+  }
+  let arguments = type_arguments_of(c, t);
+  let mut types = IterationTypes {
+    given: c.lists.at(arguments, 0),
+    result: if c.strict_builtin_iterator_return { c.undefined_type } else { c.any_type },
+    sent: c.unknown_type
+  };
+  if has_three {
+    types.result = c.lists.at(arguments, 1);
+    types.sent = c.lists.at(arguments, 2);
+  }
+  let given = settled(c, library, types.given, Node::none());
+  let result = settled(c, library, types.result, Node::none());
+  return IterationTypes {
+    given: if given.exists() { given } else { types.given },
+    result: if result.exists() { result } else { types.result },
+    sent: types.sent
+  };
+}
+
+// What `[Symbol.iterator]()` gives.
+fn types_of_iterator_method(
+  c: &mut Checker,
+  t: Type,
+  is_async: bool,
+  node: Node,
+  errors: &mut Vec<Diagnostic>
+) -> IterationTypes {
+  let library = library_for(c, is_async);
+  let name = name_of_known_symbol(c, if is_async { "asyncIterator" } else { "iterator" });
+  let method = property_of_type(c, t, name);
+  if !method.exists() || c.symbols.has_flag(method, SYMBOL_OPTIONAL) {
+    return IterationTypes::none();
+  }
+  let method_type = type_of_symbol(c, method);
+  if c.types.is(method_type, TYPE_ANY) {
+    return IterationTypes::all(c.any_type);
+  }
+  let signatures = signatures_of_type(c, method_type, false);
+  let mut results = Vec<Type>::new();
+  for signature in c.signature_lists.elements(signatures).iter() {
+    if least_arguments(c, *signature) == 0 {
+      results.push(return_type_of(c, *signature));
+    }
+  }
+  if !results.is_empty() {
+    let iterator = intersection_type(c, &results);
+    return types_of_iterator(c, iterator, &library, node, errors);
+  }
+  if node.exists() && !c.signature_lists.is_empty(signatures) {
+    let word = name_of(c, if is_async { "AsyncIterable" } else { "Iterable" });
+    let wanted = global_type(c, word, 3, true);
+    compare_and_explain(c, t, wanted, Relation::Assignable, node, Option<Message>::None, errors);
+  }
+  return IterationTypes::none();
+}
+
+// Iterators.
+
+fn types_of_iterator(
+  c: &mut Checker,
+  t: Type,
+  library: &IterationLibrary,
+  node: Node,
+  errors: &mut Vec<Diagnostic>
+) -> IterationTypes {
+  if c.types.is(t, TYPE_ANY) {
+    return IterationTypes::all(c.any_type);
+  }
+  let quick = types_in_library(c, t, library, library.iterator);
+  if quick.exist() {
+    return quick;
+  }
+  let mut all = Vec<IterationTypes>::with_capacity(3);
+  all.push(types_of_method(c, t, library, IteratorMethod::Next, node, errors));
+  all.push(types_of_method(c, t, library, IteratorMethod::Return, node, errors));
+  all.push(types_of_method(c, t, library, IteratorMethod::Throw, node, errors));
+  return combined_iteration_types(c, &all);
+}
+
+enum IteratorMethod {
+  Next,
+  Return,
+  Throw,
+}
+
+impl Copy for IteratorMethod {}
+
+impl IteratorMethod {
+  fn word(self: IteratorMethod) -> *const i8 {
+    return match self {
+      IteratorMethod::Next => {
+        "next"
+      },
+      IteratorMethod::Return => {
+        "return"
+      },
+      IteratorMethod::Throw => {
+        "throw"
+      }
+    };
+  }
+
+  fn is_next(self: IteratorMethod) -> bool {
+    return match self {
+      IteratorMethod::Next => {
+        true
+      },
+      _ => {
+        false
+      }
+    };
+  }
+
+  fn is_throw(self: IteratorMethod) -> bool {
+    return match self {
+      IteratorMethod::Throw => {
+        true
+      },
+      _ => {
+        false
+      }
+    };
+  }
+}
+
+fn types_of_method(
+  c: &mut Checker,
+  t: Type,
+  library: &IterationLibrary,
+  which: IteratorMethod,
+  node: Node,
+  errors: &mut Vec<Diagnostic>
+) -> IterationTypes {
+  let name = name_of(c, which.word());
+  let method = property_of_type(c, t, name);
+  if !method.exists() && !which.is_next() {
+    return IterationTypes::none();
+  }
+  let method_type = type_of_iterator_method(c, method, which);
+  if c.types.is(method_type, TYPE_ANY) {
+    return IterationTypes::all(c.any_type);
+  }
+  let signatures = if method_type.exists() {
+    signatures_of_type(c, method_type, false)
+  } else {
+    SignatureList::none()
+  };
+  if c.signature_lists.is_empty(signatures) {
+    if node.exists() {
+      let message = if which.is_next() {
+        library.message_for_missing_next()
+      } else {
+        library.message_for_no_method()
+      };
+      errors.push(message_at(c, node, message, texts1(bytes_of(which.word()))));
+    }
+    return IterationTypes::none();
+  }
+  if c.signature_lists.count(signatures) == 1 {
+    let own = types_of_library_method(c, library, method_type, which);
+    if own.exist() {
+      return own;
+    }
+  }
+  return types_by_signatures(c, library, signatures, which, node, errors);
+}
+
+fn type_of_iterator_method(c: &mut Checker, method: Symbol, which: IteratorMethod) -> Type {
+  if !method.exists() || which.is_next() && c.symbols.has_flag(method, SYMBOL_OPTIONAL) {
+    return Type::none();
+  }
+  let t = type_of_symbol(c, method);
+  return if which.is_next() { t } else { type_with_facts(c, t, FACTS_NE_UNDEFINED_OR_NULL) };
+}
+
+// The method of `Generator` or `Iterator` itself: its types are the type arguments.
+fn types_of_library_method(
+  c: &mut Checker,
+  library: &IterationLibrary,
+  method: Type,
+  which: IteratorMethod
+) -> IterationTypes {
+  let symbol = c.types.symbol(method);
+  let name = name_of(c, which.word());
+  let mut owner = library.generator;
+  if !symbol.exists() || !is_member_named(c, owner, name, symbol) {
+    owner = library.iterator;
+    if !symbol.exists() || !is_member_named(c, owner, name, symbol) {
+      return IterationTypes::none();
+    }
+  }
+  let parameters = parameters_of(c, owner);
+  let mapper = c.types.mapper(method);
+  let given = mapped_type(c, parameters[0], mapper);
+  let result = mapped_type(c, parameters[1], mapper);
+  let sent = if which.is_next() { mapped_type(c, parameters[2], mapper) } else { Type::none() };
+  return IterationTypes { given: given, result: result, sent: sent };
+}
+
+fn is_member_named(c: &Checker, t: Type, name: Name, symbol: Symbol) -> bool {
+  let owner = c.types.symbol(t);
+  return owner.exists() && c.symbols.members(owner).exists() && c.symbols.find(c.symbols.members(owner), name) == symbol;
+}
+
+fn types_by_signatures(
+  c: &mut Checker,
+  library: &IterationLibrary,
+  signatures: SignatureList,
+  which: IteratorMethod,
+  node: Node,
+  errors: &mut Vec<Diagnostic>
+) -> IterationTypes {
+  let mut taken = Vec<Type>::new();
+  let mut returned = Vec<Type>::new();
+  for signature in c.signature_lists.elements(signatures).iter() {
+    let has_parameters = !c.symbol_lists.is_empty(c.types.signature(*signature).parameters);
+    if has_parameters && !which.is_throw() {
+      taken.push(type_at(c, *signature, 0));
+    }
+    returned.push(return_type_of(c, *signature));
+  }
+  let mut results = Vec<Type>::new();
+  let mut sent = Type::none();
+  if !which.is_throw() {
+    let argument = if taken.is_empty() { c.unknown_type } else { union_type(c, &taken) };
+    if which.is_next() {
+      sent = argument;
+    } else {
+      let value = settled(c, library, argument, node);
+      results.push(or_any(c, value));
+    }
+  }
+  let whole = intersection_type(c, &returned);
+  let step = settled(c, library, whole, node);
+  let types = types_of_iterator_result(c, or_any(c, step));
+  let mut given = types.given;
+  if types.exist() {
+    if types.result.exists() {
+      results.push(types.result);
+    }
+  } else {
+    if node.exists() {
+      errors.push(message_at(c, node, library.message_for_no_value(), texts1(bytes_of(which.word()))));
+    }
+    given = c.any_type;
+    results.push(c.any_type);
+  }
+  return IterationTypes {
+    given: given,
+    result: union_type(c, &results),
+    sent: sent
+  };
+}
+
+// The types of `value` in `{ value: T, done: false } | { value: R, done: true }`.
+fn types_of_iterator_result(c: &mut Checker, t: Type) -> IterationTypes {
+  if c.types.is(t, TYPE_ANY) {
+    return IterationTypes::all(c.any_type);
+  }
+  let mut types = IterationTypes::none();
+  let step = library_generic(c, "IteratorYieldResult", 1);
+  let end = library_generic(c, "IteratorReturnResult", 1);
+  if is_reference_to(c, t, step) {
+    let list = type_arguments_of(c, t);
+    types.given = c.lists.at(list, 0);
+    return types;
+  }
+  if is_reference_to(c, t, end) {
+    let list = type_arguments_of(c, t);
+    types.result = c.lists.at(list, 0);
+    return types;
+  }
+  let not_done = c.false_type;
+  let done = c.true_type;
+  types.given = value_when(c, t, not_done);
+  types.result = value_when(c, t, done);
+  if types.given.exists() && !types.result.exists() {
+    let nothing = c.void_type;
+    types.result = nothing;
+  }
+  return types;
+}
+
+fn value_when(c: &mut Checker, t: Type, done: Type) -> Type {
+  let name = name_of(c, "done");
+  let part = filter_type(
+    c,
+    t,
+    |k: &mut Checker, one: Type| {
+      let own = type_of_property(k, one, name);
+      return is_type_assignable_to(k, done, if own.exists() { own } else { k.false_type });
+    }
+  );
+  if part == c.never_type {
+    return Type::none();
+  }
+  let value = name_of(c, "value");
+  return type_of_property(c, part, value);
+}
+
+// Generators.
+
+/// What a generator with this return type gives and takes.
+pub fn iteration_types_of_generator(c: &mut Checker, t: Type, is_async: bool) -> IterationTypes {
+  if c.types.is(t, TYPE_ANY) {
+    return IterationTypes::all(c.any_type);
+  }
+  let how = if is_async { ITERATION_ASYNC } else { ITERATION_SYNC };
+  let types = iteration_types_of(c, t, how, Node::none());
+  if types.exist() {
+    return types;
+  }
+  let library = library_for(c, is_async);
+  let mut errors = Vec<Diagnostic>::new();
+  return types_of_iterator(c, t, &library, Node::none(), &mut errors);
+}
+
+/// The same, or nothing for `any`.
+pub fn iteration_types_unless_any(c: &mut Checker, t: Type, is_async: bool) -> IterationTypes {
+  if c.types.is(t, TYPE_ANY) {
+    return IterationTypes::none();
+  }
+  return iteration_types_of_generator(c, t, is_async);
+}
+
+/// `Generator<given, result, sent>`, or the type that the library has instead.
+pub fn generator_type(c: &mut Checker, types: IterationTypes, is_async: bool) -> Type {
+  let library = library_for(c, is_async);
+  let given = settled(c, &library, types.given, Node::none());
+  let result = settled(c, &library, types.result, Node::none());
+  let all = IterationTypes {
+    given: if given.exists() { given } else { c.unknown_type },
+    result: if result.exists() { result } else { c.unknown_type },
+    sent: types.sent
+  };
+  if library.generator != c.empty_generic_type {
+    return three_arguments(c, library.generator, all);
+  }
+  if library.iterable_iterator != c.empty_generic_type {
+    return three_arguments(c, library.iterable_iterator, all);
+  }
+  let name = name_of(c, if is_async { "AsyncIterableIterator" } else { "IterableIterator" });
+  global_type(c, name, 3, true);
+  return c.empty_object_type;
+}
+
+/// The name of the property `[Symbol.word]`.
+pub fn name_of_known_symbol(c: &mut Checker, word: *const i8) -> Name {
+  let constructor = name_of(c, "Symbol");
+  let symbol = global_value(c, constructor, false);
+  if symbol.exists() {
+    let t = type_of_symbol(c, symbol);
+    let name = name_of(c, word);
+    let unique = type_of_property(c, t, name);
+    if unique.exists() && can_name_property(c, unique) {
+      return property_name_of(c, unique);
+    }
+  }
+  let mut text = Vec<u8>::new();
+  text.push(MADE_UP_NAME_MARK as u8);
+  text.push(64u8);
+  push_all(&mut text, &bytes_of(word));
+  return c.names.intern_all(&text);
+}

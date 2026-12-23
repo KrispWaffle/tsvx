@@ -1,0 +1,495 @@
+// Messages about members that do not exist, and about members that this code can not use.
+import core::option;
+import std::string;
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::access_errors;
+import tsvx::checking::arrays;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::class_bases;
+import tsvx::checking::constraints;
+import tsvx::checking::contextual_functions;
+import tsvx::checking::declared_types;
+import tsvx::checking::each_type;
+import tsvx::checking::empty_types;
+import tsvx::checking::find_name;
+import tsvx::checking::index_infos;
+import tsvx::checking::late_members;
+import tsvx::checking::library_features;
+import tsvx::checking::mappers;
+import tsvx::checking::promises;
+import tsvx::checking::properties;
+import tsvx::checking::property_access;
+import tsvx::checking::reduced_types;
+import tsvx::checking::related_members;
+import tsvx::checking::type_nodes;
+import tsvx::checking::type_text;
+import tsvx::diagnostics::diagnostic;
+import tsvx::diagnostics::messages;
+import tsvx::modules::found;
+import tsvx::options::option_table;
+import tsvx::syntax::declarations;
+import tsvx::syntax::kind;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::optional_chains;
+import tsvx::syntax::tree;
+import tsvx::text::bytes;
+import tsvx::text::characters;
+import tsvx::text::names;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+
+/// An error that `report_noted_properties` reports.
+pub struct MissingProperty {
+  name: Node,
+  t: Type,
+  is_unchecked: bool,
+}
+
+/// The same as `report_missing_property`, after everything in the file.
+pub fn note_missing_property(c: &mut Checker, name: Node, t: Type, is_unchecked: bool) -> void {
+  c.missing_properties.push(MissingProperty {
+    name: name,
+    t: t,
+    is_unchecked: is_unchecked
+  });
+}
+
+/// Reports what `note_missing_property` was told.
+pub fn report_noted_properties(c: &mut Checker) -> void {
+  // Writing the types can find more of them, which are not reported.
+  for i in 0..c.missing_properties.len() {
+    let missing = c.missing_properties.get_ref(i);
+    let name = missing.name;
+    let t = missing.t;
+    let is_unchecked = missing.is_unchecked;
+    report_missing_property(c, name, t, is_unchecked);
+  }
+  c.missing_properties.clear();
+}
+
+/// Reports that the type has no property with the name. `is_unchecked` is for JavaScript files that nobody
+/// asked to check.
+pub fn report_missing_property(c: &mut Checker, name: Node, t: Type, is_unchecked: bool) -> void {
+  if c.node_links.get(name).flags & NODE_CHECK_TYPE_CHECKED != 0 {
+    return;
+  }
+  c.node_links.edit(name).add_flags(NODE_CHECK_TYPE_CHECKED);
+  let text = text_of_node(c, name);
+  let key = c.tree.text(name);
+  let mut detail = Option<Diagnostic>::None;
+  if !c.tree.is(name, SyntaxKind::PrivateIdentifier) && c.types.is(t, TYPE_UNION) && !c.types.is(t, TYPE_PRIMITIVE) {
+    let part = part_without(c, t, key);
+    if part.exists() {
+      let own = type_text(c, part);
+      detail = Option<Diagnostic>::Some(message_at(c, name, Message::Property_0_does_not_exist_on_type_1, texts2(copy_bytes(&text), own)));
+    }
+  }
+  let mut found = describe_missing(c, name, t, is_unchecked, text);
+  if found.message.code() == Message::Property_0_may_not_exist_on_type_1_Did_you_mean_2.code() {
+    return;
+  }
+  match detail {
+    Option::Some(more) => {
+      found.explain(more);
+    },
+    Option::None => {
+      match why_never(c, t) {
+        Option::Some(reason) => {
+          found.explain(reason);
+        },
+        Option::None => {
+        }
+      }
+    }
+  }
+  add_error(c, found);
+}
+
+// The first type of a union that does not have the property.
+fn part_without(c: &mut Checker, t: Type, key: Name) -> Type {
+  for part in parts_of(c, t).iter() {
+    if !property_of_type(c, *part, key).exists() && !info_for_name(c, *part, key).exists() {
+      return *part;
+    }
+  }
+  return Type::none();
+}
+
+fn describe_missing(
+  c: &mut Checker,
+  name: Node,
+  t: Type,
+  is_unchecked: bool,
+  text: Vec<u8>
+) -> Diagnostic {
+  let key = c.tree.text(name);
+  let holder = type_text(c, t);
+  if has_static_property(c, t, key) {
+    let mut better = copy_bytes(&holder);
+    better.push(DOT as u8);
+    push_all(&mut better, &text);
+    return message_at(c, name, Message::Property_0_does_not_exist_on_type_1_Did_you_mean_to_access_the_static_member_2_instead, texts3(text, holder, better));
+  }
+  let promised = promised_type(c, t, Node::none());
+  if promised.exists() && property_of_type(c, promised, key).exists() {
+    let mut found = message_at(c, name, Message::Property_0_does_not_exist_on_type_1, texts2(text, holder));
+    found.relate(message_at(c, name, Message::Did_you_forget_to_use_await, Vec<Vec<u8>>::new()));
+    return found;
+  }
+  let apparent = apparent_type(c, t);
+  let owner = c.types.symbol(apparent);
+  if owner.exists() {
+    let library = library_with_member(&c.names.bytes(c.symbols.name(owner)), &text);
+    if !library.is_empty() {
+      return message_at(c, name, Message::Property_0_does_not_exist_on_type_1_Do_you_need_to_change_your_target_library_Try_changing_the_lib_compiler_option_to_2_or_later, texts3(text, holder, library));
+    }
+  }
+  let similar = similar_usable_property(c, name, t);
+  if similar.exists() {
+    let message = if is_unchecked {
+      Message::Property_0_may_not_exist_on_type_1_Did_you_mean_2
+    } else {
+      Message::Property_0_does_not_exist_on_type_1_Did_you_mean_2
+    };
+    let better = plain_symbol_name(c, similar);
+    let mut found = message_at(c, name, message, texts3(text, holder, copy_bytes(&better)));
+    let declaration = c.symbols.value_declaration(similar);
+    if declaration.exists() {
+      found.relate(message_at(c, declaration, Message::X_0_is_declared_here, texts1(better)));
+    }
+    return found;
+  }
+  let message = if is_empty_browser_type(c, t) {
+    Message::Property_0_does_not_exist_on_type_1_Try_changing_the_lib_compiler_option_to_include_dom
+  } else {
+    Message::Property_0_does_not_exist_on_type_1
+  };
+  return message_at(c, name, message, texts2(text, holder));
+}
+
+fn similar_usable_property(c: &mut Checker, name: Node, t: Type) -> Symbol {
+  let parent = c.tree.parent(name);
+  let mut usable = Vec<Symbol>::new();
+  let is_member = c.tree.is(parent, SyntaxKind::PropertyAccessExpression);
+  let properties = properties_of_type(c, t);
+  for property in c.symbol_lists.elements(properties).iter() {
+    if !is_member || is_usable_member(c, parent, t, *property) {
+      usable.push(*property);
+    }
+  }
+  let text = c.names.bytes(c.tree.text(name));
+  return similar_symbol(c, &text, &usable, SYMBOL_VALUE);
+}
+
+/// Whether the code at `access` can use this member of `t`.
+pub fn is_usable_member(c: &mut Checker, access: Node, t: Type, property: Symbol) -> bool {
+  if c.types.is(t, TYPE_ANY) {
+    return true;
+  }
+  let declaration = c.symbols.value_declaration(property);
+  if c.tree.is(c.tree.name(declaration), SyntaxKind::PrivateIdentifier) {
+    let class = class_around(&c.tree, declaration);
+    return !is_optional_chain(&c.tree, access) && is_inside(&c.tree, access, class);
+  }
+  let is_super = is_access(c.tree.kind(access)) && c.tree.is(c.tree.expression(access), SyntaxKind::SuperKeyword);
+  return can_use_member(c, access, is_super, false, t, property, Node::none());
+}
+
+fn is_empty_browser_type(c: &mut Checker, t: Type) -> bool {
+  if has_browser_library(c) {
+    return false;
+  }
+  let parts = if c.types.is(t, TYPE_UNION_OR_INTERSECTION) {
+    members_of(c, t)
+  } else {
+    parts_of(c, t)
+  };
+  for part in parts.iter() {
+    if !has_browser_name(c, *part) {
+      return false;
+    }
+  }
+  return is_empty_object_type(c, t);
+}
+
+fn has_browser_library(c: &Checker) -> bool {
+  for name in c.program.settings.texts(OPTION_LIB).iter() {
+    if is_text(name, "lib.dom.d.ts") {
+      return true;
+    }
+  }
+  return false;
+}
+
+fn has_browser_name(c: &Checker, t: Type) -> bool {
+  let symbol = c.types.symbol(t);
+  if !symbol.exists() {
+    return false;
+  }
+  let name = c.names.bytes(c.symbols.name(symbol));
+  let is_element = name.len() >= 11 && starts_with(&name, 0, &String::from_literal("HTML")) && starts_with(&name, name.len() - 7, &String::from_literal("Element"));
+  return is_element || is_one_of(&name, "EventTarget Node Element");
+}
+
+// Members that only some code can use.
+
+/// Reports a member that is private, protected or not there for `super` in this code. `t` is the type of
+/// the object.
+pub fn check_member_can_be_used(
+  c: &mut Checker,
+  node: Node,
+  is_super: bool,
+  is_writing: bool,
+  t: Type,
+  property: Symbol
+) -> bool {
+  let kind = c.tree.kind(node);
+  let place = if kind == SyntaxKind::QualifiedName {
+    c.tree.right(node)
+  } else if kind == SyntaxKind::ImportType {
+    node
+  } else if kind == SyntaxKind::BindingElement && c.tree.property_name(node).exists() {
+    c.tree.property_name(node)
+  } else {
+    c.tree.name(node)
+  };
+  return can_use_member(c, node, is_super, is_writing, t, property, place);
+}
+
+/// Whether the code at the node can use the member. Reports why not at `place`, if there is one.
+pub fn can_use_member(
+  c: &mut Checker,
+  node: Node,
+  is_super: bool,
+  is_writing: bool,
+  t: Type,
+  property: Symbol,
+  place: Node
+) -> bool {
+  let modifiers = modifiers_for(c, property, is_writing);
+  if is_super && !is_usable_by_super(c, property, modifiers, place) {
+    return false;
+  }
+  if modifiers & MODIFIER_ABSTRACT != 0 && is_read_from_this(&c.tree, node) && has_field(c, property) && is_in_class_start(&c.tree, node) {
+    let owner = parent_symbol(c, property);
+    if c.symbols.has_flag(owner, SYMBOL_CLASS) {
+      if place.exists() {
+        let text = symbol_text(c, property);
+        error2(c, place, Message::Abstract_property_0_in_class_1_cannot_be_accessed_in_the_constructor, text, symbol_text(c, owner));
+      }
+      return false;
+    }
+  }
+  if modifiers & MODIFIER_PRIVATE != 0 {
+    let class = class_declaration(c, parent_symbol(c, property));
+    if class.exists() && is_in_class(&c.tree, node, class) {
+      return true;
+    }
+    report_hidden_member(c, place, Message::Property_0_is_private_and_only_accessible_within_class_1, property, t);
+    return false;
+  }
+  if modifiers & MODIFIER_PROTECTED == 0 || is_super {
+    return true;
+  }
+  return can_use_protected(c, node, is_writing, t, property, modifiers & MODIFIER_STATIC != 0, place);
+}
+
+fn is_usable_by_super(c: &mut Checker, property: Symbol, modifiers: i32, place: Node) -> bool {
+  if modifiers & MODIFIER_ABSTRACT != 0 {
+    if place.exists() {
+      let class = class_of_property(c, property);
+      let text = symbol_text(c, property);
+      error2(c, place, Message::Abstract_method_0_in_class_1_cannot_be_accessed_via_super_expression, text, type_text(c, class));
+    }
+    return false;
+  }
+  if modifiers & MODIFIER_STATIC != 0 {
+    return true;
+  }
+  for declaration in c.symbols.all_declarations(property) {
+    if is_instance_field(&c.tree, declaration) {
+      if place.exists() {
+        error1(c, place, Message::Class_field_0_defined_by_the_parent_class_is_not_accessible_in_the_child_class_via_super, symbol_text(c, property));
+      }
+      return false;
+    }
+  }
+  return true;
+}
+
+fn is_instance_field(tree: &Tree, node: Node) -> bool {
+  if tree.is(node, SyntaxKind::BinaryExpression) {
+    return is_member_of_this(tree, tree.left(node));
+  }
+  return tree.is(node, SyntaxKind::PropertyDeclaration) && is_class(tree.kind(tree.parent(node))) && !has_modifier(tree, node, MODIFIER_ACCESSOR);
+}
+
+fn report_hidden_member(
+  c: &mut Checker,
+  place: Node,
+  message: Message,
+  property: Symbol,
+  t: Type
+) -> void {
+  if place.exists() {
+    let class = class_of_property(c, property);
+    let text = symbol_text(c, property);
+    error2(c, place, message, text, type_text(c, if class.exists() { class } else { t }));
+  }
+}
+
+// Whether it is `this.a`, or `a` in `{ a } = this`.
+fn is_read_from_this(tree: &Tree, node: Node) -> bool {
+  if is_member_of_this(tree, node) {
+    return true;
+  }
+  let parent = tree.parent(node);
+  let whole = tree.parent(parent);
+  if tree.is(node, SyntaxKind::ShorthandPropertyAssignment) || tree.is(node, SyntaxKind::PropertyAssignment) {
+    return binary_operator(tree, whole) == SyntaxKind::EqualsToken && tree.is(tree.right(whole), SyntaxKind::ThisKeyword);
+  }
+  return tree.is(parent, SyntaxKind::ObjectBindingPattern) && tree.is(whole, SyntaxKind::VariableDeclaration) && tree.is(tree.initializer(whole), SyntaxKind::ThisKeyword);
+}
+
+fn has_field(c: &mut Checker, property: Symbol) -> bool {
+  for one in all_properties_of(c, property).iter() {
+    if !c.symbols.has_flag(*one, SYMBOL_METHOD) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Whether the code runs while a class makes an instance.
+fn is_in_class_start(tree: &Tree, node: Node) -> bool {
+  let mut at = node;
+  while at.exists() {
+    let kind = tree.kind(at);
+    if kind == SyntaxKind::PropertyDeclaration || kind == SyntaxKind::Constructor && tree.body(at).exists() {
+      return true;
+    }
+    if is_class(kind) || is_function_declaration(kind) {
+      return false;
+    }
+    at = tree.parent(at);
+  }
+  return false;
+}
+
+/// Whether the node is in this class, or in a class in it.
+pub fn is_in_class(tree: &Tree, node: Node, class: Node) -> bool {
+  let mut at = class_around(tree, node);
+  while at.exists() {
+    if at == class {
+      return true;
+    }
+    at = class_around(tree, at);
+  }
+  return false;
+}
+
+fn can_use_protected(
+  c: &mut Checker,
+  node: Node,
+  is_writing: bool,
+  t: Type,
+  property: Symbol,
+  is_static_member: bool,
+  place: Node
+) -> bool {
+  let mut inner = Type::none();
+  let mut class = class_around(&c.tree, node);
+  while class.exists() && !inner.exists() {
+    let own = declared_type_of_symbol(c, symbol_of(c, class));
+    if comes_from_classes(c, own, property, is_writing) {
+      inner = own;
+    }
+    class = class_around(&c.tree, class);
+  }
+  if !inner.exists() {
+    let own = class_of_this(c, node);
+    if own.exists() && comes_from_classes(c, own, property, is_writing) {
+      inner = own;
+    }
+    if is_static_member || !inner.exists() {
+      report_hidden_member(c, place, Message::Property_0_is_protected_and_only_accessible_within_class_1_and_its_subclasses, property, t);
+      return false;
+    }
+  }
+  if is_static_member {
+    return true;
+  }
+  let holder = if !c.types.is(t, TYPE_TYPE_PARAMETER) {
+    t
+  } else if is_this_parameter_type(c, t) {
+    constraint_of_type_parameter(c, t)
+  } else {
+    base_constraint_of(c, t)
+  };
+  if holder.exists() && has_base_type(c, holder, inner) {
+    return true;
+  }
+  if place.exists() && holder.exists() {
+    let text = symbol_text(c, property);
+    let inner_text = type_text(c, inner);
+    error3(c, place, Message::Property_0_is_protected_and_only_accessible_through_an_instance_of_class_1_This_is_an_instance_of_class_2, text, inner_text, type_text(c, holder));
+  }
+  return false;
+}
+
+// Whether the class comes from all classes that declare the protected property.
+fn comes_from_classes(c: &mut Checker, class: Type, property: Symbol, is_writing: bool) -> bool {
+  for one in all_properties_of(c, property).iter() {
+    if modifiers_for(c, *one, is_writing) & MODIFIER_PROTECTED != 0 {
+      let owner = class_of_property(c, *one);
+      if !has_base_type(c, class, owner) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+// The class that a function names as the type of its `this`, or none.
+fn class_of_this(c: &mut Checker, node: Node) -> Type {
+  let none = Type::none();
+  let function = this_container(&c.tree, node, false, false);
+  if !is_function_like(c.tree.kind(function)) {
+    return none;
+  }
+  let first = c.tree.first(c.tree.parameters(function));
+  let written = if is_this_parameter(&c.tree, first) {
+    c.tree.type_node(first)
+  } else {
+    Node::none()
+  };
+  let mut t = none;
+  if written.exists() {
+    t = type_from_node(c, written);
+    if c.types.is(t, TYPE_TYPE_PARAMETER) {
+      t = constraint_of_type_parameter(c, t);
+    }
+  } else {
+    t = contextual_this_type(c, function);
+  }
+  return if c.types.has(t, OBJECT_CLASS_OR_INTERFACE | OBJECT_REFERENCE) {
+    target_or_self(c, t)
+  } else {
+    none
+  };
+}
+
+// The name of a property as it is written. The name of a private member has the class in it.
+fn plain_symbol_name(c: &Checker, symbol: Symbol) -> Vec<u8> {
+  let name = c.tree.name(c.symbols.value_declaration(symbol));
+  return text_of(c, if c.tree.is(name, SyntaxKind::PrivateIdentifier) {
+    c.tree.text(name)
+  } else {
+    c.symbols.name(symbol)
+  });
+}

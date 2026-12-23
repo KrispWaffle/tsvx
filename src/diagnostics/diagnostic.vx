@@ -1,9 +1,21 @@
 // The errors and hints that the compiler finds in a program.
+import core::option;
 import std::vec;
 import tsvx::diagnostics::messages;
+import tsvx::text::bytes;
 
 /// The number that stands for no file.
 pub const NO_FILE : i32 = -1;
+
+/// Why a message says what it says about a module. The answer can be another one in the next run, also when the file
+/// with the message is still the same.
+pub struct ModuleAdvice {
+  // The name of the module as the file writes it. Empty when the advice is about the file itself.
+  pub module : Vec<u8>,
+  // One of the formats `MODULE_UNSET`, `MODULE_COMMONJS` and `MODULE_ESNEXT`.
+  pub mode : i32,
+  pub package : Vec<u8>,
+}
 
 /// A message, mostly about a part of one source file.
 pub struct Diagnostic {
@@ -20,9 +32,34 @@ pub struct Diagnostic {
   pub get related : Vec<Diagnostic>,
   // Messages that say more about this one. They are about no place, and can have more of them.
   pub get details : Vec<Diagnostic>,
+  // What the text depends on beside the file, or nothing.
+  pub advice : Option<ModuleAdvice>,
+}
+
+impl ModuleAdvice {
+  pub fn copy(self: &ModuleAdvice) -> ModuleAdvice {
+    return ModuleAdvice {
+      module : copy_bytes(&self.module),
+      mode : self.mode,
+      package : copy_bytes(&self.package)
+    };
+  }
 }
 
 impl Diagnostic {
+  /// A message with this place, and with nothing related to it and no details.
+  pub fn at(
+    file: i32,
+    message: Message,
+    start: i32,
+    length: i32,
+    arguments: Vec<Vec<u8>>
+  ) -> Diagnostic {
+    let mut diagnostic = Diagnostic::with(message, start, length, arguments);
+    diagnostic.file = file;
+    return diagnostic;
+  }
+
   /// A message about no place in a file, with the texts for `{0}`, `{1}` and so on.
   pub fn general(message: Message, arguments: Vec<Vec<u8>>) -> Diagnostic {
     return Diagnostic::with(message, 0, 0, arguments);
@@ -37,7 +74,8 @@ impl Diagnostic {
       length : length,
       arguments : Vec<Vec<u8>>::new(),
       related : Vec<Diagnostic>::new(),
-      details : Vec<Diagnostic>::new()
+      details : Vec<Diagnostic>::new(),
+      advice : Option<ModuleAdvice>::None
     };
   }
 
@@ -57,7 +95,8 @@ impl Diagnostic {
       length : length,
       arguments : arguments,
       related : Vec<Diagnostic>::new(),
-      details : Vec<Diagnostic>::new()
+      details : Vec<Diagnostic>::new(),
+      advice : Option<ModuleAdvice>::None
     };
   }
 
@@ -80,27 +119,47 @@ impl Diagnostic {
     }
   }
 
+  /// Moves the message, and what is related to it, `count` bytes further.
+  pub fn move_by(self: &mut Diagnostic, count: i32) -> void {
+    self.start += count;
+    for i in 0..self.related.len() {
+      self.related[i].move_by(count);
+    }
+  }
+
   /// Adds a message that says more.
   pub fn explain(self: &mut Diagnostic, detail: Diagnostic) -> void {
     self.details.push(detail);
   }
 
+  /// The message `head` about the same place, which this one says more about.
+  pub fn under(self: &Diagnostic, head: Message, arguments: Vec<Vec<u8>>) -> Diagnostic {
+    let mut whole = Diagnostic::with(head, self.start, self.length, arguments);
+    whole.file = self.file;
+    for i in 0..self.related.len() {
+      whole.related.push(self.related.get_ref(i).copy());
+    }
+    let mut detail = self.copy();
+    detail.related.clear();
+    whole.details.push(detail);
+    return whole;
+  }
+
   pub fn copy(self: &Diagnostic) -> Diagnostic {
     let mut result = Diagnostic::new(self.message, self.start, self.length);
     result.file = self.file;
-    for i in 0..self.arguments.len() {
-      let argument = self.arguments.get_ref(i);
-      let mut text = Vec<u8>::with_capacity(argument.len());
-      for j in 0..argument.len() {
-        text.push(argument[j]);
-      }
-      result.arguments.push(text);
-    }
+    result.arguments = copy_texts(&self.arguments);
     for i in 0..self.related.len() {
       result.related.push(self.related.get_ref(i).copy());
     }
     for i in 0..self.details.len() {
       result.details.push(self.details.get_ref(i).copy());
+    }
+    match &self.advice {
+      Option::Some(advice) => {
+        result.advice = Option<ModuleAdvice>::Some(advice.copy());
+      },
+      Option::None => {}
     }
     return result;
   }
@@ -218,7 +277,8 @@ impl SyntaxErrors {
       length : length,
       arguments : arguments,
       related : Vec<Diagnostic>::new(),
-      details : Vec<Diagnostic>::new()
+      details : Vec<Diagnostic>::new(),
+      advice : Option<ModuleAdvice>::None
     });
     return true;
   }
@@ -245,7 +305,8 @@ impl SyntaxErrors {
       length : length,
       arguments : arguments,
       related : Vec<Diagnostic>::new(),
-      details : Vec<Diagnostic>::new()
+      details : Vec<Diagnostic>::new(),
+      advice : Option<ModuleAdvice>::None
     });
   }
 }

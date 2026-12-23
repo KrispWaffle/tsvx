@@ -1,0 +1,179 @@
+// Writes the declaration file of a source file.
+import std::vec;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::visibility;
+import tsvx::declaring::declarer;
+import tsvx::declaring::exports;
+import tsvx::declaring::statements;
+import tsvx::diagnostics::diagnostic;
+import tsvx::diagnostics::messages;
+import tsvx::files::path;
+import tsvx::output::es_module;
+import tsvx::output::print_modules;
+import tsvx::output::printer;
+import tsvx::output::rewrite;
+import tsvx::output::visit;
+import tsvx::program::output_paths;
+import tsvx::program::program;
+import tsvx::syntax::fields;
+import tsvx::syntax::file_comments;
+import tsvx::syntax::known_names;
+import tsvx::syntax::tree;
+import tsvx::text::bytes;
+import tsvx::text::names;
+
+/// The declarations of a source file as text.
+pub struct DeclarationText {
+  pub text: Vec<u8>,
+  // The places of the text, in the form that source maps have. Empty when the options do not ask for them.
+  pub mappings: Vec<u8>,
+  // What the declarations cannot say. Then the file must not be written.
+  pub errors: Vec<Diagnostic>,
+}
+
+impl DeclarationText {
+  pub fn none() -> DeclarationText {
+    return DeclarationText {
+      text: Vec<u8>::new(),
+      mappings: Vec<u8>::new(),
+      errors: Vec<Diagnostic>::new()
+    };
+  }
+}
+
+/// The declarations of all files that have a place for them. `errors_first` is whether only the errors count, which
+/// come in the order of the files.
+pub fn declare_program(
+  c: &mut Checker,
+  options: PrintOptions,
+  errors_first: bool
+) -> Vec<DeclarationText> {
+  let sources = source_folder(&c.program);
+  let count = c.program.files.len();
+  let mut all = Vec<DeclarationText>::with_capacity(count);
+  for _i in 0..count {
+    all.push(DeclarationText::none());
+  }
+  for i in 0..count {
+    // TypeScript writes the last file first. The order can change the names of types.
+    let file = if errors_first { i } else { count - 1 - i };
+    if !is_written_out(&c.program, file) {
+      continue;
+    }
+    let paths = output_paths(&c.program, file, &sources);
+    if !paths.declaration.is_empty() {
+      all.set(file, declare_file(c, file, &paths.declaration, &sources, options));
+    }
+  }
+  return all;
+}
+
+/// Turns the file with the number `file` into its declarations. `path` is where they go, and `sources` is the
+/// common folder of the source files.
+pub fn declare_file(
+  c: &mut Checker,
+  file: i32,
+  path: &Vec<u8>,
+  sources: &Vec<u8>,
+  options: PrintOptions
+) -> DeclarationText {
+  let mut d = Declarer::new(c, file);
+  let root = change_file(c, &mut d);
+  let source = c.program.files.get_ref(file);
+  let mut printer = Printer::for_file(copy_bytes(&source.text), &source.bound.file, d.w.draft, options);
+  printer.make_declaration();
+  let references = &source.bound.file.comments.references;
+  for i in 0..references.len() {
+    if references[i].is_kept {
+      push_reference(&mut printer, &c.program, file, references[i], path, sources);
+    }
+  }
+  print_file(&mut printer, root);
+  let mappings = if options.makes_map { copy_bytes(printer.mappings()) } else { Vec<u8>::new() };
+  return DeclarationText {
+    text: copy_bytes(printer.text()),
+    mappings: mappings,
+    errors: d.errors
+  };
+}
+
+/// Changes the whole tree of the file, and gives the new root.
+fn change_file(c: &mut Checker, d: &mut Declarer) -> Node {
+  reveal_exports(c, d.root);
+  if d.is_commonjs {
+    find_whole_export(c, d, d.root);
+  }
+  find_assigned_members(c, d, d.root);
+  let list = c.tree.statements(d.root);
+  let placed = visit_statements(c, d, list);
+  let others = finish_statements(c, d, &placed);
+  let mut statements = Vec<Node>::new();
+  push_visited(&d.w.draft.tree, &mut statements, d.whole_export);
+  push_all_nodes(&mut statements, &d.export_members);
+  push_all_nodes(&mut statements, &others);
+  if c.files.get_ref(d.file).is_module() {
+    report_many_exports(c, d);
+    if !d.has_module_mark || d.needs_scope_mark && !d.has_scope_mark {
+      statements.push(new_export_of(&mut d.w.draft, &Vec<Node>::new()));
+    }
+  }
+  let own_list = d.w.draft.tree.statements(d.own(d.root));
+  let new_list = d.w.draft.add_list_at(&statements, own_list);
+  let mut change = Change::of(d.own(d.root));
+  change.set_list(&mut d.w.draft, Field::Statements, new_list);
+  return change.result();
+}
+
+fn push_all_nodes(to: &mut Vec<Node>, from: &Vec<Node>) -> void {
+  push_nodes(to, from, 0, from.len());
+}
+
+/// There is no declaration for a file that gives `module.exports` more than one value.
+fn report_many_exports(c: &Checker, d: &mut Declarer) -> void {
+  if !d.is_javascript {
+    return;
+  }
+  let exports = c.symbols.exports(c.nodes.symbol(d.root));
+  let whole = c.symbols.find(exports, Name::at(NAME_EXPORT_EQUALS));
+  if !whole.exists() {
+    return;
+  }
+  let nodes = c.symbols.all_declarations(whole);
+  if nodes.len() < 2 {
+    return;
+  }
+  let message = Message::Multiple_module_exports_assignments_cannot_be_serialized_for_declaration_emit;
+  for i in 0..nodes.len() {
+    d.errors.push(message_at(c, nodes[i], message, Vec<Vec<u8>>::new()));
+  }
+}
+
+/// Adds a `/// <reference .. />` that the source says to keep.
+fn push_reference(
+  printer: &mut Printer,
+  program: &Program,
+  file: i32,
+  reference: Reference,
+  path: &Vec<u8>,
+  sources: &Vec<u8>
+) -> void {
+  let source = program.files.get_ref(file);
+  let mut written = part_of(&source.text, reference.start, reference.end);
+  if reference.kind.is_file() {
+    let number = program.number_of(&absolute(&written, &folder_of(&source.path)));
+    if number < 0 {
+      return;
+    }
+    let other = program.files.get_ref(number);
+    let place = if other.format.is_declaration {
+      copy_bytes(&other.path)
+    } else if other.format.is_json {
+      script_path(&program.settings, &other.path, sources)
+    } else {
+      declaration_path(&program.settings, &other.path, sources)
+    };
+    written = relative_path(&place, &folder_of(path));
+  }
+  printer.keep_reference(reference, &written);
+}

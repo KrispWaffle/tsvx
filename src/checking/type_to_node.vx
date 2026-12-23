@@ -4,33 +4,42 @@ import core::option;
 import std::vec;
 import tsvx::binding::symbol_flags;
 import tsvx::binding::symbols;
-import tsvx::checking::accessible;
 import tsvx::checking::arrays;
 import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
 import tsvx::checking::conditional_types;
 import tsvx::checking::constraints;
 import tsvx::checking::declared_types;
 import tsvx::checking::generic_types;
 import tsvx::checking::global_types;
 import tsvx::checking::inferred_constraints;
+import tsvx::checking::instantiate;
 import tsvx::checking::late_members;
 import tsvx::checking::literals;
+import tsvx::checking::mappers;
 import tsvx::checking::members;
+import tsvx::checking::merge_symbols;
 import tsvx::checking::object_to_node;
 import tsvx::checking::optional_types;
 import tsvx::checking::properties;
 import tsvx::checking::reduced_types;
 import tsvx::checking::relations;
+import tsvx::checking::reused_types;
 import tsvx::checking::signature_to_node;
 import tsvx::checking::substitutions;
 import tsvx::checking::symbol_to_node;
 import tsvx::checking::type_references;
 import tsvx::checking::type_writer;
+import tsvx::checking::visibility;
+import tsvx::checking::writer_notes;
+import tsvx::checking::writer_scopes;
+import tsvx::checking::written_types;
 import tsvx::output::make;
 import tsvx::output::make_types;
 import tsvx::output::print_flags;
 import tsvx::syntax::fields;
 import tsvx::syntax::kind;
+import tsvx::syntax::node_groups;
 import tsvx::syntax::numbered;
 import tsvx::syntax::tree;
 import tsvx::text::bytes;
@@ -40,6 +49,9 @@ import tsvx::types::checker_flags;
 import tsvx::types::numbers;
 import tsvx::types::type_flags;
 import tsvx::types::types;
+
+/// How often a declaration file goes into types that go back through the same mapped type.
+const MOST_REVERSE_MAPPINGS : i32 = 100;
 
 /// The node of a type, for the draft of the writer. No type gives `any`.
 pub fn type_to_node(c: &mut Checker, w: &mut TypeWriter, original: Type) -> Node {
@@ -81,10 +93,16 @@ pub fn type_to_node(c: &mut Checker, w: &mut TypeWriter, original: Type) -> Node
       w.length += 6;
       return symbol_to_type(c, w, symbol, SYMBOL_VALUE, NodeList::none());
     }
+    if !w.has_flag(WRITE_UNIQUE_SYMBOLS) {
+      note_problem(w, WriterNote::HiddenUniqueSymbol);
+    }
     let word = keyword(w, SyntaxKind::SymbolKeyword, 13);
     return new_type_operator(&mut w.draft, SyntaxKind::UniqueKeyword, word);
   }
   if flags & TYPE_TYPE_PARAMETER != 0 && c.types.parameter(t).is_this {
+    if w.has_flag(WRITING_MEMBERS) {
+      note_failure(w, WriterNote::HiddenThis);
+    }
     return keyword(w, SyntaxKind::ThisType, 4);
   }
   if alias.exists() {
@@ -290,6 +308,12 @@ fn named_type_to_node(c: &mut Checker, w: &mut TypeWriter, t: Type) -> Node {
     }
     let parameter = type_parameter_with(c, w, t, constraint_node);
     return new_infer_type(&mut w.draft, parameter);
+  }
+  if c.types.is(t, TYPE_TYPE_PARAMETER) && w.has_flag(WRITE_DECLARATION) {
+    let word = name_of_parameter(c, w, t);
+    let name = c.names.bytes(word);
+    w.length += name.len();
+    return new_reference_of(&mut w.draft, &name);
   }
   if symbol.exists() {
     return symbol_to_type(c, w, symbol, SYMBOL_TYPE, NodeList::none());
@@ -498,6 +522,15 @@ fn are_same_reference(c: &Checker, a: Type, b: Type) -> bool {
 
 /// The node of a type that can hold itself. Then the inner one is left out.
 pub fn visit_type(c: &mut Checker, w: &mut TypeWriter, t: Type) -> Node {
+  return visit(c, w, t, false);
+}
+
+/// The same, but always with the members of the type and never with its name.
+pub fn visit_members(c: &mut Checker, w: &mut TypeWriter, t: Type) -> Node {
+  return visit(c, w, t, true);
+}
+
+fn visit(c: &mut Checker, w: &mut TypeWriter, t: Type, has_members: bool) -> Node {
   if w.is_full() {
     return w.left_out();
   }
@@ -511,21 +544,28 @@ pub fn visit_type(c: &mut Checker, w: &mut TypeWriter, t: Type) -> Node {
   if w.is_visiting(same) {
     return w.left_out();
   }
+  let start = start_of_writing(w, same);
+  let known = written_type(c, w, start);
+  if known.exists() {
+    return known;
+  }
+  let mapping = mapping_of(c, t);
+  let mappings = depth_of(w, mapping);
+  if mapping != 0 && mappings >= MOST_REVERSE_MAPPINGS {
+    w.is_too_long = true;
+    return w.left_out();
+  }
   let origin = if is_list && !c.types.shape(t).node.exists() { 0 } else { origin_of(c, t) };
-  let depth = match w.depths.get(&origin) {
-    Option::Some(known) => {
-      *known
-    },
-    Option::None => {
-      0
-    }
-  };
+  let depth = depth_of(w, origin);
   if origin != 0 && depth > DEEPEST_NESTING {
     return w.left_out();
   }
   w.depths.insert(origin, depth + 1);
+  w.depths.insert(mapping, mappings + 1);
   w.visited.push(same.number());
-  let node = if is_list {
+  let node = if has_members {
+    object_to_node(c, w, t)
+  } else if is_list {
     list_to_node(c, w, t)
   } else if c.types.is_object(t, OBJECT_REFERENCE) {
     reference_to_node(c, w, t)
@@ -536,9 +576,33 @@ pub fn visit_type(c: &mut Checker, w: &mut TypeWriter, t: Type) -> Node {
   } else {
     object_to_node(c, w, t)
   };
+  keep_written_type(w, start, node);
   w.visited.pop();
   w.depths.insert(origin, depth);
+  w.depths.insert(mapping, mappings);
   return node;
+}
+
+/// How many types of this origin are around the one that is being written.
+fn depth_of(w: &TypeWriter, origin: i32) -> i32 {
+  return match w.depths.get(&origin) {
+    Option::Some(known) => {
+      *known
+    },
+    Option::None => {
+      0
+    }
+  };
+}
+
+/// A number for the mapped type that a reverse mapped type goes back through, or 0. The arguments of such
+/// types can grow without end.
+fn mapping_of(c: &Checker, t: Type) -> i32 {
+  if !c.types.is_object(t, OBJECT_REVERSE_MAPPED) {
+    return 0;
+  }
+  let mapped = c.types.reverse_mapped(t).mapped_type;
+  return c.types.mapped(mapped).declaration.index() * 3;
 }
 
 /// A number for the declaration that the type comes from, or 0.
@@ -570,6 +634,9 @@ fn conditional_to_node(c: &mut Checker, w: &mut TypeWriter, t: Type) -> Node {
   w.length += 15;
   let old_parameters = w.infer_parameters;
   let root = c.types.root(conditional.root);
+  if w.has_flag(WRITE_DECLARATION) && root.is_distributive && !c.types.is(conditional.check, TYPE_TYPE_PARAMETER) {
+    return distributive_to_node(c, w, conditional, check);
+  }
   let infer_parameters = root.infer_parameters;
   w.infer_parameters = infer_parameters;
   let extended = type_to_node(c, w, conditional.extended);
@@ -581,18 +648,75 @@ fn conditional_to_node(c: &mut Checker, w: &mut TypeWriter, t: Type) -> Node {
   return new_conditional_type(&mut w.draft, check, extended, when_true, when_false);
 }
 
+/// A conditional type for each type of a union, whose union is known. Only a type parameter makes that
+/// happen, so it becomes `Check extends infer T ? T extends Check ? T extends A ? B : C : never : never`.
+fn distributive_to_node(
+  c: &mut Checker,
+  w: &mut TypeWriter,
+  conditional: ConditionalType,
+  check: Node
+) -> Node {
+  let root = c.types.root(conditional.root);
+  let made = made_type_parameter(c);
+  let word = name_of_parameter(c, w, made);
+  let name = c.names.bytes(word);
+  w.length += 37;
+  let mapper = mapper_after(c, root.check, made, conditional.mapper);
+  let old_parameters = w.infer_parameters;
+  let infer_parameters = root.infer_parameters;
+  w.infer_parameters = infer_parameters;
+  let extended_type = instantiate_type(c, root.extended, mapper);
+  let extended = type_to_node(c, w, extended_type);
+  w.infer_parameters = old_parameters;
+  let written_true = reused_type_of(c, w, c.tree.true_type(root.node));
+  let true_type = instantiate_type(c, written_true, mapper);
+  let when_true = branch_to_node(c, w, true_type);
+  let written_false = reused_type_of(c, w, c.tree.false_type(root.node));
+  let false_type = instantiate_type(c, written_false, mapper);
+  let when_false = branch_to_node(c, w, false_type);
+  let own_check = new_reference_of(&mut w.draft, &name);
+  let inner = new_conditional_type(&mut w.draft, own_check, extended, when_true, when_false);
+  let same_check = new_reference_of(&mut w.draft, &name);
+  let no_type = new_keyword(&mut w.draft, SyntaxKind::NeverKeyword);
+  let middle = new_conditional_type(&mut w.draft, same_check, check, inner, no_type);
+  let variable = new_infer_name(w, &name, Node::none());
+  let never = new_keyword(&mut w.draft, SyntaxKind::NeverKeyword);
+  return new_conditional_type(&mut w.draft, check, variable, middle, never);
+}
+
+/// A type parameter that no code declares.
+pub fn made_type_parameter(c: &mut Checker) -> Type {
+  let name = name_of(c, "T");
+  let symbol = new_symbol(c, SYMBOL_TYPE_PARAMETER, name);
+  return c.types.add_type_parameter(symbol);
+}
+
+/// `infer name extends constraint`. The constraint can be none.
+pub fn new_infer_name(w: &mut TypeWriter, name: &Vec<u8>, constraint: Node) -> Node {
+  let name_node = new_name_of_text(&mut w.draft, name);
+  let parameter = new_type_parameter(&mut w.draft, NodeList::none(), name_node, constraint, Node::none());
+  return new_infer_type(&mut w.draft, parameter);
+}
+
 fn branch_to_node(c: &mut Checker, w: &mut TypeWriter, t: Type) -> Node {
   if !c.types.is(t, TYPE_UNION) {
     return type_to_node(c, w, t);
   }
-  return if w.is_visiting(t) { w.left_out() } else { visit_type(c, w, t) };
+  if w.is_visiting(t) {
+    if w.has_flag(WRITE_DECLARATION) {
+      note_failure(w, WriterNote::Circle);
+    }
+    return w.left_out();
+  }
+  return visit_type(c, w, t);
 }
 
 /// An array or a tuple.
 fn list_to_node(c: &mut Checker, w: &mut TypeWriter, t: Type) -> Node {
   let argument_list = type_arguments_of(c, t);
   if !is_tuple_type(c, t) {
-    let is_readonly = is_readonly_array_type(c, t);
+    // Without a library both are the same type.
+    let is_readonly = is_readonly_array_type(c, t) && c.global_readonly_array_type != c.global_array_type;
     let element = type_to_node(c, w, c.lists.at(argument_list, 0));
     if w.has_flag(WRITE_GENERIC_ARRAYS) {
       let word = bytes_of(if is_readonly { "ReadonlyArray" } else { "Array" });
@@ -660,6 +784,12 @@ fn tuple_element_to_node(
 // Classes and interfaces with type arguments.
 
 fn reference_to_node(c: &mut Checker, w: &mut TypeWriter, t: Type) -> Node {
+  if w.has_flag(WRITE_CLASS_MEMBERS) {
+    let class = c.types.symbol(t);
+    if is_class(c.tree.kind(c.symbols.value_declaration(class))) && !is_value_accessible(c, class, w.place) {
+      return anonymous_to_node(c, w, t);
+    }
+  }
   let target = c.types.target(t);
   let argument_list = type_arguments_of(c, t);
   let arguments = c.lists.elements(argument_list);

@@ -1,0 +1,246 @@
+// Changes imports. A name that nothing in the declaration file uses is left out.
+import std::vec;
+import tsvx::checking::alias_targets;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::identifiers;
+import tsvx::checking::merge_symbols;
+import tsvx::checking::module_exports;
+import tsvx::checking::module_formats;
+import tsvx::checking::module_names;
+import tsvx::checking::visibility;
+import tsvx::declaring::declarer;
+import tsvx::declaring::problems;
+import tsvx::diagnostics::messages;
+import tsvx::output::es_module;
+import tsvx::output::helper_imports;
+import tsvx::output::make;
+import tsvx::output::make_types;
+import tsvx::output::rewrite;
+import tsvx::syntax::declarations;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::text::characters;
+import tsvx::text::number;
+import tsvx::types::numbers;
+
+/// The name of the module of an import or export, as the file has it. The file is a module with it.
+/// `rewriteRelativeImportExtensions` is not for declaration files: `./a.ts` finds `a.d.ts` too.
+pub fn module_name_for(d: &mut Declarer, name: Node) -> Node {
+  if !name.exists() {
+    return name;
+  }
+  d.has_module_mark = true;
+  return d.own(name);
+}
+
+/// Changes `import a = b.c` or `import a = require("b")`. Gives none if it is not needed.
+pub fn change_import_equals(c: &mut Checker, d: &mut Declarer, node: Node) -> Node {
+  if !is_visible(c, node) {
+    return Node::none();
+  }
+  let own = d.own(node);
+  let reference = c.tree.module_reference(node);
+  if !c.tree.is(reference, SyntaxKind::ExternalModuleReference) {
+    let mark = enter_subject(c, d, node);
+    check_written_name(c, d, reference);
+    leave_subject(d, mark);
+    return own;
+  }
+  let mut inner = Change::of(d.own(reference));
+  let name = module_name_for(d, c.tree.expression(reference));
+  inner.set(&mut d.w.draft, Field::Expression, name);
+  let mut change = Change::of(own);
+  change.set(&mut d.w.draft, Field::ModuleReference, inner.result());
+  return change.result();
+}
+
+/// Changes an import declaration. Gives none if nothing of it is needed.
+pub fn change_import(c: &mut Checker, d: &mut Declarer, node: Node) -> Node {
+  let clause = c.tree.child(node, Field::ImportClause);
+  if !clause.exists() {
+    // It can change the types of the program.
+    return import_with(c, d, node, clause);
+  }
+  let own_clause = d.own(clause);
+  let own_name = if c.tree.name(clause).exists() && is_visible(c, clause) {
+    d.own(c.tree.name(clause))
+  } else {
+    Node::none()
+  };
+  let bindings = c.tree.child(clause, Field::NamedBindings);
+  let mut own_bindings = d.own(bindings);
+  if c.tree.is(bindings, SyntaxKind::NamespaceImport) {
+    if !is_visible(c, bindings) {
+      own_bindings = Node::none();
+    }
+  } else if bindings.exists() {
+    let mut kept = Vec<Node>::new();
+    for specifier in c.tree.nodes_of(c.tree.elements(bindings)).iter() {
+      if is_visible(c, *specifier) {
+        kept.push(d.own(*specifier));
+      }
+    }
+    if kept.is_empty() {
+      own_bindings = Node::none();
+    } else {
+      let list = d.w.draft.add_list(&kept);
+      let mut change = Change::of(own_bindings);
+      change.set_list(&mut d.w.draft, Field::Elements, list);
+      own_bindings = change.result();
+    }
+    if !own_bindings.exists() && !own_name.exists() && is_needed_by_augmentation(c, d, node) {
+      if d.is_isolated {
+        let message = Message::Declaration_emit_for_this_file_requires_preserving_this_import_for_augmentations_This_is_not_supported_with_isolatedDeclarations;
+        d.errors.push(message_at(c, node, message, Vec<Vec<u8>>::new()));
+      }
+      return import_with(c, d, node, Node::none());
+    }
+  }
+  if !own_name.exists() && !own_bindings.exists() {
+    return Node::none();
+  }
+  let mut change = Change::of(own_clause);
+  change.set(&mut d.w.draft, Field::Name, own_name);
+  change.set(&mut d.w.draft, Field::NamedBindings, own_bindings);
+  let mut new_clause = change.result();
+  if c.tree.token(clause) == SyntaxKind::DeferKeyword {
+    if new_clause == own_clause {
+      new_clause = d.w.draft.add_changed(own_clause);
+    }
+    d.w.draft.tree.set_token(new_clause, SyntaxKind::Unknown);
+  }
+  return import_with(c, d, node, new_clause);
+}
+
+fn import_with(c: &Checker, d: &mut Declarer, node: Node, own_clause: Node) -> Node {
+  let own = d.own(node);
+  let name = module_name_for(d, c.tree.module_specifier(node));
+  let mut change = Change::of(own);
+  change.set(&mut d.w.draft, Field::ImportClause, own_clause);
+  change.set(&mut d.w.draft, Field::ModuleSpecifier, name);
+  let found = change.result();
+  if d.w.draft.tree.is(found, SyntaxKind::ImportDeclaration) {
+    return found;
+  }
+  // From the tag `@import` of a comment.
+  let made = d.w.draft.add(SyntaxKind::ImportDeclaration);
+  let attributes = d.w.draft.tree.child(own, Field::Attributes);
+  let words = d.w.draft.tree.modifiers(own);
+  d.w.draft.tree.attach_list(made, Field::Modifiers, words);
+  d.w.draft.tree.attach(made, Field::ImportClause, own_clause);
+  d.w.draft.tree.attach(made, Field::ModuleSpecifier, name);
+  d.w.draft.tree.attach(made, Field::Attributes, attributes);
+  d.w.draft.put_at(made, own);
+  d.w.draft.set_original(made, found);
+  return made;
+}
+
+/// Whether the file adds something to an export that is from the imported module. The import must stay then,
+/// though nothing names it.
+fn is_needed_by_augmentation(c: &mut Checker, d: &Declarer, node: Node) -> bool {
+  let own_module = c.nodes.symbol(d.root);
+  if !own_module.exists() {
+    return false;
+  }
+  let imported = module_named(c, node, c.tree.module_specifier(node), true, Type::none());
+  let file = if imported.exists() { file_of_module(c, imported) } else { Node::none() };
+  if !file.exists() || file == d.root {
+    return false;
+  }
+  let scope = exports_of_module(c, own_module);
+  let exports = c.symbols.bindings(scope);
+  for i in 0..exports.len() {
+    let merged = merged_symbol(c, exports[i].symbol);
+    if merged == exports[i].symbol {
+      continue;
+    }
+    for declaration in c.symbols.declarations(merged) {
+      if file_of(c, declaration) == file_of(c, file) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// `require` in a CommonJS file.
+
+/// Whether an import can have all names of `const {a, b: c} = require("d")`.
+pub fn can_import_all(tree: &Tree, variable: Node) -> bool {
+  let name = tree.name(variable);
+  if tree.is(name, SyntaxKind::ObjectBindingPattern) {
+    for element in tree.items(tree.elements(name)) {
+      if !can_import_element(tree, element) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+pub fn can_import_element(tree: &Tree, element: Node) -> bool {
+  let key = tree.property_name(element);
+  let is_rest = tree.child(element, Field::DotDotDotToken).exists();
+  return tree.is(tree.name(element), SyntaxKind::Identifier) && !is_rest && !is_computed_name(tree, key);
+}
+
+/// The import that `const a = require("b")` stands for, or none.
+pub fn import_of_require(c: &mut Checker, d: &mut Declarer, node: Node) -> Node {
+  let module = module_name_for(d, required_module(&c.tree, node));
+  let name = c.tree.name(node);
+  if c.tree.is(name, SyntaxKind::Identifier) {
+    let reference = new_around(&mut d.w.draft, SyntaxKind::ExternalModuleReference, module);
+    let made = d.w.draft.add(SyntaxKind::ImportEqualsDeclaration);
+    d.w.draft.tree.attach(made, Field::Name, d.own(name));
+    d.w.draft.tree.attach(made, Field::ModuleReference, reference);
+    return made;
+  }
+  if c.tree.is(name, SyntaxKind::ArrayBindingPattern) {
+    return Node::none();
+  }
+  let takes_all = can_import_all(&c.tree, node);
+  let mut specifiers = Vec<Node>::new();
+  for element in c.tree.nodes_of(c.tree.elements(name)).iter() {
+    let is_plain = c.tree.is(c.tree.name(*element), SyntaxKind::Identifier);
+    if is_plain && (takes_all || can_import_element(&c.tree, *element)) {
+      let key = imported_name(c, d, c.tree.property_name(*element));
+      let own_name = d.own(c.tree.name(*element));
+      specifiers.push(new_specifier(&mut d.w.draft, SyntaxKind::ImportSpecifier, key, own_name));
+    }
+  }
+  if !takes_all && specifiers.is_empty() {
+    return Node::none();
+  }
+  return new_import_of(&mut d.w.draft, &specifiers, module);
+}
+
+/// The key of a pattern as the name of an import: `1` and `["a b"]` become strings.
+fn imported_name(c: &mut Checker, d: &mut Declarer, key: Node) -> Node {
+  let kind = c.tree.kind(key);
+  if !key.exists() || kind == SyntaxKind::Identifier || kind == SyntaxKind::StringLiteral {
+    return d.own(key);
+  }
+  let value = if kind == SyntaxKind::ComputedPropertyName {
+    c.tree.expression(key)
+  } else {
+    Node::none()
+  };
+  let mut text = Vec<u8>::new();
+  if is_signed_number(&c.tree, value) {
+    let digits = c.names.bytes(c.tree.text(c.tree.operand(value)));
+    let size = number_from_text(&digits, 0, digits.len());
+    let is_negative = c.tree.token(value) == SyntaxKind::MinusToken && size != 0.0;
+    push_number(&mut text, if is_negative { -size } else { size });
+  } else {
+    let name = text_of_property_name(c, key);
+    text = c.names.bytes(name);
+  }
+  return if is_identifier_text(&text) {
+    new_name_of_text(&mut d.w.draft, &text)
+  } else {
+    new_text_literal(&mut d.w.draft, SyntaxKind::StringLiteral, &text)
+  };
+}

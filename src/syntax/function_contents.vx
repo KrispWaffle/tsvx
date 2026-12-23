@@ -1,0 +1,146 @@
+// What a function has in its body, without the functions inside of it.
+import std::vec;
+import tsvx::syntax::declarations;
+import tsvx::syntax::kind;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+
+/// The `return` statements in the body of a function, in their order.
+pub fn return_statements(tree: &Tree, body: Node) -> Vec<Node> {
+  let mut found = Vec<Node>::new();
+  add_returns(tree, body, &mut found);
+  return found;
+}
+
+fn add_returns(tree: &Tree, node: Node, found: &mut Vec<Node>) -> void {
+  let kind = tree.kind(node);
+  if kind == SyntaxKind::ReturnStatement {
+    found.push(node);
+  } else if can_hold_statements(kind) {
+    for child in tree.children(node) {
+      add_returns(tree, child, found);
+    }
+  }
+}
+
+fn can_hold_statements(kind: SyntaxKind) -> bool {
+  return match kind {
+    SyntaxKind::CaseBlock => {
+      true
+    },
+    SyntaxKind::Block => {
+      true
+    },
+    SyntaxKind::IfStatement => {
+      true
+    },
+    SyntaxKind::DoStatement => {
+      true
+    },
+    SyntaxKind::WhileStatement => {
+      true
+    },
+    SyntaxKind::ForStatement => {
+      true
+    },
+    SyntaxKind::ForInStatement => {
+      true
+    },
+    SyntaxKind::ForOfStatement => {
+      true
+    },
+    SyntaxKind::WithStatement => {
+      true
+    },
+    SyntaxKind::SwitchStatement => {
+      true
+    },
+    SyntaxKind::CaseClause => {
+      true
+    },
+    SyntaxKind::DefaultClause => {
+      true
+    },
+    SyntaxKind::LabeledStatement => {
+      true
+    },
+    SyntaxKind::TryStatement => {
+      true
+    },
+    SyntaxKind::CatchClause => {
+      true
+    },
+    _ => {
+      false
+    }
+  };
+}
+
+/// The `yield` expressions in the body of a generator, in their order.
+pub fn yield_expressions(tree: &Tree, body: Node) -> Vec<Node> {
+  let mut found = Vec<Node>::new();
+  add_yields(tree, body, &mut found);
+  return found;
+}
+
+fn add_yields(tree: &Tree, node: Node, found: &mut Vec<Node>) -> void {
+  let kind = tree.kind(node);
+  if kind == SyntaxKind::YieldExpression {
+    found.push(node);
+    let operand = tree.expression(node);
+    if operand.exists() {
+      add_yields(tree, operand, found);
+    }
+    return;
+  }
+  if is_function_like(kind) {
+    let name = tree.name(node);
+    if tree.is(name, SyntaxKind::ComputedPropertyName) {
+      add_yields(tree, tree.expression(name), found);
+    }
+    return;
+  }
+  let is_declaration = kind == SyntaxKind::EnumDeclaration || kind == SyntaxKind::InterfaceDeclaration || kind == SyntaxKind::ModuleDeclaration || kind == SyntaxKind::TypeAliasDeclaration;
+  if is_declaration || is_type(kind) {
+    return;
+  }
+  for child in tree.children(node) {
+    add_yields(tree, child, found);
+  }
+}
+
+/// Whether a function has parameters without types, or a `this` whose type nothing says, so that the place
+/// where it is used can give them.
+pub fn has_open_parameters(tree: &Tree, function: Node) -> bool {
+  if tree.type_parameters(function).exists() {
+    return false;
+  }
+  let parameters = tree.parameters(function);
+  for parameter in tree.items(parameters) {
+    if !tree.type_node(parameter).exists() {
+      return true;
+    }
+  }
+  if tree.is(function, SyntaxKind::ArrowFunction) {
+    return false;
+  }
+  let has_this = tree.count(parameters) > 0 && is_this_parameter(tree, tree.first(parameters));
+  return !has_this && tree.has_flag(function, NODE_CONTAINS_THIS);
+}
+
+/// Whether the function has a `*`.
+pub fn is_generator(tree: &Tree, function: Node) -> bool {
+  let kind = tree.kind(function);
+  let can_be = kind == SyntaxKind::FunctionDeclaration || kind == SyntaxKind::FunctionExpression || kind == SyntaxKind::MethodDeclaration;
+  return can_be && tree.asterisk_token(function).exists();
+}
+
+/// The function that a node is in, or none.
+pub fn function_around(tree: &Tree, node: Node) -> Node {
+  let mut around = tree.parent(node);
+  while around.exists() && !is_function_like(tree.kind(around)) {
+    around = tree.parent(around);
+  }
+  return around;
+}

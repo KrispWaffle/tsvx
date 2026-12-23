@@ -1,0 +1,365 @@
+// The members that assignments add to a function: `f.count = 0`.
+//
+// In the declaration file they are the variables of a namespace with the name of the function. The namespace
+// follows the function, so both are made when the first such assignment is found.
+import core::option;
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::checker;
+import tsvx::checking::flow_references;
+import tsvx::checking::made_nodes;
+import tsvx::checking::resolve_name;
+import tsvx::checking::visibility;
+import tsvx::declaring::classes;
+import tsvx::declaring::declared_types;
+import tsvx::declaring::declarer;
+import tsvx::declaring::exports;
+import tsvx::declaring::internal;
+import tsvx::declaring::members;
+import tsvx::declaring::modifiers;
+import tsvx::declaring::problems;
+import tsvx::declaring::statements;
+import tsvx::output::es_module;
+import tsvx::output::make;
+import tsvx::output::make_types;
+import tsvx::output::visit;
+import tsvx::syntax::fields;
+import tsvx::syntax::keywords;
+import tsvx::syntax::kind;
+import tsvx::syntax::kind_groups;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::text::characters;
+
+/// Whether the statement is already made with the members that are added to it.
+pub fn has_host(d: &Declarer, statement: Node) -> bool {
+  return match d.hosts.get(&statement.index()) {
+    Option::Some(_) => {
+      true
+    },
+    Option::None => {
+      false
+    }
+  };
+}
+
+/// Whether the statement has assignments that wait until it is visible.
+pub fn has_hidden_members(d: &Declarer, statement: Node) -> bool {
+  for i in 0..d.hidden_members.len() {
+    if d.hidden_members[i].host == statement {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// The statement that has the declaration of the function.
+fn host_of(tree: &Tree, declaration: Node) -> Node {
+  return if tree.is(declaration, SyntaxKind::VariableDeclaration) {
+    tree.parent(tree.parent(declaration))
+  } else {
+    declaration
+  };
+}
+
+/// Makes the member that the assignment `node` adds to a function, if it does.
+pub fn add_member_of_host(c: &mut Checker, d: &mut Declarer, node: Node) -> void {
+  let symbol = c.nodes.symbol(node);
+  if !symbol.exists() || !c.symbols.has_flag(symbol, SYMBOL_ASSIGNMENT) {
+    return;
+  }
+  let target = c.tree.left(node);
+  let object = accessed_object(&c.tree, target);
+  if !c.tree.is(object, SyntaxKind::Identifier) {
+    return;
+  }
+  let declaration = declaration_of_value(c, object);
+  if !declaration.exists() || !can_have_members(c, d, declaration) {
+    return;
+  }
+  let key = name_of_member(c, target);
+  let property = c.names.bytes(key.name);
+  if !key.is_known || !is_identifier_text(&property) {
+    return;
+  }
+  let host = host_of(&c.tree, declaration);
+  if is_declared_and_hidden(c, declaration) {
+    // The type of something visible can still name the function.
+    d.hidden_members.push(AddedMember { host: host, node: node });
+    return;
+  }
+  if c.tree.is(declaration, SyntaxKind::FunctionDeclaration) && !has_code(c, declaration) {
+    return;
+  }
+  let name = c.names.bytes(c.tree.text(object));
+  make_host(c, d, host, declaration, &name);
+  add_member(c, d, host, node, &name, &property, c.nodes.symbol(declaration), symbol);
+}
+
+fn can_have_members(c: &mut Checker, d: &Declarer, declaration: Node) -> bool {
+  if is_internal(c, d, declaration) || !c.nodes.symbol(declaration).exists() {
+    return false;
+  }
+  if c.tree.is(declaration, SyntaxKind::VariableDeclaration) {
+    // A variable with another value gets a type that has the members.
+    let is_function = is_function_like(c.tree.kind(c.tree.initializer(declaration)));
+    return is_function && !c.tree.type_node(declaration).exists();
+  }
+  let is_function = c.tree.is(declaration, SyntaxKind::FunctionDeclaration);
+  return !is_function || !c.tree.child(declaration, Field::FullSignature).exists();
+}
+
+fn is_declared_and_hidden(c: &mut Checker, node: Node) -> bool {
+  let kind = c.tree.kind(node);
+  if kind == SyntaxKind::VariableDeclaration {
+    return !is_name_visible(c, node);
+  }
+  let is_statement = kind == SyntaxKind::FunctionDeclaration || kind == SyntaxKind::ModuleDeclaration || kind == SyntaxKind::InterfaceDeclaration || kind == SyntaxKind::ClassDeclaration || kind == SyntaxKind::TypeAliasDeclaration || kind == SyntaxKind::JSTypeAliasDeclaration || kind == SyntaxKind::EnumDeclaration;
+  return is_statement && !is_visible(c, node) || kind == SyntaxKind::ClassStaticBlockDeclaration;
+}
+
+/// Whether one of the declarations of the function has its code.
+fn has_code(c: &Checker, function: Node) -> bool {
+  for node in c.symbols.declarations(c.nodes.symbol(function)) {
+    if c.tree.is(node, SyntaxKind::FunctionDeclaration) && c.tree.child(node, Field::Body).exists() {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// Makes the function that has the members, if it is not made yet. `name` is what the assignment calls it.
+fn make_host(
+  c: &mut Checker,
+  d: &mut Declarer,
+  host: Node,
+  declaration: Node,
+  name: &Vec<u8>
+) -> void {
+  if has_host(d, host) {
+    return;
+  }
+  let old_needs_declare = d.needs_declare;
+  d.needs_declare = true;
+  let mut flags = modifier_flags_for(c, d, host);
+  d.needs_declare = old_needs_declare;
+  let is_default = flags & MODIFIER_EXPORT != 0 && flags & MODIFIER_DEFAULT != 0;
+  if is_default {
+    // A namespace cannot be the default export, so an own statement exports both.
+    flags = (flags | MODIFIER_AMBIENT) & !MODIFIER_EXPORT_DEFAULT;
+  }
+  let mark = enter_subject(c, d, declaration);
+  let mut made = Vec<Node>::new();
+  if c.tree.is(declaration, SyntaxKind::FunctionDeclaration) {
+    let words = new_modifiers(d, flags);
+    made.push(function_with(c, d, declaration, words));
+  } else if c.tree.is(declaration, SyntaxKind::VariableDeclaration) && is_function_value(c.tree.kind(c.tree.initializer(declaration))) {
+    let words = new_modifiers(d, flags);
+    let own_name = new_name_of_text(&mut d.w.draft, name);
+    made.push(new_function_of(c, d, c.tree.initializer(declaration), own_name, words));
+  } else {
+    let found = change_statement(c, d, declaration);
+    d.hosts.insert(host.index(), found);
+    leave_subject(d, mark);
+    return;
+  }
+  report_added_members(c, d, declaration);
+  if is_default {
+    if c.tree.is(c.tree.parent(declaration), SyntaxKind::SourceFile) {
+      d.has_module_mark = true;
+    }
+    d.has_scope_mark = true;
+    let own_name = new_name_of_text(&mut d.w.draft, name);
+    made.push(new_export_assignment(d, own_name, false));
+  }
+  let group = new_group(&mut d.w.draft, &made);
+  d.hosts.insert(host.index(), group);
+  leave_subject(d, mark);
+  let is_changed = match d.changed.get(&host.index()) {
+    Option::Some(_) => {
+      true
+    },
+    Option::None => {
+      false
+    }
+  };
+  if is_changed {
+    let found = host_with_members(c, d, host);
+    d.changed.insert(host.index(), found);
+  }
+}
+
+/// A function declaration with the signature of a function expression.
+pub fn new_function_of(
+  c: &mut Checker,
+  d: &mut Declarer,
+  function: Node,
+  name: Node,
+  words: NodeList
+) -> Node {
+  let type_parameters = type_parameters_for(c, d, function);
+  let parameters = parameters_for(c, d, function);
+  let result = type_for(c, d, function, false);
+  let made = d.w.draft.add(SyntaxKind::FunctionDeclaration);
+  d.w.draft.tree.attach_list(made, Field::Modifiers, words);
+  d.w.draft.tree.attach(made, Field::Name, name);
+  d.w.draft.tree.attach_list(made, Field::TypeParameters, type_parameters);
+  d.w.draft.tree.attach_list(made, Field::Parameters, parameters);
+  d.w.draft.tree.attach(made, Field::Type, result);
+  return made;
+}
+
+/// Makes the declaration of one member.
+fn add_member(
+  c: &mut Checker,
+  d: &mut Declarer,
+  host: Node,
+  node: Node,
+  name: &Vec<u8>,
+  property: &Vec<u8>,
+  host_symbol: Symbol,
+  symbol: Symbol
+) -> void {
+  let mark = enter_subject(c, d, node);
+  let has_exports = has_export_among(d, host);
+  if c.tree.is(c.tree.right(node), SyntaxKind::Identifier) {
+    if !has_exports {
+      export_members_of(d, host);
+    }
+    let exported = new_name_of_text(&mut d.w.draft, property);
+    let statement = export_of_name(c, d, node, exported, property);
+    d.added_members.push(AddedMember { host: host, node: statement });
+    leave_subject(d, mark);
+    return;
+  }
+  // The variable has the name of the member if that means nothing else there.
+  let word = c.names.intern_all(property);
+  let meaning = SYMBOL_VALUE | SYMBOL_TYPE | SYMBOL_NAMESPACE;
+  let is_taken = resolve_name(c, d.place, word, meaning).symbol.exists();
+  let kind = kind_of_name(word);
+  let is_plain = !is_taken && !is_reserved_word(kind) && !is_strict_word(kind);
+  let local = if is_plain {
+    new_name_of_text(&mut d.w.draft, property)
+  } else {
+    new_name_of(&mut d.w.draft, d.own(node))
+  };
+  let place = add_node(c, SyntaxKind::ModuleDeclaration);
+  let old_place = d.place;
+  c.tree.set_flags(place, NODE_SYNTHESIZED);
+  c.tree.set_parent(place, old_place);
+  c.nodes.set_symbol(place, host_symbol);
+  let scope = c.symbols.add_scope();
+  c.nodes.set_locals(place, scope);
+  if is_plain {
+    c.symbols.put(scope, word, symbol);
+  }
+  d.place = place;
+  let type_node = type_for(c, d, node, false);
+  d.place = old_place;
+  let words = new_modifiers(d, if has_exports { MODIFIER_EXPORT } else { MODIFIER_NONE });
+  let variable = new_typed_variable(d, words, local, type_node, Node::none(), NODE_NONE);
+  let mut statements = one(variable);
+  if !is_plain {
+    let exported = new_name_of_text(&mut d.w.draft, property);
+    let specifier = new_specifier(&mut d.w.draft, SyntaxKind::ExportSpecifier, local, exported);
+    statements.push(new_export_of(&mut d.w.draft, &one(specifier)));
+    if !has_exports {
+      export_members_of(d, host);
+    }
+  }
+  for i in 0..statements.len() {
+    d.added_members.push(AddedMember { host: host, node: statements[i] });
+  }
+  leave_subject(d, mark);
+}
+
+fn has_export_among(d: &Declarer, host: Node) -> bool {
+  for i in 0..d.added_members.len() {
+    let member = d.added_members[i];
+    if member.host == host && d.w.draft.tree.is(member.node, SyntaxKind::ExportDeclaration) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// Exports the members that the function has so far. With a statement such as `export { }` in the namespace,
+/// the others are not exported by themselves.
+fn export_members_of(d: &mut Declarer, host: Node) -> void {
+  for i in 0..d.added_members.len() {
+    let member = d.added_members[i];
+    if member.host == host {
+      let flags = MODIFIER_EXPORT | own_modifiers(d, member.node);
+      set_modifiers(d, member.node, flags);
+    }
+  }
+}
+
+/// The function together with the namespace that has its members.
+pub fn host_with_members(c: &mut Checker, d: &mut Declarer, statement: Node) -> Node {
+  let mut waiting = Vec<Node>::new();
+  let mut others = Vec<AddedMember>::new();
+  for i in 0..d.hidden_members.len() {
+    let member = d.hidden_members[i];
+    if member.host == statement {
+      waiting.push(member.node);
+    } else {
+      others.push(member);
+    }
+  }
+  d.hidden_members = others;
+  for i in 0..waiting.len() {
+    add_member_of_host(c, d, waiting[i]);
+  }
+  let host = match d.hosts.get(&statement.index()) {
+    Option::Some(node) => {
+      *node
+    },
+    Option::None => {
+      Node::none()
+    }
+  };
+  let mut nodes = Vec<Node>::new();
+  push_visited(&d.w.draft.tree, &mut nodes, host);
+  let mut members = Vec<Node>::new();
+  for i in 0..d.added_members.len() {
+    if d.added_members[i].host == statement {
+      members.push(d.added_members[i].node);
+    }
+  }
+  let mut named = Node::none();
+  for i in 0..nodes.len() {
+    if !named.exists() && d.w.draft.tree.child(nodes[i], Field::Name).exists() {
+      named = nodes[i];
+    }
+  }
+  if members.is_empty() || !named.exists() {
+    return host;
+  }
+  let own_name = d.w.draft.tree.name(named);
+  let name = new_copy(&mut d.w.draft, own_name);
+  let words = new_modifiers(d, own_modifiers(d, named));
+  nodes.push(new_namespace(d, words, name, &members));
+  return new_group(&mut d.w.draft, &nodes);
+}
+
+/// `namespace name { statements }`
+pub fn new_namespace(
+  d: &mut Declarer,
+  words: NodeList,
+  name: Node,
+  statements: &Vec<Node>
+) -> Node {
+  let block = d.w.draft.add(SyntaxKind::ModuleBlock);
+  let list = d.w.draft.add_list(statements);
+  d.w.draft.tree.attach_list(block, Field::Statements, list);
+  let made = d.w.draft.add(SyntaxKind::ModuleDeclaration);
+  d.w.draft.tree.set_token(made, SyntaxKind::NamespaceKeyword);
+  d.w.draft.tree.attach_list(made, Field::Modifiers, words);
+  d.w.draft.tree.attach(made, Field::Name, name);
+  d.w.draft.tree.attach(made, Field::Body, block);
+  return made;
+}

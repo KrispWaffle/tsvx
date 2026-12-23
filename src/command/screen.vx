@@ -1,21 +1,49 @@
 // Shows messages to the user, with or without colors.
+import core::convert;
+import core::option;
 import core::result;
-import std::env;
-import std::io;
+import std::fs;
 import std::string;
 import std::vec;
+import tsvx::command::clock;
+import tsvx::command::look;
 import tsvx::diagnostics::diagnostic;
 import tsvx::diagnostics::messages;
 import tsvx::diagnostics::print;
 import tsvx::diagnostics::sources;
+import tsvx::diagnostics::words;
 import tsvx::options::option_table;
 import tsvx::options::settings;
 import tsvx::text::bytes;
 import tsvx::text::characters;
 
 extern "C" {
-  // The library of Vx does not have this.
+  // The library of Vx does not have these.
   fn isatty(number: i32) -> i32;
+  fn ioctl(number: i32, request: i64, place: *mut u8) -> i32;
+}
+
+/// The width of the terminal, or 0 when the output goes somewhere else.
+fn width_of_terminal() -> i32 {
+  let mut size = Vec<u8>::new();
+  for _i in 0..8 {
+    size.push(0);
+  }
+  // The number asks for the size, which comes as four numbers of two bytes. The second one is the width.
+  let result = unsafe { ioctl(1, 21523, size.as_mut_ptr()) };
+  return if result == 0 { i32::from(size[2]) + i32::from(size[3]) * 256 } else { 0 };
+}
+
+/// What long texts such as the help look like.
+fn look_of(env: &Environment) -> Look {
+  let color_term = variable(env, "COLORTERM").unwrap_or(Vec<u8>::new());
+  let term = variable(env, "TERM").unwrap_or(Vec<u8>::new());
+  return Look {
+    width: width_of_terminal(),
+    has_colors: shows_colors(env),
+    has_many_colors: is_text(&color_term, "truecolor") || is_text(&term, "xterm-256color"),
+    words: Words::english()
+  };
 }
 
 /// Where the messages go, and what they look like.
@@ -23,10 +51,12 @@ pub struct Screen {
   output: Stdout,
   // The folder from which the paths are seen.
   pub get folder: Vec<u8>,
-  // Whether there are colors unless an option says something else.
-  has_colors: bool,
+  // What long texts look like, and the language of all.
+  pub get look: Look,
   is_pretty: bool,
   is_quiet: bool,
+  // Whether the messages of an earlier run stay in the terminal.
+  keeps_output: bool,
 }
 
 fn variable(env: &Environment, name: *const i8) -> Option<Vec<u8>> {
@@ -59,24 +89,33 @@ fn shows_colors(env: &Environment) -> bool {
 
 impl Screen {
   pub fn new(output: Stdout, env: &Environment, folder: Vec<u8>) -> Screen {
-    let has_colors = shows_colors(env);
+    let look = look_of(env);
+    let has_colors = look.has_colors;
     return Screen {
       output: output,
       folder: folder,
-      has_colors: has_colors,
+      look: look,
       is_pretty: has_colors,
-      is_quiet: false
+      is_quiet: false,
+      keeps_output: false
     };
   }
 
-  /// Follows the options `pretty` and `quiet`.
+  /// Follows the options that say what the output looks like.
   pub fn follow(self: &mut Screen, settings: &Settings) -> void {
     self.is_pretty = if settings.has(OPTION_PRETTY) {
       settings.is_on(OPTION_PRETTY)
     } else {
-      self.has_colors
+      self.look.has_colors
     };
     self.is_quiet = settings.is_on(OPTION_QUIET);
+    let shows_numbers = settings.is_on(OPTION_DIAGNOSTICS) || settings.is_on(OPTION_EXTENDED_DIAGNOSTICS);
+    self.keeps_output = shows_numbers || settings.is_on(OPTION_PRESERVE_WATCH_OUTPUT);
+  }
+
+  /// Shows the texts in the language of these words from now on.
+  pub fn speak(self: &mut Screen, words: Words) -> void {
+    self.look.words = words;
   }
 
   /// Writes text as it is.
@@ -96,9 +135,9 @@ impl Screen {
     let mut out = Vec<u8>::new();
     for i in 0..errors.len() {
       if self.is_pretty {
-        push_pretty(&mut out, errors.get_ref(i), sources, &self.folder);
+        push_pretty(&mut out, &self.look.words, errors.get_ref(i), sources, &self.folder);
       } else {
-        push_plain(&mut out, errors.get_ref(i), sources, &self.folder);
+        push_plain(&mut out, &self.look.words, errors.get_ref(i), sources, &self.folder);
       }
     }
     self.write(&out);
@@ -111,20 +150,42 @@ impl Screen {
     self.show(&list, &Sources::new());
   }
 
+  /// Shows what the compiler does now, with the time.
+  pub fn show_status(self: &mut Screen, files: &Files, message: &Diagnostic) -> void {
+    if self.is_quiet {
+      return;
+    }
+    let mut out = Vec<u8>::new();
+    push_status(&mut out, &self.look.words, &clock_text(files), message, self.is_pretty);
+    self.write(&out);
+  }
+
+  /// Shows what the compiler does while it waits for changes. The terminal is empty before a new run.
+  pub fn show_watch_status(self: &mut Screen, files: &Files, message: &Diagnostic) -> void {
+    let code = message.message.code();
+    let is_start = code == Message::Starting_compilation_in_watch_mode.code() || code == Message::File_change_detected_Starting_incremental_compilation.code();
+    let mut out = Vec<u8>::new();
+    if is_start && !self.keeps_output {
+      push_clear(&mut out);
+    }
+    push_status(&mut out, &self.look.words, &clock_text(files), message, self.is_pretty);
+    self.write(&out);
+  }
+
   /// Shows how many errors there are, when there are colors.
   pub fn show_summary(self: &mut Screen, errors: &Vec<Diagnostic>, sources: &Sources) -> void {
     if !self.is_pretty {
       return;
     }
     let mut out = Vec<u8>::new();
-    push_summary(&mut out, errors, sources, &self.folder);
+    push_summary(&mut out, &self.look.words, errors, sources, &self.folder);
     self.write(&out);
   }
 
   /// Shows a message as a line of its own, without its kind and number.
   pub fn show_line(self: &mut Screen, indent: *const i8, message: &Diagnostic) -> void {
     let mut out = bytes_of(indent);
-    push_words(&mut out, message);
+    push_words(&mut out, &self.look.words, message);
     out.push(LINE_FEED as u8);
     self.write(&out);
   }

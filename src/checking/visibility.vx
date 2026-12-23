@@ -1,0 +1,590 @@
+// Which declarations are visible outside of their file, and what a declaration file must have besides them.
+//
+// A declaration file has all that its file exports. The types of the exports can also name imports, and
+// declarations at the top that are not exported. Those become visible when something names them.
+import core::option;
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::accessible;
+import tsvx::checking::alias_targets;
+import tsvx::checking::check_modules;
+import tsvx::checking::checker;
+import tsvx::checking::find_name;
+import tsvx::checking::identifiers;
+import tsvx::checking::late_members;
+import tsvx::checking::name_collisions;
+import tsvx::checking::resolve_name;
+import tsvx::checking::type_text;
+import tsvx::syntax::assigned_members;
+import tsvx::syntax::declarations;
+import tsvx::syntax::kind;
+import tsvx::syntax::known_names;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::syntax::type_places;
+import tsvx::types::cache;
+
+/// Whether a declaration file can name something.
+pub struct Naming {
+  pub is_possible: bool,
+  // Whether it is in a module from which nothing leads to it.
+  pub is_out_of_reach: bool,
+  // Whether there is no such thing where the name must be.
+  pub is_unknown: bool,
+  // The statements that the declaration file must have for it.
+  pub statements: Vec<Node>,
+  // The name and the module that the error is about. The module is empty if it does not matter.
+  pub name: Vec<u8>,
+  pub module: Vec<u8>,
+  // Where the error is, or none for the usual place.
+  pub node: Node,
+}
+
+fn possible_naming(statements: Vec<Node>) -> Naming {
+  return Naming {
+    is_possible: true,
+    is_out_of_reach: false,
+    is_unknown: false,
+    statements: statements,
+    name: Vec<u8>::new(),
+    module: Vec<u8>::new(),
+    node: Node::none()
+  };
+}
+
+fn impossible_naming(name: Vec<u8>, module: Vec<u8>, node: Node) -> Naming {
+  return Naming {
+    is_possible: false,
+    is_out_of_reach: false,
+    is_unknown: false,
+    statements: Vec<Node>::new(),
+    name: name,
+    module: module,
+    node: node
+  };
+}
+
+// What `CACHED_VISIBILITY` has for a node.
+const IS_VISIBLE : i32 = 1;
+const IS_HIDDEN : i32 = 2;
+
+/// Whether the declaration is visible outside of its file, or was named by something that is.
+pub fn is_visible(c: &mut Checker, node: Node) -> bool {
+  if !node.exists() {
+    return false;
+  }
+  let key = key1(CACHED_VISIBILITY, node);
+  let known = c.cache.number(key);
+  if known != 0 {
+    return known == IS_VISIBLE;
+  }
+  let answer = find_visibility(c, node);
+  c.cache.put_number(key, if answer { IS_VISIBLE } else { IS_HIDDEN });
+  return answer;
+}
+
+fn make_visible(c: &mut Checker, node: Node) -> void {
+  c.cache.put_number(key1(CACHED_VISIBILITY, node), IS_VISIBLE);
+}
+
+fn find_visibility(c: &mut Checker, node: Node) -> bool {
+  let parent = c.tree.parent(node);
+  match c.tree.kind(node) {
+    SyntaxKind::BindingElement => {
+      return is_visible(c, c.tree.parent(parent));
+    },
+    SyntaxKind::VariableDeclaration => {
+      let name = c.tree.name(node);
+      if is_binding_pattern(c.tree.kind(name)) && c.tree.is_empty(c.tree.elements(name)) {
+        return false;
+      }
+      return is_statement_visible(c, node);
+    },
+    SyntaxKind::ModuleDeclaration => {
+      return is_statement_visible(c, node);
+    },
+    SyntaxKind::ClassDeclaration => {
+      return is_statement_visible(c, node);
+    },
+    SyntaxKind::InterfaceDeclaration => {
+      return is_statement_visible(c, node);
+    },
+    SyntaxKind::TypeAliasDeclaration => {
+      return is_statement_visible(c, node);
+    },
+    SyntaxKind::JSTypeAliasDeclaration => {
+      return is_statement_visible(c, node);
+    },
+    SyntaxKind::FunctionDeclaration => {
+      return is_statement_visible(c, node);
+    },
+    SyntaxKind::EnumDeclaration => {
+      return is_statement_visible(c, node);
+    },
+    SyntaxKind::ImportEqualsDeclaration => {
+      return is_statement_visible(c, node);
+    },
+    SyntaxKind::PropertyDeclaration => {
+      return is_member_visible(c, node);
+    },
+    SyntaxKind::PropertySignature => {
+      return is_member_visible(c, node);
+    },
+    SyntaxKind::GetAccessor => {
+      return is_member_visible(c, node);
+    },
+    SyntaxKind::SetAccessor => {
+      return is_member_visible(c, node);
+    },
+    SyntaxKind::MethodDeclaration => {
+      return is_member_visible(c, node);
+    },
+    SyntaxKind::MethodSignature => {
+      return is_member_visible(c, node);
+    },
+    SyntaxKind::TypeParameter => {
+      return true;
+    },
+    SyntaxKind::SourceFile => {
+      return true;
+    },
+    SyntaxKind::NamespaceExportDeclaration => {
+      return true;
+    },
+    SyntaxKind::ExportSpecifier => {
+      // `export { a }` makes a name visible, but not when the name comes from another module.
+      let whole = c.tree.parent(parent);
+      let is_own = c.tree.is(whole, SyntaxKind::ExportDeclaration) && !c.tree.module_specifier(whole).exists();
+      return is_own && is_visible(c, c.tree.parent(whole));
+    },
+    _ => {
+      return is_part_of_visible(c.tree.kind(node)) && is_visible(c, parent);
+    }
+  }
+}
+
+/// Whether something of this kind is as visible as what it is in.
+fn is_part_of_visible(kind: SyntaxKind) -> bool {
+  let is_signature = kind == SyntaxKind::Constructor || kind == SyntaxKind::ConstructSignature || kind == SyntaxKind::CallSignature || kind == SyntaxKind::IndexSignature || kind == SyntaxKind::Parameter;
+  let is_type = kind == SyntaxKind::FunctionType || kind == SyntaxKind::ConstructorType || kind == SyntaxKind::TypeLiteral || kind == SyntaxKind::TypeReference || kind == SyntaxKind::ArrayType;
+  let is_combined = kind == SyntaxKind::TupleType || kind == SyntaxKind::UnionType || kind == SyntaxKind::IntersectionType || kind == SyntaxKind::ParenthesizedType || kind == SyntaxKind::NamedTupleMember;
+  return is_signature || is_type || is_combined || kind == SyntaxKind::ModuleBlock;
+}
+
+fn is_statement_visible(c: &mut Checker, node: Node) -> bool {
+  if is_module_augmentation(c, node) || is_exported_by_comment(c, node) {
+    return true;
+  }
+  let container = declaration_container(&c.tree, node);
+  let is_file = c.tree.is(container, SyntaxKind::SourceFile);
+  let is_exported = all_modifiers_of(&c.tree, node) & MODIFIER_EXPORT != 0;
+  // All that is in a `declare namespace` is exported, but not its imports.
+  let is_ambient = !c.tree.is(node, SyntaxKind::ImportEqualsDeclaration) && !is_file && c.tree.has_flag(container, NODE_AMBIENT);
+  if !is_exported && !is_ambient {
+    return is_file && !is_module_file(c, container);
+  }
+  return is_visible(c, container);
+}
+
+/// Whether the declaration is from a comment such as `@typedef`, at the top of a module.
+pub fn is_exported_by_comment(c: &Checker, node: Node) -> bool {
+  if !is_module_file(c, c.tree.parent(node)) {
+    return false;
+  }
+  let is_namespace = c.tree.is(node, SyntaxKind::ModuleDeclaration) && c.tree.has_flag(node, NODE_REPARSED);
+  return is_namespace || c.tree.is(node, SyntaxKind::JSTypeAliasDeclaration);
+}
+
+fn is_member_visible(c: &mut Checker, node: Node) -> bool {
+  let is_public = modifiers_of(&c.tree, node) & (MODIFIER_PRIVATE | MODIFIER_PROTECTED) == 0;
+  return is_public && is_visible(c, c.tree.parent(node));
+}
+
+/// The whole import statement of a name that it declares, or none.
+fn import_statement(c: &Checker, node: Node) -> Node {
+  let parent = c.tree.parent(node);
+  return match c.tree.kind(node) {
+    SyntaxKind::ImportEqualsDeclaration => {
+      node
+    },
+    SyntaxKind::ImportClause => {
+      parent
+    },
+    SyntaxKind::NamespaceImport => {
+      c.tree.parent(parent)
+    },
+    SyntaxKind::ImportSpecifier => {
+      c.tree.parent(c.tree.parent(parent))
+    },
+    _ => {
+      Node::none()
+    }
+  };
+}
+
+/// Whether a declaration file can have a statement of this kind without `export`, when something names it.
+pub fn can_become_visible(kind: SyntaxKind) -> bool {
+  let is_import = kind == SyntaxKind::ImportDeclaration || kind == SyntaxKind::JSImportDeclaration || kind == SyntaxKind::ImportEqualsDeclaration;
+  let is_value = kind == SyntaxKind::VariableStatement || kind == SyntaxKind::ClassDeclaration || kind == SyntaxKind::FunctionDeclaration || kind == SyntaxKind::ModuleDeclaration || kind == SyntaxKind::EnumDeclaration;
+  let is_type = kind == SyntaxKind::TypeAliasDeclaration || kind == SyntaxKind::JSTypeAliasDeclaration || kind == SyntaxKind::InterfaceDeclaration;
+  return is_import || is_value || is_type;
+}
+
+/// How a hidden declaration can become visible.
+enum Reveal {
+  // It is exported already.
+  Exported,
+  // The declaration file must have this statement.
+  With(Node),
+  Impossible,
+}
+
+/// The statement if it is not exported and what it is in is visible.
+fn reveal_with(c: &mut Checker, statement: Node) -> Reveal {
+  let is_free = statement.exists() && !has_modifier(&c.tree, statement, MODIFIER_EXPORT);
+  if is_free && is_visible(c, c.tree.parent(statement)) {
+    return Reveal::With(statement);
+  }
+  return Reveal::Impossible;
+}
+
+/// The statement that declares the variable, or none.
+fn statement_of_variable(c: &Checker, variable: Node) -> Node {
+  let statement = c.tree.parent(c.tree.parent(variable));
+  let is_one = c.tree.is(variable, SyntaxKind::VariableDeclaration) && c.tree.is(statement, SyntaxKind::VariableStatement);
+  return if is_one { statement } else { Node::none() };
+}
+
+fn find_reveal(c: &mut Checker, symbol: Symbol, node: Node) -> Reveal {
+  let kind = c.tree.kind(node);
+  let mut statement = import_statement(c, node);
+  if !statement.exists() {
+    statement = statement_of_variable(c, node);
+  }
+  if !statement.exists() && can_become_visible(kind) {
+    statement = node;
+  }
+  if kind != SyntaxKind::BindingElement {
+    return reveal_with(c, statement);
+  }
+  if c.symbols.has_flag(symbol, SYMBOL_ALIAS) && c.tree.has_flag(node, NODE_JAVASCRIPT_FILE) {
+    let variable = c.tree.parent(c.tree.parent(node));
+    let required = statement_of_variable(c, variable);
+    if can_reveal_with(c, required) {
+      return Reveal::With(required);
+    }
+  }
+  let root = root_declaration(&c.tree, node);
+  let whole = statement_of_variable(c, root);
+  if !c.symbols.has_flag(symbol, SYMBOL_BLOCK_SCOPED_VARIABLE) || !whole.exists() {
+    return Reveal::Impossible;
+  }
+  if has_modifier(&c.tree, whole, MODIFIER_EXPORT) {
+    return Reveal::Exported;
+  }
+  return reveal_with(c, whole);
+}
+
+fn can_reveal_with(c: &mut Checker, statement: Node) -> bool {
+  return match reveal_with(c, statement) {
+    Reveal::With(_node) => {
+      true
+    },
+    _ => {
+      false
+    }
+  };
+}
+
+/// Whether all declarations of the symbol are visible, or can become so. Then they do if `reveals`, and the
+/// answer has the statements that the declaration file must have.
+pub fn visible_declarations(c: &mut Checker, symbol: Symbol, reveals: bool) -> Option<Naming> {
+  let mut statements = Vec<Node>::new();
+  let nodes = c.symbols.all_declarations(symbol);
+  for i in 0..nodes.len() {
+    let node = nodes[i];
+    if c.tree.is(node, SyntaxKind::Identifier) || is_visible(c, node) {
+      continue;
+    }
+    match find_reveal(c, symbol, node) {
+      Reveal::Exported => {
+      },
+      Reveal::With(statement) => {
+        if reveals {
+          make_visible(c, node);
+          statements.push(statement);
+        }
+      },
+      Reveal::Impossible => {
+        return Option<Naming>::None;
+      }
+    }
+  }
+  return Option<Naming>::Some(possible_naming(statements));
+}
+
+/// What the first name of `a.b` must mean in the place where the whole name is.
+pub fn meaning_of_entity(c: &Checker, name: Node) -> i32 {
+  let parent = c.tree.parent(name);
+  let kind = c.tree.kind(parent);
+  let is_heritage = kind == SyntaxKind::ExpressionWithTypeArguments && !is_part_of_type(&c.tree, parent);
+  let is_subject = kind == SyntaxKind::TypePredicate && c.tree.parameter_name(parent) == name;
+  if kind == SyntaxKind::TypeQuery || is_heritage || kind == SyntaxKind::ComputedPropertyName || is_subject || kind == SyntaxKind::BinaryExpression {
+    return SYMBOL_VALUE | SYMBOL_EXPORT_VALUE;
+  }
+  let is_long = c.tree.is(name, SyntaxKind::QualifiedName) || c.tree.is(name, SyntaxKind::PropertyAccessExpression);
+  let is_left = kind == SyntaxKind::QualifiedName && c.tree.left(parent) == name;
+  let is_object = is_access(kind) && c.tree.expression(parent) == name;
+  if is_long || kind == SyntaxKind::ImportEqualsDeclaration || is_left || is_object {
+    return SYMBOL_NAMESPACE;
+  }
+  return SYMBOL_TYPE;
+}
+
+/// Whether the first name of `a.b` stands for something visible at `place`.
+pub fn naming_of_entity(c: &mut Checker, name: Node, place: Node, reveals: bool) -> Naming {
+  let meaning = meaning_of_entity(c, name);
+  let first = leftmost_name(&c.tree, name);
+  let text = c.tree.text(first);
+  let symbol = resolve_name(c, place, text, meaning).symbol;
+  if c.symbols.has_flag(symbol, SYMBOL_TYPE_PARAMETER) && meaning & SYMBOL_TYPE != 0 {
+    return possible_naming(Vec<Node>::new());
+  }
+  if !symbol.exists() {
+    if text.is(NAME_THIS) {
+      let owner = symbol_of(c, this_container(&c.tree, first, false, false));
+      if naming_of_symbol(c, owner, place, meaning, false).is_possible {
+        return possible_naming(Vec<Node>::new());
+      }
+    }
+    let mut unknown = impossible_naming(c.names.bytes(text), Vec<u8>::new(), first);
+    unknown.is_unknown = true;
+    return unknown;
+  }
+  match visible_declarations(c, symbol, reveals) {
+    Option::Some(naming) => {
+      return naming;
+    },
+    Option::None => {
+      return impossible_naming(c.names.bytes(text), Vec<u8>::new(), first);
+    }
+  }
+}
+
+/// The first name in `a.b.c`, which can be `this`.
+pub fn leftmost_name(tree: &Tree, node: Node) -> Node {
+  let mut at = node;
+  loop {
+    let kind = tree.kind(at);
+    if kind == SyntaxKind::QualifiedName {
+      at = tree.left(at);
+    } else if is_access(kind) {
+      at = tree.expression(at);
+    } else {
+      return at;
+    }
+  }
+  return at;
+}
+
+/// Whether code at `place` can name the symbol, also with `import("..")`. What it then needs becomes
+/// visible if `reveals`.
+pub fn naming_of_symbol(
+  c: &mut Checker,
+  symbol: Symbol,
+  place: Node,
+  meaning: i32,
+  reveals: bool
+) -> Naming {
+  if !symbol.exists() || !place.exists() {
+    return possible_naming(Vec<Node>::new());
+  }
+  let mut symbols = Vec<Symbol>::new();
+  symbols.push(symbol);
+  match naming_of_any(c, &symbols, place, symbol, meaning, reveals, true) {
+    Option::Some(naming) => {
+      return naming;
+    },
+    Option::None => {
+    }
+  }
+  let name = symbol_text_at(c, symbol, place, meaning, 0);
+  let module = module_of_declarations(c, symbol);
+  let own = module_around(c, place);
+  if !module.exists() || module == own {
+    return impossible_naming(name, Vec<u8>::new(), Node::none());
+  }
+  let is_javascript = c.tree.has_flag(place, NODE_JAVASCRIPT_FILE);
+  let module_name = symbol_text(c, module);
+  let mut naming = impossible_naming(name, module_name, if is_javascript {
+    place
+  } else {
+    Node::none()
+  });
+  naming.is_out_of_reach = true;
+  return naming;
+}
+
+/// The first module that has a declaration of the symbol, or none.
+fn module_of_declarations(c: &mut Checker, symbol: Symbol) -> Symbol {
+  let nodes = c.symbols.all_declarations(symbol);
+  for i in 0..nodes.len() {
+    let module = module_around(c, nodes[i]);
+    if module.exists() {
+      return module;
+    }
+  }
+  return Symbol::none();
+}
+
+/// The answer for the first of the symbols that has one, or for something that it is a member of.
+/// `allows_modules` counts everything in a module as possible, because of `import("..")`.
+fn naming_of_any(
+  c: &mut Checker,
+  symbols: &Vec<Symbol>,
+  place: Node,
+  initial: Symbol,
+  meaning: i32,
+  reveals: bool,
+  allows_modules: bool
+) -> Option<Naming> {
+  let mut hidden = Symbol::none();
+  let mut is_in_module = false;
+  for i in 0..symbols.len() {
+    let symbol = symbols[i];
+    let chain = accessible_chain(c, symbol, place, meaning, false);
+    if !chain.is_empty() {
+      hidden = symbol;
+      let naming = visible_declarations(c, chain[0], reveals);
+      if naming.is_some() {
+        return naming;
+      }
+    }
+    if allows_modules && is_named_module(c, symbol) {
+      if !reveals {
+        return Option<Naming>::Some(possible_naming(Vec<Node>::new()));
+      }
+      // An import that exists already is better than `import("..")`, so the search goes on.
+      is_in_module = true;
+      continue;
+    }
+    let containers = containers_of_symbol(c, symbol, place, meaning);
+    let next = if initial == symbol { meaning_before_dot(meaning) } else { meaning };
+    let naming = naming_of_any(c, &containers, place, initial, next, reveals, allows_modules);
+    if naming.is_some() {
+      return naming;
+    }
+  }
+  if is_in_module {
+    return Option<Naming>::Some(possible_naming(Vec<Node>::new()));
+  }
+  if !hidden.exists() {
+    return Option<Naming>::None;
+  }
+  let mut module = Vec<u8>::new();
+  if hidden != initial {
+    module = symbol_text_at(c, hidden, place, SYMBOL_NAMESPACE, 0);
+  }
+  let name = symbol_text_at(c, initial, place, meaning, 0);
+  return Option<Naming>::Some(impossible_naming(name, module, Node::none()));
+}
+
+/// Whether code at `place` can name the type `symbol`. No place means that everything can be named.
+pub fn is_type_accessible(c: &mut Checker, symbol: Symbol, place: Node) -> bool {
+  return naming_of_symbol(c, symbol, place, SYMBOL_TYPE, false).is_possible;
+}
+
+/// Whether code at `place` can name the value `symbol`.
+pub fn is_value_accessible(c: &mut Checker, symbol: Symbol, place: Node) -> bool {
+  return naming_of_symbol(c, symbol, place, SYMBOL_VALUE, false).is_possible;
+}
+
+/// Whether code at `place` can name the value `symbol` without `import("..")`.
+pub fn can_name_directly(c: &mut Checker, symbol: Symbol, place: Node) -> bool {
+  let mut symbols = Vec<Symbol>::new();
+  symbols.push(symbol);
+  return match naming_of_any(c, &symbols, place, symbol, SYMBOL_VALUE, false, false) {
+    Option::Some(naming) => {
+      naming.is_possible
+    },
+    Option::None => {
+      false
+    }
+  };
+}
+
+// The names that a file exports without declaring them there.
+
+/// Makes visible what the file exports with `export { a }`, `export = a` and `module.exports = a`, and what
+/// `import a = b.c` leads to from there.
+pub fn reveal_exports(c: &mut Checker, file: Node) -> void {
+  if c.cache.is_first(key1(NOTED_EXPORTS, file)) {
+    reveal_in(c, file);
+  }
+}
+
+fn reveal_in(c: &mut Checker, node: Node) -> void {
+  match c.tree.kind(node) {
+    SyntaxKind::BinaryExpression => {
+      let right = c.tree.right(node);
+      if c.tree.is(right, SyntaxKind::Identifier) && is_export_by_assignment(c, node) {
+        let symbol = find_name(c, right, c.tree.text(right), SYMBOL_ANY_MEANING | SYMBOL_ALIAS);
+        reveal_with_imports(c, symbol);
+      }
+    },
+    SyntaxKind::ExportAssignment => {
+      let value = c.tree.expression(node);
+      if c.tree.is(value, SyntaxKind::Identifier) {
+        let symbol = find_name(c, value, c.tree.text(value), SYMBOL_ANY_MEANING | SYMBOL_ALIAS);
+        reveal_with_imports(c, symbol);
+      }
+    },
+    SyntaxKind::ExportSpecifier => {
+      let symbol = target_of_export_specifier(c, node, SYMBOL_ANY_MEANING | SYMBOL_ALIAS, false);
+      reveal_with_imports(c, symbol);
+    },
+    _ => {
+    }
+  }
+  for child in child_nodes(&c.tree, node).iter() {
+    reveal_in(c, *child);
+  }
+}
+
+/// Whether this is `module.exports = a` or `exports.a = b` as a statement at the top of a CommonJS module.
+pub fn is_export_by_assignment(c: &Checker, node: Node) -> bool {
+  let statement = c.tree.parent(node);
+  let file = c.tree.parent(statement);
+  if !c.tree.is(node, SyntaxKind::BinaryExpression) || !c.tree.is(statement, SyntaxKind::ExpressionStatement) || !c.tree.is(file, SyntaxKind::SourceFile) || !is_commonjs_module(c, file) {
+    return false;
+  }
+  let member = assigned_member(&c.tree, node);
+  return member == AssignedMember::ModuleExports || member == AssignedMember::Export;
+}
+
+fn reveal_with_imports(c: &mut Checker, symbol: Symbol) -> void {
+  let mut seen = Vec<Symbol>::new();
+  let mut current = symbol;
+  while current.exists() {
+    for i in 0..seen.len() {
+      if seen[i] == current {
+        return;
+      }
+    }
+    seen.push(current);
+    let mut next = Symbol::none();
+    let nodes = c.symbols.all_declarations(current);
+    for i in 0..nodes.len() {
+      make_visible(c, nodes[i]);
+      let target = c.tree.module_reference(nodes[i]);
+      if c.tree.is(nodes[i], SyntaxKind::ImportEqualsDeclaration) && !c.tree.is(target, SyntaxKind::ExternalModuleReference) {
+        let first = leftmost_name(&c.tree, target);
+        next = find_name(c, nodes[i], c.tree.text(first), SYMBOL_ANY_MEANING | SYMBOL_ALIAS);
+      }
+    }
+    current = next;
+  }
+}

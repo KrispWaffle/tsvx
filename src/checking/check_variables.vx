@@ -1,0 +1,361 @@
+// Checks variables, parameters, properties and the parts of patterns.
+import core::option;
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::check_aliases;
+import tsvx::checking::check_decorators;
+import tsvx::checking::check_element;
+import tsvx::checking::check_helpers;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::declaration_types;
+import tsvx::checking::elaborate;
+import tsvx::checking::expressions;
+import tsvx::checking::find_name;
+import tsvx::checking::flow_types;
+import tsvx::checking::global_types;
+import tsvx::checking::identifiers;
+import tsvx::checking::iterations;
+import tsvx::checking::keys;
+import tsvx::checking::late_members;
+import tsvx::checking::missing_properties;
+import tsvx::checking::modifier_grammar;
+import tsvx::checking::name_collisions;
+import tsvx::checking::object_literals;
+import tsvx::checking::pattern_types;
+import tsvx::checking::properties;
+import tsvx::checking::relations;
+import tsvx::checking::resolve_alias;
+import tsvx::checking::resolve_name;
+import tsvx::checking::statement_grammar;
+import tsvx::checking::symbol_types;
+import tsvx::checking::type_text;
+import tsvx::checking::unions;
+import tsvx::checking::unused_names;
+import tsvx::diagnostics::diagnostic;
+import tsvx::diagnostics::messages;
+import tsvx::options::compiler_options;
+import tsvx::syntax::declarations;
+import tsvx::syntax::decorators;
+import tsvx::syntax::kind;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::text::bytes;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+import tsvx::types::relation;
+
+pub fn check_variable_statement(c: &mut Checker, node: Node) -> void {
+  let list = c.tree.declaration_list(node);
+  if !check_modifiers_grammar(c, node) && !check_variable_list_grammar(c, list) {
+    check_variable_place_grammar(c, node);
+  }
+  check_variable_list(c, list);
+}
+
+pub fn check_variable_list(c: &mut Checker, node: Node) -> void {
+  let kind = all_flags_of(&c.tree, node) & NODE_BLOCK_SCOPED;
+  if (kind == NODE_USING || kind == NODE_AWAIT_USING) && c.target < TARGET_NEXT {
+    check_helpers(c, node, "__addDisposableResource __disposeResources");
+  }
+  check_elements(c, c.tree.declarations(node));
+}
+
+/// Checks everything that has a name, and maybe a type and a value: variables, parameters, properties and
+/// the parts of patterns.
+pub fn check_variable(c: &mut Checker, node: Node) -> void {
+  check_decorators(c, node);
+  let name = c.tree.name(node);
+  if !name.exists() {
+    return;
+  }
+  let is_part = c.tree.is(node, SyntaxKind::BindingElement);
+  let value = c.tree.initializer(node);
+  if !is_part {
+    check_element(c, c.tree.type_node(node));
+  }
+  if c.tree.is(name, SyntaxKind::ComputedPropertyName) {
+    check_computed_name(c, name);
+    if value.exists() {
+      check_expression_cached(c, value);
+    }
+  }
+  if is_part && !check_part_of_pattern(c, node) {
+    return;
+  }
+  let is_pattern = is_binding_pattern(c.tree.kind(name));
+  if is_pattern {
+    check_elements(c, c.tree.elements(name));
+  }
+  if value.exists() && is_of_type_only(&c.tree, node) {
+    error(c, node, Message::A_parameter_initializer_is_only_allowed_in_a_function_or_constructor_implementation);
+    return;
+  }
+  if is_pattern {
+    if !is_in_ambient_or_type(&c.tree, node) {
+      check_patterned(c, node, name, value);
+    }
+    return;
+  }
+  check_named(c, node, name, value);
+}
+
+/// Whether the node is part of a parameter of a function without code.
+pub fn is_of_type_only(tree: &Tree, node: Node) -> bool {
+  let root = root_declaration(tree, node);
+  return tree.is(root, SyntaxKind::Parameter) && !has_body(tree, tree.parent(root));
+}
+
+// Patterns.
+
+// Checks `a: b` in a pattern. It is false when there is nothing more to check.
+fn check_part_of_pattern(c: &mut Checker, node: Node) -> bool {
+  let property = c.tree.property_name(node);
+  if c.tree.is(property, SyntaxKind::PrivateIdentifier) {
+    grammar_error(c, property, Message::Private_identifiers_cannot_be_used_in_destructuring_patterns);
+  }
+  if property.exists() && c.tree.is(c.tree.name(node), SyntaxKind::Identifier) && is_of_type_only(&c.tree, node) {
+    c.renamed_in_types.push(node);
+    let symbol = symbol_of(c, node);
+    type_of_symbol(c, symbol);
+    return false;
+  }
+  let is_rest = c.tree.dot_dot_dot_token(node).exists();
+  let pattern = c.tree.parent(node);
+  if is_rest && c.tree.is(pattern, SyntaxKind::ObjectBindingPattern) && c.target < TARGET_ES2018 {
+    check_helpers(c, node, "__rest");
+  }
+  if c.tree.is(property, SyntaxKind::ComputedPropertyName) {
+    check_computed_name(c, property);
+  }
+  let owner = c.tree.parent(pattern);
+  let whole = type_of_patterned(c, owner, if is_rest {
+    MODE_REST_BINDING_ELEMENT
+  } else {
+    MODE_NORMAL
+  });
+  let name = property_name_or_name(&c.tree, node);
+  if !whole.exists() || is_binding_pattern(c.tree.kind(name)) {
+    return true;
+  }
+  let key = key_of_name(c, name);
+  if !can_name_property(c, key) {
+    return true;
+  }
+  let word = property_name_of(c, key);
+  let found = property_of_type(c, whole, word);
+  if found.exists() {
+    mark_property_as_used(c, found, Node::none(), false);
+    let is_super = c.tree.is(c.tree.initializer(owner), SyntaxKind::SuperKeyword);
+    check_member_can_be_used(c, node, is_super, false, whole, found);
+  }
+  return true;
+}
+
+// Checks the value of a variable that has a pattern instead of a name.
+fn check_patterned(c: &mut Checker, node: Node, pattern: Node, value: Node) -> void {
+  let has_value = value.exists() && !c.tree.is(c.tree.parent(c.tree.parent(node)), SyntaxKind::ForInStatement);
+  let mut has_names = false;
+  for part in c.tree.items(c.tree.elements(pattern)) {
+    has_names = has_names || c.tree.name(part).exists();
+  }
+  if !has_value && has_names {
+    return;
+  }
+  let t = widened_type_of_declaration(c, node, false);
+  if has_value {
+    let own = check_expression_cached(c, value);
+    if c.strict_null_checks && !has_names {
+      check_non_null_non_void_type(c, own, node);
+    } else {
+      check_value_assignable(c, own, t, node, value, Option<Message>::None);
+    }
+  }
+  if has_names {
+    return;
+  }
+  if c.tree.is(pattern, SyntaxKind::ArrayBindingPattern) {
+    let undefined = c.undefined_type;
+    check_iterated_type(c, ITERATION_DESTRUCTURING, t, undefined, node);
+  } else if c.strict_null_checks {
+    check_non_null_non_void_type(c, t, node);
+  }
+}
+
+// Names.
+
+fn check_named(c: &mut Checker, node: Node, name: Node, value: Node) -> void {
+  let symbol = symbol_of(c, node);
+  let variable = if c.tree.is(node, SyntaxKind::BindingElement) {
+    c.tree.parent(c.tree.parent(node))
+  } else {
+    node
+  };
+  if c.symbols.has_flag(symbol, SYMBOL_ALIAS) && is_variable_of_require(&c.tree, variable) {
+    check_alias(c, node);
+    return;
+  }
+  if c.tree.is(name, SyntaxKind::BigIntLiteral) {
+    error(c, name, Message::A_bigint_literal_cannot_be_used_as_a_property_name);
+  }
+  let known = type_of_symbol(c, symbol);
+  let t = without_automatic(c, known);
+  let first = c.symbols.value_declaration(symbol);
+  if node == first {
+    if value.exists() && !c.tree.is(c.tree.parent(c.tree.parent(node)), SyntaxKind::ForInStatement) {
+      let own = check_expression_cached(c, value);
+      check_value_assignable(c, own, t, node, value, Option<Message>::None);
+      check_disposable(c, node, value, own);
+    }
+    for other in c.symbols.all_declarations(symbol).iter() {
+      if *other != node && is_variable_like(c.tree.kind(*other)) && !have_same_flags(&c.tree, *other, node) {
+        report_other_flags(c, name);
+        break;
+      }
+    }
+  } else {
+    let widened = widened_type_of_declaration(c, node, false);
+    let own = without_automatic(c, widened);
+    if !is_error_type(c, t) && !is_error_type(c, own) && !is_type_identical_to(c, t, own) && !c.symbols.has_flag(symbol, SYMBOL_ASSIGNMENT) {
+      report_other_type(c, first, t, node, own);
+    }
+    if value.exists() {
+      let given = check_expression_cached(c, value);
+      check_value_assignable(c, given, own, node, value, Option<Message>::None);
+    }
+    if first.exists() && !have_same_flags(&c.tree, node, first) {
+      report_other_flags(c, name);
+    }
+  }
+  let kind = c.tree.kind(node);
+  if kind == SyntaxKind::PropertyDeclaration || kind == SyntaxKind::PropertySignature {
+    return;
+  }
+  check_merged_exports(c, node);
+  if kind == SyntaxKind::VariableDeclaration || kind == SyntaxKind::BindingElement {
+    check_not_shadowed(c, node, symbol);
+  }
+  check_name_collisions(c, node, name);
+}
+
+fn is_variable_like(kind: SyntaxKind) -> bool {
+  let is_property = kind == SyntaxKind::PropertyAssignment || kind == SyntaxKind::PropertyDeclaration || kind == SyntaxKind::PropertySignature || kind == SyntaxKind::ShorthandPropertyAssignment;
+  return is_property || kind == SyntaxKind::VariableDeclaration || kind == SyntaxKind::Parameter || kind == SyntaxKind::BindingElement || kind == SyntaxKind::EnumMember;
+}
+
+fn have_same_flags(tree: &Tree, a: Node, b: Node) -> bool {
+  let is_parameter = tree.is(a, SyntaxKind::Parameter);
+  if is_parameter != tree.is(b, SyntaxKind::Parameter) && tree.is(if is_parameter {
+    b
+  } else {
+    a
+  }, SyntaxKind::VariableDeclaration) {
+    return true;
+  }
+  if has_question(tree, a) != has_question(tree, b) {
+    return false;
+  }
+  let compared = MODIFIER_PRIVATE | MODIFIER_PROTECTED | MODIFIER_ASYNC | MODIFIER_ABSTRACT | MODIFIER_READONLY | MODIFIER_STATIC;
+  return modifiers_of(tree, a) & compared == modifiers_of(tree, b) & compared;
+}
+
+fn report_other_flags(c: &mut Checker, name: Node) -> void {
+  let text = written_name(c, name);
+  error1(c, name, Message::All_declarations_of_0_must_have_identical_modifiers, text);
+}
+
+/// Reports a second declaration with another type than the first one.
+pub fn report_other_type(c: &mut Checker, first: Node, t: Type, node: Node, own: Type) -> void {
+  let name = name_of_declaration(&c.tree, node);
+  let is_property = c.tree.is(node, SyntaxKind::PropertyDeclaration) || c.tree.is(node, SyntaxKind::PropertySignature);
+  let message = if is_property {
+    Message::Subsequent_property_declarations_must_have_the_same_type_Property_0_must_be_of_type_1_but_here_has_type_2
+  } else {
+    Message::Subsequent_variable_declarations_must_have_the_same_type_Variable_0_must_be_of_type_1_but_here_has_type_2
+  };
+  let text = written_name(c, name);
+  let first_type = type_text(c, t);
+  let own_type = type_text(c, own);
+  let number = error3(c, name, message, copy_bytes(&text), first_type, own_type);
+  if first.exists() {
+    relate1(c, number, first, Message::X_0_was_also_declared_here, text);
+  }
+}
+
+// Reports `var a = 1` in a block with `let a` around it, because both are in the scope of the function.
+fn check_not_shadowed(c: &mut Checker, node: Node, symbol: Symbol) -> void {
+  let is_scoped = all_flags_of(&c.tree, node) & NODE_BLOCK_SCOPED != 0;
+  let root = root_declaration(&c.tree, node);
+  if is_scoped || c.tree.is(root, SyntaxKind::Parameter) || !c.symbols.has_flag(symbol, SYMBOL_FUNCTION_SCOPED_VARIABLE) {
+    return;
+  }
+  let found = resolve_name(c, node, c.tree.text(c.tree.name(node)), SYMBOL_VARIABLE).symbol;
+  if !found.exists() || found == symbol || !c.symbols.has_flag(found, SYMBOL_BLOCK_SCOPED_VARIABLE) {
+    return;
+  }
+  let declaration = c.symbols.value_declaration(found);
+  if all_flags_of(&c.tree, declaration) & NODE_BLOCK_SCOPED == 0 {
+    return;
+  }
+  let statement = c.tree.parent(nearest(&c.tree, declaration, SyntaxKind::VariableDeclarationList));
+  if c.tree.is(statement, SyntaxKind::VariableStatement) {
+    let around = c.tree.parent(statement);
+    let kind = c.tree.kind(around);
+    let is_function = kind == SyntaxKind::Block && is_function_like(c.tree.kind(c.tree.parent(around)));
+    if is_function || kind == SyntaxKind::ModuleBlock || kind == SyntaxKind::ModuleDeclaration || kind == SyntaxKind::SourceFile {
+      return;
+    }
+  }
+  let name = symbol_text(c, found);
+  error2(c, node, Message::Cannot_initialize_outer_scoped_variable_0_in_the_same_scope_as_block_scoped_declaration_1, copy_bytes(&name), name);
+}
+
+// `using`
+
+// Checks that the value of `using a = value` can be disposed of.
+fn check_disposable(c: &mut Checker, node: Node, value: Node, t: Type) -> void {
+  let kind = all_flags_of(&c.tree, node) & NODE_BLOCK_SCOPED;
+  if kind != NODE_USING && kind != NODE_AWAIT_USING {
+    return;
+  }
+  let mut later = Type::none();
+  if kind == NODE_AWAIT_USING {
+    later = needed_type(c, "AsyncDisposable", 0);
+  }
+  let plain = needed_type(c, "Disposable", 0);
+  if plain == c.empty_object_type || later == c.empty_object_type {
+    return;
+  }
+  let mut types = Vec<Type>::new();
+  types.push(plain);
+  types.push(c.null_type);
+  types.push(c.undefined_type);
+  let own = widened_for_declaration(c, t, node, false);
+  if kind == NODE_AWAIT_USING {
+    types.push(later);
+    let any_of_them = union_type(c, &types);
+    check_assignable_with(c, own, any_of_them, value, Message::The_initializer_of_an_await_using_declaration_must_be_either_an_object_with_a_Symbol_asyncDispose_or_Symbol_dispose_method_or_be_null_or_undefined);
+    return;
+  }
+  let wanted = union_type(c, &types);
+  let mut errors = Vec<Diagnostic>::new();
+  let message = Message::The_initializer_of_a_using_declaration_must_be_either_an_object_with_a_Symbol_dispose_method_or_be_null_or_undefined;
+  if compare_and_explain(c, own, wanted, Relation::Assignable, value, Option<Message>::Some(message), &mut errors) {
+    return;
+  }
+  later = needed_type(c, "AsyncDisposable", 0);
+  types[0] = later;
+  let other = union_type(c, &types);
+  let needs_await = later != c.empty_object_type && is_type_assignable_to(c, own, other);
+  for found in errors.iter() {
+    let mut whole = found.copy();
+    if needs_await {
+      whole.explain(Diagnostic::general(Message::This_initializer_has_a_Symbol_asyncDispose_method_Did_you_mean_to_use_await_using, Vec<Vec<u8>>::new()));
+    }
+    add_error(c, whole);
+    break;
+  }
+}

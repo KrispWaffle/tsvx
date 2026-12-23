@@ -1,29 +1,51 @@
 // Copies types as they are written in a file, to write them again: `keyof T` stays `keyof T`, also when the
 // type is known to be `"a" | "b"`.
+import core::marker;
 import std::vec;
 import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::accessible;
+import tsvx::checking::aliases;
 import tsvx::checking::checker;
-import tsvx::checking::conditional_types;
+import tsvx::checking::checker_errors;
 import tsvx::checking::declared_types;
+import tsvx::checking::entity_names;
+import tsvx::checking::expressions;
+import tsvx::checking::find_name;
 import tsvx::checking::import_attributes;
 import tsvx::checking::instantiate;
 import tsvx::checking::late_members;
 import tsvx::checking::mappers;
+import tsvx::checking::module_formats;
 import tsvx::checking::module_names;
+import tsvx::checking::module_specifiers;
+import tsvx::checking::outer_parameters;
+import tsvx::checking::resolve_alias;
+import tsvx::checking::signatures;
 import tsvx::checking::symbol_to_node;
 import tsvx::checking::type_nodes;
 import tsvx::checking::type_references;
 import tsvx::checking::type_to_node;
 import tsvx::checking::type_writer;
+import tsvx::checking::visibility;
+import tsvx::checking::writer_notes;
+import tsvx::checking::writer_scopes;
+import tsvx::modules::found;
+import tsvx::modules::resolver;
 import tsvx::output::make;
 import tsvx::output::make_types;
 import tsvx::output::print_flags;
+import tsvx::syntax::assigned_members;
 import tsvx::syntax::declarations;
 import tsvx::syntax::fields;
 import tsvx::syntax::kind;
+import tsvx::syntax::known_names;
+import tsvx::syntax::node_flags;
 import tsvx::syntax::node_groups;
 import tsvx::syntax::token_flags;
 import tsvx::syntax::tree;
+import tsvx::text::bytes;
+import tsvx::text::names;
 import tsvx::types::numbers;
 import tsvx::types::type_flags;
 
@@ -33,29 +55,122 @@ pub fn reused_type_of(c: &mut Checker, w: &TypeWriter, node: Node) -> Type {
   return if w.mapper.exists() { instantiate_type(c, t, w.mapper) } else { t };
 }
 
-/// A copy of the type node, or none if its names cannot be used at the place of the writer. A part that
-/// cannot be copied is written from its type.
-pub fn reused_type(c: &mut Checker, w: &mut TypeWriter, node: Node) -> Node {
-  if w.place.exists() {
+/// A copy of a node with a type or a part of one, or none if its names do not mean the same at the place of
+/// the writer. A part that cannot be copied is written from its type.
+pub fn reused_node(c: &mut Checker, w: &mut TypeWriter, node: Node) -> Node {
+  start_attempt(w);
+  let copy = copy_node(c, w, node);
+  if !end_attempt(c, w) {
     return Node::none();
   }
-  let old_length = w.length;
-  let copy = copy_type(c, w, node);
-  w.length = old_length + c.tree.end(node) - c.tree.start(node);
+  w.length += c.tree.end(node) - c.tree.start(node);
   return copy;
 }
 
-/// A copy of a node. A type that cannot be copied is written from what it stands for.
-fn copy_type(c: &mut Checker, w: &mut TypeWriter, node: Node) -> Node {
-  let copy = try_copy(c, w, node);
-  if copy.exists() || !is_type(c.tree.kind(node)) {
+/// A copy of the type node, or what its type looks like if that is not possible.
+pub fn reused_type(c: &mut Checker, w: &mut TypeWriter, node: Node) -> Node {
+  let copy = reused_node(c, w, node);
+  if copy.exists() {
     return copy;
   }
+  note_guess(w, node);
   let t = reused_type_of(c, w, node);
   return type_to_node(c, w, t);
 }
 
-/// A copy of a node, or none if a name in it cannot be copied.
+/// Whether a type node says all that there is to its type. In JavaScript, `Promise` can stand for
+/// `Promise<any>`, and `String` for `string`.
+pub fn is_whole_type(c: &mut Checker, node: Node, t: Type) -> bool {
+  if !c.tree.is(node, SyntaxKind::TypeReference) {
+    return true;
+  }
+  if is_javascript_name(c, node) {
+    return false;
+  }
+  if !c.types.is_object(t, OBJECT_REFERENCE) {
+    return true;
+  }
+  let _written = type_from_node(c, node);
+  let symbol = c.node_links.get(node).symbol;
+  if !symbol.exists() || c.types.target(t) != declared_type_of_symbol(c, symbol) {
+    return true;
+  }
+  let parameters = parameters_of(c, c.types.target(t));
+  return c.tree.count(c.tree.type_arguments(node)) >= least_argument_count(c, &parameters);
+}
+
+/// Whether a comment has a name that means another type than in TypeScript.
+fn is_javascript_name(c: &mut Checker, node: Node) -> bool {
+  let name = c.tree.type_name(node);
+  if !c.tree.has_flag(node, NODE_JSDOC) || !c.tree.is(name, SyntaxKind::Identifier) {
+    return false;
+  }
+  let text = c.names.bytes(c.tree.text(name));
+  let count = c.tree.count(c.tree.type_arguments(node));
+  if is_one_of(&text, "String Number BigInt Boolean Void Undefined Null Function function") {
+    return true;
+  }
+  let allows_any = !c.no_implicit_any;
+  if is_one_of(&text, "array promise") {
+    return count == 0 && allows_any;
+  }
+  return is_text(&text, "Object") && (count == 2 || allows_any);
+}
+
+/// A copy of a node in the attempt that is going on. A type that cannot be copied is written from what it
+/// stands for. The answer is none for a member that no code can name.
+fn copy_node(c: &mut Checker, w: &mut TypeWriter, node: Node) -> Node {
+  if has_attempt_failed(w) {
+    return Node::none();
+  }
+  let kind = c.tree.kind(node);
+  let mark = mark_attempt(w);
+  let nothing = Vec<Symbol>::new();
+  let mut copy = Node::none();
+  if is_function_like(kind) {
+    let signature = signature_of_declaration(c, node);
+    let record = c.types.signature(signature);
+    let parameters = c.symbol_lists.elements(record.parameters);
+    let types = c.lists.elements(record.type_parameters);
+    let scope = enter_scope(c, w, node, &parameters, &parameters, &types, Mapper::none());
+    copy = try_copy(c, w, node);
+    leave_scope(c, w, scope);
+  } else if kind == SyntaxKind::MappedType {
+    let symbol = symbol_of(c, c.tree.type_parameter(node));
+    let mut types = Vec<Type>::new();
+    types.push(declared_type_of_symbol(c, symbol));
+    let scope = enter_scope(c, w, node, &nothing, &nothing, &types, Mapper::none());
+    copy = try_copy(c, w, node);
+    leave_scope(c, w, scope);
+  } else {
+    copy = try_copy(c, w, node);
+  }
+  if !has_attempt_failed(w) {
+    return at_place_of(c, w, copy, node);
+  }
+  if !is_type(kind) || kind == SyntaxKind::TypePredicate {
+    return Node::none();
+  }
+  return_to_mark(w, mark);
+  let t = reused_type_of(c, w, node);
+  return type_to_node(c, w, t);
+}
+
+/// Gives a copy the place of the original, if that is in the file that the writer writes for.
+pub fn at_place_of(c: &Checker, w: &mut TypeWriter, copy: Node, original: Node) -> Node {
+  let is_known = copy.exists() && original.exists() && w.has_flag(WRITE_DECLARATION);
+  if is_known && file_of(c, original) == w.file {
+    let own = own_node(c, original);
+    w.draft.put_at(copy, own);
+  }
+  return copy;
+}
+
+fn fail(w: &mut TypeWriter) -> Node {
+  fail_attempt(w);
+  return Node::none();
+}
+
 fn try_copy(c: &mut Checker, w: &mut TypeWriter, node: Node) -> Node {
   match c.tree.kind(node) {
     SyntaxKind::JSDocAllType => {
@@ -71,10 +186,10 @@ fn try_copy(c: &mut Checker, w: &mut TypeWriter, node: Node) -> Node {
       return copy_with(c, w, node, empty);
     },
     SyntaxKind::JSDocNonNullableType => {
-      return copy_type(c, w, c.tree.type_node(node));
+      return copy_node(c, w, c.tree.type_node(node));
     },
     SyntaxKind::JSDocVariadicType => {
-      let element = copy_type(c, w, c.tree.type_node(node));
+      let element = copy_node(c, w, c.tree.type_node(node));
       return new_array_type(&mut w.draft, element);
     },
     SyntaxKind::TypeReference => {
@@ -92,14 +207,49 @@ fn try_copy(c: &mut Checker, w: &mut TypeWriter, node: Node) -> Node {
     SyntaxKind::ImportType => {
       return copy_import(c, w, node);
     },
-    _ => {}
+    SyntaxKind::TypeParameter => {
+      return copy_type_parameter(c, w, node);
+    },
+    SyntaxKind::TypePredicate => {
+      return copy_predicate(c, w, node);
+    },
+    SyntaxKind::ConditionalType => {
+      return copy_conditional(c, w, node);
+    },
+    SyntaxKind::ComputedPropertyName => {
+      let key = c.tree.expression(node);
+      if is_dotted_name(&c.tree, key) {
+        let name = copy_entity(c, w, key);
+        return if name.is_usable {
+          new_around(&mut w.draft, SyntaxKind::ComputedPropertyName, name.node)
+        } else {
+          fail(w)
+        };
+      }
+    },
+    _ => {
+      if has_computed_name(&c.tree, node) && !has_late_name(c, node) && !is_name_of_any(c, w, node) {
+        return Node::none();
+      }
+    }
   }
   return copy_parts(c, w, node);
 }
 
+/// Whether the name of a member is an expression such as `a.b` whose type is not known. It stays in a
+/// declaration file, because the error is about something else.
+fn is_name_of_any(c: &mut Checker, w: &TypeWriter, node: Node) -> bool {
+  let key = c.tree.expression(c.tree.name(node));
+  if !w.has_flag(WRITE_DECLARATION) || !is_dotted_name(&c.tree, key) {
+    return false;
+  }
+  let t = check_expression_cached(c, key);
+  return c.types.is(t, TYPE_ANY);
+}
+
 /// `T | empty`
 fn copy_with(c: &mut Checker, w: &mut TypeWriter, node: Node, empty: Node) -> Node {
-  let inner = copy_type(c, w, c.tree.type_node(node));
+  let inner = copy_node(c, w, c.tree.type_node(node));
   let types = w.draft.add_list(&two(inner, empty));
   return new_combined_type(&mut w.draft, SyntaxKind::UnionType, types);
 }
@@ -117,7 +267,8 @@ fn copy_parts(c: &mut Checker, w: &mut TypeWriter, node: Node) -> Node {
       w.draft.tree.set_details(copy, SINGLE_QUOTED);
     }
   }
-  if kind == SyntaxKind::TupleType || kind == SyntaxKind::TypeLiteral || kind == SyntaxKind::MappedType {
+  let is_on_one_line = kind == SyntaxKind::TypeLiteral && !w.has_flag(WRITE_DECLARATION);
+  if is_on_one_line || kind == SyntaxKind::TupleType || kind == SyntaxKind::MappedType {
     w.draft.add_print_flags(copy, PRINT_ON_ONE_LINE);
   }
   let has_type = c.tree.part_number(node, Field::Type) >= 0 && c.tree.type_node(node).exists();
@@ -136,9 +287,9 @@ fn copy_parts(c: &mut Checker, w: &mut TypeWriter, node: Node) -> Node {
       let list = copy_list(c, w, part.list());
       w.draft.tree.attach_part(copy, i, Part::of_list(list));
     } else if part.node().exists() {
-      let child = copy_type(c, w, part.node());
-      if !child.exists() {
-        return child;
+      let child = copy_node(c, w, part.node());
+      if has_attempt_failed(w) {
+        return Node::none();
       }
       w.draft.tree.attach_part(copy, i, Part::of_node(child));
     }
@@ -155,11 +306,7 @@ fn copy_parts(c: &mut Checker, w: &mut TypeWriter, node: Node) -> Node {
 fn copy_list(c: &mut Checker, w: &mut TypeWriter, list: NodeList) -> NodeList {
   let mut nodes = Vec<Node>::new();
   for i in 0..c.tree.count(list) {
-    let node = c.tree.item(list, i);
-    if has_computed_name(&c.tree, node) && !has_late_name(c, node) {
-      continue;
-    }
-    let copy = copy_type(c, w, node);
+    let copy = copy_node(c, w, c.tree.item(list, i));
     if copy.exists() {
       nodes.push(copy);
     }
@@ -173,77 +320,251 @@ fn copy_arguments(c: &mut Checker, w: &mut TypeWriter, node: Node) -> NodeList {
   return if c.tree.count(list) == 0 { NodeList::none() } else { copy_list(c, w, list) };
 }
 
+// Names.
+
+/// A copy of a name such as `a.b`.
+struct CopiedName {
+  node: Node,
+  // Whether the name means the same at the place of the writer.
+  is_usable: bool,
+}
+
+impl Copy for CopiedName {}
+
+/// Copies `a.b`, after a look at what `a` means here and there.
+fn copy_entity(c: &mut Checker, w: &mut TypeWriter, name: Node) -> CopiedName {
+  let first = leftmost_name(&c.tree, name);
+  let text = c.tree.text(first);
+  if c.tree.has_flag(name, NODE_JAVASCRIPT_FILE) && is_part_of_exports(c, first) {
+    return CopiedName {
+      node: copied_name(c, w, name),
+      is_usable: false
+    };
+  }
+  let meaning = meaning_of_entity(c, name);
+  if text.is(NAME_THIS) {
+    let owner = symbol_of(c, this_container(&c.tree, first, false, false));
+    let is_usable = naming_of_symbol(c, owner, first, meaning, false).is_possible;
+    if !is_usable {
+      note_problem(w, WriterNote::HiddenThis);
+    }
+    return CopiedName {
+      node: copied_name(c, w, name),
+      is_usable: is_usable
+    };
+  }
+  let mut symbol = look_up_entity(c, first, meaning, true, Node::none());
+  if w.place.exists() && !c.symbols.has_flag(symbol, SYMBOL_TYPE_PARAMETER) {
+    symbol = exported_symbol(&c.symbols, symbol);
+    let here = look_up_entity(c, first, meaning, true, w.place);
+    let is_same = here.exists() && symbol.exists() && is_same_reference(c, exported_symbol(&c.symbols, here), symbol);
+    if !is_same && (here.exists() || symbol.exists()) && !(here.exists() && !symbol.exists()) {
+      note_guess(w, name);
+      return CopiedName {
+        node: copied_name(c, w, name),
+        is_usable: false
+      };
+    }
+    symbol = here;
+  }
+  if !symbol.exists() {
+    return CopiedName {
+      node: copied_name(c, w, name),
+      is_usable: true
+    };
+  }
+  if c.symbols.has_flag(symbol, SYMBOL_TYPE_PARAMETER) {
+    let t = declared_type_of_symbol(c, symbol);
+    let word = name_of_parameter(c, w, t);
+    let is_alone = name == first;
+    let node = if is_alone {
+      new_name_of_text(&mut w.draft, &c.names.bytes(word))
+    } else {
+      copied_name(c, w, name)
+    };
+    return CopiedName {
+      node: at_place_of(c, w, node, name),
+      is_usable: true
+    };
+  }
+  let mut is_usable = true;
+  if !is_parameter_name(c, symbol) {
+    // The name of a declaration is not a use of it.
+    let is_own = c.nodes.symbol(c.tree.parent(name)) == symbol && c.tree.name(c.tree.parent(name)) == name;
+    if !is_own && !naming_of_symbol(c, symbol, w.place, meaning, false).is_possible {
+      note_guess(w, name);
+      is_usable = false;
+    } else {
+      note_name(c, w, symbol, meaning);
+    }
+  }
+  return CopiedName {
+    node: copied_name(c, w, name),
+    is_usable: is_usable
+  };
+}
+
+/// Whether the symbol is a parameter, or a name in the pattern of one. Such a name is visible where it means
+/// anything.
+fn is_parameter_name(c: &Checker, symbol: Symbol) -> bool {
+  let node = c.symbols.value_declaration(symbol);
+  return c.symbols.has_flag(symbol, SYMBOL_FUNCTION_SCOPED_VARIABLE) && c.tree.is(root_declaration(&c.tree, node), SyntaxKind::Parameter);
+}
+
+/// Whether the name is `exports` or the start of `module.exports`.
+fn is_part_of_exports(c: &Checker, first: Node) -> bool {
+  let parent = c.tree.parent(first);
+  if is_text(&c.names.bytes(c.tree.text(first)), "exports") || is_module_exports(&c.tree, parent) {
+    return true;
+  }
+  let is_qualified = c.tree.is(parent, SyntaxKind::QualifiedName) && c.tree.left(parent) == first;
+  return is_qualified && is_text(&c.names.bytes(c.tree.text(first)), "module") && is_text(&c.names.bytes(c.tree.text(c.tree.right(parent))), "exports");
+}
+
+/// The type or value with this name under the name that it has at the place of the writer, or none.
+fn renamed_entity(
+  c: &mut Checker,
+  w: &mut TypeWriter,
+  name: Node,
+  meaning: i32,
+  arguments: NodeList
+) -> Node {
+  let symbol = look_up_entity(c, name, meaning, false, name);
+  if !symbol.exists() || !naming_of_symbol(c, symbol, w.place, meaning, false).is_possible {
+    return fail(w);
+  }
+  return symbol_to_type(c, w, symbol, meaning, arguments);
+}
+
 fn copy_reference(c: &mut Checker, w: &mut TypeWriter, node: Node) -> Node {
   let name = c.tree.type_name(node);
   if c.tree.is(name, SyntaxKind::Identifier) && c.names.bytes(c.tree.text(name)).is_empty() {
     return new_keyword(&mut w.draft, SyntaxKind::AnyKeyword);
   }
-  let t = type_from_node(c, node);
+  if is_const_reference(&c.tree, node) {
+    return fail(w);
+  }
+  let _written = type_from_node(c, node);
   let symbol = c.node_links.get(node).symbol;
   if !symbol.exists() {
-    return Node::none();
+    return fail(w);
   }
-  let declared = declared_type_of_symbol(c, symbol);
   if c.symbols.has_flag(symbol, SYMBOL_TYPE_PARAMETER) && w.mapper.exists() {
-    // The type parameter stands for something else here.
+    // The type parameter can stand for something else here.
+    let declared = declared_type_of_symbol(c, symbol);
     if mapped_type(c, declared, w.mapper) != declared {
-      return Node::none();
+      return fail(w);
     }
   }
-  if c.types.is_object(t, OBJECT_REFERENCE) && c.types.target(t) == declared {
-    let parameters = parameters_of(c, declared);
-    if c.tree.count(c.tree.type_arguments(node)) < least_argument_count(c, &parameters) {
-      return Node::none();
-    }
+  let t = reused_type_of(c, w, node);
+  if !is_whole_type(c, node, t) {
+    return fail(w);
   }
-  let copy = copied_name(c, w, name);
+  let copy = copy_entity(c, w, name);
   let arguments = copy_arguments(c, w, node);
-  return new_reference(&mut w.draft, copy, arguments);
+  if copy.is_usable {
+    return new_reference(&mut w.draft, copy.node, arguments);
+  }
+  return renamed_entity(c, w, name, SYMBOL_TYPE, arguments);
 }
 
 fn copy_query(c: &mut Checker, w: &mut TypeWriter, node: Node) -> Node {
   let name = c.tree.expr_name(node);
-  let copy = if c.tree.is(name, SyntaxKind::ImportType) {
-    copy_import(c, w, name)
-  } else {
-    copied_name(c, w, name)
-  };
+  if c.tree.is(name, SyntaxKind::ImportType) {
+    let copy = copy_import(c, w, name);
+    let arguments = copy_arguments(c, w, node);
+    return new_type_query(&mut w.draft, copy, arguments);
+  }
+  let copy = copy_entity(c, w, name);
   let arguments = copy_arguments(c, w, node);
-  return new_type_query(&mut w.draft, copy, arguments);
+  if copy.is_usable {
+    return new_type_query(&mut w.draft, copy.node, arguments);
+  }
+  return renamed_entity(c, w, name, SYMBOL_VALUE, arguments);
+}
+
+// Types.
+
+fn copy_type_parameter(c: &mut Checker, w: &mut TypeWriter, node: Node) -> Node {
+  let name = copy_entity(c, w, c.tree.name(node));
+  let modifiers = c.tree.modifiers(node);
+  let words = if modifiers.exists() { copy_list(c, w, modifiers) } else { NodeList::none() };
+  let constraint = copy_if_any(c, w, c.tree.constraint(node));
+  let default_type = copy_if_any(c, w, c.tree.default_type(node));
+  return new_type_parameter(&mut w.draft, words, name.node, constraint, default_type);
+}
+
+fn copy_if_any(c: &mut Checker, w: &mut TypeWriter, node: Node) -> Node {
+  return if node.exists() { copy_node(c, w, node) } else { node };
+}
+
+/// `asserts a is T`
+fn copy_predicate(c: &mut Checker, w: &mut TypeWriter, node: Node) -> Node {
+  let subject = c.tree.parameter_name(node);
+  let mut name = Node::none();
+  if c.tree.is(subject, SyntaxKind::Identifier) {
+    let copy = copy_entity(c, w, subject);
+    if !copy.is_usable {
+      return fail(w);
+    }
+    name = copy.node;
+  } else {
+    name = w.draft.add(c.tree.kind(subject));
+    name = at_place_of(c, w, name, subject);
+  }
+  let is_assertion = c.tree.asserts_modifier(node).exists();
+  let type_node = copy_if_any(c, w, c.tree.type_node(node));
+  return new_type_predicate(&mut w.draft, is_assertion, name, type_node);
+}
+
+fn copy_conditional(c: &mut Checker, w: &mut TypeWriter, node: Node) -> Node {
+  let check = copy_node(c, w, c.tree.check_type(node));
+  let nothing = Vec<Symbol>::new();
+  let types = infer_type_parameters(c, node);
+  let scope = enter_scope(c, w, node, &nothing, &nothing, &types, Mapper::none());
+  let extended = copy_node(c, w, c.tree.extends_type(node));
+  let when_true = copy_node(c, w, c.tree.true_type(node));
+  leave_scope(c, w, scope);
+  let when_false = copy_node(c, w, c.tree.false_type(node));
+  return new_conditional_type(&mut w.draft, check, extended, when_true, when_false);
 }
 
 fn copy_indexed(c: &mut Checker, w: &mut TypeWriter, node: Node) -> Node {
   let object = copy_operand(c, w, c.tree.object_type(node));
-  if !object.exists() {
-    return object;
-  }
-  let index = copy_type(c, w, c.tree.index_type(node));
-  return new_indexed_type(&mut w.draft, object, index);
+  let index = copy_node(c, w, c.tree.index_type(node));
+  let copy = new_indexed_type(&mut w.draft, object, index);
+  // `typeof a["b"]` has no parentheses when it is written like that in the code.
+  w.draft.tree.set_flags(copy, NODE_NONE);
+  return copy;
 }
 
-/// A type with a mark or a word next to it. A simple one loses its parentheses.
+/// A type with a mark or a word next to it. If a simple one cannot be copied, the whole type cannot.
 fn copy_operand(c: &mut Checker, w: &mut TypeWriter, node: Node) -> Node {
-  let inner = skip_type_parentheses(&c.tree, node);
-  let kind = c.tree.kind(inner);
+  let kind = c.tree.kind(node);
   let is_name = kind == SyntaxKind::TypeReference || kind == SyntaxKind::TypeQuery || kind == SyntaxKind::IndexedAccessType;
-  if is_name || kind == SyntaxKind::TypeOperator && c.tree.token(inner) == SyntaxKind::KeyOfKeyword {
-    return try_copy(c, w, inner);
+  if is_name || kind == SyntaxKind::TypeOperator && c.tree.token(node) == SyntaxKind::KeyOfKeyword {
+    let copy = try_copy(c, w, node);
+    return at_place_of(c, w, copy, node);
   }
-  return copy_type(c, w, node);
+  return copy_node(c, w, node);
 }
 
 fn copy_operator(c: &mut Checker, w: &mut TypeWriter, node: Node) -> Node {
   let operator = c.tree.token(node);
   if operator == SyntaxKind::KeyOfKeyword {
     let operand = copy_operand(c, w, c.tree.type_node(node));
-    return if operand.exists() {
-      new_type_operator(&mut w.draft, operator, operand)
-    } else {
-      operand
-    };
+    return new_type_operator(&mut w.draft, operator, operand);
   }
   if operator == SyntaxKind::UniqueKeyword && c.tree.is(c.tree.type_node(node), SyntaxKind::SymbolKeyword) {
-    return Node::none();
+    // The symbol is only the same one in the declaration that has it.
+    let place = place_in_code(c, w);
+    let mut around = node;
+    while around.exists() && around != place {
+      around = c.tree.parent(around);
+    }
+    if !around.exists() && place.exists() || !place.exists() {
+      return fail(w);
+    }
   }
   return copy_parts(c, w, node);
 }
@@ -252,23 +573,72 @@ fn copy_operator(c: &mut Checker, w: &mut TypeWriter, node: Node) -> Node {
 fn copy_import(c: &mut Checker, w: &mut TypeWriter, node: Node) -> Node {
   let attributes = c.tree.attributes(node);
   if attributes.exists() && c.tree.token(attributes) == SyntaxKind::AssertKeyword {
-    return Node::none();
+    return fail(w);
   }
   let t = type_from_node(c, node);
   if w.mapper.exists() && instantiate_type(c, t, w.mapper) != t {
-    return Node::none();
+    return fail(w);
   }
   let written = c.tree.literal(c.tree.argument(node));
-  let specifier_type = type_of_import_attributes(c, attributes);
-  let module = module_named(c, node, written, true, specifier_type);
-  let specifier = if module.exists() {
-    module_specifier_of(c, module)
-  } else {
-    c.names.bytes(c.tree.text(written))
-  };
+  let mut specifier = c.names.bytes(c.tree.text(written));
+  if w.file != file_of(c, node) {
+    specifier = specifier_elsewhere(c, w, node, specifier);
+  }
   let qualifier = c.tree.qualifier(node);
   let name = if qualifier.exists() { copied_name(c, w, qualifier) } else { Node::none() };
   let arguments = copy_arguments(c, w, node);
   let is_value = c.tree.has_detail(node, IMPORT_TYPEOF);
-  return new_import_type(&mut w.draft, is_value, &specifier, name, arguments);
+  let copy = new_import_type(&mut w.draft, is_value, &specifier, name, arguments);
+  if w.file == file_of(c, node) && c.tree.has_detail(written, SINGLE_QUOTED) {
+    let literal = w.draft.tree.literal(w.draft.tree.argument(copy));
+    w.draft.tree.set_details(literal, SINGLE_QUOTED);
+  }
+  if attributes.exists() {
+    let copied = copy_node(c, w, attributes);
+    w.draft.tree.attach(copy, Field::Attributes, copied);
+  }
+  return copy;
+}
+
+/// The name of the module in `import("a").B` for a file other than the one that has this.
+fn specifier_elsewhere(
+  c: &mut Checker,
+  w: &mut TypeWriter,
+  node: Node,
+  written: Vec<u8>
+) -> Vec<u8> {
+  let mode = written_mode(c, node);
+  let meaning = if c.tree.has_detail(node, IMPORT_TYPEOF) { SYMBOL_VALUE } else { SYMBOL_TYPE };
+  let symbol = c.node_links.get(node).symbol;
+  let mut module = Symbol::none();
+  if symbol.exists() && naming_of_symbol(c, symbol, w.place, meaning, false).is_possible {
+    let chain = chain_of_symbol(c, w, symbol, meaning, true);
+    if is_named_module(c, chain[0]) {
+      module = chain[0];
+    }
+  }
+  if !module.exists() {
+    let attributes = type_of_import_attributes(c, c.tree.attributes(node));
+    module = module_named(c, node, c.tree.literal(c.tree.argument(node)), true, attributes);
+  }
+  if !module.exists() {
+    return written;
+  }
+  let specifier = specifier_of_module(c, w, module, mode);
+  if is_in_node_modules(&specifier.text) {
+    let text = c.names.intern_all(&specifier.text);
+    note_failure(w, WriterNote::ImportsUnsafely(UnsafeImport {
+      specifier: text,
+      symbol: Name::empty()
+    }));
+  }
+  return if specifier.text.is_empty() { written } else { specifier.text };
+}
+
+/// What `resolution-mode` says in the attributes of an import, or `Unset`.
+fn written_mode(c: &Checker, node: Node) -> ImportMode {
+  if !has_resolution_mode(c, node) {
+    return ImportMode::Unset;
+  }
+  return search_mode(c, c.tree.literal(c.tree.argument(node)));
 }

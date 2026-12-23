@@ -10,6 +10,7 @@ import tsvx::diagnostics::diagnostic;
 import tsvx::diagnostics::messages;
 import tsvx::files::disk;
 import tsvx::files::path;
+import tsvx::files::seen_paths;
 import tsvx::modules::found;
 import tsvx::modules::package_exports;
 import tsvx::modules::package_file;
@@ -43,6 +44,17 @@ impl ImportMode {
       ImportMode::EsModule => {
         2
       }
+    };
+  }
+
+  /// The format that the mode asks for.
+  pub fn format(self: &ImportMode) -> i32 {
+    return if self.is_es_module() {
+      MODULE_ESNEXT
+    } else if self.is_commonjs() {
+      MODULE_COMMONJS
+    } else {
+      MODULE_UNSET
     };
   }
 
@@ -157,9 +169,13 @@ pub struct Resolver {
   pkg options: SearchOptions,
   pkg packages: Packages,
   pkg search: Search,
+  // The `tsconfig.json` of the referenced project whose files it looks from, or empty.
+  project: Vec<u8>,
   // The option `traceResolution`, and the messages for it.
   is_tracing: bool,
   traces: Vec<Diagnostic>,
+  // Where it looked for files and folders, for the option `watch`.
+  seen: SeenPaths,
   // The answers so far, by folder, name and mode.
   answers: Vec<Resolution>,
   numbers: HashMap<Vec<u8>, i32>,
@@ -261,17 +277,61 @@ fn empty_search() -> Search {
 }
 
 impl Resolver {
+  /// Whether there is a file, when an import can lead to it.
+  pkg fn finds_file(self: &mut Resolver, files: &Files, path: &Vec<u8>) -> bool {
+    self.seen.note(path);
+    return has_file(files, path);
+  }
+
+  pkg fn finds_folder(self: &mut Resolver, files: &Files, path: &Vec<u8>) -> bool {
+    self.seen.note(path);
+    return has_folder(files, path);
+  }
+
+  /// All places where files and folders were looked for. They are only known with the option `watch`.
+  pub fn seen_places(self: &Resolver) -> &Vec<Vec<u8>> {
+    return &self.seen.list;
+  }
+
+  /// Takes over where another resolver of the same program looked.
+  pub fn add_seen_places(self: &mut Resolver, places: &Vec<Vec<u8>>) -> void {
+    for i in 0..places.len() {
+      self.seen.note(places.get_ref(i));
+    }
+  }
+
+  /// The folders where a `package.json` was looked for.
+  pub fn seen_packages(self: &Resolver) -> &Vec<PackageFile> {
+    return self.packages.all();
+  }
+
   /// `folder` is where the compiler runs.
   pub fn new(settings: &Settings, folder: &Vec<u8>) -> Resolver {
     return Resolver {
       options: search_options(settings, folder),
       packages: Packages::new(),
       search: empty_search(),
+      project: Vec<u8>::new(),
       is_tracing: settings.is_on(OPTION_TRACE_RESOLUTION),
       traces: Vec<Diagnostic>::new(),
+      seen: SeenPaths::new(settings.is_on(OPTION_WATCH)),
       answers: Vec<Resolution>::new(),
       numbers: HashMap<Vec<u8>, i32>::new()
     };
+  }
+
+  /// Says that this is about the files of a referenced project. `is_tracing` is from the options of the
+  /// program itself.
+  pub fn name_project(self: &mut Resolver, config_file: &Vec<u8>, is_tracing: bool) -> void {
+    self.project = copy_bytes(config_file);
+    self.is_tracing = is_tracing;
+  }
+
+  fn trace_project(self: &mut Resolver) -> void {
+    if !self.project.is_empty() {
+      let project = copy_bytes(&self.project);
+      self.trace(Message::Using_compiler_options_of_project_reference_redirect_0, &project);
+    }
   }
 
   /// The messages since the last call.
@@ -416,6 +476,7 @@ impl Resolver {
       return self.answers.get_ref(known).copy();
     }
     self.trace_two(Message::Resolving_module_0_from_1, name, from);
+    self.trace_project();
     let kind = kind_name(self.options.kind);
     let message = if self.options.is_kind_chosen {
       Message::Explicitly_specified_module_resolution_kind_Colon_0
@@ -435,6 +496,27 @@ impl Resolver {
     let answer = Resolution::new(found, self.take_errors());
     self.keep(key, &answer);
     return answer;
+  }
+
+  /// Looks for the `package.json` of a folder.
+  pub fn learn_package(self: &mut Resolver, files: &Files, folder: &Vec<u8>) -> void {
+    let _package = self.packages.look_up(files, folder);
+  }
+
+  /// The `package.json` of a folder that was looked at, or none when the folder has no such file.
+  pub fn known_package(self: &Resolver, folder: &Vec<u8>) -> PackageNumber {
+    let package = self.packages.known(folder);
+    let is_there = package.exists() && self.packages.get(package).has_file;
+    return if is_there { package } else { PackageNumber::none() };
+  }
+
+  pub fn package(self: &Resolver, number: PackageNumber) -> &PackageFile {
+    return self.packages.get(number);
+  }
+
+  /// The names in `typesVersions` that count for this version of TypeScript.
+  pub fn version_paths_of(self: &mut Resolver, number: PackageNumber) -> VersionPaths {
+    return version_paths(self, number);
   }
 
   /// Finds the file that `extends` of the `tsconfig.json` in `folder` means, when it names a package.
@@ -473,6 +555,7 @@ impl Resolver {
     }
     let roots = copy_texts(&self.options.type_roots);
     self.trace_three(Message::Resolving_type_reference_directive_0_containing_file_1_root_directory_2, name, from, &with_commas(&roots, false));
+    self.trace_project();
     self.start_search(name, folder, mode);
     self.search.wanted = Wanted::only_declarations();
     let mut found = self.find_primary_types(files, &roots);
@@ -640,13 +723,13 @@ pkg fn search_like_node(r: &mut Resolver, files: &Files) -> Found {
 
 /// The extension for the output of a file that is there with some other extension, or empty. The options
 /// decide what `.tsx` becomes.
-fn lacking_extension(files: &Files, stem: &Vec<u8>) -> Vec<u8> {
+fn lacking_extension(r: &mut Resolver, files: &Files, stem: &Vec<u8>) -> Vec<u8> {
   let sources = split_at_code(&bytes_of(".mts .ts .cts .mjs .js .cjs .tsx .jsx .json"), SPACE);
   let outputs = split_at_code(&bytes_of(".mjs .js .cjs .mjs .js .cjs .tsx .jsx .json"), SPACE);
   for i in 0..sources.len() {
     let mut path = copy_bytes(stem);
     push_all(&mut path, sources.get_ref(i));
-    if has_file(files, &path) {
+    if r.finds_file(files, &path) {
       return copy_bytes(outputs.get_ref(i));
     }
   }
@@ -664,7 +747,8 @@ fn search_once(r: &mut Resolver, files: &Files) -> Found {
     let mut found = load_relative(r, files, r.search.wanted, &place, true);
     found.is_in_packages = is_in_node_modules(&found.path);
     if !found.has_file() && r.search.is_es_module && find_code(&base_name(&name), 0, DOT) < 0 {
-      found.lacking_extension = lacking_extension(files, &absolute(&name, &r.search.folder));
+      let stem = absolute(&name, &r.search.folder);
+      found.lacking_extension = lacking_extension(r, files, &stem);
     }
     return found;
   }

@@ -1,0 +1,210 @@
+// Generic functions as arguments: in `map(list, identity)` the parameter says what the type parameters of
+// `identity` stand for, and in `pipe(identity, wrap)` the result gets those that nothing is known about.
+import core::convert;
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::checking::checker;
+import tsvx::checking::comparison;
+import tsvx::checking::contextual_types;
+import tsvx::checking::facts_of_types;
+import tsvx::checking::infer_members;
+import tsvx::checking::inference;
+import tsvx::checking::mappers;
+import tsvx::checking::merge_symbols;
+import tsvx::checking::parameters;
+import tsvx::checking::signature_instances;
+import tsvx::checking::signatures;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::tree;
+import tsvx::text::bytes;
+import tsvx::text::characters;
+import tsvx::text::names;
+import tsvx::text::number;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+import tsvx::types::relation;
+import tsvx::types::type_flags;
+
+/// The type of an expression where a function with certain parameters is expected. If the expression is a
+/// generic function, it gets types for its type parameters.
+pub fn instance_for_context(c: &mut Checker, node: Node, t: Type, mode: i32) -> Type {
+  if mode & (MODE_INFERENTIAL | MODE_SKIP_GENERIC_FUNCTIONS) == 0 {
+    return t;
+  }
+  let call = single_signature(c, t, false, true);
+  let signature = if call.exists() { call } else { single_signature(c, t, true, true) };
+  if !signature.exists() || !is_generic_signature(c, signature) {
+    return t;
+  }
+  let wanted = expected_type(c, node, CONTEXT_NO_CONSTRAINTS);
+  if !wanted.exists() {
+    return t;
+  }
+  let function = without_null(c, wanted);
+  let expected = single_signature(c, function, !call.exists(), false);
+  if !expected.exists() || is_generic_signature(c, expected) {
+    return t;
+  }
+  if mode & MODE_SKIP_GENERIC_FUNCTIONS != 0 {
+    note_skipped_generic(c, node, mode);
+    return c.any_function_type;
+  }
+  let context = inference_around(c, node);
+  let kept = keep_parameters(c, context, signature, expected);
+  if kept.exists() {
+    return type_of_signature(c, kept);
+  }
+  let instance = instance_for_argument(c, signature, expected, context);
+  return type_of_signature(c, instance);
+}
+
+/// Remembers that a generic argument was left out, so that the call is looked at once more.
+pub fn note_skipped_generic(c: &mut Checker, node: Node, mode: i32) -> void {
+  if mode & MODE_INFERENTIAL != 0 {
+    let context = inference_around(c, node);
+    add_inference_flags(c, context, INFERENCE_SKIPPED_GENERIC_FUNCTION);
+  }
+}
+
+// If the call gives a function and there are type parameters that nothing is known about, the argument
+// keeps its type parameters, and that function gets them.
+fn keep_parameters(
+  c: &mut Checker,
+  context: InferenceContext,
+  signature: Signature,
+  expected: Signature
+) -> Signature {
+  let none = Signature::none();
+  let called = context_record(c, context).signature;
+  if !called.exists() || knows_all(c, context) {
+    return none;
+  }
+  let result = return_type_of(c, called);
+  let returned = single_call_or_construct_signature(c, result);
+  if !returned.exists() || is_generic_signature(c, returned) {
+    return none;
+  }
+  let parameters = unique_parameters(c, context, signature);
+  let list = c.lists.list(&parameters);
+  let instance = signature_with_arguments(c, signature, &parameters, false);
+  let own = context_with_nothing(c, context);
+  infer_contrary_from_parameters(c, own, instance, expected);
+  if !knows_something(c, own) {
+    return none;
+  }
+  infer_from_exact_results(c, own, instance, expected);
+  if have_common_inferences(c, context, own) {
+    return none;
+  }
+  merge_inferences(c, context, own);
+  add_kept_parameters(c, context, list);
+  return instance;
+}
+
+fn knows_all(c: &Checker, context: InferenceContext) -> bool {
+  for i in 0..context_record(c, context).count {
+    if !inference_at(c, context, i).has_candidates() {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn knows_something(c: &Checker, context: InferenceContext) -> bool {
+  for i in 0..context_record(c, context).count {
+    if inference_at(c, context, i).has_candidates() {
+      return true;
+    }
+  }
+  return false;
+}
+
+// The type parameters of the signature. Those that have the name of another one get a new one.
+fn unique_parameters(
+  c: &mut Checker,
+  context: InferenceContext,
+  signature: Signature
+) -> Vec<Type> {
+  let mut taken = c.lists.elements(context_record(c, context).kept_parameters);
+  let mut result = Vec<Type>::new();
+  let mut old = Vec<Type>::new();
+  let mut new = Vec<Type>::new();
+  for parameter in type_parameters_of(c, signature).iter() {
+    let name = c.symbols.name(c.types.symbol(*parameter));
+    let mut own = *parameter;
+    if has_parameter_named(c, &taken, name) {
+      let free = free_name(c, &taken, name);
+      let symbol = new_symbol(c, SYMBOL_TYPE_PARAMETER, free);
+      own = c.types.add_type_parameter(symbol);
+      old.push(*parameter);
+      new.push(own);
+    }
+    taken.push(own);
+    result.push(own);
+  }
+  if !new.is_empty() {
+    let from = c.lists.list(&old);
+    let to = c.lists.list(&new);
+    let mapper = type_mapper(c, from, to);
+    for i in 0..new.len() {
+      let target = old[i];
+      let edited = c.types.edit_parameter(new[i]);
+      edited.target = target;
+      edited.mapper = mapper;
+    }
+  }
+  return result;
+}
+
+fn has_parameter_named(c: &Checker, parameters: &Vec<Type>, name: Name) -> bool {
+  for parameter in parameters.iter() {
+    if c.symbols.name(c.types.symbol(*parameter)) == name {
+      return true;
+    }
+  }
+  return false;
+}
+
+// `T1`, `T2` and so on for `T`.
+fn free_name(c: &mut Checker, taken: &Vec<Type>, name: Name) -> Name {
+  let base = c.names.bytes(name);
+  let mut end = base.len();
+  while end > 1 && is_digit(i32::from(base[end - 1])) {
+    end -= 1;
+  }
+  let mut number = 1;
+  loop {
+    let mut text = part_of(&base, 0, end);
+    push_all(&mut text, &decimal_text(number));
+    let own = c.names.intern_all(&text);
+    if !has_parameter_named(c, taken, own) {
+      return own;
+    }
+    number += 1;
+  }
+}
+
+/// The signature with types for its type parameters that fit to the parameters of the expected one.
+pub fn instance_for_argument(
+  c: &mut Checker,
+  signature: Signature,
+  expected: Signature,
+  context: InferenceContext
+) -> Signature {
+  let parameters = parameters_for_mapper(c, signature);
+  let own = new_inference_with(c, parameters, signature, INFERENCE_NONE, Comparison::by(Relation::Assignable));
+  let mut source = expected;
+  if context.exists() {
+    let rest = variable_rest_type(c, expected);
+    let is_open = rest.exists() && c.types.is(rest, TYPE_TYPE_PARAMETER);
+    let mapper = if is_open { not_fixing_mapper(c, context) } else { fixing_mapper(c, context) };
+    source = instantiate_signature(c, expected, mapper);
+  }
+  infer_from_parameters(c, own, source, signature);
+  if !context.exists() {
+    infer_from_results(c, own, expected, signature);
+  }
+  let arguments = inferred_types(c, own);
+  let is_javascript = c.tree.has_flag(c.types.signature(expected).declaration, NODE_JAVASCRIPT_FILE);
+  return signature_with_arguments(c, signature, &arguments, is_javascript);
+}

@@ -1,0 +1,113 @@
+// Finds the language of the messages: `--locale`, and the files with the texts in other languages.
+import core::result;
+import std::fs;
+import std::vec;
+import tsvx::diagnostics::words;
+import tsvx::files::path;
+import tsvx::files::read;
+import tsvx::modules::found;
+import tsvx::options::locale;
+import tsvx::syntax::json_file;
+import tsvx::text::bytes;
+import tsvx::text::characters;
+import tsvx::text::number;
+
+/// Whether the user of `zh` reads the older characters. The parts come after the language.
+fn has_traditional_characters(parts: &Vec<Vec<u8>>) -> bool {
+  let next = lower_case(parts.get_ref(1));
+  if next.len() == 4 {
+    return is_text(&next, "hant");
+  }
+  let near_taiwan = "tw hk mo my id ph th vn bn";
+  let far_away = "au us uk gb eu pa pf gf sr";
+  return is_one_of(&next, near_taiwan) || is_one_of(&next, far_away);
+}
+
+/// Whether these letters are the ones of the text that would be shown. The parts come after the language.
+fn has_known_letters(parts: &Vec<Vec<u8>>, name: &Vec<u8>) -> bool {
+  let letters = if parts.len() > 1 { lower_case(parts.get_ref(1)) } else { Vec<u8>::new() };
+  if letters.len() != 4 {
+    return true;
+  }
+  if is_text(name, "ru-RU") {
+    return is_text(&letters, "cyrl") || is_text(&letters, "latn");
+  }
+  if is_text(name, "ja-JP") {
+    return is_text(&letters, "jpan");
+  }
+  if is_text(name, "ko-KR") {
+    return is_text(&letters, "kore");
+  }
+  return is_text(&letters, "latn");
+}
+
+/// The language of the texts for a user with this locale, or nothing for English. People with some other
+/// languages often know one of these.
+fn language_for(locale: &Vec<u8>) -> Vec<u8> {
+  let parts = parts_of_locale(locale);
+  let language = lower_case(parts.get_ref(0));
+  if is_one_of(&language, "zh cmn zho chi") {
+    let is_traditional = parts.len() > 1 && has_traditional_characters(&parts);
+    return bytes_of(if is_traditional { "zh-TW" } else { "zh-CN" });
+  }
+  let name = if is_one_of(&language, "ru ab az be hy kk ky mn tg tk tt uz") {
+    bytes_of("ru-RU")
+  } else if is_one_of(&language, "es ay eu gl gn qu") {
+    bytes_of("es-ES")
+  } else if is_one_of(&language, "fr br co crs ht kg ln lua mg oc rw wo") {
+    bytes_of("fr-FR")
+  } else if is_one_of(&language, "de gsw lb rm") {
+    bytes_of("de-DE")
+  } else if is_one_of(&language, "it la") {
+    bytes_of("it-IT")
+  } else if is_one_of(&language, "tr ku") {
+    bytes_of("tr-TR")
+  } else if is_text(&language, "cs") {
+    bytes_of("cs-CZ")
+  } else if is_text(&language, "ja") {
+    bytes_of("ja-JP")
+  } else if is_text(&language, "ko") {
+    bytes_of("ko-KR")
+  } else if is_text(&language, "pl") {
+    bytes_of("pl-PL")
+  } else if is_text(&language, "pt") {
+    bytes_of("pt-BR")
+  } else {
+    return Vec<u8>::new();
+  };
+  return if has_known_letters(&parts, &name) { name } else { Vec<u8>::new() };
+}
+
+/// The texts for a user with this locale. They are in a file of the folder `loc`, which is in the folder of
+/// the library. Without the file they are English.
+pub fn read_words(files: &Files, library_folder: &Vec<u8>, locale: &Vec<u8>) -> Words {
+  let mut words = Words::english();
+  let language = language_for(locale);
+  if language.is_empty() {
+    return words;
+  }
+  let mut path = joined(library_folder, &bytes_of("loc/"));
+  push_all(&mut path, &language);
+  push_all(&mut path, &bytes_of(".generated.json"));
+  let text = match read_source(files, &path) {
+    Result::Ok(text) => {
+      text
+    },
+    Result::Err(_) => {
+      return words;
+    }
+  };
+  let file = parse_json_file(&text);
+  let root = json_root(&file);
+  if !is_json_object(&file, root) {
+    return words;
+  }
+  for property in file.tree.items(file.tree.properties(root)) {
+    // The key ends with the number of the message, as in `Cannot_find_name_0_2304`.
+    let key = json_key(&file, property);
+    let start = find_last_code(&key, key.len(), UNDERSCORE) + 1;
+    let number = number_from_text(&key, start, key.len()) as i32;
+    words.set(number, json_text(&file, file.tree.initializer(property)));
+  }
+  return words;
+}

@@ -1,0 +1,144 @@
+// Which other files a file depends on, so that a change in them can change its errors and its output.
+import std::vec;
+import tsvx::binding::symbols;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::import_attributes;
+import tsvx::checking::late_members;
+import tsvx::checking::merge_symbols;
+import tsvx::checking::module_names;
+import tsvx::diagnostics::diagnostic;
+import tsvx::files::path;
+import tsvx::incremental::build_state;
+import tsvx::syntax::kind;
+import tsvx::syntax::tree;
+import tsvx::text::bytes;
+import tsvx::text::characters;
+
+/// Adds the file that a node is in, unless it is the file that asks.
+fn add_file_of(c: &Checker, node: Node, own_file: i32, uses: &mut Vec<i32>) -> void {
+  let file = file_of(c, node);
+  if file != own_file {
+    add_number(uses, file);
+  }
+}
+
+/// Puts a number into a sorted list, unless it is there.
+pub fn add_number(list: &mut Vec<i32>, number: i32) -> void {
+  let mut at = list.len();
+  while at > 0 && list[at - 1] > number {
+    at -= 1;
+  }
+  if at > 0 && list[at - 1] == number {
+    return;
+  }
+  list.push(number);
+  let mut place = list.len() - 1;
+  while place > at {
+    list.swap(place, place - 1);
+    place -= 1;
+  }
+}
+
+/// Adds the files that declare a symbol.
+fn add_declaring_files(c: &Checker, symbol: Symbol, own_file: i32, uses: &mut Vec<i32>) -> void {
+  if !symbol.exists() {
+    return;
+  }
+  let nodes = c.symbols.all_declarations(symbol);
+  for i in 0..nodes.len() {
+    add_file_of(c, nodes[i], own_file, uses);
+  }
+}
+
+/// The files with a `declare module "name"` that all files see.
+pub fn files_with_modules(c: &mut Checker) -> Vec<i32> {
+  let mut files = Vec<i32>::new();
+  let bindings = c.symbols.bindings(c.globals);
+  for i in 0..bindings.len() {
+    let name = c.names.bytes(bindings[i].name);
+    if code_at(&name, 0) == DOUBLE_QUOTE {
+      add_declaring_files(c, bindings[i].symbol, NO_FILE, &mut files);
+    }
+  }
+  for i in 0..c.pattern_modules.len() {
+    let symbol = merged_symbol(c, c.pattern_modules[i].symbol);
+    add_declaring_files(c, symbol, NO_FILE, &mut files);
+  }
+  return files;
+}
+
+/// The numbers of the paths that a file depends on. `with_modules` is what `files_with_modules` gives.
+pub fn used_files(
+  c: &mut Checker,
+  state: &mut BuildState,
+  file: i32,
+  with_modules: &Vec<i32>
+) -> Vec<i32> {
+  let mut uses = Vec<i32>::new();
+  let imports = copy_nodes(&c.files.get_ref(file).imports);
+  for i in 0..imports.len() {
+    let attributes = attributes_of_specifier(c, imports[i]);
+    let module = module_named(c, imports[i], imports[i], true, attributes);
+    add_declaring_files(c, module, file, &mut uses);
+  }
+  let source = c.program.files.get_ref(file);
+  let folder = folder_of(&source.path);
+  let references = &source.bound.file.comments.references;
+  for i in 0..references.len() {
+    let reference = references[i];
+    if reference.kind.is_file() {
+      let written = part_of(&source.text, reference.start, reference.end);
+      add_number(&mut uses, state.add_path(&absolute(&written, &folder)));
+    }
+  }
+  for i in 0..source.types.len() {
+    let path = &source.types.get_ref(i).answer.found.path;
+    if !path.is_empty() {
+      add_number(&mut uses, state.add_path(path));
+    }
+  }
+  let additions = copy_nodes(&c.files.get_ref(file).additions);
+  for i in 0..additions.len() {
+    if c.tree.is(additions[i], SyntaxKind::StringLiteral) {
+      let own_module = symbol_of(c, c.tree.parent(additions[i]));
+      let module = merged_symbol(c, own_module);
+      add_declaring_files(c, module, file, &mut uses);
+    }
+  }
+  for i in 0..with_modules.len() {
+    if with_modules[i] != file {
+      add_number(&mut uses, with_modules[i]);
+    }
+  }
+  return uses;
+}
+
+fn copy_nodes(nodes: &Vec<Node>) -> Vec<Node> {
+  let mut copy = Vec<Node>::with_capacity(nodes.len());
+  for i in 0..nodes.len() {
+    copy.push(nodes[i]);
+  }
+  return copy;
+}
+
+/// Whether files that do not import a file can see what it declares.
+pub fn is_seen_by_all(c: &Checker, file: i32) -> bool {
+  let source = c.files.get_ref(file);
+  for i in 0..source.additions.len() {
+    // The others have a string as their name.
+    if c.tree.is(source.additions[i], SyntaxKind::Identifier) {
+      return true;
+    }
+  }
+  if source.is_module() || source.script.is_json() {
+    return false;
+  }
+  for statement in c.tree.items(c.tree.statements(source.root)) {
+    let is_named_module = c.tree.is(statement, SyntaxKind::ModuleDeclaration) && c.tree.is(c.tree.name(statement), SyntaxKind::StringLiteral);
+    if !is_named_module {
+      return true;
+    }
+  }
+  return false;
+}

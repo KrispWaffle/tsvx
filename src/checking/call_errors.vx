@@ -1,0 +1,484 @@
+// Messages about calls that no signature allows.
+import core::option;
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::checking::call_arguments;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::each_type;
+import tsvx::checking::find_name;
+import tsvx::checking::global_types;
+import tsvx::checking::identifiers;
+import tsvx::checking::overloads;
+import tsvx::checking::parameters;
+import tsvx::checking::promises;
+import tsvx::checking::signature_instances;
+import tsvx::checking::signatures;
+import tsvx::checking::symbol_types;
+import tsvx::checking::type_references;
+import tsvx::checking::type_text;
+import tsvx::diagnostics::diagnostic;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::decorators;
+import tsvx::syntax::kind;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::syntax::trivia;
+import tsvx::text::bytes;
+import tsvx::text::characters;
+import tsvx::text::number;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+import tsvx::types::relation;
+import tsvx::types::type_flags;
+
+/// Reports why no signature fits to the call.
+pub fn report_call(
+  c: &mut Checker,
+  search: &mut CallSearch,
+  signatures: &Vec<Signature>,
+  message: Option<Message>
+) -> void {
+  let node = search.node;
+  let wrong_count = search.with_wrong_argument.len();
+  if wrong_count > 0 {
+    report_arguments(c, search, message);
+    return;
+  }
+  if search.with_wrong_count.exists() {
+    let mut only = Vec<Signature>::new();
+    only.push(search.with_wrong_count);
+    report_count(c, search, &only, message);
+    return;
+  }
+  if search.with_wrong_type_argument.exists() {
+    check_type_arguments(c, search.with_wrong_type_argument, search.type_arguments, true, message);
+    return;
+  }
+  if c.tree.is(node, SyntaxKind::JsxOpeningFragment) {
+    return;
+  }
+  let mut possible = Vec<Signature>::new();
+  for signature in signatures.iter() {
+    if has_right_type_count(c, *signature, search.type_arguments) {
+      possible.push(*signature);
+    }
+  }
+  if possible.is_empty() {
+    report_type_count(c, search, signatures, message);
+  } else {
+    report_count(c, search, &possible, message);
+  }
+}
+
+fn add_with_head(c: &mut Checker, error: Diagnostic, message: Option<Message>) -> void {
+  match message {
+    Option::Some(head) => {
+      add_error(c, error.under(head, Vec<Vec<u8>>::new()));
+    },
+    Option::None => {
+      add_error(c, error);
+    }
+  }
+}
+
+fn report_arguments(c: &mut Checker, search: &mut CallSearch, message: Option<Message>) -> void {
+  let count = search.with_wrong_argument.len();
+  let last = search.with_wrong_argument[count - 1];
+  let declaration = c.types.signature(last).declaration;
+  let mut errors = Vec<Diagnostic>::new();
+  compare_arguments(c, search, last, Relation::Assignable, MODE_NORMAL, true, &mut errors);
+  for i in 0..errors.len() {
+    let mut found = errors.get_ref(i).copy();
+    if count > 1 {
+      let inner = found.under(Message::The_last_overload_gave_the_following_error, Vec<Vec<u8>>::new());
+      found = inner.under(Message::No_overload_matches_this_call, Vec<Vec<u8>>::new());
+    }
+    match message {
+      Option::Some(head) => {
+        found = found.under(head, Vec<Vec<u8>>::new());
+      },
+      Option::None => {
+      }
+    }
+    if count > 1 && declaration.exists() {
+      found.relate(message_at(c, declaration, Message::The_last_overload_is_declared_here, Vec<Vec<u8>>::new()));
+    }
+    let body = implementation_for(c, search, declaration);
+    if body.exists() {
+      found.relate(message_at(c, body, Message::The_call_would_have_succeeded_against_this_implementation_but_implementation_signatures_of_overloads_are_not_externally_visible, Vec<Vec<u8>>::new()));
+    }
+    add_error(c, found);
+  }
+}
+
+// The function with the code, if the call fits to that one and only not to what the overloads say.
+fn implementation_for(c: &mut Checker, search: &CallSearch, declaration: Node) -> Node {
+  let none = Node::none();
+  let nodes = c.symbols.all_declarations(c.nodes.symbol(declaration));
+  if nodes.len() < 2 {
+    return none;
+  }
+  for node in nodes {
+    if is_function_declaration(c.tree.kind(node)) && has_body(&c.tree, node) {
+      let candidate = signature_of_declaration(c, node);
+      return if would_fit(c, search, candidate) { node } else { none };
+    }
+  }
+  return none;
+}
+
+fn report_count(
+  c: &mut Checker,
+  search: &CallSearch,
+  signatures: &Vec<Signature>,
+  message: Option<Message>
+) -> void {
+  let node = search.node;
+  let arguments = &search.arguments;
+  let count = arguments.len();
+  let spread = first_spread(&c.tree, arguments);
+  if spread >= 0 {
+    error(c, arguments[spread], Message::A_spread_argument_must_either_have_a_tuple_type_or_be_passed_to_a_rest_parameter);
+    return;
+  }
+  let mut limits = CountLimits {
+    least: -1,
+    most: -1,
+    below: -1,
+    above: -1,
+    closest: Signature::none()
+  };
+  let mut has_rest = false;
+  for signature in signatures.iter() {
+    let least = least_arguments(c, *signature);
+    let most = parameter_count(c, *signature);
+    limits.add(least, most, count, *signature);
+    has_rest = has_rest || takes_any_count(c, *signature);
+  }
+  let mut range = decimal_text(limits.least);
+  if !has_rest && limits.least < limits.most {
+    range.push(MINUS as u8);
+    push_all(&mut range, &decimal_text(limits.most));
+  }
+  let is_for_promise = !has_rest && limits.least == 1 && limits.most <= 1 && count == 0 && is_resolve_of_promise(c, node);
+  let place = place_of_call(&c.tree, node);
+  if is_for_promise && c.tree.has_flag(node, NODE_JAVASCRIPT_FILE) {
+    error(c, place, Message::Expected_1_argument_but_got_0_new_Promise_needs_a_JSDoc_hint_to_produce_a_resolve_that_can_be_called_without_arguments);
+    return;
+  }
+  if limits.least < count && count < limits.most {
+    let texts = texts3(decimal_text(count), decimal_text(limits.below), decimal_text(limits.above));
+    let found = message_at(c, place, Message::No_overload_expects_0_arguments_but_overloads_do_exist_that_expect_either_1_or_2_arguments, texts);
+    add_with_head(c, found, message);
+    return;
+  }
+  let own = message_for_count(c.tree.is(node, SyntaxKind::Decorator), has_rest, is_for_promise);
+  let texts = texts2(range, decimal_text(count));
+  let mut found = message_at(c, place, own, texts);
+  if count < limits.least {
+    let parameter = missing_parameter(c, limits.closest, count);
+    if parameter.exists() {
+      found.relate(about_missing_parameter(c, parameter));
+    }
+  } else if count > limits.most {
+    // The error is about the arguments that are too many.
+    let start = c.tree.start(arguments[limits.most]);
+    let end = c.tree.end(arguments[count - 1]);
+    found = message_in(c, node, start, end, own, copy_texts(&found.arguments));
+  }
+  add_with_head(c, found, message);
+}
+
+// How many arguments several signatures take.
+struct CountLimits {
+  least: i32,
+  most: i32,
+  // The nearest numbers of arguments that are possible.
+  below: i32,
+  above: i32,
+  // The signature that takes the least arguments.
+  closest: Signature,
+}
+
+impl CountLimits {
+  fn add(self: &mut CountLimits, least: i32, most: i32, count: i32, signature: Signature) -> void {
+    if self.least < 0 || least < self.least {
+      self.least = least;
+      self.closest = signature;
+    }
+    if most > self.most {
+      self.most = most;
+    }
+    if least < count && least > self.below {
+      self.below = least;
+    }
+    if count < most && (self.above < 0 || most < self.above) {
+      self.above = most;
+    }
+  }
+}
+
+fn message_for_count(is_decorator: bool, has_rest: bool, is_for_promise: bool) -> Message {
+  if is_decorator {
+    return if has_rest {
+      Message::The_runtime_will_invoke_the_decorator_with_1_arguments_but_the_decorator_expects_at_least_0
+    } else {
+      Message::The_runtime_will_invoke_the_decorator_with_1_arguments_but_the_decorator_expects_0
+    };
+  }
+  if has_rest {
+    return Message::Expected_at_least_0_arguments_but_got_1;
+  }
+  return if is_for_promise {
+    Message::Expected_0_arguments_but_got_1_Did_you_forget_to_include_void_in_your_type_argument_to_Promise
+  } else {
+    Message::Expected_0_arguments_but_got_1
+  };
+}
+
+fn missing_parameter(c: &Checker, signature: Signature, place: i32) -> Node {
+  let record = c.types.signature(signature);
+  if !signature.exists() || !record.declaration.exists() {
+    return Node::none();
+  }
+  let list = c.tree.parameters(record.declaration);
+  let own = place + if record.this_parameter.exists() {
+    1
+  } else {
+    0
+  };
+  return if own < c.tree.count(list) { c.tree.item(list, own) } else { Node::none() };
+}
+
+fn about_missing_parameter(c: &Checker, parameter: Node) -> Diagnostic {
+  let name = c.tree.name(parameter);
+  if is_binding_pattern(c.tree.kind(name)) {
+    return message_at(c, parameter, Message::An_argument_matching_this_binding_pattern_was_not_provided, Vec<Vec<u8>>::new());
+  }
+  let message = if c.tree.dot_dot_dot_token(parameter).exists() {
+    Message::Arguments_for_the_rest_parameter_0_were_not_provided
+  } else {
+    Message::An_argument_for_0_was_not_provided
+  };
+  return message_at(c, parameter, message, texts1(text_of(c, c.tree.text(name))));
+}
+
+// Where an error about the number of arguments goes: `b` in `a.b()`.
+fn place_of_call(tree: &Tree, node: Node) -> Node {
+  if !tree.is(node, SyntaxKind::CallExpression) {
+    return node;
+  }
+  let called = tree.expression(node);
+  return if tree.is(called, SyntaxKind::PropertyAccessExpression) {
+    tree.name(called)
+  } else {
+    called
+  };
+}
+
+// Whether it is `resolve()` in `new Promise((resolve) => ..)`.
+fn is_resolve_of_promise(c: &mut Checker, node: Node) -> bool {
+  let name = c.tree.expression(node);
+  if !c.tree.is(node, SyntaxKind::CallExpression) || !c.tree.is(name, SyntaxKind::Identifier) {
+    return false;
+  }
+  let symbol = find_name(c, name, c.tree.text(name), SYMBOL_VALUE);
+  let declaration = c.symbols.value_declaration(symbol);
+  let function = c.tree.parent(declaration);
+  let creation = c.tree.parent(function);
+  if !c.tree.is(declaration, SyntaxKind::Parameter) || !is_function_value(c.tree.kind(function)) || !c.tree.is(creation, SyntaxKind::NewExpression) {
+    return false;
+  }
+  let class = c.tree.expression(creation);
+  if !c.tree.is(class, SyntaxKind::Identifier) {
+    return false;
+  }
+  let promise_name = name_of(c, "Promise");
+  let promise = global_value(c, promise_name, false);
+  return promise.exists() && symbol_of_identifier(c, class) == promise;
+}
+
+fn report_type_count(
+  c: &mut Checker,
+  search: &CallSearch,
+  signatures: &Vec<Signature>,
+  message: Option<Message>
+) -> void {
+  let count = c.tree.count(search.type_arguments);
+  let mut below = -1;
+  let mut above = -1;
+  for signature in signatures.iter() {
+    let parameters = type_parameters_of(c, *signature);
+    let least = least_argument_count(c, &parameters);
+    let most = parameters.len();
+    if signatures.len() == 1 {
+      let mut range = decimal_text(least);
+      if least < most {
+        range.push(MINUS as u8);
+        push_all(&mut range, &decimal_text(most));
+      }
+      let own = type_arguments_message(c, search, Message::Expected_0_type_arguments_but_got_1, texts2(range, decimal_text(count)));
+      add_with_head(c, own, message);
+      return;
+    }
+    if least > count {
+      above = if above < 0 || least < above { least } else { above };
+    } else if most < count && most > below {
+      below = most;
+    }
+  }
+  let found = if below >= 0 && above >= 0 {
+    let texts = texts3(decimal_text(count), decimal_text(below), decimal_text(above));
+    type_arguments_message(c, search, Message::No_overload_expects_0_type_arguments_but_overloads_do_exist_that_expect_either_1_or_2_type_arguments, texts)
+  } else {
+    let texts = texts2(decimal_text(if below < 0 { above } else { below }), decimal_text(count));
+    type_arguments_message(c, search, Message::Expected_0_type_arguments_but_got_1, texts)
+  };
+  add_with_head(c, found, message);
+}
+
+fn type_arguments_message(
+  c: &Checker,
+  search: &CallSearch,
+  message: Message,
+  texts: Vec<Vec<u8>>
+) -> Diagnostic {
+  let start = c.tree.list_start(search.type_arguments);
+  let end = c.tree.list_end(search.type_arguments);
+  return message_in(c, search.node, start, end, message, texts);
+}
+
+// Things that can not be called.
+
+/// Reports that `called` is no function, or no class for `is_construct`.
+pub fn report_not_callable(c: &mut Checker, called: Node, t: Type, is_construct: bool) -> void {
+  let mut found = why_not_callable(c, called, t, is_construct);
+  if !is_construct && is_missing_semicolon(c, called) {
+    found.relate(message_at(c, called, Message::Are_you_missing_a_semicolon, Vec<Vec<u8>>::new()));
+  }
+  let number = add_error(c, found);
+  explain_namespace_import(c, t, is_construct, number);
+}
+
+// Whether there is a line break between `a` and `(b)`.
+fn is_missing_semicolon(c: &Checker, called: Node) -> bool {
+  let call = c.tree.parent(called);
+  if !c.tree.is(call, SyntaxKind::CallExpression) || c.tree.count(c.tree.arguments(call)) != 1 {
+    return false;
+  }
+  let text = &c.program.files.get_ref(file_of(c, called)).text;
+  let mut at = c.tree.end(called);
+  while at < text.len() {
+    let code = code_at(text, at);
+    if code == LINE_FEED || code == CARRIAGE_RETURN {
+      return true;
+    }
+    if code == SLASH && end_of_comment(text, at) > at {
+      at = end_of_comment(text, at);
+    } else if code == SPACE || code == TAB {
+      at += 1;
+    } else {
+      return false;
+    }
+  }
+  return false;
+}
+
+/// The message that `called` is no function, with the reason.
+pub fn why_not_callable(c: &mut Checker, called: Node, t: Type, is_construct: bool) -> Diagnostic {
+  let parent = c.tree.parent(called);
+  let is_in_call = c.tree.is(parent, SyntaxKind::CallExpression);
+  let place = if is_in_call && c.tree.is(called, SyntaxKind::PropertyAccessExpression) {
+    c.tree.name(called)
+  } else {
+    called
+  };
+  let mut head = if is_construct {
+    Message::This_expression_is_not_constructable
+  } else {
+    Message::This_expression_is_not_callable
+  };
+  if is_in_call && c.tree.count(c.tree.arguments(parent)) == 0 && c.symbols.has_flag(c.node_links.get(called).symbol, SYMBOL_GET_ACCESSOR) {
+    head = Message::This_expression_is_not_callable_because_it_is_a_get_accessor_Did_you_mean_to_use_it_without;
+  }
+  let reason = why_no_signature(c, place, t, is_construct);
+  let mut found = reason.under(head, Vec<Vec<u8>>::new());
+  let awaited = awaited_type(c, t);
+  if awaited.exists() && has_signature_of(c, awaited, is_construct) {
+    found.relate(message_at(c, called, Message::Did_you_forget_to_use_await, Vec<Vec<u8>>::new()));
+  }
+  return found;
+}
+
+fn has_signature_of(c: &mut Checker, t: Type, is_construct: bool) -> bool {
+  let signatures = signatures_of_type(c, t, is_construct);
+  return !c.signature_lists.is_empty(signatures);
+}
+
+fn why_no_signature(c: &mut Checker, place: Node, t: Type, is_construct: bool) -> Diagnostic {
+  let without = if is_construct {
+    Message::Type_0_has_no_construct_signatures
+  } else {
+    Message::Type_0_has_no_call_signatures
+  };
+  let whole = type_text(c, t);
+  if !c.types.is(t, TYPE_UNION) {
+    return message_at(c, place, without, texts1(whole));
+  }
+  let mut has_some = false;
+  let mut wrong = Type::none();
+  for part in parts_of(c, t).iter() {
+    if has_signature_of(c, *part, is_construct) {
+      has_some = true;
+    } else if !wrong.exists() {
+      wrong = *part;
+    }
+  }
+  if !has_some {
+    let message = if is_construct {
+      Message::No_constituent_of_type_0_is_constructable
+    } else {
+      Message::No_constituent_of_type_0_is_callable
+    };
+    return message_at(c, place, message, texts1(whole));
+  }
+  if wrong.exists() {
+    let message = if is_construct {
+      Message::Not_all_constituents_of_type_0_are_constructable
+    } else {
+      Message::Not_all_constituents_of_type_0_are_callable
+    };
+    let own = type_text(c, wrong);
+    return message_at(c, place, without, texts1(own)).under(message, texts1(whole));
+  }
+  let message = if is_construct {
+    Message::Each_member_of_the_union_type_0_has_construct_signatures_but_none_of_those_signatures_are_compatible_with_each_other
+  } else {
+    Message::Each_member_of_the_union_type_0_has_signatures_but_none_of_those_signatures_are_compatible_with_each_other
+  };
+  return message_at(c, place, message, texts1(whole));
+}
+
+/// Says that `import * as f from "f"` can not be called, if another import could.
+pub fn explain_namespace_import(
+  c: &mut Checker,
+  t: Type,
+  is_construct: bool,
+  number: ErrorNumber
+) -> void {
+  let symbol = c.types.symbol(t);
+  if !symbol.exists() || !c.export_types.has(symbol) {
+    return;
+  }
+  let links = c.export_types.get(symbol);
+  let node = links.import_node;
+  if !node.exists() || is_import_call(&c.tree, node) {
+    return;
+  }
+  let actual = type_of_symbol(c, links.target);
+  if has_signature_of(c, actual, is_construct) {
+    relate(c, number, node, Message::Type_originates_at_this_import_A_namespace_style_import_cannot_be_called_or_constructed_and_will_cause_a_failure_at_runtime_Consider_using_a_default_import_or_import_require_here_instead, Vec<Vec<u8>>::new());
+  }
+}

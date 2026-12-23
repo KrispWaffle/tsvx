@@ -1,0 +1,243 @@
+// Conditions that are always true or always false: `if ([])`, `null ?? a`, or `if (isReady)` for a function
+// that nobody calls.
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::expressions;
+import tsvx::checking::facts_of_types;
+import tsvx::checking::identifiers;
+import tsvx::checking::iterations;
+import tsvx::checking::promises;
+import tsvx::checking::signatures;
+import tsvx::checking::symbol_at;
+import tsvx::checking::type_text;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::assigned_members;
+import tsvx::syntax::kind;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::text::bytes;
+import tsvx::text::names;
+import tsvx::types::numbers;
+import tsvx::types::type_facts;
+import tsvx::types::type_flags;
+
+/// How much is known about a condition from the way it is written. `SOMETIMES` is both others together.
+const UNREACHED : i32 = 0;
+pub const ALWAYS : i32 = 1;
+pub const NEVER : i32 = 2;
+pub const SOMETIMES : i32 = 3;
+
+/// The type of a condition.
+pub fn check_truth(c: &mut Checker, node: Node, mode: i32) -> Type {
+  let t = check_expression_with(c, node, mode);
+  check_truth_of_type(c, t, node);
+  return t;
+}
+
+/// Reports a value that says nothing when it is used as a condition.
+pub fn check_truth_of_type(c: &mut Checker, t: Type, node: Node) -> void {
+  if c.types.is(t, TYPE_VOID) {
+    error(c, node, Message::An_expression_of_type_void_cannot_be_tested_for_truthiness);
+    return;
+  }
+  let certainty = truth_of(c, node);
+  if certainty == ALWAYS {
+    error(c, node, Message::This_kind_of_expression_is_always_truthy);
+  } else if certainty == NEVER {
+    error(c, node, Message::This_kind_of_expression_is_always_falsy);
+  }
+}
+
+fn truth_of(c: &mut Checker, node: Node) -> i32 {
+  let value = skip_outer(&c.tree, node);
+  let kind = c.tree.kind(value);
+  if kind == SyntaxKind::NumericLiteral {
+    let text = c.names.bytes(c.tree.text(value));
+    return if is_text(&text, "0") || is_text(&text, "1") { SOMETIMES } else { ALWAYS };
+  }
+  if is_string_literal(kind) || kind == SyntaxKind::NoSubstitutionTemplateLiteral {
+    return if c.tree.text(value) == Name::empty() { NEVER } else { ALWAYS };
+  }
+  if kind == SyntaxKind::VoidExpression || kind == SyntaxKind::NullKeyword {
+    return NEVER;
+  }
+  if kind == SyntaxKind::ConditionalExpression {
+    return truth_of(c, c.tree.when_true(value)) | truth_of(c, c.tree.when_false(value));
+  }
+  if kind == SyntaxKind::Identifier {
+    return if symbol_of_identifier(c, value) == c.undefined_symbol { NEVER } else { SOMETIMES };
+  }
+  let is_object = is_function_value(kind) || kind == SyntaxKind::ArrayLiteralExpression || kind == SyntaxKind::BigIntLiteral || kind == SyntaxKind::ClassExpression || kind == SyntaxKind::JsxElement || kind == SyntaxKind::JsxSelfClosingElement || kind == SyntaxKind::ObjectLiteralExpression || kind == SyntaxKind::RegularExpressionLiteral;
+  return if is_object { ALWAYS } else { SOMETIMES };
+}
+
+/// Whether the expression is `undefined` or `null`, as far as the way it is written tells.
+pub fn nullishness_of(c: &mut Checker, node: Node) -> i32 {
+  let value = skip_outer(&c.tree, node);
+  let kind = c.tree.kind(value);
+  if kind == SyntaxKind::NullKeyword {
+    return ALWAYS;
+  }
+  if kind == SyntaxKind::Identifier {
+    return if symbol_of_identifier(c, value) == c.undefined_symbol { ALWAYS } else { SOMETIMES };
+  }
+  if kind == SyntaxKind::ConditionalExpression {
+    return nullishness_of(c, c.tree.when_true(value)) | nullishness_of(c, c.tree.when_false(value));
+  }
+  if kind == SyntaxKind::BinaryExpression {
+    let operator = binary_operator(&c.tree, value);
+    if operator == SyntaxKind::CommaToken || operator == SyntaxKind::EqualsToken {
+      return nullishness_of(c, c.tree.right(value));
+    }
+    if operator == SyntaxKind::QuestionQuestionToken || operator == SyntaxKind::QuestionQuestionEqualsToken {
+      let left = nullishness_of(c, c.tree.left(value));
+      let right = if left & ALWAYS != 0 {
+        nullishness_of(c, c.tree.right(value))
+      } else {
+        UNREACHED
+      };
+      return left & NEVER | right;
+    }
+    return if is_logical_operator(operator) || is_logical_assignment(operator) {
+      SOMETIMES
+    } else {
+      NEVER
+    };
+  }
+  let is_open = is_access(kind) || kind == SyntaxKind::AwaitExpression || kind == SyntaxKind::CallExpression || kind == SyntaxKind::TaggedTemplateExpression || kind == SyntaxKind::MetaProperty || kind == SyntaxKind::NewExpression || kind == SyntaxKind::YieldExpression || kind == SyntaxKind::ThisKeyword;
+  return if is_open { SOMETIMES } else { NEVER };
+}
+
+/// Reports a condition that is a function or a promise, which nobody calls or awaits in the code that
+/// runs when the condition is true. `body` is that code, or none.
+pub fn check_tested_function(c: &mut Checker, condition: Node, t: Type, body: Node) -> void {
+  if !c.strict_null_checks {
+    return;
+  }
+  let mut value = skip_parentheses(&c.tree, condition);
+  loop {
+    check_one_test(c, value, t, body);
+    let operator = binary_operator(&c.tree, value);
+    if operator != SyntaxKind::BarBarToken && operator != SyntaxKind::QuestionQuestionToken {
+      return;
+    }
+    value = skip_parentheses(&c.tree, c.tree.left(value));
+  }
+}
+
+fn check_one_test(c: &mut Checker, condition: Node, whole: Type, body: Node) -> void {
+  let is_logical = is_logical_operator(binary_operator(&c.tree, condition));
+  let place = if is_logical {
+    skip_parentheses(&c.tree, c.tree.right(condition))
+  } else {
+    condition
+  };
+  if is_module_exports(&c.tree, place) {
+    return;
+  }
+  if is_logical_operator(binary_operator(&c.tree, place)) {
+    check_tested_function(c, place, whole, body);
+    return;
+  }
+  let t = if place == condition { whole } else { check_expression(c, place) };
+  let is_property = c.tree.is(place, SyntaxKind::PropertyAccessExpression);
+  if is_property && c.types.is(t, TYPE_ENUM_LITERAL) && c.symbols.has_flag(c.node_links.get(c.tree.expression(place)).symbol, SYMBOL_ENUM) {
+    let is_true = has_facts(c, t, FACTS_TRUTHY);
+    error1(c, place, Message::This_condition_will_always_return_0, bytes_of(if is_true {
+      "true"
+    } else {
+      "false"
+    }));
+    return;
+  }
+  let is_cast = is_property && is_type_assertion(c.tree.kind(skip_parentheses(&c.tree, c.tree.expression(place))));
+  if is_cast || !has_facts(c, t, FACTS_TRUTHY) {
+    return;
+  }
+  let is_promise = awaited_type_of_promise(c, t).exists();
+  let calls = signatures_of_type(c, t, false);
+  if c.signature_lists.is_empty(calls) && !is_promise {
+    return;
+  }
+  let name = if is_property {
+    c.tree.name(place)
+  } else if c.tree.is(place, SyntaxKind::Identifier) {
+    place
+  } else {
+    Node::none()
+  };
+  let symbol = if name.exists() { symbol_at(c, name) } else { Symbol::none() };
+  if !symbol.exists() && !is_promise {
+    return;
+  }
+  if symbol.exists() && (is_used_in_chain(c, c.tree.parent(condition), symbol) || body.exists() && is_used_in_body(c, condition, body, name, symbol)) {
+    return;
+  }
+  if is_promise {
+    let report = error1(c, place, Message::This_condition_will_always_return_true_since_this_0_is_always_defined, full_type_text(c, t));
+    suggest_await(c, report, place);
+  } else {
+    error(c, place, Message::This_condition_will_always_return_true_since_this_function_is_always_defined_Did_you_mean_to_call_it_instead);
+  }
+}
+
+// Whether `a` is used in the other parts of `a && b && c`.
+fn is_used_in_chain(c: &mut Checker, first: Node, symbol: Symbol) -> bool {
+  let mut node = first;
+  while binary_operator(&c.tree, node) == SyntaxKind::AmpersandAmpersandToken {
+    let right = c.tree.right(node);
+    for inner in c.tree.nodes_in(right).iter() {
+      if *inner != right && c.tree.is(*inner, SyntaxKind::Identifier) && symbol_at(c, *inner) == symbol {
+        return true;
+      }
+    }
+    node = c.tree.parent(node);
+  }
+  return false;
+}
+
+fn is_used_in_body(
+  c: &mut Checker,
+  condition: Node,
+  body: Node,
+  name: Node,
+  symbol: Symbol
+) -> bool {
+  for inner in c.tree.nodes_in(body).iter() {
+    if *inner == body || !c.tree.is(*inner, SyntaxKind::Identifier) || symbol_at(c, *inner) != symbol {
+      continue;
+    }
+    let is_alone = c.tree.is(condition, SyntaxKind::Identifier) || c.tree.is(name, SyntaxKind::Identifier) && c.tree.is(c.tree.parent(name), SyntaxKind::BinaryExpression);
+    if is_alone || have_same_object(c, c.tree.parent(name), c.tree.parent(*inner)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Whether `a.b.c` and `a.b.c()` start with the same things.
+fn have_same_object(c: &mut Checker, tested: Node, used: Node) -> bool {
+  let mut a = tested;
+  let mut b = used;
+  while a.exists() && b.exists() {
+    let kind = c.tree.kind(a);
+    if c.tree.kind(b) != kind {
+      return false;
+    }
+    if kind == SyntaxKind::Identifier || kind == SyntaxKind::ThisKeyword {
+      return symbol_at(c, a) == symbol_at(c, b);
+    }
+    if kind == SyntaxKind::PropertyAccessExpression {
+      if symbol_at(c, c.tree.name(a)) != symbol_at(c, c.tree.name(b)) {
+        return false;
+      }
+    } else if kind != SyntaxKind::CallExpression {
+      return false;
+    }
+    a = c.tree.expression(a);
+    b = c.tree.expression(b);
+  }
+  return false;
+}

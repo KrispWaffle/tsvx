@@ -1,0 +1,431 @@
+// What an expected type says about the parts of an object literal or an array literal.
+import core::marker;
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::checking::arrays;
+import tsvx::checking::checker;
+import tsvx::checking::combined_properties;
+import tsvx::checking::comparison;
+import tsvx::checking::conditional_types;
+import tsvx::checking::constraints;
+import tsvx::checking::contextual_types;
+import tsvx::checking::each_type;
+import tsvx::checking::expressions;
+import tsvx::checking::generic_types;
+import tsvx::checking::identifiers;
+import tsvx::checking::index_infos;
+import tsvx::checking::intersections;
+import tsvx::checking::iterations;
+import tsvx::checking::keys;
+import tsvx::checking::late_members;
+import tsvx::checking::literals;
+import tsvx::checking::mapped_types;
+import tsvx::checking::matching_types;
+import tsvx::checking::merge_symbols;
+import tsvx::checking::optional_types;
+import tsvx::checking::outer_parameters;
+import tsvx::checking::properties;
+import tsvx::checking::reduced_types;
+import tsvx::checking::relations;
+import tsvx::checking::resolutions;
+import tsvx::checking::tuples;
+import tsvx::checking::type_nodes;
+import tsvx::checking::type_references;
+import tsvx::checking::unions;
+import tsvx::syntax::declarations;
+import tsvx::syntax::kind;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::text::names;
+import tsvx::text::number;
+import tsvx::types::cache;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+import tsvx::types::relation;
+import tsvx::types::type_flags;
+
+// Properties.
+
+/// The type that is expected of a property of an object literal, or none.
+pub fn type_for_property(c: &mut Checker, property: Node, flags: i32) -> Type {
+  let none = Type::none();
+  let written = c.tree.type_node(property);
+  if written.exists() && !is_object_method(&c.tree, property) {
+    return type_from_node(c, written);
+  }
+  let wanted = expected_type(c, c.tree.parent(property), flags);
+  if !wanted.exists() {
+    return none;
+  }
+  if has_bindable_name(c, property) {
+    let symbol = symbol_of(c, property);
+    let key = c.values.get(symbol).name;
+    return type_of_contextual_property_with(c, wanted, c.symbols.name(symbol), key);
+  }
+  let name = c.tree.name(property);
+  if is_computed_name(&c.tree, name) {
+    let key = check_expression(c, c.tree.expression(name));
+    if can_name_property(c, key) {
+      let own = type_of_contextual_property(c, wanted, property_name_of(c, key));
+      if own.exists() {
+        return own;
+      }
+    }
+  }
+  if !name.exists() {
+    return none;
+  }
+  let key = key_of_name(c, name);
+  return map_type_with(c, wanted, |k: &mut Checker, part: Type| {
+    let info = info_in_list(k, infos_of_structured(k, part), key);
+    return if info.exists() { k.types.info(info).value } else { Type::none() };
+  }, REDUCE_NOTHING);
+}
+
+/// The type that is expected of a method of an object literal, or none.
+pub fn contextual_type_of_method(c: &mut Checker, node: Node, flags: i32) -> Type {
+  if c.tree.has_flag(node, NODE_IN_WITH_STATEMENT) {
+    return Type::none();
+  }
+  return type_for_property(c, node, flags);
+}
+
+/// The type that an expected type has for a property, or none.
+pub fn type_of_contextual_property(c: &mut Checker, t: Type, name: Name) -> Type {
+  return type_of_contextual_property_with(c, t, name, Type::none());
+}
+
+/// The same for a property whose name is a value of the type `key`.
+pub fn type_of_contextual_property_with(c: &mut Checker, t: Type, name: Name, key: Type) -> Type {
+  return map_type_with(c, t, |k: &mut Checker, part: Type| type_in_contextual_object(k, part, name, key), REDUCE_NOTHING);
+}
+
+fn type_in_contextual_object(c: &mut Checker, t: Type, name: Name, key: Type) -> Type {
+  if c.types.is(t, TYPE_INTERSECTION) {
+    return type_in_contextual_intersection(c, t, name, key);
+  }
+  if !c.types.is(t, TYPE_OBJECT) {
+    return Type::none();
+  }
+  if is_generic_mapped_type(c, t) && renaming_of(c, t) != Renaming::Rename {
+    return type_in_mapped_type(c, t, name, key);
+  }
+  let own = type_of_known_property(c, t, name);
+  return if own.exists() { own } else { type_by_infos(c, t, name, key) };
+}
+
+// An index signature of one type counts only if no other type has the property.
+fn type_in_contextual_intersection(c: &mut Checker, t: Type, name: Name, key: Type) -> Type {
+  let mut types = Vec<Type>::new();
+  let mut others = Vec<Type>::new();
+  let mut has_property = false;
+  for part in members_of(c, t).iter() {
+    if !c.types.is(*part, TYPE_OBJECT) {
+      continue;
+    }
+    if is_generic_mapped_type(c, *part) && renaming_of(c, *part) != Renaming::Rename {
+      let own = type_in_mapped_type(c, *part, name, key);
+      add_known(c, &mut types, own);
+      continue;
+    }
+    let of_property = type_of_known_property(c, *part, name);
+    if of_property.exists() {
+      has_property = true;
+      add_known(c, &mut types, of_property);
+    } else {
+      others.push(*part);
+    }
+  }
+  if !has_property {
+    for part in others.iter() {
+      let of_info = type_by_infos(c, *part, name, key);
+      add_known(c, &mut types, of_info);
+    }
+  }
+  if types.is_empty() {
+    return Type::none();
+  }
+  return if types.len() == 1 { types[0] } else { intersection_type(c, &types) };
+}
+
+// Adds a type that is not none. `any` counts as `unknown`, so that it does not hide what the other types
+// say.
+fn add_known(c: &Checker, types: &mut Vec<Type>, t: Type) -> void {
+  if t.exists() {
+    types.push(if c.types.is(t, TYPE_ANY) { c.unknown_type } else { t });
+  }
+}
+
+fn type_of_known_property(c: &mut Checker, t: Type, name: Name) -> Type {
+  let property = property_of_type(c, t, name);
+  if !property.exists() {
+    return Type::none();
+  }
+  let is_mapped = made_flags(c, property) & MADE_MAPPED != 0;
+  if is_mapped && !c.values.get(property).resolved.exists() && is_resolving(c, property.index(), Question::TypeOfSymbol) {
+    return Type::none();
+  }
+  return present_type_of_symbol(c, property);
+}
+
+fn type_by_infos(c: &mut Checker, t: Type, name: Name, key: Type) -> Type {
+  if is_tuple_type(c, t) {
+    let text = c.names.bytes(name);
+    if is_number_name(&text) && number_from_text(&text, 0, text.len()) >= 0.0 {
+      let start = tuple_of(c, t).fixed_length;
+      let rest = type_of_slice(c, t, start, 0, false, REDUCE_NOTHING);
+      if rest.exists() {
+        return rest;
+      }
+    }
+  }
+  let infos = infos_of_structured(c, t);
+  if c.info_lists.is_empty(infos) {
+    return Type::none();
+  }
+  let wanted = if key.exists() { key } else { string_literal_type(c, name) };
+  let info = info_in_list(c, infos, wanted);
+  return if info.exists() { c.types.info(info).value } else { Type::none() };
+}
+
+// What `{ [P in K]: T }` says about a property, when `K` is not known yet.
+fn type_in_mapped_type(c: &mut Checker, t: Type, name: Name, key: Type) -> Type {
+  let wanted = if key.exists() { key } else { string_literal_type(c, name) };
+  let keys = keys_of_mapped_type(c, t);
+  let renamed = name_of_mapped_type(c, t);
+  if renamed.exists() && is_excluded_key(c, renamed, wanted) || is_excluded_key(c, keys, wanted) {
+    return Type::none();
+  }
+  let limit = base_constraint_or_type(c, keys);
+  if !is_type_assignable_to(c, wanted, limit) {
+    return Type::none();
+  }
+  return substituted_template(c, t, wanted);
+}
+
+// Whether `K extends A ? never : K` leaves out the key.
+fn is_excluded_key(c: &mut Checker, t: Type, key: Type) -> bool {
+  if c.types.is(t, TYPE_CONDITIONAL) {
+    let first = true_type_of(c, t);
+    let reduced = reduced_type(c, first);
+    if !c.types.is(reduced, TYPE_NEVER) {
+      return false;
+    }
+    let conditional = c.types.conditional(t);
+    let second = false_type_of(c, t);
+    let kept = actual_type_variable(c, second);
+    let checked = actual_type_variable(c, conditional.check);
+    return kept == checked && is_type_assignable_to(c, key, conditional.extended);
+  }
+  if c.types.is(t, TYPE_INTERSECTION) {
+    for part in members_of(c, t).iter() {
+      if is_excluded_key(c, *part, key) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// Elements.
+
+/// Where an element is in an array literal. A number that is not known is -1.
+pub struct ElementPlace {
+  index: i32,
+  count: i32,
+  // The first and the last `...`.
+  first_spread: i32,
+  last_spread: i32,
+}
+
+impl Copy for ElementPlace {}
+
+impl ElementPlace {
+  /// For a pattern, which does not say how many elements there are.
+  pub fn alone(index: i32) -> ElementPlace {
+    return ElementPlace {
+      index: index,
+      count: -1,
+      first_spread: -1,
+      last_spread: -1
+    };
+  }
+
+  pub fn among(index: i32, count: i32) -> ElementPlace {
+    return ElementPlace {
+      index: index,
+      count: count,
+      first_spread: -1,
+      last_spread: -1
+    };
+  }
+
+  pub fn in_literal(tree: &Tree, elements: &Vec<Node>, index: i32) -> ElementPlace {
+    let mut place = ElementPlace::among(index, elements.len());
+    for i in 0..elements.len() {
+      if tree.is(elements[i], SyntaxKind::SpreadElement) {
+        if place.first_spread < 0 {
+          place.first_spread = i;
+        }
+        place.last_spread = i;
+      }
+    }
+    return place;
+  }
+
+  fn is_before_spreads(self: &ElementPlace) -> bool {
+    return self.first_spread < 0 || self.index < self.first_spread;
+  }
+}
+
+pub fn type_for_array_element(c: &mut Checker, literal: Node, node: Node, flags: i32) -> Type {
+  let wanted = expected_type(c, literal, flags);
+  let elements = c.tree.nodes_of(c.tree.elements(literal));
+  let index = c.tree.place(c.tree.elements(literal), node);
+  if !wanted.exists() || index < 0 {
+    return Type::none();
+  }
+  return type_for_element(c, wanted, ElementPlace::in_literal(&c.tree, &elements, index));
+}
+
+/// The type that an expected array or tuple has for the element, or none.
+pub fn type_for_element(c: &mut Checker, t: Type, place: ElementPlace) -> Type {
+  if !t.exists() {
+    return t;
+  }
+  return map_type_with(c, t, |k: &mut Checker, part: Type| type_in_contextual_array(k, part, place), REDUCE_NOTHING);
+}
+
+fn type_in_contextual_array(c: &mut Checker, t: Type, place: ElementPlace) -> Type {
+  if is_tuple_type(c, t) {
+    return type_in_contextual_tuple(c, t, place);
+  }
+  if place.is_before_spreads() {
+    let name = name_of_index(c, place.index);
+    let own = type_of_contextual_property(c, t, name);
+    if own.exists() {
+      return own;
+    }
+  }
+  let sent = c.undefined_type;
+  return iterated_type(c, ITERATION_SYNC, t, sent, Node::none(), false);
+}
+
+fn type_in_contextual_tuple(c: &mut Checker, t: Type, place: ElementPlace) -> Type {
+  let tuple = tuple_of(c, t);
+  let types = type_arguments_of(c, t);
+  if place.is_before_spreads() && place.index < tuple.fixed_length {
+    let is_optional = tuple_elements_of(c, t)[place.index].flags & ELEMENT_OPTIONAL != 0;
+    return remove_missing_type(c, c.lists.at(types, place.index), is_optional);
+  }
+  // Behind the last `...`, the place from the end is what is known.
+  let is_behind = place.count >= 0 && (place.last_spread < 0 || place.index > place.last_spread);
+  let from_end = if is_behind { place.count - place.index } else { 0 };
+  let has_end = from_end > 0 && tuple.combined_flags & ELEMENT_VARIABLE != 0;
+  let end = if has_end { end_count(c, tuple, ELEMENT_FIXED) } else { 0 };
+  if from_end > 0 && from_end <= end {
+    return c.lists.at(types, arity_of(c, t) - from_end);
+  }
+  let mut start = tuple.fixed_length;
+  if place.first_spread >= 0 && place.first_spread < start {
+    start = place.first_spread;
+  }
+  let mut skipped = end;
+  if place.count >= 0 && place.last_spread >= 0 && place.count - place.last_spread < end {
+    skipped = place.count - place.last_spread;
+  }
+  return type_of_slice(c, t, start, skipped, false, REDUCE_NOTHING);
+}
+
+// Unions.
+
+/// The types of an expected union that an object literal can have, as far as its simple values tell.
+pub fn type_for_literal(c: &mut Checker, literal: Node, t: Type) -> Type {
+  let key = key2(CACHED_TYPE_FOR_LITERAL, literal, t);
+  let known = c.cache.get(key);
+  if known.exists() {
+    return known;
+  }
+  let mut found = type_by_key_of_literal(c, literal, t);
+  if !found.exists() {
+    let mut discriminants = Vec<Discriminant>::new();
+    for property in c.tree.nodes_of(c.tree.properties(literal)) {
+      let symbol = c.nodes.symbol(property);
+      let is_short = c.tree.is(property, SyntaxKind::ShorthandPropertyAssignment);
+      let is_simple = is_short || c.tree.is(property, SyntaxKind::PropertyAssignment) && is_simple_value(&c.tree, c.tree.initializer(property));
+      if !symbol.exists() || !is_simple || !is_discriminant(c, t, c.symbols.name(symbol)) {
+        continue;
+      }
+      let value = context_free_type(c, if is_short {
+        c.tree.name(property)
+      } else {
+        c.tree.initializer(property)
+      });
+      discriminants.push(Discriminant {
+        name: c.symbols.name(symbol),
+        value: value
+      });
+    }
+    add_missing_discriminants(c, literal, t, Name::empty(), &mut discriminants);
+    found = types_with_discriminants(c, Comparison::by(Relation::Assignable), t, &discriminants);
+  }
+  c.cache.put(key, found);
+  return found;
+}
+
+/// A property that a literal does not have is `undefined`, which also tells types apart. `except` is the
+/// name of one that it has in another way.
+pub fn add_missing_discriminants(
+  c: &mut Checker,
+  literal: Node,
+  t: Type,
+  except: Name,
+  discriminants: &mut Vec<Discriminant>
+) -> void {
+  let symbol = c.nodes.symbol(literal);
+  if !symbol.exists() {
+    return;
+  }
+  let members = c.symbols.members(symbol);
+  let undefined = c.undefined_type;
+  let properties = properties_of_type(c, t);
+  for i in 0..c.symbol_lists.count(properties) {
+    let property = c.symbol_lists.at(properties, i);
+    let name = c.symbols.name(property);
+    let is_missing = c.symbols.has_flag(property, SYMBOL_OPTIONAL) && name != except && !(members.exists() && c.symbols.find(members, name).exists());
+    if is_missing && is_discriminant(c, t, name) {
+      discriminants.push(Discriminant { name: name, value: undefined });
+    }
+  }
+}
+
+fn type_by_key_of_literal(c: &mut Checker, literal: Node, t: Type) -> Type {
+  let name = key_property_name(c, t);
+  if name == Name::empty() {
+    return Type::none();
+  }
+  for property in c.tree.nodes_of(c.tree.properties(literal)) {
+    let symbol = c.nodes.symbol(property);
+    let value = c.tree.initializer(property);
+    if symbol.exists() && c.tree.is(property, SyntaxKind::PropertyAssignment) && c.symbols.name(symbol) == name && is_simple_value(&c.tree, value) {
+      let own = context_free_type(c, value);
+      return type_with_key(c, t, own);
+    }
+  }
+  return Type::none();
+}
+
+/// Whether the type of the value does not depend on what is expected of it, so that it can tell types
+/// apart.
+pub fn is_simple_value(tree: &Tree, node: Node) -> bool {
+  let kind = tree.kind(node);
+  if kind == SyntaxKind::PropertyAccessExpression || kind == SyntaxKind::ParenthesizedExpression {
+    return is_simple_value(tree, tree.expression(node));
+  }
+  if kind == SyntaxKind::JsxExpression {
+    let inner = tree.expression(node);
+    return !inner.exists() || is_simple_value(tree, inner);
+  }
+  return is_string_or_number(kind) || kind == SyntaxKind::BigIntLiteral || kind == SyntaxKind::NoSubstitutionTemplateLiteral || kind == SyntaxKind::TemplateExpression || is_boolean_literal(kind) || kind == SyntaxKind::NullKeyword || kind == SyntaxKind::Identifier || kind == SyntaxKind::UndefinedKeyword;
+}

@@ -1,0 +1,293 @@
+// The types of function expressions, arrow functions and methods of object literals.
+import core::option;
+import std::vec;
+import tsvx::binding::symbols;
+import tsvx::checking::check_element;
+import tsvx::checking::check_members;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::contextual_functions;
+import tsvx::checking::contextual_types;
+import tsvx::checking::elaborate;
+import tsvx::checking::expressions;
+import tsvx::checking::function_grammar;
+import tsvx::checking::function_results;
+import tsvx::checking::inference;
+import tsvx::checking::instantiate;
+import tsvx::checking::late_members;
+import tsvx::checking::literals;
+import tsvx::checking::members;
+import tsvx::checking::name_collisions;
+import tsvx::checking::parameters;
+import tsvx::checking::promises;
+import tsvx::checking::relations;
+import tsvx::checking::signature_instances;
+import tsvx::checking::signatures;
+import tsvx::checking::symbol_types;
+import tsvx::checking::type_nodes;
+import tsvx::diagnostics::messages;
+import tsvx::options::option_table;
+import tsvx::syntax::function_contents;
+import tsvx::syntax::kind;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+import tsvx::types::types;
+
+/// The type of a function that is written as an expression or as a method of an object literal.
+pub fn check_function(c: &mut Checker, node: Node, mode: i32) -> Type {
+  check_later(c, node);
+  let whole = c.tree.full_signature(node);
+  if whole.exists() {
+    check_element(c, whole);
+  }
+  if c.tree.is(node, SyntaxKind::FunctionExpression) {
+    check_name_collisions(c, node, c.tree.name(node));
+  }
+  if mode & MODE_SKIP_CONTEXT_SENSITIVE != 0 && is_context_sensitive(c, node) {
+    return type_without_context(c, node, mode);
+  }
+  let has_wrong_grammar = check_function_grammar(c, node);
+  if !has_wrong_grammar && c.tree.is(node, SyntaxKind::FunctionExpression) {
+    check_generator_grammar(c, node);
+  }
+  if whole.exists() {
+    check_full_signature(c, node, whole);
+  }
+  add_context_to_function(c, node, mode);
+  let symbol = symbol_of(c, node);
+  return type_of_symbol(c, symbol);
+}
+
+/// Checks a type that a comment gives a whole function: `/** @type {(a: number) => void} */`.
+pub fn check_full_signature(c: &mut Checker, node: Node, whole: Node) -> void {
+  let t = type_from_node(c, whole);
+  if !signature_for_function(c, t, node).exists() {
+    error(c, whole, Message::A_JSDoc_type_tag_on_a_function_must_have_a_signature_with_the_correct_number_of_arguments);
+  }
+}
+
+// The type of a function whose parameters are not known yet. If only the result needs the context, the
+// result is of use already.
+fn type_without_context(c: &mut Checker, node: Node, mode: i32) -> Type {
+  let function = c.any_function_type;
+  if c.tree.type_node(node).exists() || has_open_parameters(&c.tree, node) {
+    return function;
+  }
+  let expected = contextual_signature(c, node);
+  if !expected.exists() {
+    return function;
+  }
+  let wanted = return_type_of(c, expected);
+  if !has_type_variables(c, wanted) {
+    return function;
+  }
+  let known = c.context_free_types.get(node);
+  if known.exists() {
+    return known;
+  }
+  let result = return_type_of_body_with(c, node, mode);
+  let mut record = no_signature();
+  record.flags = SIGNATURE_IS_NON_INFERRABLE;
+  record.return_type = result;
+  let signature = c.types.add_signature(record);
+  let mut members = only_properties(Scope::none());
+  let mut signatures = Vec<Signature>::new();
+  signatures.push(signature);
+  let calls = signature_list(c, &signatures);
+  members.calls = calls;
+  let made = anonymous_type(c, c.nodes.symbol(node), members);
+  c.types.add_object_flags(made, OBJECT_NON_INFERRABLE_TYPE);
+  let edited = c.context_free_types.edit(node);
+  *edited = made;
+  return made;
+}
+
+/// Gives the parameters and the result of a function the types that the context says. That happens once.
+pub fn add_context_to_function(c: &mut Checker, node: Node, mode: i32) -> void {
+  if c.node_links.get(node).flags & NODE_CHECK_CONTEXT_CHECKED != 0 {
+    return;
+  }
+  let expected = contextual_signature(c, node);
+  // To find the expected signature, the function itself may have been checked.
+  if c.node_links.get(node).flags & NODE_CHECK_CONTEXT_CHECKED != 0 {
+    return;
+  }
+  c.node_links.edit(node).add_flags(NODE_CHECK_CONTEXT_CHECKED);
+  let symbol = symbol_of(c, node);
+  let t = type_of_symbol(c, symbol);
+  let calls = signatures_of_type(c, t, false);
+  if c.signature_lists.is_empty(calls) {
+    return;
+  }
+  let signature = c.signature_lists.at(calls, 0);
+  if is_context_sensitive(c, node) {
+    add_parameter_types(c, node, signature, expected, mode);
+  } else if expected.exists() && c.tree.count(c.tree.type_parameters(node)) == 0 && mode & MODE_INFERENTIAL != 0 {
+    let count = c.symbol_lists.count(c.types.signature(expected).parameters);
+    if count > c.tree.count(c.tree.parameters(node)) {
+      let context = inference_around(c, node);
+      infer_from_written_types(c, signature, expected, context);
+    }
+  }
+  if expected.exists() && !written_return_type(c, node).exists() && !c.types.signature(signature).return_type.exists() {
+    let result = return_type_of_body_with(c, node, mode & !MODE_SKIP_CONTEXT_SENSITIVE);
+    if !c.types.signature(signature).return_type.exists() {
+      let edited = c.types.edit_signature(signature);
+      edited.return_type = result;
+    }
+  }
+  check_signature(c, node);
+}
+
+fn add_parameter_types(
+  c: &mut Checker,
+  node: Node,
+  signature: Signature,
+  expected: Signature,
+  mode: i32
+) -> void {
+  if !expected.exists() {
+    assign_own_parameter_types(c, signature);
+    return;
+  }
+  let context = inference_around(c, node);
+  let mut instance = Signature::none();
+  if mode & MODE_INFERENTIAL != 0 {
+    infer_from_written_types(c, signature, expected, context);
+    let rest = variable_rest_type(c, expected);
+    if rest.exists() && c.types.is(rest, TYPE_TYPE_PARAMETER) {
+      instance = instantiate_signature(c, expected, not_fixing_mapper(c, context));
+    }
+  }
+  if !instance.exists() {
+    instance = if context.exists() {
+      instantiate_signature(c, expected, fixing_mapper(c, context))
+    } else {
+      expected
+    };
+  }
+  assign_parameter_types(c, signature, instance);
+}
+
+/// Checks the inside of a function, after the types of everything around it are known.
+pub fn check_function_body(c: &mut Checker, node: Node) -> void {
+  let wanted = written_return_type(c, node);
+  check_all_paths_return(c, node, wanted);
+  let body = c.tree.body(node);
+  if !body.exists() {
+    return;
+  }
+  if !c.tree.type_node(node).exists() {
+    let signature = signature_of_declaration(c, node);
+    return_type_of(c, signature);
+  }
+  if c.tree.is(body, SyntaxKind::Block) {
+    check_element(c, body);
+    return;
+  }
+  let t = check_expression(c, body);
+  if wanted.exists() {
+    let result = unwrapped_result(c, node, wanted);
+    check_returned_value(c, node, result, body, body, t, false);
+  }
+}
+
+/// Reports a function whose end can be reached although it has to return something.
+pub fn check_all_paths_return(c: &mut Checker, node: Node, wanted: Type) -> void {
+  let result = if wanted.exists() { unwrapped_result(c, node, wanted) } else { wanted };
+  if result.exists() && is_nothing_or_any(c, result) {
+    return;
+  }
+  let body = c.tree.body(node);
+  if c.tree.is(node, SyntaxKind::MethodSignature) || !c.tree.is(body, SyntaxKind::Block) || c.tree.is_missing(body) || !can_reach_end(c, node) {
+    return;
+  }
+  let has_return = c.tree.has_flag(node, NODE_HAS_EXPLICIT_RETURN);
+  let written = c.tree.type_node(node);
+  let whole = c.tree.full_signature(node);
+  let place = if written.exists() {
+    written
+  } else if whole.exists() {
+    whole
+  } else {
+    node
+  };
+  let undefined = c.undefined_type;
+  if result.exists() {
+    if c.types.is(result, TYPE_NEVER) {
+      error(c, place, Message::A_function_returning_never_cannot_have_a_reachable_end_point);
+      return;
+    }
+    if !has_return {
+      error(c, place, Message::A_function_whose_declared_type_is_neither_undefined_void_nor_any_must_return_a_value);
+      return;
+    }
+    if c.strict_null_checks && !is_type_assignable_to(c, undefined, result) {
+      error(c, place, Message::Function_lacks_ending_return_statement_and_return_type_does_not_include_undefined);
+      return;
+    }
+  }
+  if !c.program.settings.is_on(OPTION_NO_IMPLICIT_RETURNS) {
+    return;
+  }
+  if !result.exists() {
+    if !has_return {
+      return;
+    }
+    let signature = signature_of_declaration(c, node);
+    let found = return_type_of(c, signature);
+    if can_return_nothing(c, node, found) {
+      return;
+    }
+  }
+  error(c, place, Message::Not_all_code_paths_return_a_value);
+}
+
+/// Whether `return` can be without a value in the function when its result has the type `t`.
+pub fn can_return_nothing(c: &mut Checker, function: Node, t: Type) -> bool {
+  let own = unwrapped_result(c, function, t);
+  return own.exists() && is_nothing_or_any(c, own);
+}
+
+fn is_nothing_or_any(c: &mut Checker, t: Type) -> bool {
+  return may_be(c, t, TYPE_VOID) || c.types.is(t, TYPE_ANY | TYPE_UNDEFINED);
+}
+
+/// Checks a value that the function `function` returns. `node` is the `return` statement, or the value
+/// itself for `() => value`. Each branch of `a ? b : c` is checked alone.
+pub fn check_returned_value(
+  c: &mut Checker,
+  function: Node,
+  wanted: Type,
+  node: Node,
+  value: Node,
+  t: Type,
+  is_branch: bool
+) -> void {
+  let inner = if value.exists() { skip_parentheses(&c.tree, value) } else { value };
+  if c.tree.is(inner, SyntaxKind::ConditionalExpression) {
+    let when_true = c.tree.when_true(inner);
+    let when_false = c.tree.when_false(inner);
+    let first = check_expression(c, when_true);
+    check_returned_value(c, function, wanted, node, when_true, first, true);
+    let second = check_expression(c, when_false);
+    check_returned_value(c, function, wanted, node, when_false, second, true);
+    return;
+  }
+  let own = if has_async_word(&c.tree, function) {
+    check_awaited_type(c, t, false, AwaitPlace::at(node, Message::The_return_type_of_an_async_function_must_either_be_a_valid_promise_or_must_not_contain_a_callable_then_member))
+  } else {
+    t
+  };
+  let checked = if value.exists() { value_of_argument(&c.tree, value) } else { value };
+  let is_statement = c.tree.is(node, SyntaxKind::ReturnStatement) && !is_branch;
+  check_value_assignable(c, own, wanted, if is_statement {
+    node
+  } else {
+    checked
+  }, checked, Option<Message>::None);
+}

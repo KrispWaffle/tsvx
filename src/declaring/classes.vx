@@ -1,0 +1,325 @@
+// Changes classes. A declaration file has all members of a class, but only the types of those that others
+// can use.
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::class_bases;
+import tsvx::checking::declared_infos;
+import tsvx::checking::index_infos;
+import tsvx::checking::late_members;
+import tsvx::checking::object_to_node;
+import tsvx::checking::resolve_name;
+import tsvx::checking::symbol_types;
+import tsvx::checking::type_to_node;
+import tsvx::checking::visibility;
+import tsvx::checking::writer_notes;
+import tsvx::declaring::declared_types;
+import tsvx::declaring::declarer;
+import tsvx::declaring::internal;
+import tsvx::declaring::members;
+import tsvx::declaring::modifiers;
+import tsvx::declaring::problems;
+import tsvx::declaring::this_members;
+import tsvx::output::make;
+import tsvx::output::rewrite;
+import tsvx::syntax::declarations;
+import tsvx::syntax::decorators;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::text::bytes;
+import tsvx::types::numbers;
+
+/// Changes a class declaration. When its base is an expression, a constant with the type of that comes first.
+pub fn change_class(c: &mut Checker, d: &mut Declarer, node: Node) -> Node {
+  d.named = c.tree.name(node);
+  d.fallbacks.push(node);
+  let found = change_class_with(c, d, node);
+  d.fallbacks.pop();
+  return found;
+}
+
+fn change_class_with(c: &mut Checker, d: &mut Declarer, node: Node) -> Node {
+  let words = declared_modifiers_for(c, d, node);
+  let type_parameters = type_parameters_for(c, d, node);
+  let members = class_members(c, d, node);
+  let own = d.own(node);
+  let mut change = Change::of(own);
+  change.set_list(&mut d.w.draft, Field::Modifiers, words);
+  change.set_list(&mut d.w.draft, Field::TypeParameters, type_parameters);
+  change.set_list(&mut d.w.draft, Field::Members, members);
+  let base = extended_node(&c.tree, node);
+  let is_value = c.tree.is(base, SyntaxKind::ExpressionWithTypeArguments) && !is_entity_name(&c.tree, c.tree.expression(base)) && !c.tree.is(c.tree.expression(base), SyntaxKind::NullKeyword);
+  let own_clauses = d.w.draft.tree.heritage_clauses(own);
+  if !is_value {
+    let clauses = visit_nodes(c, d, c.tree.heritage_clauses(node), own_clauses);
+    change.set_list(&mut d.w.draft, Field::HeritageClauses, clauses);
+    return change.result();
+  }
+  report_guess(c, d, c.tree.expression(base));
+  let class_name = c.tree.name(node);
+  let mut text = bytes_of("default");
+  if c.tree.is(class_name, SyntaxKind::Identifier) && !c.tree.is_missing(class_name) {
+    text = text_of(c, c.tree.text(class_name));
+  }
+  push_all(&mut text, &bytes_of("_base"));
+  let base_name = d.w.draft.names.intern_all(&text);
+  let name = new_plain_name_from(&mut d.w.draft, base_name);
+  d.subject = Subject::BaseOf(base);
+  let old_place = d.place;
+  d.place = node;
+  let type_node = type_of_value_to_node(c, d, c.tree.expression(base));
+  d.place = old_place;
+  let statement = new_typed_constant(d, name, type_node, Node::none());
+  let own_base = d.own(base);
+  let own_arguments = d.w.draft.tree.list_at(own_base, Field::TypeArguments);
+  let arguments = visit_nodes(c, d, c.tree.list_at(base, Field::TypeArguments), own_arguments);
+  let mut base_change = Change::of(own_base);
+  base_change.set(&mut d.w.draft, Field::Expression, name);
+  base_change.set_list(&mut d.w.draft, Field::TypeArguments, arguments);
+  let bases = d.w.draft.add_list(&one(base_change.result()));
+  let mut clause_change = Change::of(d.own(c.tree.parent(base)));
+  clause_change.set_list(&mut d.w.draft, Field::Types, bases);
+  let mut clauses = one(clause_change.result());
+  // The clause of the expression is not in this list.
+  let rest = visit_nodes(c, d, c.tree.heritage_clauses(node), own_clauses);
+  for clause in nodes_of(&d.w.draft.tree, rest).iter() {
+    clauses.push(*clause);
+  }
+  let list = d.w.draft.add_list(&clauses);
+  change.set_list(&mut d.w.draft, Field::HeritageClauses, list);
+  return new_group(&mut d.w.draft, &two(statement, change.result()));
+}
+
+/// `declare const name: type_node;`, or with a value instead of the type.
+pub fn new_typed_constant(d: &mut Declarer, name: Node, type_node: Node, value: Node) -> Node {
+  let words = d.declare_word();
+  let list = d.w.draft.add_list(&words);
+  return new_typed_variable(d, list, name, type_node, value, NODE_CONST);
+}
+
+pub fn new_typed_variable(
+  d: &mut Declarer,
+  words: NodeList,
+  name: Node,
+  type_node: Node,
+  value: Node,
+  flags: i32
+) -> Node {
+  let variable = new_variable(&mut d.w.draft, name, value);
+  d.w.draft.tree.attach(variable, Field::Type, type_node);
+  let statement = new_variable_statement(&mut d.w.draft, &one(variable), flags);
+  d.w.draft.tree.attach_list(statement, Field::Modifiers, words);
+  return statement;
+}
+
+/// Makes a class declaration from a class expression.
+pub fn declaration_of_class_value(
+  c: &mut Checker,
+  d: &mut Declarer,
+  class: Node,
+  name: Node,
+  words: NodeList
+) -> Node {
+  let old_place = d.place;
+  let old_is_class_value = d.is_class_value;
+  d.place = class;
+  d.is_class_value = true;
+  let members = class_members(c, d, class);
+  let type_parameters = type_parameters_for(c, d, class);
+  let own_clauses = d.w.draft.tree.heritage_clauses(d.own(class));
+  let clauses = visit_nodes(c, d, c.tree.heritage_clauses(class), own_clauses);
+  d.place = old_place;
+  d.is_class_value = old_is_class_value;
+  let made = d.w.draft.add(SyntaxKind::ClassDeclaration);
+  d.w.draft.tree.attach_list(made, Field::Modifiers, words);
+  d.w.draft.tree.attach(made, Field::Name, name);
+  d.w.draft.tree.attach_list(made, Field::TypeParameters, type_parameters);
+  d.w.draft.tree.attach_list(made, Field::HeritageClauses, clauses);
+  d.w.draft.tree.attach_list(made, Field::Members, members);
+  return made;
+}
+
+/// All members that the class has in the file.
+fn class_members(c: &mut Checker, d: &mut Declarer, class: Node) -> NodeList {
+  let mut assigned = Vec<Node>::new();
+  if c.tree.has_flag(class, NODE_JAVASCRIPT_FILE) {
+    assigned = members_from_this(c, d, class);
+  }
+  let from_parameters = members_from_parameters(c, d, class);
+  let mut members = Vec<Node>::new();
+  for member in c.tree.items(c.tree.members(class)) {
+    if c.tree.is(c.tree.child(member, Field::Name), SyntaxKind::PrivateIdentifier) {
+      // Another class with the same members must not count as the same type.
+      let word = d.w.draft.names.intern_all(&bytes_of("#private"));
+      let name = d.w.draft.add(SyntaxKind::PrivateIdentifier);
+      d.w.draft.tree.set_text(name, word);
+      members.push(new_member(d, false, NodeList::none(), name, Node::none(), Node::none()));
+      break;
+    }
+  }
+  add_computed_members(c, d, class, &mut members);
+  push_nodes(&mut members, &from_parameters, 0, from_parameters.len());
+  push_nodes(&mut members, &assigned, 0, assigned.len());
+  let own_list = d.w.draft.tree.members(d.own(class));
+  let written = visit_nodes(c, d, c.tree.members(class), own_list);
+  let visited = nodes_of(&d.w.draft.tree, written);
+  push_nodes(&mut members, &visited, 0, visited.len());
+  return d.w.draft.add_list(&members);
+}
+
+/// The members that parameters of the constructor declare: `constructor(public a: A)`.
+fn members_from_parameters(c: &mut Checker, d: &mut Declarer, class: Node) -> Vec<Node> {
+  let mut members = Vec<Node>::new();
+  let constructor = constructor_with_body(&c.tree, class);
+  if !constructor.exists() {
+    return members;
+  }
+  let old_subject = d.subject;
+  for parameter in c.tree.nodes_of(c.tree.parameters(constructor)).iter() {
+    let node = *parameter;
+    if modifiers_of(&c.tree, node) & MODIFIER_PARAMETER_PROPERTY == 0 || is_internal(c, d, node) {
+      continue;
+    }
+    d.subject = Subject::Whole(node);
+    let name = c.tree.name(node);
+    if !c.tree.is(name, SyntaxKind::Identifier) {
+      // An error, but the names of the pattern become members.
+      add_members_of_pattern(c, d, name, node, &mut members);
+      continue;
+    }
+    let words = declared_modifiers_for(c, d, node);
+    let mark = d.w.draft.tree.child(d.own(node), Field::QuestionToken);
+    let type_node = type_for(c, d, node, false);
+    let value = literal_value_for(c, d, node);
+    let made = new_member(d, false, words, d.own(name), mark, type_node);
+    d.w.draft.tree.attach(made, Field::Initializer, value);
+    d.take_comments(made, node);
+    members.push(made);
+  }
+  d.subject = old_subject;
+  return members;
+}
+
+fn add_members_of_pattern(
+  c: &mut Checker,
+  d: &mut Declarer,
+  pattern: Node,
+  parameter: Node,
+  members: &mut Vec<Node>
+) -> void {
+  for element in c.tree.nodes_of(c.tree.elements(pattern)).iter() {
+    let name = c.tree.child(*element, Field::Name);
+    if is_binding_pattern(c.tree.kind(name)) {
+      add_members_of_pattern(c, d, name, parameter, members);
+    } else if name.exists() {
+      let words = declared_modifiers_for(c, d, parameter);
+      let type_node = type_for(c, d, *element, false);
+      members.push(new_member(d, false, words, d.own(name), Node::none(), type_node));
+    }
+  }
+}
+
+/// Adds what the class has for members whose computed names are only types, such as `[key: string]: A`.
+fn add_computed_members(
+  c: &mut Checker,
+  d: &mut Declarer,
+  class: Node,
+  members: &mut Vec<Node>
+) -> void {
+  let symbol = c.nodes.symbol(class);
+  if !symbol.exists() {
+    return;
+  }
+  let t = type_of_symbol(c, symbol);
+  let static_infos = infos_of_type(c, t);
+  add_infos(c, d, &c.info_lists.elements(static_infos), true, members);
+  let scope = members_of_symbol(c, symbol);
+  let own_infos = infos_of_scope(c, scope);
+  add_infos(c, d, &c.info_lists.elements(own_infos), false, members);
+}
+
+fn add_infos(
+  c: &mut Checker,
+  d: &mut Declarer,
+  infos: &Vec<IndexInfo>,
+  is_static: bool,
+  members: &mut Vec<Node>
+) -> void {
+  for info in infos.iter() {
+    let record = c.types.info(*info);
+    if record.declaration.exists() || *info == c.any_base_type_info {
+      continue;
+    }
+    let nodes = c.node_lists.elements(record.components);
+    if !nodes.is_empty() && can_write_names(c, d, &nodes) {
+      for node in nodes.iter() {
+        if !has_late_name(c, *node) {
+          members.push(computed_member(c, d, *node, is_static, record.is_readonly));
+        }
+      }
+      continue;
+    }
+    d.start_writing();
+    let made = index_info_to_node(c, &mut d.w, *info, Node::none());
+    let found = finish_writing(c, d, made);
+    if found.exists() {
+      if is_static {
+        let flags = MODIFIER_STATIC | own_modifiers(d, found);
+        set_modifiers(d, found, flags);
+      }
+      members.push(found);
+    }
+  }
+}
+
+/// Whether the file can have all the computed names as they are written.
+fn can_write_names(c: &mut Checker, d: &Declarer, nodes: &Vec<Node>) -> bool {
+  for node in nodes.iter() {
+    let name = c.tree.child(*node, Field::Name);
+    if !c.tree.is(name, SyntaxKind::ComputedPropertyName) || !is_entity_name(&c.tree, c.tree.expression(name)) {
+      return false;
+    }
+    let naming = naming_of_entity(c, c.tree.expression(name), d.place, false);
+    if !naming.is_possible {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn computed_member(
+  c: &mut Checker,
+  d: &mut Declarer,
+  node: Node,
+  is_static: bool,
+  is_readonly: bool
+) -> Node {
+  let name = c.tree.name(node);
+  d.start_writing();
+  let first = leftmost_name(&c.tree, c.tree.expression(name));
+  let symbol = resolve_name(c, first, c.tree.text(first), SYMBOL_VALUE | SYMBOL_EXPORT_VALUE).symbol;
+  note_name(c, &mut d.w, symbol, SYMBOL_VALUE);
+  let t = type_of_symbol(c, c.nodes.symbol(node));
+  let made = type_to_node(c, &mut d.w, t);
+  let type_node = finish_writing(c, d, made);
+  let mut flags = MODIFIER_NONE;
+  if is_static {
+    flags |= MODIFIER_STATIC;
+  }
+  if is_readonly {
+    flags |= MODIFIER_READONLY;
+  }
+  let words = new_modifiers(d, flags);
+  let own_mark = d.w.draft.tree.child(d.own(node), Field::PostfixToken);
+  let mark = if d.w.draft.tree.is(own_mark, SyntaxKind::QuestionToken) {
+    own_mark
+  } else {
+    Node::none()
+  };
+  return new_member(d, false, words, d.own(name), mark, type_node);
+}

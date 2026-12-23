@@ -1,0 +1,440 @@
+// Checks parameters, functions with their parameters, and the members of classes and interfaces.
+import std::vec;
+import tsvx::checking::check_decorators;
+import tsvx::checking::check_element;
+import tsvx::checking::check_helpers;
+import tsvx::checking::check_overloads;
+import tsvx::checking::check_types;
+import tsvx::checking::check_variables;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::commented_parameters;
+import tsvx::checking::contextual_types;
+import tsvx::checking::function_grammar;
+import tsvx::checking::functions;
+import tsvx::checking::global_types;
+import tsvx::checking::identifiers;
+import tsvx::checking::implicit_any;
+import tsvx::checking::iterations;
+import tsvx::checking::late_members;
+import tsvx::checking::member_grammar;
+import tsvx::checking::modifier_grammar;
+import tsvx::checking::name_collisions;
+import tsvx::checking::object_literals;
+import tsvx::checking::promises;
+import tsvx::checking::properties;
+import tsvx::checking::reduced_types;
+import tsvx::checking::relations;
+import tsvx::checking::signatures;
+import tsvx::checking::symbol_types;
+import tsvx::checking::this_and_super;
+import tsvx::checking::type_nodes;
+import tsvx::checking::type_text;
+import tsvx::diagnostics::messages;
+import tsvx::modules::found;
+import tsvx::options::compiler_options;
+import tsvx::options::option_table;
+import tsvx::output::super_calls;
+import tsvx::syntax::declarations;
+import tsvx::syntax::decorators;
+import tsvx::syntax::function_contents;
+import tsvx::syntax::kind;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::text::bytes;
+import tsvx::types::cache;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+
+// Parameters and properties.
+
+pub fn check_parameter(c: &mut Checker, node: Node) -> void {
+  check_modifiers_grammar(c, node);
+  check_variable(c, node);
+  let function = function_around(&c.tree, node);
+  let is_constructor = c.tree.is(function, SyntaxKind::Constructor);
+  let name = c.tree.name(node);
+  let is_name = c.tree.is(name, SyntaxKind::Identifier);
+  let word = if is_name { c.names.bytes(c.tree.text(name)) } else { Vec<u8>::new() };
+  if has_modifier(&c.tree, node, MODIFIER_PARAMETER_PROPERTY) {
+    if checks_erasable_syntax(c, node) {
+      error(c, node, Message::This_syntax_is_not_allowed_when_erasableSyntaxOnly_is_enabled);
+    }
+    if !is_constructor || !has_body(&c.tree, function) {
+      error(c, node, Message::A_parameter_property_is_only_allowed_in_a_constructor_implementation);
+    }
+    if is_constructor && is_text(&word, "constructor") {
+      error(c, name, Message::X_constructor_cannot_be_used_as_a_parameter_property_name);
+    }
+  }
+  let is_pattern = is_binding_pattern(c.tree.kind(name));
+  let is_optional = c.tree.question_token(node).exists() && !c.tree.initializer(node).exists();
+  if is_optional && is_pattern && c.tree.body(function).exists() {
+    error(c, node, Message::A_binding_pattern_parameter_cannot_be_optional_in_an_implementation_signature);
+  }
+  if is_one_of(&word, "this new") {
+    check_this_parameter(c, node, function, word);
+  }
+  if c.tree.dot_dot_dot_token(node).exists() && !is_pattern {
+    let own = type_of_symbol(c, c.nodes.symbol(node));
+    let t = reduced_type(c, own);
+    let wanted = c.any_readonly_array_type;
+    if !is_type_assignable_to(c, t, wanted) {
+      error(c, node, Message::A_rest_parameter_must_be_of_an_array_type);
+    }
+  }
+}
+
+fn check_this_parameter(c: &mut Checker, node: Node, function: Node, word: Vec<u8>) -> void {
+  let kind = c.tree.kind(function);
+  if c.tree.place(c.tree.parameters(function), node) != 0 {
+    error1(c, node, Message::A_0_parameter_must_be_the_first_parameter, word);
+  }
+  if kind == SyntaxKind::Constructor || kind == SyntaxKind::ConstructSignature || kind == SyntaxKind::ConstructorType {
+    error(c, node, Message::A_constructor_cannot_have_a_this_parameter);
+  }
+  if kind == SyntaxKind::ArrowFunction {
+    error(c, node, Message::An_arrow_function_cannot_have_a_this_parameter);
+  }
+  if is_accessor(kind) {
+    error(c, node, Message::X_get_and_set_accessors_cannot_declare_this_parameters);
+  }
+}
+
+/// Whether to report syntax that cannot be left out of the code to get JavaScript.
+pub fn checks_erasable_syntax(c: &Checker, node: Node) -> bool {
+  return c.program.settings.is_on(OPTION_ERASABLE_SYNTAX_ONLY) && !c.tree.has_flag(node, NODE_JAVASCRIPT_FILE);
+}
+
+pub fn check_property(c: &mut Checker, node: Node) -> void {
+  let name = c.tree.name(node);
+  let is_field = c.tree.is(node, SyntaxKind::PropertyDeclaration);
+  if !is_field && c.tree.is(name, SyntaxKind::PrivateIdentifier) {
+    error(c, node, Message::Private_identifiers_are_not_allowed_outside_class_bodies);
+  }
+  if !check_modifiers_grammar(c, node) && !check_property_grammar(c, node) {
+    check_computed_name_grammar(c, name);
+  }
+  check_variable(c, node);
+  if is_field && has_modifier(&c.tree, node, MODIFIER_ABSTRACT) && c.tree.initializer(node).exists() {
+    let text = written_name(c, name);
+    error1(c, node, Message::Property_0_cannot_have_an_initializer_because_it_is_marked_abstract, text);
+  }
+  note_private_member(c, node);
+}
+
+// Functions.
+
+/// Checks the type parameters, the parameters and the type of the result of a function.
+pub fn check_signature(c: &mut Checker, node: Node) -> void {
+  let kind = c.tree.kind(node);
+  if kind == SyntaxKind::IndexSignature {
+    check_index_signature_grammar(c, node);
+  } else if kind == SyntaxKind::FunctionType || kind == SyntaxKind::FunctionDeclaration || kind == SyntaxKind::ConstructorType || kind == SyntaxKind::CallSignature || kind == SyntaxKind::Constructor || kind == SyntaxKind::ConstructSignature {
+    check_function_grammar(c, node);
+  }
+  let has_code = c.tree.body(node).exists();
+  let is_async = has_code && has_async_word(&c.tree, node);
+  let is_making = has_code && is_generator(&c.tree, node);
+  if is_async && is_making && c.target < TARGET_ES2018 {
+    check_helpers(c, node, "__await __asyncGenerator");
+  } else if is_async && !is_making && c.target < TARGET_ES2017 {
+    check_helpers(c, node, "__awaiter");
+  }
+  check_type_parameters(c, c.tree.type_parameters(node));
+  check_commented_parameters(c, node);
+  check_elements(c, c.tree.parameters(node));
+  let result = c.tree.type_node(node);
+  if result.exists() {
+    check_element(c, result);
+    if is_making {
+      check_generator_result(c, result, is_async);
+    } else if is_async {
+      check_async_result(c, node, result);
+    }
+  } else if c.no_implicit_any {
+    if kind == SyntaxKind::ConstructSignature {
+      error(c, node, Message::Construct_signature_which_lacks_return_type_annotation_implicitly_has_an_any_return_type);
+    } else if kind == SyntaxKind::CallSignature {
+      error(c, node, Message::Call_signature_which_lacks_return_type_annotation_implicitly_has_an_any_return_type);
+    } else if kind == SyntaxKind::IndexSignature {
+      error(c, node, Message::Index_signature_which_lacks_type_annotation_implicitly_has_an_any_type);
+    }
+  }
+  if kind != SyntaxKind::IndexSignature {
+    note_names_to_check(c, node);
+  }
+}
+
+fn check_generator_result(c: &mut Checker, node: Node, is_async: bool) -> void {
+  let t = type_from_node(c, node);
+  if t == c.void_type {
+    error(c, node, Message::A_generator_cannot_have_a_void_type_annotation);
+    return;
+  }
+  check_generator_fits(c, t, is_async, node);
+}
+
+/// Checks whether a generator can have the type `t`, which is that of its result.
+pub fn check_generator_fits(c: &mut Checker, t: Type, is_async: bool, node: Node) -> void {
+  let mut types = iteration_types_of_generator(c, t, is_async);
+  if !types.given.exists() {
+    let any = c.any_type;
+    types.given = any;
+  }
+  if !types.result.exists() {
+    let given = types.given;
+    types.result = given;
+  }
+  if !types.sent.exists() {
+    let unknown = c.unknown_type;
+    types.sent = unknown;
+  }
+  let made = generator_type(c, types, is_async);
+  check_assignable_to(c, made, t, node);
+}
+
+fn check_async_result(c: &mut Checker, function: Node, node: Node) -> void {
+  let t = type_from_node(c, node);
+  if is_error_type(c, t) {
+    return;
+  }
+  let promise = needed_type(c, "Promise", 1);
+  let is_promise = c.types.has(t, OBJECT_REFERENCE) && c.types.target(t) == promise;
+  if promise != c.empty_generic_type && !is_promise {
+    let awaited = plain_awaited_type(c, t);
+    let text = type_text(c, if awaited.exists() { awaited } else { c.void_type });
+    error1(c, node, Message::The_return_type_of_an_async_function_or_method_must_be_the_global_Promise_T_type_Did_you_mean_to_write_Promise_0, text);
+    return;
+  }
+  check_awaited_type(c, t, false, AwaitPlace::at(function, Message::The_return_type_of_an_async_function_must_either_be_a_valid_promise_or_must_not_contain_a_callable_then_member));
+}
+
+/// Checks a function declaration, or a method.
+pub fn check_whole_function(c: &mut Checker, node: Node) -> void {
+  check_decorators(c, node);
+  check_signature(c, node);
+  let name = c.tree.name(node);
+  if c.tree.is(name, SyntaxKind::ComputedPropertyName) {
+    check_computed_name(c, name);
+  }
+  if has_bindable_name(c, node) {
+    let symbol = symbol_of(c, node);
+    let local = c.nodes.local_symbol(node);
+    if !c.tree.has_flag(node, NODE_JAVASCRIPT_FILE) {
+      check_overloads(c, if local.exists() { local } else { symbol });
+    }
+    if c.symbols.parent(symbol).exists() {
+      check_overloads(c, symbol);
+    }
+  }
+  let body = c.tree.body(node);
+  check_element(c, body);
+  let wanted = written_return_type(c, node);
+  check_all_paths_return(c, node, wanted);
+  let whole = c.tree.full_signature(node);
+  if whole.exists() {
+    check_element(c, whole);
+    check_full_signature(c, node, whole);
+  }
+  if c.tree.type_node(node).exists() {
+    return;
+  }
+  if !has_body(&c.tree, node) && !is_private_in_ambient(&c.tree, node) {
+    let any = c.any_type;
+    report_implicit_any(c, node, any, AnySource::Declaration);
+  }
+  if is_generator(&c.tree, node) && has_body(&c.tree, node) {
+    let signature = signature_of_declaration(c, node);
+    return_type_of(c, signature);
+  }
+}
+
+pub fn check_method(c: &mut Checker, node: Node) -> void {
+  let name = c.tree.name(node);
+  let is_declaration = c.tree.is(node, SyntaxKind::MethodDeclaration);
+  if !check_method_grammar(c, node) {
+    check_computed_name_grammar(c, name);
+    if is_declaration && c.tree.asterisk_token(node).exists() && is_constructor_word(c, name) {
+      error(c, name, Message::Class_constructor_may_not_be_a_generator);
+    }
+  }
+  check_whole_function(c, node);
+  note_private_member(c, node);
+  if is_declaration && has_modifier(&c.tree, node, MODIFIER_ABSTRACT) && c.tree.body(node).exists() {
+    let text = written_name(c, name);
+    error1(c, node, Message::Method_0_cannot_have_an_implementation_because_it_is_marked_abstract, text);
+  }
+  if c.tree.is(name, SyntaxKind::PrivateIdentifier) && !class_around(&c.tree, node).exists() {
+    error(c, node, Message::Private_identifiers_are_not_allowed_outside_class_bodies);
+  }
+}
+
+fn is_constructor_word(c: &Checker, name: Node) -> bool {
+  return c.tree.is(name, SyntaxKind::Identifier) && is_text(&c.names.bytes(c.tree.text(name)), "constructor");
+}
+
+pub fn check_static_block(c: &mut Checker, node: Node) -> void {
+  check_modifiers_grammar(c, node);
+  check_parts(c, node);
+  let locals = c.nodes.locals(node);
+  if locals.exists() && c.symbols.count(locals) != 0 {
+    note_names_to_check(c, node);
+  }
+}
+
+// Constructors.
+
+pub fn check_constructor(c: &mut Checker, node: Node) -> void {
+  check_signature(c, node);
+  if !check_constructor_type_parameters_grammar(c, node) {
+    check_constructor_type_grammar(c, node);
+  }
+  let body = c.tree.body(node);
+  check_element(c, body);
+  let symbol = symbol_of(c, node);
+  check_overloads(c, symbol);
+  let class = c.tree.parent(node);
+  if !has_body(&c.tree, node) || !extends_clause(&c.tree, class).exists() {
+    return;
+  }
+  let is_of_null = extends_null(c, class);
+  let call = first_super_call(&c.tree, body);
+  if !call.exists() {
+    if !is_of_null {
+      error(c, node, Message::Constructors_for_derived_classes_must_contain_a_super_call);
+    }
+    return;
+  }
+  if is_of_null {
+    error(c, call, Message::A_constructor_cannot_contain_a_super_call_when_its_class_extends_null);
+  }
+  if c.emit_standard_class_fields || !needs_super_first(&c.tree, node) {
+    return;
+  }
+  // The fields get their values after the call of `super`, so there has to be one place for that.
+  let mut statement = c.tree.parent(call);
+  while c.tree.is(statement, SyntaxKind::ParenthesizedExpression) {
+    statement = c.tree.parent(statement);
+  }
+  if !c.tree.is(statement, SyntaxKind::ExpressionStatement) || c.tree.parent(statement) != body {
+    error(c, call, Message::A_super_call_must_be_a_root_level_statement_within_a_constructor_of_a_derived_class_that_contains_initialized_properties_parameter_properties_or_private_identifiers);
+    return;
+  }
+  for first in c.tree.nodes_of(c.tree.statements(body)) {
+    if super_call_of(&c.tree, first).exists() {
+      return;
+    }
+    if uses_this_or_super(&c.tree, first) {
+      break;
+    }
+  }
+  error(c, node, Message::A_super_call_must_be_the_first_statement_in_the_constructor_to_refer_to_super_or_this_when_a_derived_class_contains_initialized_properties_parameter_properties_or_private_identifiers);
+}
+
+fn first_super_call(tree: &Tree, node: Node) -> Node {
+  if tree.is(node, SyntaxKind::CallExpression) && tree.is(tree.expression(node), SyntaxKind::SuperKeyword) {
+    return node;
+  }
+  if is_function_like(tree.kind(node)) {
+    return Node::none();
+  }
+  for part in tree.children(node) {
+    let found = first_super_call(tree, part);
+    if found.exists() {
+      return found;
+    }
+  }
+  return Node::none();
+}
+
+// Whether the class has fields that the constructor gives their values.
+fn needs_super_first(tree: &Tree, constructor: Node) -> bool {
+  for parameter in tree.items(tree.parameters(constructor)) {
+    if is_parameter_property(tree, parameter) {
+      return true;
+    }
+  }
+  for member in tree.items(tree.members(tree.parent(constructor))) {
+    let is_field = tree.is(member, SyntaxKind::PropertyDeclaration) && !is_static(tree, member) && tree.initializer(member).exists();
+    if is_field || is_class_member(tree.kind(member)) && tree.is(tree.name(member), SyntaxKind::PrivateIdentifier) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Whether the node uses `this` or `super` itself, and not only in functions in it.
+fn uses_this_or_super(tree: &Tree, node: Node) -> bool {
+  let kind = tree.kind(node);
+  if kind == SyntaxKind::SuperKeyword || kind == SyntaxKind::ThisKeyword {
+    return true;
+  }
+  if is_function_value(kind) || kind == SyntaxKind::FunctionDeclaration || kind == SyntaxKind::PropertyDeclaration {
+    return false;
+  }
+  if kind == SyntaxKind::Block {
+    let owner = tree.kind(tree.parent(node));
+    if owner == SyntaxKind::Constructor || owner == SyntaxKind::MethodDeclaration || is_accessor(owner) {
+      return false;
+    }
+  }
+  for part in tree.children(node) {
+    if uses_this_or_super(tree, part) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Accessors.
+
+pub fn check_accessor(c: &mut Checker, node: Node) -> void {
+  let name = c.tree.name(node);
+  let is_getter = c.tree.is(node, SyntaxKind::GetAccessor);
+  if !check_function_grammar(c, node) && !check_accessor_grammar(c, node) {
+    check_computed_name_grammar(c, name);
+  }
+  if is_constructor_word(c, name) && is_class(c.tree.kind(c.tree.parent(node))) {
+    error(c, name, Message::Class_constructor_may_not_be_an_accessor);
+  }
+  check_decorators(c, node);
+  check_signature(c, node);
+  let has_code = !c.tree.has_flag(node, NODE_AMBIENT) && has_body(&c.tree, node);
+  if is_getter && has_code && c.tree.has_flag(node, NODE_HAS_IMPLICIT_RETURN) && !c.tree.has_flag(node, NODE_HAS_EXPLICIT_RETURN) {
+    error(c, name, Message::A_get_accessor_must_return_a_value);
+  }
+  if c.tree.is(name, SyntaxKind::ComputedPropertyName) {
+    check_computed_name(c, name);
+  }
+  if has_bindable_name(c, node) {
+    let symbol = symbol_of(c, node);
+    check_accessor_pair(c, declaration_of_kind(c, symbol, SyntaxKind::GetAccessor), declaration_of_kind(c, symbol, SyntaxKind::SetAccessor));
+  }
+  let own = symbol_of(c, node);
+  let t = type_of_symbol(c, own);
+  if is_getter {
+    check_all_paths_return(c, node, t);
+  }
+  check_element(c, c.tree.body(node));
+  note_private_member(c, node);
+}
+
+fn check_accessor_pair(c: &mut Checker, getter: Node, setter: Node) -> void {
+  if !getter.exists() || !setter.exists() || !c.cache.is_first(key1(CHECKED_PAIR, getter.index())) {
+    return;
+  }
+  let of_getter = modifiers_of(&c.tree, getter);
+  let of_setter = modifiers_of(&c.tree, setter);
+  if of_getter & MODIFIER_ABSTRACT != of_setter & MODIFIER_ABSTRACT {
+    error(c, c.tree.name(getter), Message::Accessors_must_both_be_abstract_or_non_abstract);
+    error(c, c.tree.name(setter), Message::Accessors_must_both_be_abstract_or_non_abstract);
+  }
+  let is_hidden = of_getter & MODIFIER_PROTECTED != 0 && of_setter & (MODIFIER_PROTECTED | MODIFIER_PRIVATE) == 0;
+  if is_hidden || of_getter & MODIFIER_PRIVATE != 0 && of_setter & MODIFIER_PRIVATE == 0 {
+    error(c, c.tree.name(getter), Message::A_get_accessor_must_be_at_least_as_accessible_as_the_setter);
+    error(c, c.tree.name(setter), Message::A_get_accessor_must_be_at_least_as_accessible_as_the_setter);
+  }
+}

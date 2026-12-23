@@ -1,0 +1,647 @@
+// Calls: `f(a)`, `new A(b)`, `` f`text` ``, decorators, and `a instanceof B` when `B` says how that works.
+import core::option;
+import std::vec;
+import tsvx::binding::symbols;
+import tsvx::checking::arrays;
+import tsvx::checking::call_errors;
+import tsvx::checking::check_element;
+import tsvx::checking::check_helpers;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::class_bases;
+import tsvx::checking::combined_members;
+import tsvx::checking::contextual_functions;
+import tsvx::checking::declared_types;
+import tsvx::checking::decorator_signatures;
+import tsvx::checking::each_type;
+import tsvx::checking::effects;
+import tsvx::checking::entity_names;
+import tsvx::checking::expressions;
+import tsvx::checking::flow_types;
+import tsvx::checking::function_grammar;
+import tsvx::checking::generic_arguments;
+import tsvx::checking::global_types;
+import tsvx::checking::identifiers;
+import tsvx::checking::import_grammar;
+import tsvx::checking::indexed_access;
+import tsvx::checking::iterations;
+import tsvx::checking::jsx_elements;
+import tsvx::checking::late_members;
+import tsvx::checking::missing_properties;
+import tsvx::checking::module_names;
+import tsvx::checking::module_values;
+import tsvx::checking::optional_types;
+import tsvx::checking::overloads;
+import tsvx::checking::parameters;
+import tsvx::checking::promises;
+import tsvx::checking::properties;
+import tsvx::checking::reduced_types;
+import tsvx::checking::relations;
+import tsvx::checking::signature_instances;
+import tsvx::checking::signatures;
+import tsvx::checking::symbol_types;
+import tsvx::checking::this_and_super;
+import tsvx::checking::type_nodes;
+import tsvx::checking::type_text;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::assigned_members;
+import tsvx::syntax::declarations;
+import tsvx::syntax::decorators;
+import tsvx::syntax::kind;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::optional_chains;
+import tsvx::syntax::tree;
+import tsvx::text::bytes;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+
+/// The type of `f(a)` or `new A(b)`.
+pub fn check_call(c: &mut Checker, node: Node, mode: i32) -> Type {
+  if c.tree.has_flag(node, NODE_JAVASCRIPT_FILE) && is_require_call(&c.tree, node) {
+    let specifier = c.tree.first(c.tree.arguments(node));
+    check_changed_extension(c, node, specifier);
+  }
+  check_type_arguments_grammar(c, node);
+  let signature = resolved_signature_with(c, node, mode);
+  if signature == c.resolving_signature {
+    return c.silent_never_type;
+  }
+  let called = c.tree.expression(node);
+  let is_new = c.tree.is(node, SyntaxKind::NewExpression);
+  if c.tree.is(called, SyntaxKind::SuperKeyword) {
+    return c.void_type;
+  }
+  let declaration = c.types.signature(signature).declaration;
+  if is_new && declaration.exists() {
+    let kind = c.tree.kind(declaration);
+    if kind != SyntaxKind::Constructor && kind != SyntaxKind::ConstructSignature && kind != SyntaxKind::ConstructorType {
+      if c.no_implicit_any {
+        error(c, node, Message::X_new_expression_whose_target_lacks_a_construct_signature_implicitly_has_an_any_type);
+      }
+      return c.any_type;
+    }
+  }
+  if c.tree.has_flag(node, NODE_JAVASCRIPT_FILE) && is_commonjs_require(c, node) {
+    return type_of_required(c, c.tree.first(c.tree.arguments(node)));
+  }
+  let result = return_type_of(c, signature);
+  if c.types.is(result, TYPE_SYMBOL_LIKE) && is_symbol_call(c, node) {
+    let mut around = c.tree.parent(node);
+    while c.tree.is(around, SyntaxKind::ParenthesizedExpression) {
+      around = c.tree.parent(around);
+    }
+    return unique_symbol_type(c, around);
+  }
+  let is_statement = c.tree.is(c.tree.parent(node), SyntaxKind::ExpressionStatement) && !c.tree.question_dot_token(node).exists();
+  if !is_new && is_statement && c.types.is(result, TYPE_VOID) && predicate_of(c, signature).exists() {
+    check_assertion_call(c, node, called);
+  }
+  return result;
+}
+
+// A call such as `assert(a)` only says something about `a` if it is clear what `assert` is without
+// looking at the code before it.
+fn check_assertion_call(c: &mut Checker, node: Node, called: Node) -> void {
+  if !is_dotted_name(&c.tree, called) {
+    error(c, called, Message::Assertions_require_the_call_target_to_be_an_identifier_or_qualified_name);
+  } else if !effects_signature(c, node).exists() {
+    let number = error(c, called, Message::Assertions_require_every_name_in_the_call_target_to_be_declared_with_an_explicit_type_annotation);
+    explain_unclear_name(c, called, number);
+  }
+}
+
+// What `require("a")` gives.
+fn type_of_required(c: &mut Checker, specifier: Node) -> Type {
+  let module = module_named(c, specifier, specifier, false, Type::none());
+  if !module.exists() {
+    return c.any_type;
+  }
+  let value = module_value(c, module, false);
+  return if value.exists() { type_of_symbol(c, value) } else { c.any_type };
+}
+
+/// The type of `` f`text` ``.
+pub fn check_tagged_template(c: &mut Checker, node: Node) -> Type {
+  if c.tree.question_dot_token(node).exists() || is_optional_chain(&c.tree, node) {
+    grammar_error(c, c.tree.template(node), Message::Tagged_template_expressions_are_not_permitted_in_an_optional_chain);
+  } else {
+    check_type_arguments_grammar(c, node);
+  }
+  let signature = resolved_signature(c, node);
+  return return_type_of(c, signature);
+}
+
+// The output changes `.ts` in the name of a module. Only when the program runs, it knows a name such as
+// `import(a)`, and then it takes a helper function.
+fn check_changed_extension(c: &mut Checker, node: Node, specifier: Node) -> void {
+  let is_known = is_string_literal(c.tree.kind(specifier));
+  if c.options.rewrite_relative_import_extensions && !c.options.disable_dynamic_import_extension_rewriting && !is_known {
+    check_helpers(c, node, "__rewriteRelativeImportExtension");
+  }
+}
+
+/// The type of `import("a")`.
+pub fn check_import_call(c: &mut Checker, node: Node) -> Type {
+  check_import_call_grammar(c, node);
+  let list = c.tree.arguments(node);
+  let count = c.tree.count(list);
+  let any = c.any_type;
+  if count == 0 {
+    return promise_result(c, node, any);
+  }
+  let specifier = c.tree.first(list);
+  check_changed_extension(c, node, specifier);
+  let t = check_expression_cached(c, specifier);
+  let mut attributes = Type::none();
+  for i in 1..count {
+    check_expression_cached(c, c.tree.item(list, i));
+  }
+  let is_text_like = is_type_assignable_to(c, t, c.string_type);
+  if c.types.is(t, TYPE_NULLABLE) || !is_text_like {
+    error1(c, specifier, Message::Dynamic_import_s_specifier_must_be_of_type_string_but_here_has_type_0, type_text(c, t));
+  }
+  if count > 1 {
+    attributes = check_import_options(c, c.tree.item(list, 1));
+  }
+  if is_source_import(c, node) {
+    let source = needed_type(c, "AbstractModuleSource", 0);
+    return promise_result(c, node, source);
+  }
+  let module = module_named(c, node, specifier, false, attributes);
+  if !module.exists() {
+    return promise_result(c, node, any);
+  }
+  let value = module_value(c, module, true);
+  let own = type_of_symbol(c, value);
+  let only_default = type_with_only_default(c, own, value, module, specifier);
+  let whole = if only_default.exists() {
+    only_default
+  } else {
+    type_with_default(c, own, value, module, specifier)
+  };
+  return promise_result(c, node, whole);
+}
+
+// The options of `import("a", { with: { type: "json" } })`. It gives the type of what is after `with`.
+fn check_import_options(c: &mut Checker, node: Node) -> Type {
+  let t = check_expression_cached(c, node);
+  let name = name_of(c, "ImportCallOptions");
+  let known = global_type(c, name, 0, true);
+  if known != c.empty_object_type {
+    let wanted = optional_type(c, known, false);
+    check_assignable_to(c, t, wanted, node);
+  }
+  if c.tree.is(node, SyntaxKind::ObjectLiteralExpression) {
+    for property in c.tree.nodes_of(c.tree.properties(node)) {
+      let name = c.tree.name(property);
+      let is_old = c.tree.is(property, SyntaxKind::PropertyAssignment) && c.tree.is(name, SyntaxKind::Identifier) && is_text(&text_of(c, c.tree.text(name)), "assert");
+      if is_old {
+        error(c, name, Message::Import_assertions_have_been_replaced_by_import_attributes_Use_with_instead_of_assert);
+        break;
+      }
+    }
+  }
+  return type_of_property(c, t, name_of(c, "with"));
+}
+
+// Whether it is `import.source("..")`.
+fn is_source_import(c: &Checker, call: Node) -> bool {
+  let called = c.tree.expression(call);
+  return c.tree.is(called, SyntaxKind::MetaProperty) && is_text(&text_of(c, c.tree.text(c.tree.name(called))), "source");
+}
+
+// Which signature a call means.
+
+/// The signature that a call calls.
+pub fn resolved_signature(c: &mut Checker, node: Node) -> Signature {
+  return resolved_signature_with(c, node, MODE_NORMAL);
+}
+
+/// The same with a `MODE_..`. It gives `resolving_signature` when the signature depends on itself, or
+/// when it has to wait for other arguments.
+pub fn resolved_signature_with(c: &mut Checker, node: Node, mode: i32) -> Signature {
+  let known = c.signature_links.get(node).resolved;
+  let resolving = c.resolving_signature;
+  if known.exists() && known != resolving {
+    return known;
+  }
+  let old_start = c.resolution_start;
+  if !known.exists() {
+    c.resolution_start = c.resolutions.len();
+  }
+  set_resolved_signature(c, node, resolving);
+  let mut result = resolve_signature(c, node, mode);
+  c.resolution_start = old_start;
+  if result != resolving {
+    // Another way to the same call can have been faster.
+    let own = c.signature_links.get(node).resolved;
+    if own != resolving {
+      result = own;
+    }
+    set_resolved_signature(c, node, if is_in_flow_loop(c) { known } else { result });
+  }
+  return result;
+}
+
+fn resolve_signature(c: &mut Checker, node: Node, mode: i32) -> Signature {
+  return match c.tree.kind(node) {
+    SyntaxKind::CallExpression => {
+      resolve_call_expression(c, node, mode)
+    },
+    SyntaxKind::NewExpression => {
+      resolve_new(c, node, mode)
+    },
+    SyntaxKind::TaggedTemplateExpression => {
+      resolve_template(c, node, mode)
+    },
+    SyntaxKind::Decorator => {
+      resolve_decorator(c, node, mode)
+    },
+    SyntaxKind::BinaryExpression => {
+      resolve_instance_of(c, node, mode)
+    },
+    _ => {
+      resolve_jsx(c, node, mode)
+    }
+  };
+}
+
+fn resolve_call_expression(c: &mut Checker, node: Node, mode: i32) -> Signature {
+  let called = c.tree.expression(node);
+  if c.tree.is(called, SyntaxKind::SuperKeyword) {
+    return resolve_super_call(c, node, called, mode);
+  }
+  if is_import_call(&c.tree, node) {
+    return resolve_untyped(c, node);
+  }
+  let whole = check_expression(c, called);
+  let mut chain = SIGNATURE_NONE;
+  let mut present = whole;
+  if is_optional_chain(&c.tree, node) {
+    present = type_in_chain(c, whole, called);
+    if present != whole {
+      let is_last = is_outermost_optional_chain(&c.tree, node);
+      chain = if is_last { SIGNATURE_IS_OUTER_CALL_CHAIN } else { SIGNATURE_IS_INNER_CALL_CHAIN };
+    }
+  }
+  let t = check_non_null_with(c, present, called, NullReport::Function);
+  if t == c.silent_never_type {
+    return c.silent_never_signature;
+  }
+  let apparent = apparent_type(c, t);
+  if is_error_type(c, apparent) {
+    return resolve_wrong(c, node);
+  }
+  let calls = signatures_of_type(c, apparent, false);
+  let constructs = signatures_of_type(c, apparent, true);
+  let has_written = c.tree.type_arguments(node).exists();
+  if is_untyped_function(c, t, apparent, calls, constructs) {
+    if !is_error_type(c, t) && has_written {
+      error(c, node, Message::Untyped_function_calls_may_not_accept_type_arguments);
+    }
+    return resolve_untyped(c, node);
+  }
+  if c.signature_lists.is_empty(calls) {
+    if !c.signature_lists.is_empty(constructs) {
+      error1(c, node, Message::Value_of_type_0_is_not_callable_Did_you_mean_to_include_new, type_text(c, t));
+    } else {
+      report_not_callable(c, called, apparent, false);
+    }
+    return resolve_wrong(c, node);
+  }
+  let candidates = c.signature_lists.elements(calls);
+  if mode & MODE_SKIP_GENERIC_FUNCTIONS != 0 && c.tree.count(c.tree.type_arguments(node)) == 0 {
+    for signature in candidates.iter() {
+      if gives_function(c, *signature) {
+        note_skipped_generic(c, node, mode);
+        return c.resolving_signature;
+      }
+    }
+  }
+  return resolve_call(c, node, &candidates, chain, Option<Message>::None, mode);
+}
+
+// Whether it is a generic function that returns a function.
+fn gives_function(c: &mut Checker, signature: Signature) -> bool {
+  if !is_generic_signature(c, signature) {
+    return false;
+  }
+  let result = return_type_of(c, signature);
+  if !c.types.is(result, TYPE_OBJECT) {
+    return false;
+  }
+  let calls = signatures_of_type(c, result, false);
+  return !c.signature_lists.is_empty(calls);
+}
+
+fn resolve_super_call(c: &mut Checker, node: Node, called: Node, mode: i32) -> Signature {
+  let t = check_super(c, called);
+  if c.types.is(t, TYPE_ANY) {
+    for argument in c.tree.nodes_of(c.tree.arguments(node)) {
+      check_expression(c, argument);
+    }
+    return c.any_signature;
+  }
+  let base = extended_node(&c.tree, class_around(&c.tree, node));
+  if !base.exists() {
+    return resolve_untyped(c, node);
+  }
+  let candidates = constructors_with_arguments(c, t, base);
+  return resolve_call(c, node, &candidates, SIGNATURE_NONE, Option<Message>::None, mode);
+}
+
+fn resolve_new(c: &mut Checker, node: Node, mode: i32) -> Signature {
+  let class = c.tree.expression(node);
+  let own = check_non_null_expression(c, class);
+  if own == c.silent_never_type {
+    return c.silent_never_signature;
+  }
+  let t = apparent_type(c, own);
+  if is_error_type(c, t) {
+    return resolve_wrong(c, node);
+  }
+  if c.types.is(t, TYPE_ANY) {
+    if c.tree.count(c.tree.type_arguments(node)) > 0 {
+      error(c, node, Message::Untyped_function_calls_may_not_accept_type_arguments);
+    }
+    return resolve_untyped(c, node);
+  }
+  let own_signatures = signatures_of_type(c, t, true);
+  let constructs = c.signature_lists.elements(own_signatures);
+  if !constructs.is_empty() {
+    if report_hidden_constructor(c, node, &constructs) {
+      return resolve_wrong(c, node);
+    }
+    let declaration = class_declaration(c, c.types.symbol(t));
+    if has_abstract_signature(c, &constructs) || declaration.exists() && has_modifier(&c.tree, declaration, MODIFIER_ABSTRACT) {
+      error(c, node, Message::Cannot_create_an_instance_of_an_abstract_class);
+      return resolve_wrong(c, node);
+    }
+    return resolve_call(c, node, &constructs, SIGNATURE_NONE, Option<Message>::None, mode);
+  }
+  let signatures = signatures_of_type(c, t, false);
+  let calls = c.signature_lists.elements(signatures);
+  if calls.is_empty() {
+    report_not_callable(c, class, t, true);
+    return resolve_wrong(c, node);
+  }
+  let signature = resolve_call(c, node, &calls, SIGNATURE_NONE, Option<Message>::None, mode);
+  if !c.no_implicit_any {
+    let has_declaration = c.types.signature(signature).declaration.exists();
+    if has_declaration && return_type_of(c, signature) != c.void_type {
+      error(c, node, Message::Only_a_void_function_can_be_called_with_the_new_keyword);
+    }
+    if this_type_of_signature(c, signature) == c.void_type {
+      error(c, node, Message::A_function_that_is_called_with_the_new_keyword_cannot_have_a_this_type_that_is_void);
+    }
+  }
+  return signature;
+}
+
+fn has_abstract_signature(c: &Checker, signatures: &Vec<Signature>) -> bool {
+  for signature in signatures.iter() {
+    let record = c.types.signature(*signature);
+    if !record.composite.exists() {
+      if record.flags & SIGNATURE_ABSTRACT != 0 {
+        return true;
+      }
+    } else if record.is_of_union && has_abstract_signature(c, &c.signature_lists.elements(record.composite)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Reports a constructor that is private or protected and that this code can not use.
+fn report_hidden_constructor(c: &mut Checker, node: Node, signatures: &Vec<Signature>) -> bool {
+  for signature in signatures.iter() {
+    let declaration = c.types.signature(*signature).declaration;
+    let modifiers = all_modifiers_of(&c.tree, declaration) & (MODIFIER_PRIVATE | MODIFIER_PROTECTED);
+    if modifiers == 0 || !c.tree.is(declaration, SyntaxKind::Constructor) {
+      continue;
+    }
+    let owner = c.nodes.symbol(c.tree.parent(declaration));
+    if is_in_class(&c.tree, node, class_declaration(c, owner)) {
+      continue;
+    }
+    let around = class_around(&c.tree, node);
+    if around.exists() && modifiers & MODIFIER_PROTECTED != 0 {
+      let own = declared_type_of_symbol(c, symbol_of(c, around));
+      if comes_from_symbol(c, own, owner) {
+        continue;
+      }
+    }
+    let message = if modifiers & MODIFIER_PRIVATE != 0 {
+      Message::Constructor_of_class_0_is_private_and_only_accessible_within_the_class_declaration
+    } else {
+      Message::Constructor_of_class_0_is_protected_and_only_accessible_within_the_class_declaration
+    };
+    let class = declared_type_of_symbol(c, owner);
+    error1(c, node, message, type_text(c, class));
+    return true;
+  }
+  return false;
+}
+
+// Whether the class of the symbol is one that the class `t` extends, directly or through others.
+fn comes_from_symbol(c: &mut Checker, t: Type, symbol: Symbol) -> bool {
+  let bases = base_types_of(c, target_or_self(c, t));
+  if c.lists.is_empty(bases) {
+    return false;
+  }
+  let first = c.lists.at(bases, 0);
+  if c.types.is(first, TYPE_INTERSECTION) {
+    let parts = members_of(c, first);
+    let mixins = mixins_among(c, &parts);
+    for i in 0..parts.len() {
+      if !mixins[i] && c.types.has(parts[i], OBJECT_CLASS_OR_INTERFACE) {
+        if c.types.symbol(parts[i]) == symbol || comes_from_symbol(c, parts[i], symbol) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+  return c.types.symbol(first) == symbol || comes_from_symbol(c, first, symbol);
+}
+
+fn resolve_template(c: &mut Checker, node: Node, mode: i32) -> Signature {
+  let tag = c.tree.tag(node);
+  let t = check_expression(c, tag);
+  let apparent = apparent_type(c, t);
+  if is_error_type(c, apparent) {
+    return resolve_wrong(c, node);
+  }
+  let calls = signatures_of_type(c, apparent, false);
+  let constructs = signatures_of_type(c, apparent, true);
+  if is_untyped_function(c, t, apparent, calls, constructs) {
+    return resolve_untyped(c, node);
+  }
+  if c.signature_lists.is_empty(calls) {
+    if c.tree.is(c.tree.parent(node), SyntaxKind::ArrayLiteralExpression) {
+      error(c, tag, Message::It_is_likely_that_you_are_missing_a_comma_to_separate_these_two_template_expressions_They_form_a_tagged_template_expression_which_cannot_be_invoked);
+    } else {
+      report_not_callable(c, tag, apparent, false);
+    }
+    return resolve_wrong(c, node);
+  }
+  return resolve_call(c, node, &c.signature_lists.elements(calls), SIGNATURE_NONE, Option<Message>::None, mode);
+}
+
+fn resolve_decorator(c: &mut Checker, node: Node, mode: i32) -> Signature {
+  if !can_have_decorators(c.tree.kind(c.tree.parent(node))) {
+    return resolve_wrong(c, node);
+  }
+  let called = c.tree.expression(node);
+  let t = check_expression(c, called);
+  let apparent = apparent_type(c, t);
+  if is_error_type(c, apparent) {
+    return resolve_wrong(c, node);
+  }
+  let calls = signatures_of_type(c, apparent, false);
+  let constructs = signatures_of_type(c, apparent, true);
+  if is_untyped_function(c, t, apparent, calls, constructs) {
+    return resolve_untyped(c, node);
+  }
+  let candidates = c.signature_lists.elements(calls);
+  if makes_decorator(c, node, &candidates) && !c.tree.is(called, SyntaxKind::ParenthesizedExpression) {
+    error1(c, node, Message::X_0_accepts_too_few_arguments_to_be_used_as_a_decorator_here_Did_you_mean_to_call_it_first_and_write_0, text_of_node(c, called));
+    return resolve_wrong(c, node);
+  }
+  let message = message_for_decorator(&c.tree, node);
+  if candidates.is_empty() {
+    let reason = why_not_callable(c, called, apparent, false);
+    let number = add_error(c, reason.under(message, Vec<Vec<u8>>::new()));
+    explain_namespace_import(c, apparent, false, number);
+    return resolve_wrong(c, node);
+  }
+  if !signature_of_decorator(c, node).exists() {
+    return resolve_wrong(c, node);
+  }
+  return resolve_call(c, node, &candidates, SIGNATURE_NONE, Option<Message>::Some(message), mode);
+}
+
+// Whether the function takes no arguments, so that it probably makes a decorator and is not one.
+fn makes_decorator(c: &mut Checker, node: Node, signatures: &Vec<Signature>) -> bool {
+  for signature in signatures.iter() {
+    let record = c.types.signature(*signature);
+    let count = c.symbol_lists.count(record.parameters);
+    if record.min_count != 0 || has_rest_parameter(c, *signature) || count >= decorator_argument_count(c, node, *signature) {
+      return false;
+    }
+  }
+  return !signatures.is_empty();
+}
+
+fn message_for_decorator(tree: &Tree, node: Node) -> Message {
+  let kind = tree.kind(tree.parent(node));
+  if is_class(kind) {
+    return Message::Unable_to_resolve_signature_of_class_decorator_when_called_as_an_expression;
+  }
+  if kind == SyntaxKind::Parameter {
+    return Message::Unable_to_resolve_signature_of_parameter_decorator_when_called_as_an_expression;
+  }
+  if kind == SyntaxKind::PropertyDeclaration {
+    return Message::Unable_to_resolve_signature_of_property_decorator_when_called_as_an_expression;
+  }
+  return Message::Unable_to_resolve_signature_of_method_decorator_when_called_as_an_expression;
+}
+
+// `a instanceof B` calls `B[Symbol.hasInstance](a)`, if there is such a method.
+fn resolve_instance_of(c: &mut Checker, node: Node, mode: i32) -> Signature {
+  let right = c.tree.right(node);
+  let t = check_expression(c, right);
+  if c.types.is(t, TYPE_ANY) {
+    return c.any_signature;
+  }
+  let method = type_of_instance_test(c, t);
+  if !method.exists() {
+    let function = c.global_function_type;
+    if !has_signatures(c, t) && !is_type_subtype_of(c, t, function) {
+      error(c, right, Message::The_right_hand_side_of_an_instanceof_expression_must_be_either_of_type_any_a_class_function_or_other_type_assignable_to_the_Function_interface_type_or_an_object_type_with_a_Symbol_hasInstance_method);
+      return resolve_wrong(c, node);
+    }
+    return c.any_signature;
+  }
+  let apparent = apparent_type(c, method);
+  if is_error_type(c, apparent) {
+    return resolve_wrong(c, node);
+  }
+  let calls = signatures_of_type(c, apparent, false);
+  let constructs = signatures_of_type(c, apparent, true);
+  if is_untyped_function(c, method, apparent, calls, constructs) {
+    return resolve_untyped(c, node);
+  }
+  if c.signature_lists.is_empty(calls) {
+    return c.any_signature;
+  }
+  return resolve_call(c, node, &c.signature_lists.elements(calls), SIGNATURE_NONE, Option<Message>::None, mode);
+}
+
+/// The type of the method `[Symbol.hasInstance]` of an object, or none.
+pub fn type_of_instance_test(c: &mut Checker, t: Type) -> Type {
+  let none = Type::none();
+  let name = name_of_known_symbol(c, "hasInstance");
+  if !every_type(c, t, |k: &mut Checker, part: Type| fits_to_kind(k, part, TYPE_NON_PRIMITIVE)) {
+    return none;
+  }
+  let method = type_of_property(c, t, name);
+  if !method.exists() {
+    return none;
+  }
+  let calls = signatures_of_type(c, method, false);
+  return if c.signature_lists.is_empty(calls) { none } else { method };
+}
+
+// Whether nothing is known about what can be passed to the function: it is `any` or a `Function`.
+pkg fn is_untyped_function(
+  c: &mut Checker,
+  t: Type,
+  apparent: Type,
+  calls: SignatureList,
+  constructs: SignatureList
+) -> bool {
+  if c.types.is(t, TYPE_ANY) || c.types.is(apparent, TYPE_ANY) && c.types.is(t, TYPE_TYPE_PARAMETER) {
+    return true;
+  }
+  if !c.signature_lists.is_empty(calls) || !c.signature_lists.is_empty(constructs) || c.types.is(apparent, TYPE_UNION) {
+    return false;
+  }
+  let reduced = reduced_type(c, apparent);
+  let function = c.global_function_type;
+  return !c.types.is(reduced, TYPE_NEVER) && is_type_assignable_to(c, t, function);
+}
+
+/// Checks the arguments of a call for which there is no signature.
+pub fn resolve_untyped(c: &mut Checker, node: Node) -> Signature {
+  let kind = c.tree.kind(node);
+  if can_have_type_arguments(kind) {
+    check_elements(c, c.tree.type_arguments(node));
+  }
+  if kind == SyntaxKind::TaggedTemplateExpression {
+    check_expression(c, c.tree.template(node));
+  } else if kind == SyntaxKind::JsxOpeningElement || kind == SyntaxKind::JsxSelfClosingElement {
+    check_expression(c, c.tree.attributes(node));
+  } else if kind == SyntaxKind::BinaryExpression {
+    check_expression(c, c.tree.left(node));
+  } else if kind == SyntaxKind::CallExpression || kind == SyntaxKind::NewExpression {
+    for argument in c.tree.nodes_of(c.tree.arguments(node)) {
+      check_expression(c, argument);
+    }
+  }
+  return c.any_signature;
+}
+
+/// The same after an error.
+pub fn resolve_wrong(c: &mut Checker, node: Node) -> Signature {
+  resolve_untyped(c, node);
+  return c.unknown_signature;
+}
+
+/// Whether a kind of call can have type arguments, such as `f<string>()`.
+pub fn can_have_type_arguments(kind: SyntaxKind) -> bool {
+  return kind == SyntaxKind::CallExpression || kind == SyntaxKind::NewExpression || kind == SyntaxKind::TaggedTemplateExpression || kind == SyntaxKind::JsxOpeningElement || kind == SyntaxKind::JsxSelfClosingElement;
+}

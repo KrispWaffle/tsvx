@@ -1,0 +1,567 @@
+// The types of names in expressions. What is known about a variable at one place can be more than its
+// declaration says.
+import tsvx::binding::declare;
+import tsvx::binding::flow;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::alias_uses;
+import tsvx::checking::arrays;
+import tsvx::checking::assigned_variables;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::constraints;
+import tsvx::checking::contextual_functions;
+import tsvx::checking::contextual_types;
+import tsvx::checking::declaration_types;
+import tsvx::checking::each_type;
+import tsvx::checking::expression_grammar;
+import tsvx::checking::expressions;
+import tsvx::checking::facts_of_types;
+import tsvx::checking::find_name;
+import tsvx::checking::flow_types;
+import tsvx::checking::generic_types;
+import tsvx::checking::identifiers;
+import tsvx::checking::indexed_access;
+import tsvx::checking::inference;
+import tsvx::checking::instantiate;
+import tsvx::checking::literals;
+import tsvx::checking::optional_types;
+import tsvx::checking::parameters;
+import tsvx::checking::pattern_types;
+import tsvx::checking::properties;
+import tsvx::checking::reduced_types;
+import tsvx::checking::resolutions;
+import tsvx::checking::resolve_alias;
+import tsvx::checking::substitutions;
+import tsvx::checking::symbol_types;
+import tsvx::checking::this_and_super;
+import tsvx::checking::type_text;
+import tsvx::checking::unused_names;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::assignments;
+import tsvx::syntax::declarations;
+import tsvx::syntax::kind;
+import tsvx::syntax::known_names;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::syntax::value_places;
+import tsvx::text::bytes;
+import tsvx::text::names;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+import tsvx::types::type_facts;
+import tsvx::types::type_flags;
+
+/// The type of the variable, function or other thing that a name stands for.
+pub fn check_identifier(c: &mut Checker, node: Node, mode: i32) -> Type {
+  if c.tree.text(node).is(NAME_THIS) && is_in_type_query(&c.tree, node) {
+    return check_this(c, node);
+  }
+  let named = symbol_of_identifier(c, node);
+  if named == c.unknown_symbol {
+    return c.error_type;
+  }
+  if named == c.arguments_symbol {
+    if is_in_field_or_static_block(&c.tree, node, true) {
+      error(c, node, Message::X_arguments_cannot_be_referenced_in_property_initializers_or_class_static_initialization_blocks);
+      return c.error_type;
+    }
+    return type_of_symbol(c, named);
+  }
+  if !c.tree.is(c.tree.parent(node), SyntaxKind::PropertyAccessExpression) {
+    // `note_used_object` does this for `a` in `a.b`.
+    note_used_alias(c, named, node);
+  }
+  let symbol = exported_value(c, named);
+  let own = c.symbols.value_declaration(symbol);
+  if c.tree.is(own, SyntaxKind::BindingElement) && is_used_in_own_pattern(c, own, node) {
+    return c.non_inferrable_any_type;
+  }
+  let t = narrowed_type_of_symbol(c, symbol, node);
+  let is_target = is_assignment_target(&c.tree, node);
+  if is_target && !can_be_assigned(c, node, named, symbol) {
+    return c.error_type;
+  }
+  if c.symbols.has_flag(symbol, SYMBOL_VARIABLE) {
+    if is_target && is_definite_assignment_target(&c.tree, node) {
+      return if gets_calculation(&c.tree, node) { base_type_of_literal(c, t) } else { t };
+    }
+    return type_of_variable_at(c, node, named, symbol, own, t, mode);
+  }
+  if c.symbols.has_flag(symbol, SYMBOL_ALIAS) {
+    let declaration = declaration_of_alias(c, named);
+    return type_of_variable_at(c, node, named, symbol, declaration, t, mode);
+  }
+  return t;
+}
+
+// The names in `{ a, b = a }` have no types yet while the pattern itself gets one.
+fn is_used_in_own_pattern(c: &Checker, declaration: Node, node: Node) -> bool {
+  let pattern = c.tree.parent(declaration);
+  for i in 0..c.contextual_patterns.len() {
+    if c.contextual_patterns[i] == pattern {
+      return is_inside(&c.tree, node, pattern);
+    }
+  }
+  return false;
+}
+
+/// Whether the name is in the value of a field or in a static block, and not in a function there. With
+/// `skips_arrows` it can be in an arrow function.
+pub fn is_in_field_or_static_block(tree: &Tree, node: Node, skips_arrows: bool) -> bool {
+  let mut at = node;
+  while at.exists() {
+    let kind = tree.kind(at);
+    if kind == SyntaxKind::PropertyDeclaration || kind == SyntaxKind::ClassStaticBlockDeclaration {
+      return true;
+    }
+    let is_body = kind == SyntaxKind::Block && is_function_declaration(tree.kind(tree.parent(at))) && !tree.is(tree.parent(at), SyntaxKind::ArrowFunction);
+    let is_other = kind == SyntaxKind::ArrowFunction && !skips_arrows;
+    if kind == SyntaxKind::TypeQuery || kind == SyntaxKind::JsxClosingElement || is_body || is_other {
+      return false;
+    }
+    at = tree.parent(at);
+  }
+  return false;
+}
+
+// Reports an assignment to something that can not change.
+fn can_be_assigned(c: &mut Checker, node: Node, named: Symbol, symbol: Symbol) -> bool {
+  let is_variable = c.symbols.has_flag(symbol, SYMBOL_VARIABLE);
+  let is_module = c.tree.has_flag(node, NODE_JAVASCRIPT_FILE) && c.symbols.has_flag(symbol, SYMBOL_VALUE_MODULE);
+  if is_variable || is_module {
+    if !is_readonly_symbol(c, symbol) {
+      return true;
+    }
+    let message = if is_variable {
+      Message::Cannot_assign_to_0_because_it_is_a_constant
+    } else {
+      Message::Cannot_assign_to_0_because_it_is_a_read_only_property
+    };
+    error1(c, node, message, symbol_text(c, named));
+    return false;
+  }
+  let message = if c.symbols.has_flag(symbol, SYMBOL_ENUM) {
+    Message::Cannot_assign_to_0_because_it_is_an_enum
+  } else if c.symbols.has_flag(symbol, SYMBOL_CLASS) {
+    Message::Cannot_assign_to_0_because_it_is_a_class
+  } else if c.symbols.has_flag(symbol, SYMBOL_MODULE) {
+    Message::Cannot_assign_to_0_because_it_is_a_namespace
+  } else if c.symbols.has_flag(symbol, SYMBOL_FUNCTION) {
+    Message::Cannot_assign_to_0_because_it_is_a_function
+  } else if c.symbols.has_flag(symbol, SYMBOL_ALIAS) {
+    Message::Cannot_assign_to_0_because_it_is_an_import
+  } else {
+    Message::Cannot_assign_to_0_because_it_is_not_a_variable
+  };
+  error1(c, node, message, symbol_text(c, named));
+  return false;
+}
+
+/// The function, module, file or field that the ways through the code of a node start in. A function that
+/// is called where it is written does not count.
+pub fn flow_container(c: &Checker, node: Node) -> Node {
+  let mut at = c.tree.parent(node);
+  while at.exists() {
+    let kind = c.tree.kind(at);
+    if is_function_like(kind) && !immediate_call(&c.tree, at).exists() || kind == SyntaxKind::ModuleBlock || kind == SyntaxKind::SourceFile || kind == SyntaxKind::PropertyDeclaration {
+      return at;
+    }
+    at = c.tree.parent(at);
+  }
+  return at;
+}
+
+fn type_of_variable_at(
+  c: &mut Checker,
+  node: Node,
+  named: Symbol,
+  symbol: Symbol,
+  declaration: Node,
+  declared: Type,
+  mode: i32
+) -> Type {
+  if !declaration.exists() {
+    return declared;
+  }
+  let t = type_at_reference(c, declared, node, mode);
+  let is_automatic = t == c.auto_type || t == c.auto_array_type;
+  let is_asserted = c.tree.is(c.tree.parent(node), SyntaxKind::NonNullExpression);
+  let home = flow_container(c, declaration);
+  let mut container = flow_container(c, node);
+  let is_outer = container != home;
+  while container != home && keeps_what_is_known(c, container, symbol, node, t) {
+    container = flow_container(c, container);
+  }
+  let is_parameter = c.tree.is(root_declaration(&c.tree, declaration), SyntaxKind::Parameter);
+  let has_value = is_parameter || c.symbols.has_flag(symbol, SYMBOL_ALIAS) || is_outer && !is_never_given(c, symbol, named) || has_value_for_other_reasons(c, node, named, declaration, t, is_automatic);
+  let empty = c.undefined_type;
+  let first = if is_automatic && (is_asserted || !has_value) {
+    empty
+  } else if !has_value {
+    optional_type(c, t, false)
+  } else if is_parameter {
+    without_default(c, t, declaration)
+  } else {
+    t
+  };
+  let mut found = narrowed_type_from(c, node, t, first, container, Flow::none());
+  if is_automatic && is_asserted {
+    found = without_null(c, found);
+  }
+  if is_automatic && !is_growing_array(c, node) {
+    if found == c.auto_type || found == c.auto_array_type {
+      if c.no_implicit_any {
+        let text = type_text(c, found);
+        let name = symbol_text(c, named);
+        error2(c, name_of_declaration(&c.tree, declaration), Message::Variable_0_implicitly_has_type_1_in_some_locations_where_its_type_cannot_be_determined, copy_bytes(&name), copy_bytes(&text));
+        error2(c, node, Message::Variable_0_implicitly_has_an_1_type, name, text);
+      }
+      return if found == c.auto_type { c.any_type } else { c.any_array_type };
+    }
+  } else if !has_value && !starts_with_undefined(c, t) && starts_with_undefined(c, found) {
+    error1(c, node, Message::Variable_0_is_used_before_being_assigned, symbol_text(c, named));
+    return t;
+  }
+  return if is_assignment_target(&c.tree, node) { base_type_of_literal(c, found) } else { found };
+}
+
+// Whether a function can rely on what is known about a variable where the function is made: because it
+// never changes, or not after that place.
+fn keeps_what_is_known(
+  c: &mut Checker,
+  function: Node,
+  symbol: Symbol,
+  node: Node,
+  t: Type
+) -> bool {
+  let kind = c.tree.kind(function);
+  let owner = c.tree.kind(c.tree.parent(function));
+  let is_member = is_method_or_accessor(kind) && (owner == SyntaxKind::ObjectLiteralExpression || owner == SyntaxKind::ClassExpression);
+  if !is_function_value(kind) && !is_member {
+    return false;
+  }
+  if is_constant_variable(c, symbol) && t != c.auto_array_type {
+    return true;
+  }
+  return is_parameter_or_let(c, symbol) && is_after_last_assignment(c, symbol, node);
+}
+
+// Whether it is `let a;` and nothing ever gives it a value.
+fn is_never_given(c: &mut Checker, symbol: Symbol, named: Symbol) -> bool {
+  let declaration = c.symbols.value_declaration(symbol);
+  let is_open = c.tree.is(declaration, SyntaxKind::VariableDeclaration) && !is_for_in_or_of(c.tree.kind(c.tree.parent(c.tree.parent(declaration)))) && !c.tree.initializer(declaration).exists() && !c.tree.exclamation_token(declaration).exists();
+  return is_open && is_own_let(c, declaration) && !is_assigned_anew(c, named);
+}
+
+fn has_value_for_other_reasons(
+  c: &mut Checker,
+  node: Node,
+  named: Symbol,
+  declaration: Node,
+  t: Type,
+  is_automatic: bool
+) -> bool {
+  let parent = c.tree.parent(node);
+  if c.symbols.has_flag(named, SYMBOL_MODULE_EXPORTS) || c.tree.is(parent, SyntaxKind::NonNullExpression) || c.tree.has_flag(declaration, NODE_AMBIENT) {
+    return true;
+  }
+  if c.tree.is(declaration, SyntaxKind::VariableDeclaration) && c.tree.exclamation_token(declaration).exists() {
+    return true;
+  }
+  // `({ ...a } = b)`
+  if c.tree.is(parent, SyntaxKind::SpreadAssignment) {
+    let pattern = c.tree.parent(parent);
+    let around = c.tree.parent(pattern);
+    if c.tree.is(around, SyntaxKind::BinaryExpression) && c.tree.left(around) == pattern || c.tree.is(around, SyntaxKind::ForOfStatement) && c.tree.initializer(around) == pattern {
+      return true;
+    }
+  }
+  if c.tree.is(declaration, SyntaxKind::BindingElement) {
+    let own = nearest(&c.tree, node, SyntaxKind::BindingElement);
+    if own.exists() && root_declaration(&c.tree, own) == root_declaration(&c.tree, declaration) {
+      return true;
+    }
+  }
+  if is_automatic {
+    return false;
+  }
+  return !c.strict_null_checks || c.types.is(t, TYPE_ANY_OR_UNKNOWN | TYPE_VOID) || is_in_type_query(&c.tree, node) || is_in_ambient_or_type(&c.tree, node) || c.tree.is(parent, SyntaxKind::ExportSpecifier);
+}
+
+/// Whether `undefined` is one of the types.
+pub fn starts_with_undefined(c: &Checker, t: Type) -> bool {
+  let first = if c.types.is(t, TYPE_UNION) { c.lists.at(c.types.types_of(t), 0) } else { t };
+  return c.types.is(first, TYPE_UNDEFINED);
+}
+
+// The type of a parameter in the function. Its default value stands for `undefined`.
+fn without_default(c: &mut Checker, t: Type, declaration: Node) -> Type {
+  let has_default = c.strict_null_checks && c.tree.is(declaration, SyntaxKind::Parameter) && c.tree.initializer(declaration).exists();
+  if !has_default || !has_facts(c, t, FACTS_IS_UNDEFINED) || can_default_be_undefined(c, declaration) {
+    return t;
+  }
+  return type_with_facts(c, t, FACTS_NE_UNDEFINED);
+}
+
+fn can_default_be_undefined(c: &mut Checker, declaration: Node) -> bool {
+  if c.node_links.get(declaration).flags & NODE_CHECK_INITIALIZER_IS_UNDEFINED_COMPUTED == 0 {
+    let symbol = c.nodes.symbol(declaration);
+    if !start_resolving(c, declaration.index(), Question::UndefinedInitializer) {
+      report_circular_type(c, symbol);
+      return true;
+    }
+    let value = check_initializer(c, declaration, MODE_NORMAL, Type::none());
+    let can_be = has_facts(c, value, FACTS_IS_UNDEFINED);
+    if !end_resolving(c) {
+      report_circular_type(c, symbol);
+      return true;
+    }
+    if c.node_links.get(declaration).flags & NODE_CHECK_INITIALIZER_IS_UNDEFINED_COMPUTED == 0 {
+      let flags = NODE_CHECK_INITIALIZER_IS_UNDEFINED_COMPUTED | (if can_be {
+        NODE_CHECK_INITIALIZER_IS_UNDEFINED
+      } else {
+        0
+      });
+      c.node_links.edit(declaration).add_flags(flags);
+    }
+  }
+  return c.node_links.get(declaration).flags & NODE_CHECK_INITIALIZER_IS_UNDEFINED != 0;
+}
+
+// Names from patterns and parameters that belong together: in `({ kind, value }) => ..` a test of `kind`
+// says something about `value`.
+
+fn narrowed_type_of_symbol(c: &mut Checker, symbol: Symbol, place: Node) -> Type {
+  let t = type_of_symbol(c, symbol);
+  let declaration = c.symbols.value_declaration(symbol);
+  if !declaration.exists() || c.tree.initializer(declaration).exists() || c.tree.dot_dot_dot_token(declaration).exists() {
+    return t;
+  }
+  let narrowed = if c.tree.is(declaration, SyntaxKind::BindingElement) {
+    type_of_related_part(c, declaration, place)
+  } else if c.tree.is(declaration, SyntaxKind::Parameter) && !c.tree.type_node(declaration).exists() {
+    type_of_related_parameter(c, declaration, place)
+  } else {
+    Type::none()
+  };
+  return if narrowed.exists() { narrowed } else { t };
+}
+
+fn type_of_related_part(c: &mut Checker, declaration: Node, place: Node) -> Type {
+  let none = Type::none();
+  let pattern = c.tree.parent(declaration);
+  if c.tree.count(c.tree.elements(pattern)) < 2 {
+    return none;
+  }
+  let root = root_declaration(&c.tree, declaration);
+  let value = c.tree.initializer(root);
+  if value.exists() && is_inside(&c.tree, place, value) && flow_container(c, declaration) == flow_container(c, place) {
+    return none;
+  }
+  let is_parameter = c.tree.is(root, SyntaxKind::Parameter);
+  let is_constant = c.tree.is(root, SyntaxKind::VariableDeclaration) && all_flags_of(&c.tree, root) & NODE_CONSTANT != 0;
+  let whole = c.tree.parent(pattern);
+  if !is_parameter && !is_constant || c.node_links.get(whole).flags & NODE_CHECK_IN_CHECK_IDENTIFIER != 0 {
+    return none;
+  }
+  c.node_links.edit(whole).add_flags(NODE_CHECK_IN_CHECK_IDENTIFIER);
+  let own = type_of_patterned(c, whole, MODE_NORMAL);
+  let limit = if own.exists() {
+    map_type(c, own, |k: &mut Checker, part: Type| base_constraint_or_type(k, part))
+  } else {
+    own
+  };
+  c.node_links.edit(whole).remove_flags(NODE_CHECK_IN_CHECK_IDENTIFIER);
+  if !limit.exists() || !c.types.is(limit, TYPE_UNION) || is_parameter && is_some_name_assigned(c, root) {
+    return none;
+  }
+  let narrowed = narrowed_type_from(c, pattern, limit, limit, Node::none(), flow_of(c, place));
+  if c.types.is(narrowed, TYPE_NEVER) {
+    return c.never_type;
+  }
+  return type_of_part(c, declaration, narrowed, true);
+}
+
+fn type_of_related_parameter(c: &mut Checker, declaration: Node, place: Node) -> Type {
+  let none = Type::none();
+  let function = c.tree.parent(declaration);
+  let list = c.tree.parameters(function);
+  if c.tree.count(list) < 2 || !is_open_function_value(c, function) {
+    return none;
+  }
+  let signature = contextual_signature(c, function);
+  if !signature.exists() || !has_rest_parameter(c, signature) {
+    return none;
+  }
+  let parameters = c.types.signature(signature).parameters;
+  if c.symbol_lists.count(parameters) != 1 {
+    return none;
+  }
+  let context = inference_around(c, function);
+  let mapper = not_fixing_mapper(c, context);
+  let own = type_of_symbol(c, c.symbol_lists.at(parameters, 0));
+  let instance = instantiate_type(c, own, mapper);
+  let rest = reduced_apparent_type(c, instance);
+  if !c.types.is(rest, TYPE_UNION) || !every_type(c, rest, |k: &mut Checker, part: Type| is_tuple_type(k, part)) {
+    return none;
+  }
+  for parameter in c.tree.nodes_of(list) {
+    if is_some_name_assigned(c, parameter) {
+      return none;
+    }
+  }
+  let narrowed = narrowed_type_from(c, function, rest, rest, Node::none(), flow_of(c, place));
+  let shift = if is_this_parameter(&c.tree, c.tree.first(list)) { 1 } else { 0 };
+  let index = number_literal_type(c, (c.tree.place(list, declaration) - shift) as f64);
+  return indexed_access_type(c, narrowed, index);
+}
+
+/// The step before a node. Only some kinds of nodes have one.
+pub fn flow_of(c: &Checker, node: Node) -> Flow {
+  return c.nodes.flow(node);
+}
+
+// Type parameters.
+
+/// The type of a name or a member where it is used. A type parameter that stands for one type of a union
+/// is replaced by this union if that tells more.
+pub fn type_at_reference(c: &mut Checker, declared: Type, node: Node, mode: i32) -> Type {
+  let t = if is_no_infer_type(c, declared) {
+    c.types.substitution(declared).base
+  } else {
+    declared
+  };
+  if mode & MODE_INFERENTIAL != 0 || !some_type(c, t, |k: &mut Checker, part: Type| has_union_constraint(k, part)) {
+    return t;
+  }
+  if is_where_members_count(c, t, node) || is_simple_type_expected(c, node, mode) {
+    return map_type(c, t, |k: &mut Checker, part: Type| base_constraint_or_type(k, part));
+  }
+  return t;
+}
+
+fn has_union_constraint(c: &mut Checker, t: Type) -> bool {
+  if c.types.is(t, TYPE_INTERSECTION) {
+    for part in members_of(c, t).iter() {
+      if has_union_constraint(c, *part) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if !c.types.is(t, TYPE_INSTANTIABLE) {
+    return false;
+  }
+  let constraint = base_constraint_or_type(c, t);
+  return c.types.is(constraint, TYPE_NULLABLE | TYPE_UNION);
+}
+
+fn has_present_constraint(c: &mut Checker, t: Type) -> bool {
+  if c.types.is(t, TYPE_INTERSECTION) {
+    for part in members_of(c, t).iter() {
+      if has_present_constraint(c, *part) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if !c.types.is(t, TYPE_INSTANTIABLE) {
+    return false;
+  }
+  let constraint = base_constraint_or_type(c, t);
+  return !may_be(c, constraint, TYPE_NULLABLE);
+}
+
+// Whether it is `a` in `a.b`, `a()` or `a[b]`.
+fn is_where_members_count(c: &mut Checker, t: Type, node: Node) -> bool {
+  let parent = c.tree.parent(node);
+  let kind = c.tree.kind(parent);
+  if kind == SyntaxKind::PropertyAccessExpression || kind == SyntaxKind::QualifiedName {
+    return true;
+  }
+  if c.tree.expression(parent) != node {
+    return false;
+  }
+  if kind == SyntaxKind::CallExpression || kind == SyntaxKind::NewExpression {
+    return true;
+  }
+  if kind != SyntaxKind::ElementAccessExpression {
+    return false;
+  }
+  if !some_type(c, t, |k: &mut Checker, part: Type| has_present_constraint(k, part)) {
+    return true;
+  }
+  let index = type_of_expression(c, c.tree.argument_expression(parent));
+  return !is_generic_index_type(c, index);
+}
+
+fn is_simple_type_expected(c: &mut Checker, node: Node, mode: i32) -> bool {
+  let kind = c.tree.kind(node);
+  if kind != SyntaxKind::Identifier && !is_access(kind) || is_tag_name(&c.tree, node) && !c.tree.is(c.tree.parent(node), SyntaxKind::JsxClosingElement) {
+    return false;
+  }
+  let flags = if mode & MODE_REST_BINDING_ELEMENT != 0 {
+    CONTEXT_SKIP_BINDING_PATTERNS
+  } else {
+    CONTEXT_NONE
+  };
+  let wanted = contextual_type(c, node, flags);
+  return wanted.exists() && !is_generic_type(c, wanted);
+}
+
+// `#a in b`
+
+pub fn check_private_name(c: &mut Checker, node: Node) -> Type {
+  check_private_name_grammar(c, node);
+  let symbol = symbol_of_private_name(c, node);
+  if symbol.exists() {
+    mark_property_as_used(c, symbol, Node::none(), false);
+  }
+  return c.any_type;
+}
+
+/// The member that `#a` stands for in the classes around it, or none.
+pub fn symbol_of_private_name(c: &mut Checker, node: Node) -> Symbol {
+  let known = c.node_links.get(node).symbol;
+  if known.exists() {
+    return known;
+  }
+  let found = find_private_member(c, c.tree.text(node), node);
+  c.node_links.edit(node).set_symbol(found);
+  return found;
+}
+
+/// The member with the name `#a` of the nearest class around `place` that has one, or none.
+pub fn find_private_member(c: &mut Checker, text: Name, place: Node) -> Symbol {
+  let mut class = class_around_without_decorators(&c.tree, place);
+  while class.exists() {
+    let owner = c.nodes.symbol(class);
+    let name = private_name(&mut c.names, owner, text);
+    let member = c.symbols.find(c.symbols.members(owner), name);
+    if member.exists() {
+      return member;
+    }
+    let shared = c.symbols.find(c.symbols.exports(owner), name);
+    if shared.exists() {
+      return shared;
+    }
+    class = class_around(&c.tree, class);
+  }
+  return Symbol::none();
+}
+
+// The decorators of a class are outside of it.
+/// The class around a node. A decorator of a class is not inside of it.
+pub fn class_around_without_decorators(tree: &Tree, node: Node) -> Node {
+  let mut at = node;
+  while at.exists() {
+    let parent = tree.parent(at);
+    if is_class(tree.kind(parent)) && !tree.is(at, SyntaxKind::Decorator) {
+      return parent;
+    }
+    at = parent;
+  }
+  return at;
+}

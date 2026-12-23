@@ -1,0 +1,410 @@
+// Checks the members of a class that take the place of those of the class it extends.
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::class_bases;
+import tsvx::checking::find_name;
+import tsvx::checking::flow_fields;
+import tsvx::checking::late_members;
+import tsvx::checking::merge_symbols;
+import tsvx::checking::properties;
+import tsvx::checking::reduced_types;
+import tsvx::checking::type_text;
+import tsvx::diagnostics::messages;
+import tsvx::options::option_table;
+import tsvx::output::super_calls;
+import tsvx::syntax::declarations;
+import tsvx::syntax::decorators;
+import tsvx::syntax::kind;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::text::bytes;
+import tsvx::text::number;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+
+/// Checks that the class has all abstract members of its base, and that its own members are of the same
+/// kinds as those of the base.
+pub fn check_overridden_members(c: &mut Checker, t: Type, base: Type) -> void {
+  let class = class_declaration(c, c.types.symbol(t));
+  let mut missing = Vec<Symbol>::new();
+  let list = properties_of_type(c, base);
+  for property in c.symbol_lists.elements(list).iter() {
+    let original = target_symbol(c, *property);
+    if c.symbols.has_flag(original, SYMBOL_PROTOTYPE) {
+      continue;
+    }
+    let found = property_of_object(c, t, c.symbols.name(original));
+    if !found.exists() {
+      continue;
+    }
+    let own = target_symbol(c, found);
+    if own != original {
+      check_kind_of_member(c, t, base, original, own);
+    } else if modifiers_of_symbol(c, original) & MODIFIER_ABSTRACT != 0 && !has_modifier(&c.tree, class, MODIFIER_ABSTRACT) && !is_in_other_base(c, t, base, original) {
+      missing.push(*property);
+    }
+  }
+  if !missing.is_empty() {
+    report_missing_members(c, class, t, base, &missing);
+  }
+}
+
+// Whether another base of the class has a member with the name of `property`.
+fn is_in_other_base(c: &mut Checker, t: Type, base: Type, property: Symbol) -> bool {
+  let bases = base_types_of(c, t);
+  for other in c.lists.elements(bases).iter() {
+    if *other == base {
+      continue;
+    }
+    let found = property_of_object(c, *other, c.symbols.name(property));
+    if found.exists() && target_symbol(c, found) != property {
+      return true;
+    }
+  }
+  return false;
+}
+
+fn check_kind_of_member(
+  c: &mut Checker,
+  t: Type,
+  base: Type,
+  original: Symbol,
+  own: Symbol
+) -> void {
+  let of_original = modifiers_of_symbol(c, original);
+  if (of_original | modifiers_of_symbol(c, own)) & MODIFIER_PRIVATE != 0 {
+    return;
+  }
+  let original_kind = c.symbols.flags(original) & SYMBOL_PROPERTY_OR_ACCESSOR;
+  let own_kind = c.symbols.flags(own) & SYMBOL_PROPERTY_OR_ACCESSOR;
+  if original_kind != 0 && own_kind != 0 {
+    check_kind_of_property(c, t, base, original, own);
+    return;
+  }
+  let message = if is_method_symbol(c, original) {
+    if is_method_symbol(c, own) || c.symbols.has_flag(own, SYMBOL_PROPERTY) {
+      return;
+    }
+    Message::Class_0_defines_instance_member_function_1_but_extended_class_2_defines_it_as_instance_member_accessor
+  } else if c.symbols.has_flag(original, SYMBOL_ACCESSOR) {
+    Message::Class_0_defines_instance_member_accessor_1_but_extended_class_2_defines_it_as_instance_member_function
+  } else {
+    Message::Class_0_defines_instance_member_property_1_but_extended_class_2_defines_it_as_instance_member_function
+  };
+  let base_text = type_text(c, base);
+  let name = symbol_text(c, original);
+  let class = type_text(c, t);
+  error3(c, place_of_symbol(c, own), message, base_text, name, class);
+}
+
+fn is_method_symbol(c: &Checker, symbol: Symbol) -> bool {
+  return c.symbols.has_flag(symbol, SYMBOL_METHOD) || made_flags(c, symbol) & MADE_SYNTHETIC_METHOD != 0;
+}
+
+fn place_of_symbol(c: &Checker, symbol: Symbol) -> Node {
+  let declaration = c.symbols.value_declaration(symbol);
+  let name = name_of_declaration(&c.tree, declaration);
+  return if name.exists() { name } else { declaration };
+}
+
+fn check_kind_of_property(
+  c: &mut Checker,
+  t: Type,
+  base: Type,
+  original: Symbol,
+  own: Symbol
+) -> void {
+  if made_flags(c, original) & MADE_MAPPED != 0 || c.tree.is(c.symbols.value_declaration(own), SyntaxKind::BinaryExpression) || is_without_code(c, original) {
+    return;
+  }
+  let was_property = c.symbols.flags(original) & SYMBOL_PROPERTY_OR_ACCESSOR == SYMBOL_PROPERTY;
+  let is_property = c.symbols.flags(own) & SYMBOL_PROPERTY_OR_ACCESSOR == SYMBOL_PROPERTY;
+  if was_property != is_property {
+    let message = if is_property {
+      Message::X_0_is_defined_as_an_accessor_in_class_1_but_is_overridden_here_in_2_as_an_instance_property
+    } else {
+      Message::X_0_is_defined_as_a_property_in_class_1_but_is_overridden_here_in_2_as_an_accessor
+    };
+    let name = symbol_text(c, original);
+    let base_text = type_text(c, base);
+    let class = type_text(c, t);
+    error3(c, place_of_symbol(c, own), message, name, base_text, class);
+    return;
+  }
+  if c.emit_standard_class_fields && loses_value(c, t, original, own) {
+    let name = symbol_text(c, original);
+    let base_text = type_text(c, base);
+    error2(c, place_of_symbol(c, own), Message::Property_0_will_overwrite_the_base_property_in_1_If_this_is_intentional_add_an_initializer_Otherwise_add_a_declare_modifier_or_remove_the_redundant_declaration, name, base_text);
+  }
+}
+
+// Whether the property of the base has only declarations in interfaces, or abstract ones without a value.
+fn is_without_code(c: &Checker, property: Symbol) -> bool {
+  let is_abstract = modifiers_of_symbol(c, property) & MODIFIER_ABSTRACT != 0;
+  let is_combined = made_flags(c, property) & MADE_SYNTHETIC != 0;
+  for declaration in c.symbols.all_declarations(property).iter() {
+    let has_value = c.tree.is(*declaration, SyntaxKind::PropertyDeclaration) && c.tree.initializer(*declaration).exists();
+    let is_plain = c.tree.is(c.tree.parent(*declaration), SyntaxKind::InterfaceDeclaration) || is_abstract && !has_value;
+    if is_plain == is_combined {
+      return is_combined;
+    }
+  }
+  return !is_combined;
+}
+
+// Whether the field `own` without a value takes the place of the value that the base gives it.
+fn loses_value(c: &mut Checker, t: Type, original: Symbol, own: Symbol) -> bool {
+  let modifiers = modifiers_of_symbol(c, original) | modifiers_of_symbol(c, own);
+  if modifiers & MODIFIER_ABSTRACT != 0 || c.symbols.has_flag(own, SYMBOL_TRANSIENT) {
+    return false;
+  }
+  let mut field = Node::none();
+  for declaration in c.symbols.all_declarations(own).iter() {
+    if c.tree.has_flag(*declaration, NODE_AMBIENT) {
+      return false;
+    }
+    if !field.exists() && c.tree.is(*declaration, SyntaxKind::PropertyDeclaration) && !c.tree.initializer(*declaration).exists() {
+      field = *declaration;
+    }
+  }
+  if !field.exists() {
+    return false;
+  }
+  let constructor = constructor_with_body(&c.tree, class_declaration(c, c.types.symbol(t)));
+  let name = c.tree.name(field);
+  if has_exclamation(&c.tree, field) || !constructor.exists() || !c.tree.is(name, SyntaxKind::Identifier) || !c.strict_null_checks {
+    return true;
+  }
+  return !is_set_at_end(c, name, t, constructor);
+}
+
+fn report_missing_members(
+  c: &mut Checker,
+  class: Node,
+  t: Type,
+  base: Type,
+  missing: &Vec<Symbol>
+) -> void {
+  let is_expression = c.tree.is(class, SyntaxKind::ClassExpression);
+  let mut texts = Vec<Vec<u8>>::new();
+  if !is_expression {
+    texts.push(type_text(c, t));
+  }
+  let base_text = type_text(c, base);
+  if missing.len() == 1 {
+    texts.push(symbol_text(c, missing[0]));
+    texts.push(base_text);
+    let message = if is_expression {
+      Message::Non_abstract_class_expression_does_not_implement_inherited_abstract_member_0_from_class_1
+    } else {
+      Message::Non_abstract_class_0_does_not_implement_inherited_abstract_member_1_from_class_2
+    };
+    error_with(c, class, message, texts);
+    return;
+  }
+  let is_long = missing.len() > 5;
+  let shown = if is_long { 4 } else { missing.len() };
+  let mut names = Vec<u8>::new();
+  for i in 0..shown {
+    if i > 0 {
+      push_all(&mut names, &bytes_of(", "));
+    }
+    push_all(&mut names, &bytes_of("'"));
+    push_all(&mut names, &symbol_text(c, missing[i]));
+    push_all(&mut names, &bytes_of("'"));
+  }
+  texts.push(base_text);
+  texts.push(names);
+  if is_long {
+    let mut rest = Vec<u8>::new();
+    push_decimal(&mut rest, (missing.len() - shown) as u64, 1);
+    texts.push(rest);
+  }
+  let message = if is_expression {
+    if is_long {
+      Message::Non_abstract_class_expression_is_missing_implementations_for_the_following_members_of_0_Colon_1_and_2_more
+    } else {
+      Message::Non_abstract_class_expression_is_missing_implementations_for_the_following_members_of_0_Colon_1
+    }
+  } else if is_long {
+    Message::Non_abstract_class_0_is_missing_implementations_for_the_following_members_of_1_Colon_2_and_3_more
+  } else {
+    Message::Non_abstract_class_0_is_missing_implementations_for_the_following_members_of_1_Colon_2
+  };
+  error_with(c, class, message, texts);
+}
+
+// The word `override`.
+
+/// What the check of one member for `override` needs to know about the class.
+struct Overriding {
+  class: Node,
+  t: Type,
+  // The types where the members of the class are, and where those of its base are.
+  own: Type,
+  own_static: Type,
+  base: Type,
+  base_static: Type,
+}
+
+/// Checks that members have the word `override` where they need it, and only there.
+pub fn check_override_words(c: &mut Checker, node: Node, t: Type, own: Type, value: Type) -> void {
+  let mut base = Type::none();
+  if extends_clause(&c.tree, node).exists() {
+    let bases = base_types_of(c, t);
+    if !c.lists.is_empty(bases) {
+      base = with_this_type(c, c.lists.at(bases, 0), c.types.interface(t).this_type, false);
+    }
+  }
+  let base_static = base_constructor_of(c, t);
+  let class = Overriding {
+    class: node,
+    t: t,
+    own: own,
+    own_static: value,
+    base: base,
+    base_static: base_static
+  };
+  for member in c.tree.nodes_of(c.tree.members(node)) {
+    if has_modifier(&c.tree, member, MODIFIER_AMBIENT) {
+      continue;
+    }
+    if !c.tree.is(member, SyntaxKind::Constructor) {
+      check_override_word(c, &class, member);
+      continue;
+    }
+    for parameter in c.tree.nodes_of(c.tree.parameters(member)) {
+      if is_parameter_property(&c.tree, parameter) {
+        check_override_word(c, &class, parameter);
+      }
+    }
+  }
+}
+
+fn check_override_word(c: &mut Checker, class: &Overriding, member: Node) -> void {
+  let symbol = symbol_of(c, member);
+  if !symbol.exists() {
+    return;
+  }
+  let has_word = has_modifier(&c.tree, member, MODIFIER_OVERRIDE);
+  let is_javascript = c.tree.has_flag(class.class, NODE_JAVASCRIPT_FILE);
+  if has_word && has_unknown_name(c, symbol) {
+    let message = if is_javascript {
+      Message::This_member_cannot_have_a_JSDoc_comment_with_an_override_tag_because_its_name_is_dynamic
+    } else {
+      Message::This_member_cannot_have_an_override_modifier_because_its_name_is_dynamic
+    };
+    error(c, member, message);
+    return;
+  }
+  if !class.base.exists() {
+    if has_word {
+      let text = type_text(c, class.t);
+      let message = if is_javascript {
+        Message::This_member_cannot_have_a_JSDoc_comment_with_an_override_tag_because_its_containing_class_0_does_not_extend_another_class
+      } else {
+        Message::This_member_cannot_have_an_override_modifier_because_its_containing_class_0_does_not_extend_another_class
+      };
+      error1(c, member, message, text);
+    }
+    return;
+  }
+  let is_needed = c.program.settings.is_on(OPTION_NO_IMPLICIT_OVERRIDE);
+  if !has_word && !is_needed {
+    return;
+  }
+  let is_static_member = is_static(&c.tree, member);
+  let own = if is_static_member { class.own_static } else { class.own };
+  let base = if is_static_member { class.base_static } else { class.base };
+  let name = c.symbols.name(symbol);
+  let property = property_of_type(c, own, name);
+  let original = property_of_type(c, base, name);
+  if !property.exists() {
+    return;
+  }
+  if !original.exists() {
+    if has_word {
+      report_nothing_to_override(c, class, member, base, symbol, is_javascript);
+    }
+    return;
+  }
+  if !is_needed || has_word || !c.symbols.first_declaration(original).exists() || c.tree.has_flag(class.class, NODE_AMBIENT) {
+    return;
+  }
+  report_missing_word(c, class, member, original, is_javascript);
+}
+
+// Whether the member has a computed name, and the type does not tell the name.
+fn has_unknown_name(c: &mut Checker, symbol: Symbol) -> bool {
+  let declaration = c.symbols.value_declaration(symbol);
+  if !is_class_member(c.tree.kind(declaration)) {
+    return false;
+  }
+  let name = c.tree.name(declaration);
+  return is_computed_name(&c.tree, name) && !is_late_name(c, name);
+}
+
+fn report_nothing_to_override(
+  c: &mut Checker,
+  class: &Overriding,
+  member: Node,
+  base: Type,
+  symbol: Symbol,
+  is_javascript: bool
+) -> void {
+  let text = type_text(c, class.base);
+  let list = properties_of_type(c, base);
+  let word = plain_name(c, symbol);
+  let similar = similar_symbol(c, &word, &c.symbol_lists.elements(list), SYMBOL_CLASS_MEMBER);
+  if similar.exists() {
+    let other = symbol_text(c, similar);
+    let message = if is_javascript {
+      Message::This_member_cannot_have_a_JSDoc_comment_with_an_override_tag_because_it_is_not_declared_in_the_base_class_0_Did_you_mean_1
+    } else {
+      Message::This_member_cannot_have_an_override_modifier_because_it_is_not_declared_in_the_base_class_0_Did_you_mean_1
+    };
+    error2(c, member, message, text, other);
+    return;
+  }
+  let message = if is_javascript {
+    Message::This_member_cannot_have_a_JSDoc_comment_with_an_override_tag_because_it_is_not_declared_in_the_base_class_0
+  } else {
+    Message::This_member_cannot_have_an_override_modifier_because_it_is_not_declared_in_the_base_class_0
+  };
+  error1(c, member, message, text);
+}
+
+fn report_missing_word(
+  c: &mut Checker,
+  class: &Overriding,
+  member: Node,
+  original: Symbol,
+  is_javascript: bool
+) -> void {
+  let mut is_abstract = false;
+  for declaration in c.symbols.all_declarations(original).iter() {
+    is_abstract = is_abstract || has_modifier(&c.tree, *declaration, MODIFIER_ABSTRACT);
+  }
+  let is_parameter = c.tree.is(member, SyntaxKind::Parameter);
+  let message = if is_abstract {
+    if !has_modifier(&c.tree, member, MODIFIER_ABSTRACT) {
+      return;
+    }
+    Message::This_member_must_have_an_override_modifier_because_it_overrides_an_abstract_method_that_is_declared_in_the_base_class_0
+  } else if is_parameter && is_javascript {
+    Message::This_parameter_property_must_have_a_JSDoc_comment_with_an_override_tag_because_it_overrides_a_member_in_the_base_class_0
+  } else if is_parameter {
+    Message::This_parameter_property_must_have_an_override_modifier_because_it_overrides_a_member_in_base_class_0
+  } else if is_javascript {
+    Message::This_member_must_have_a_JSDoc_comment_with_an_override_tag_because_it_overrides_a_member_in_the_base_class_0
+  } else {
+    Message::This_member_must_have_an_override_modifier_because_it_overrides_a_member_in_the_base_class_0
+  };
+  let text = type_text(c, class.base);
+  error1(c, member, message, text);
+}

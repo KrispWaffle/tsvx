@@ -1,0 +1,507 @@
+// Errors about a value of the wrong type. If only a part of the value is wrong, such as one property of an
+// object literal, the error is about that part.
+import core::option;
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::array_literals;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::comparison;
+import tsvx::checking::contextual_types;
+import tsvx::checking::expressions;
+import tsvx::checking::find_name;
+import tsvx::checking::index_infos;
+import tsvx::checking::indexed_access;
+import tsvx::checking::intersections;
+import tsvx::checking::jsx_errors;
+import tsvx::checking::keys;
+import tsvx::checking::late_members;
+import tsvx::checking::literals;
+import tsvx::checking::matching_types;
+import tsvx::checking::optional_types;
+import tsvx::checking::promises;
+import tsvx::checking::properties;
+import tsvx::checking::relations;
+import tsvx::checking::signatures;
+import tsvx::checking::tuples;
+import tsvx::checking::type_text;
+import tsvx::checking::unions;
+import tsvx::diagnostics::diagnostic;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::declarations;
+import tsvx::syntax::kind;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+import tsvx::types::relation;
+import tsvx::types::type_flags;
+
+/// Whether `source`, the type of the expression `value`, can be assigned to `target`. If not, it reports
+/// that at the node, or at the part of `value` that is wrong.
+pub fn check_value_assignable(
+  c: &mut Checker,
+  source: Type,
+  target: Type,
+  node: Node,
+  value: Node,
+  message: Option<Message>
+) -> bool {
+  let mut errors = Vec<Diagnostic>::new();
+  let how = Wanted {
+    relation: Relation::Assignable,
+    node: node,
+    value: value,
+    message: message
+  };
+  let fits = compare_value(c, source, target, how, &mut errors);
+  add_errors(c, &errors);
+  return fits;
+}
+
+/// How a value is compared, and where an error goes.
+pub struct Wanted {
+  pub relation: Relation,
+  // Where the error is about the whole, or none for no errors.
+  pub node: Node,
+  // The expression with the value.
+  pub value: Node,
+  pub message: Option<Message>,
+}
+
+/// Whether the types have the relation. If they do not, the reason is added to `errors`.
+pub fn compare_value(
+  c: &mut Checker,
+  source: Type,
+  target: Type,
+  how: Wanted,
+  errors: &mut Vec<Diagnostic>
+) -> bool {
+  let relation = how.relation;
+  if is_related_to(c, source, target, relation) {
+    return true;
+  }
+  if !how.node.exists() || explain_value(c, how.value, source, target, relation, how.message, errors) {
+    return false;
+  }
+  return compare_and_explain(c, source, target, relation, how.node, how.message, errors);
+}
+
+fn is_open_conditional(c: &Checker, t: Type) -> bool {
+  if c.types.is(t, TYPE_CONDITIONAL) {
+    return true;
+  }
+  if c.types.is(t, TYPE_INTERSECTION) {
+    for part in c.lists.elements(c.types.types_of(t)).iter() {
+      if is_open_conditional(c, *part) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// Looks for the part of the expression that is wrong and adds the error for it. It gives false when it
+// finds none.
+pub fn explain_value(
+  c: &mut Checker,
+  node: Node,
+  source: Type,
+  target: Type,
+  relation: Relation,
+  message: Option<Message>,
+  errors: &mut Vec<Diagnostic>
+) -> bool {
+  if !node.exists() || is_open_conditional(c, target) {
+    return false;
+  }
+  if explain_missing_call(c, node, source, target, relation, true, message, errors) || explain_missing_call(c, node, source, target, relation, false, message, errors) {
+    return true;
+  }
+  let kind = c.tree.kind(node);
+  let is_const = kind == SyntaxKind::AsExpression && is_const_reference(&c.tree, c.tree.type_node(node));
+  if is_const || kind == SyntaxKind::JsxExpression || kind == SyntaxKind::ParenthesizedExpression {
+    return explain_value(c, c.tree.expression(node), source, target, relation, message, errors);
+  }
+  let operator = binary_operator(&c.tree, node);
+  if operator == SyntaxKind::EqualsToken || operator == SyntaxKind::CommaToken {
+    return explain_value(c, c.tree.right(node), source, target, relation, message, errors);
+  }
+  let has_no_parts = c.types.is(target, TYPE_PRIMITIVE | TYPE_NEVER);
+  if kind == SyntaxKind::ObjectLiteralExpression {
+    return !has_no_parts && explain_object(c, node, source, target, relation, errors);
+  }
+  if kind == SyntaxKind::ArrayLiteralExpression {
+    return !has_no_parts && explain_array(c, node, source, target, relation, errors);
+  }
+  if kind == SyntaxKind::ArrowFunction {
+    return explain_arrow_function(c, node, source, target, relation, errors);
+  }
+  return kind == SyntaxKind::JsxAttributes && explain_jsx_attributes(c, node, source, target, relation, errors);
+}
+
+// For a function whose result would fit.
+fn explain_missing_call(
+  c: &mut Checker,
+  node: Node,
+  source: Type,
+  target: Type,
+  relation: Relation,
+  is_construct: bool,
+  message: Option<Message>,
+  errors: &mut Vec<Diagnostic>
+) -> bool {
+  let mut fits = false;
+  let signatures = signatures_of_type(c, source, is_construct);
+  for signature in c.signature_lists.elements(signatures).iter() {
+    if !fits {
+      let result = return_type_of(c, *signature);
+      fits = !c.types.is(result, TYPE_ANY | TYPE_NEVER) && is_related_to(c, result, target, relation);
+    }
+  }
+  if !fits {
+    return false;
+  }
+  let mut found = Vec<Diagnostic>::new();
+  if compare_and_explain(c, source, target, relation, node, message, &mut found) {
+    return false;
+  }
+  let hint = if is_construct {
+    Message::Did_you_mean_to_use_new_with_this_expression
+  } else {
+    Message::Did_you_mean_to_call_this_expression
+  };
+  let place = message_at(c, node, hint, Vec<Vec<u8>>::new());
+  push_first(errors, &found, place);
+  return true;
+}
+
+// Adds the first error with a place that explains it.
+fn push_first(errors: &mut Vec<Diagnostic>, found: &Vec<Diagnostic>, place: Diagnostic) -> void {
+  let mut first = found.get_ref(0).copy();
+  first.relate(place);
+  errors.push(first);
+}
+
+// A part of a value: a property of an object literal or an element of an array literal.
+pub struct PartOfValue {
+  // Where the error goes.
+  pub place: Node,
+  // The expression, or none for a method and the like.
+  pub value: Node,
+  pub key: Type,
+  pub message: Option<Message>,
+  // The error to report in any case, if there is a better one than what the types say.
+  pub error: Option<Diagnostic>,
+}
+
+fn explain_object(
+  c: &mut Checker,
+  node: Node,
+  source: Type,
+  target: Type,
+  relation: Relation,
+  errors: &mut Vec<Diagnostic>
+) -> bool {
+  let mut is_found = false;
+  for property in c.tree.nodes_of(c.tree.properties(node)) {
+    if c.tree.is(property, SyntaxKind::SpreadAssignment) {
+      continue;
+    }
+    let symbol = symbol_of(c, property);
+    let key = key_of_property(c, symbol, TYPE_STRING_OR_NUMBER_LITERAL_OR_UNIQUE, false);
+    if c.types.is(key, TYPE_NEVER) {
+      continue;
+    }
+    let name = c.tree.name(property);
+    let mut part = PartOfValue {
+      place: name,
+      value: Node::none(),
+      key: key,
+      message: Option<Message>::None,
+      error: Option<Diagnostic>::None
+    };
+    if c.tree.is(property, SyntaxKind::PropertyAssignment) {
+      part.value = c.tree.initializer(property);
+      if is_computed_name(&c.tree, name) {
+        part.message = Option<Message>::Some(Message::Type_of_computed_property_s_value_is_0_which_is_not_assignable_to_type_1);
+      }
+    }
+    is_found = explain_part(c, source, target, relation, part, errors) || is_found;
+  }
+  return is_found;
+}
+
+fn explain_array(
+  c: &mut Checker,
+  node: Node,
+  original: Type,
+  target: Type,
+  relation: Relation,
+  errors: &mut Vec<Diagnostic>
+) -> bool {
+  let mut source = original;
+  if !is_tuple_like(c, source) {
+    // Only a tuple says something about each element.
+    expect_type(c, node, target);
+    source = check_array_literal(c, node, MODE_CONTEXTUAL | MODE_FORCE_TUPLE);
+    stop_expecting(c);
+    if !is_tuple_like(c, source) {
+      return false;
+    }
+  }
+  let mut is_found = false;
+  let mut place = -1;
+  for element in c.tree.nodes_of(c.tree.elements(node)) {
+    place += 1;
+    if c.tree.is(element, SyntaxKind::OmittedExpression) {
+      continue;
+    }
+    let name = name_of_index(c, place);
+    if is_tuple_like(c, target) && !property_of_type(c, target, name).exists() {
+      continue;
+    }
+    let key = number_literal_type(c, place as f64);
+    let value = value_of_argument(&c.tree, element);
+    let part = PartOfValue {
+      place: value,
+      value: value,
+      key: key,
+      message: Option<Message>::None,
+      error: Option<Diagnostic>::None
+    };
+    is_found = explain_part(c, source, target, relation, part, errors) || is_found;
+  }
+  return is_found;
+}
+
+pub fn explain_part(
+  c: &mut Checker,
+  source: Type,
+  target: Type,
+  relation: Relation,
+  part: PartOfValue,
+  errors: &mut Vec<Diagnostic>
+) -> bool {
+  let key = part.key;
+  let wanted = type_of_part_in(c, source, target, key);
+  if !wanted.exists() || c.types.is(wanted, TYPE_INDEXED_ACCESS) {
+    return false;
+  }
+  let own = plain_access(c, source, key);
+  if !own.exists() || is_related_to(c, own, wanted, relation) {
+    return false;
+  }
+  if part.value.exists() && explain_value(c, part.value, own, wanted, relation, Option<Message>::None, errors) {
+    return true;
+  }
+  let mut specific = own;
+  if part.value.exists() {
+    expect_type(c, part.value, own);
+    specific = check_mutable_value(c, part.value, MODE_CONTEXTUAL);
+    stop_expecting(c);
+  }
+  let mut found = Vec<Diagnostic>::new();
+  match &part.error {
+    Option::Some(error) => {
+      found.push(error.copy());
+    },
+    Option::None => {
+      explain_types(c, source, target, relation, &part, Mismatch {
+        own: own,
+        specific: specific,
+        wanted: wanted
+      }, &mut found);
+    }
+  }
+  if found.is_empty() {
+    return false;
+  }
+  let mut first = found.get_ref(0).copy();
+  match origin_of_type(c, target, key) {
+    Option::Some(place) => {
+      first.relate(place);
+    },
+    Option::None => {
+    }
+  }
+  errors.push(first);
+  return true;
+}
+
+/// The types of a part that do not fit.
+pub struct Mismatch {
+  // The type of the part in the type of the whole value.
+  pub own: Type,
+  // The type of the expression.
+  pub specific: Type,
+  pub wanted: Type,
+}
+
+/// Adds the reason why the part does not fit to `errors`. `target` is the type of the whole.
+pub fn explain_types(
+  c: &mut Checker,
+  source: Type,
+  target: Type,
+  relation: Relation,
+  part: &PartOfValue,
+  types: Mismatch,
+  errors: &mut Vec<Diagnostic>
+) -> void {
+  let specific = types.specific;
+  if c.exact_optional_property_types && may_be(c, specific, TYPE_UNDEFINED) && contains_missing_type(c, types.wanted) {
+    let first = type_text(c, specific);
+    let second = type_text(c, types.wanted);
+    errors.push(message_at(c, part.place, Message::Type_0_is_not_assignable_to_type_1_with_exactOptionalPropertyTypes_Colon_true_Consider_adding_undefined_to_the_type_of_the_target, texts2(first, second)));
+    return;
+  }
+  let mut can_be_missing = false;
+  let mut is_optional = false;
+  if can_name_property(c, part.key) {
+    let name = property_name_of(c, part.key);
+    let wanted_property = property_of_type(c, target, name);
+    can_be_missing = c.symbols.has_flag(wanted_property, SYMBOL_OPTIONAL);
+    let property = property_of_type(c, source, name);
+    is_optional = c.symbols.has_flag(property, SYMBOL_OPTIONAL);
+  }
+  let wanted = remove_missing_type(c, types.wanted, can_be_missing);
+  let own = remove_missing_type(c, types.own, can_be_missing && is_optional);
+  let fits = compare_and_explain(c, specific, wanted, relation, part.place, part.message, errors);
+  if fits && specific != own {
+    compare_and_explain(c, own, wanted, relation, part.place, part.message, errors);
+  }
+}
+
+pub fn plain_access(c: &mut Checker, t: Type, key: Type) -> Type {
+  return indexed_access_or_none(c, t, key, ACCESS_NONE, Node::none(), TypeAlias::none());
+}
+
+pub fn type_of_part_in(c: &mut Checker, source: Type, target: Type, key: Type) -> Type {
+  let found = plain_access(c, target, key);
+  if found.exists() || !c.types.is(target, TYPE_UNION) {
+    return found;
+  }
+  let best = best_matching_type(c, Comparison::by(Relation::Assignable), source, target);
+  return if best.exists() { plain_access(c, best, key) } else { best };
+}
+
+// Says where the type of the part is written, if that is not in the library.
+fn origin_of_type(c: &mut Checker, target: Type, key: Type) -> Option<Diagnostic> {
+  let mut text = Vec<u8>::new();
+  let mut property = Symbol::none();
+  if can_name_property(c, key) {
+    let name = property_name_of(c, key);
+    text = c.names.bytes(name);
+    property = property_of_type(c, target, name);
+  }
+  if !property.exists() {
+    let info = info_for_key(c, target, key);
+    let node = if info.exists() { c.types.info(info).declaration } else { Node::none() };
+    if node.exists() && !is_in_library(c, node) {
+      return Option<Diagnostic>::Some(message_at(c, node, Message::The_expected_type_comes_from_this_index_signature, Vec<Vec<u8>>::new()));
+    }
+  }
+  let mut node = c.symbols.first_declaration(property);
+  if !node.exists() {
+    node = c.symbols.first_declaration(c.types.symbol(target));
+  }
+  if !node.exists() || is_in_library(c, node) {
+    return Option<Diagnostic>::None;
+  }
+  if text.is_empty() || c.types.is(key, TYPE_UNIQUE_SYMBOL) {
+    text = type_text(c, key);
+  }
+  let holder = type_text(c, target);
+  return Option<Diagnostic>::Some(message_at(c, node, Message::The_expected_type_comes_from_property_0_which_is_declared_here_on_type_1, texts2(text, holder)));
+}
+
+/// Whether the node is in a file of the library that comes with the compiler.
+pub fn is_in_library(c: &Checker, node: Node) -> bool {
+  return c.files.get_ref(file_of(c, node)).is_library;
+}
+
+fn explain_arrow_function(
+  c: &mut Checker,
+  node: Node,
+  source: Type,
+  target: Type,
+  relation: Relation,
+  errors: &mut Vec<Diagnostic>
+) -> bool {
+  let value = c.tree.body(node);
+  if c.tree.is(value, SyntaxKind::Block) {
+    return false;
+  }
+  for parameter in c.tree.items(c.tree.parameters(node)) {
+    if c.tree.type_node(parameter).exists() {
+      return false;
+    }
+  }
+  let own = single_call_signature(c, source);
+  let wanted = signatures_of_type(c, target, false);
+  if !own.exists() || c.signature_lists.is_empty(wanted) {
+    return false;
+  }
+  let result = return_type_of(c, own);
+  let mut results = Vec<Type>::new();
+  for signature in c.signature_lists.elements(wanted).iter() {
+    results.push(return_type_of(c, *signature));
+  }
+  let expected = union_type(c, &results);
+  if is_related_to(c, result, expected, relation) {
+    return false;
+  }
+  if explain_value(c, value, result, expected, relation, Option<Message>::None, errors) {
+    return true;
+  }
+  let mut found = Vec<Diagnostic>::new();
+  compare_and_explain(c, result, expected, relation, value, Option<Message>::None, &mut found);
+  if found.is_empty() {
+    return false;
+  }
+  let mut first = found.get_ref(0).copy();
+  let declaration = c.symbols.first_declaration(c.types.symbol(target));
+  if declaration.exists() {
+    first.relate(message_at(c, declaration, Message::The_expected_type_comes_from_the_return_type_of_this_signature, Vec<Vec<u8>>::new()));
+  }
+  if !has_async_word(&c.tree, node) && !type_of_property(c, result, name_of(c, "then")).exists() {
+    let promise = promise_type(c, result);
+    if is_related_to(c, promise, expected, relation) {
+      first.relate(message_at(c, node, Message::Did_you_mean_to_mark_this_function_as_async, Vec<Vec<u8>>::new()));
+    }
+  }
+  errors.push(first);
+  return true;
+}
+
+/// The value of an argument or element without parentheses and `satisfies`.
+pub fn value_of_argument(tree: &Tree, node: Node) -> Node {
+  let mut at = node;
+  while tree.is(at, SyntaxKind::SatisfiesExpression) || tree.is(at, SyntaxKind::ParenthesizedExpression) && !is_cast_in_comment(tree, at) {
+    at = tree.expression(at);
+  }
+  return at;
+}
+
+// Whether it is `/** @type {a} */(b)`. The parser makes `(b as a)` out of it.
+fn is_cast_in_comment(tree: &Tree, node: Node) -> bool {
+  let inner = tree.expression(node);
+  return tree.is(inner, SyntaxKind::AsExpression) && tree.has_flag(tree.type_node(inner), NODE_REPARSED);
+}
+
+/// The type of a value that is kept where it can change: a literal in it stands for its base type then,
+/// unless the context asks for the literal.
+pub fn check_mutable_value(c: &mut Checker, node: Node, mode: i32) -> Type {
+  let t = check_expression_with(c, node, mode);
+  if is_const_context(c, node) {
+    return regular_type(c, t);
+  }
+  if is_type_assertion(c.tree.kind(node)) {
+    return t;
+  }
+  let wanted = contextual_type(c, node, CONTEXT_NONE);
+  let expected = contextual_instance(c, wanted, node, CONTEXT_NONE);
+  return widened_for_context(c, t, expected);
+}

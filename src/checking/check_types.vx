@@ -1,0 +1,643 @@
+// Checks types that are written in the code. What they stand for is found out in `type_nodes.vx`; this
+// reports what is wrong in them.
+import core::option;
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::arrays;
+import tsvx::checking::check_element;
+import tsvx::checking::check_modules;
+import tsvx::checking::check_overloads;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::constraints;
+import tsvx::checking::declared_types;
+import tsvx::checking::duplicate_members;
+import tsvx::checking::expression_grammar;
+import tsvx::checking::find_name;
+import tsvx::checking::function_grammar;
+import tsvx::checking::identifiers;
+import tsvx::checking::implicit_any;
+import tsvx::checking::import_grammar;
+import tsvx::checking::index_constraints;
+import tsvx::checking::instantiate;
+import tsvx::checking::late_members;
+import tsvx::checking::mapped_types;
+import tsvx::checking::mappers;
+import tsvx::checking::modifier_grammar;
+import tsvx::checking::outer_parameters;
+import tsvx::checking::parameters;
+import tsvx::checking::property_access;
+import tsvx::checking::reduced_types;
+import tsvx::checking::relations;
+import tsvx::checking::signatures;
+import tsvx::checking::symbol_types;
+import tsvx::checking::type_nodes;
+import tsvx::checking::type_references;
+import tsvx::checking::type_text;
+import tsvx::checking::unions;
+import tsvx::checking::variances;
+import tsvx::diagnostics::diagnostic;
+import tsvx::diagnostics::messages;
+import tsvx::modules::found;
+import tsvx::syntax::kind;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::syntax::trivia;
+import tsvx::text::bytes;
+import tsvx::text::characters;
+import tsvx::text::names;
+import tsvx::types::cache;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+import tsvx::types::relation;
+import tsvx::types::type_flags;
+import tsvx::types::types;
+
+/// Checks a type. Gives false if the node is not one.
+pub fn check_type_node(c: &mut Checker, node: Node) -> bool {
+  match c.tree.kind(node) {
+    SyntaxKind::TypeReference => {
+      check_type_reference(c, node);
+    },
+    SyntaxKind::TypePredicate => {
+      check_type_predicate(c, node);
+    },
+    SyntaxKind::TypeQuery => {
+      type_from_node(c, node);
+    },
+    SyntaxKind::ThisType => {
+      type_from_node(c, node);
+    },
+    SyntaxKind::TypeLiteral => {
+      check_type_literal(c, node);
+    },
+    SyntaxKind::ArrayType => {
+      check_element(c, c.tree.element_type(node));
+    },
+    SyntaxKind::TupleType => {
+      check_tuple_type(c, node);
+    },
+    SyntaxKind::UnionType => {
+      check_parts(c, node);
+      type_from_node(c, node);
+    },
+    SyntaxKind::IntersectionType => {
+      check_parts(c, node);
+      type_from_node(c, node);
+    },
+    SyntaxKind::ParenthesizedType => {
+      check_parts(c, node);
+    },
+    SyntaxKind::OptionalType => {
+      check_parts(c, node);
+    },
+    SyntaxKind::RestType => {
+      check_parts(c, node);
+    },
+    SyntaxKind::ConditionalType => {
+      check_parts(c, node);
+    },
+    SyntaxKind::TypeOperator => {
+      check_type_operator_grammar(c, node);
+      check_element(c, c.tree.type_node(node));
+    },
+    SyntaxKind::InferType => {
+      check_infer_type(c, node);
+    },
+    SyntaxKind::TemplateLiteralType => {
+      check_template_type(c, node);
+    },
+    SyntaxKind::ImportType => {
+      check_import_type(c, node);
+    },
+    SyntaxKind::NamedTupleMember => {
+      check_named_element(c, node);
+    },
+    SyntaxKind::IndexedAccessType => {
+      check_parts(c, node);
+      let t = type_from_node(c, node);
+      check_index_type(c, t, node);
+    },
+    SyntaxKind::MappedType => {
+      check_mapped_type(c, node);
+    },
+    SyntaxKind::JSDocNonNullableType => {
+      check_comment_type(c, node);
+    },
+    SyntaxKind::JSDocNullableType => {
+      check_comment_type(c, node);
+    },
+    SyntaxKind::JSDocAllType => {
+      check_comment_type(c, node);
+    },
+    SyntaxKind::JSDocTypeLiteral => {
+      check_comment_type(c, node);
+    },
+    _ => {
+      return false;
+    }
+  };
+  return true;
+}
+
+/// Checks everything that is directly in a node.
+pub fn check_parts(c: &mut Checker, node: Node) -> void {
+  for part in child_nodes(&c.tree, node).iter() {
+    check_element(c, *part);
+  }
+}
+
+// Type parameters.
+
+pub fn check_type_parameters(c: &mut Checker, list: NodeList) -> void {
+  let mut has_default = false;
+  let nodes = c.tree.nodes_of(list);
+  let mut place = 0;
+  for node in nodes.iter() {
+    check_type_parameter(c, *node);
+    let default = c.tree.default_type(*node);
+    if default.exists() {
+      has_default = true;
+      check_default_uses_known(c, default, &nodes, place);
+    } else if has_default {
+      error(c, *node, Message::Required_type_parameters_may_not_follow_optional_type_parameters);
+    }
+    let symbol = c.nodes.symbol(*node);
+    for i in 0..place {
+      if c.nodes.symbol(nodes[i]) == symbol {
+        let name = c.tree.name(*node);
+        let text = text_of_node(c, name);
+        error1(c, name, Message::Duplicate_identifier_0, text);
+      }
+    }
+    place += 1;
+  }
+}
+
+// `<A = B, B = string>`: the default of `A` cannot use `B`.
+fn check_default_uses_known(c: &mut Checker, node: Node, nodes: &Vec<Node>, place: i32) -> void {
+  if c.tree.is(node, SyntaxKind::TypeReference) {
+    let t = type_from_node(c, node);
+    if c.types.is(t, TYPE_TYPE_PARAMETER) {
+      let symbol = c.types.symbol(t);
+      for i in place..nodes.len() {
+        if symbol == symbol_of(c, nodes[i]) {
+          error(c, node, Message::Type_parameter_defaults_can_only_reference_previously_declared_type_parameters);
+        }
+      }
+    }
+  }
+  for part in child_nodes(&c.tree, node).iter() {
+    check_default_uses_known(c, *part, nodes, place);
+  }
+}
+
+pub fn check_type_parameter(c: &mut Checker, node: Node) -> void {
+  check_modifiers_grammar(c, node);
+  let expression = c.tree.expression(node);
+  if expression.exists() {
+    grammar_error_at_token(c, expression, Message::Type_expected);
+  }
+  let default_node = c.tree.default_type(node);
+  check_element(c, c.tree.constraint(node));
+  check_element(c, default_node);
+  let parameter = declared_type_parameter(c, node);
+  base_constraint_of(c, parameter);
+  if !has_fine_default(c, parameter) {
+    let text = type_text(c, parameter);
+    error1(c, default_node, Message::Type_parameter_0_has_a_circular_default, text);
+  }
+  let constraint = constraint_of_type_parameter(c, parameter);
+  let default = default_of_type_parameter(c, parameter);
+  if constraint.exists() && default.exists() {
+    let sources = c.lists.one(parameter);
+    let targets = c.lists.one(default);
+    let mapper = type_mapper(c, sources, targets);
+    let own = instantiate_type(c, constraint, mapper);
+    let limit = with_this_type(c, own, default, false);
+    check_assignable_with(c, default, limit, default_node, Message::Type_0_does_not_satisfy_the_constraint_1);
+  }
+  check_type_name(c, c.tree.name(node), Message::Type_parameter_name_cannot_be_0);
+  check_later(c, node);
+}
+
+/// Checks whether the words `in` and `out` before a type parameter are right.
+pub fn check_variance_words(c: &mut Checker, node: Node) -> void {
+  let owner = c.tree.parent(node);
+  let kind = c.tree.kind(owner);
+  let is_alias = is_type_alias(kind);
+  if kind != SyntaxKind::InterfaceDeclaration && !is_class(kind) && !is_alias {
+    return;
+  }
+  let parameter = declared_type_parameter(c, node);
+  let words = modifiers_of_parameter(c, parameter) & (MODIFIER_IN | MODIFIER_OUT);
+  if words == 0 {
+    return;
+  }
+  let symbol = symbol_of(c, owner);
+  if is_alias {
+    let t = declared_type_of_symbol(c, symbol);
+    if !c.types.has(t, OBJECT_ANONYMOUS | OBJECT_MAPPED) {
+      error(c, node, Message::Variance_annotations_are_only_supported_in_type_aliases_for_object_function_constructor_and_mapped_types);
+      return;
+    }
+  }
+  if words == MODIFIER_IN | MODIFIER_OUT {
+    return;
+  }
+  let is_out = words == MODIFIER_OUT;
+  let smaller = c.marker_sub_type_for_check;
+  let larger = c.marker_super_type_for_check;
+  let source = marker_instance(c, symbol, parameter, if is_out { smaller } else { larger });
+  let target = marker_instance(c, symbol, parameter, if is_out { larger } else { smaller });
+  let before = c.variance_type_parameter;
+  c.variance_type_parameter = parameter;
+  check_assignable_with(c, source, target, node, Message::Type_0_is_not_assignable_to_type_1_as_implied_by_variance_annotation);
+  c.variance_type_parameter = before;
+}
+
+/// Reports names such as `string` for something that declares a type.
+pub fn check_type_name(c: &mut Checker, name: Node, message: Message) -> void {
+  let text = c.names.bytes(c.tree.text(name));
+  if is_one_of(&text, "any unknown never number bigint boolean string symbol void object undefined") {
+    error1(c, name, message, text);
+  }
+}
+
+// References.
+
+/// Checks the use of a named type, also one that a class or an interface extends or implements.
+pub fn check_type_reference(c: &mut Checker, node: Node) -> void {
+  check_type_arguments_grammar(c, node);
+  let arguments = c.tree.type_arguments(node);
+  let has_name = c.tree.is(node, SyntaxKind::TypeReference);
+  let end = if has_name { c.tree.end(c.tree.type_name(node)) } else { 0 };
+  if has_name && !c.tree.has_flag(node, NODE_JSDOC) && arguments.exists() && end != c.tree.list_start(arguments) {
+    // `Array.<string>`
+    let file = file_of(c, node);
+    let text = &c.program.files.get_ref(file).text;
+    let start = skip_trivia(text, end);
+    if code_at(text, start) == DOT {
+      grammar_error_in(c, node, start, start + 1, Message::JSDoc_types_can_only_be_used_inside_documentation_comments);
+    }
+  }
+  check_elements(c, arguments);
+  if !is_const_reference(&c.tree, node) || !is_type_assertion(c.tree.kind(c.tree.parent(node))) {
+    check_used_type(c, node);
+  }
+}
+
+/// Checks whether the type arguments of a reference fit to the type parameters.
+pub fn check_used_type(c: &mut Checker, node: Node) -> void {
+  let t = type_from_node(c, node);
+  if is_error_type(c, t) || c.tree.count(c.tree.type_arguments(node)) == 0 {
+    return;
+  }
+  let symbol = c.node_links.get(node).symbol;
+  if !symbol.exists() {
+    return;
+  }
+  let parameters = type_parameters_of_used(c, t, symbol);
+  if !parameters.is_empty() {
+    check_type_argument_constraints(c, node, &parameters);
+  }
+}
+
+/// The type parameters of the class, interface or alias that a reference is about.
+pub fn type_parameters_of_used(c: &mut Checker, t: Type, symbol: Symbol) -> Vec<Type> {
+  if c.symbols.has_flag(symbol, SYMBOL_TYPE_ALIAS) {
+    let list = c.declared.get(symbol).parameters;
+    if list.exists() {
+      return c.lists.elements(list);
+    }
+  }
+  return if c.types.has(t, OBJECT_REFERENCE) {
+    local_parameters(c, c.types.target(t))
+  } else {
+    Vec<Type>::new()
+  };
+}
+
+/// Checks that each type argument fits to what its type parameter extends.
+pub fn check_type_argument_constraints(
+  c: &mut Checker,
+  node: Node,
+  parameters: &Vec<Type>
+) -> bool {
+  let mut arguments = TypeList::none();
+  let mut mapper = Mapper::none();
+  let nodes = c.tree.type_arguments(node);
+  for i in 0..parameters.len() {
+    let constraint = constraint_of_type_parameter(c, parameters[i]);
+    if !constraint.exists() {
+      continue;
+    }
+    if !arguments.exists() {
+      let filled = filled_type_arguments(c, node, parameters);
+      arguments = c.lists.list(&filled);
+      let sources = c.lists.list(parameters);
+      mapper = type_mapper(c, sources, arguments);
+    }
+    let place = if i < c.tree.count(nodes) { c.tree.item(nodes, i) } else { Node::none() };
+    let limit = instantiate_type(c, constraint, mapper);
+    let argument = c.lists.at(arguments, i);
+    if !check_assignable_with(c, argument, limit, place, Message::Type_0_does_not_satisfy_the_constraint_1) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// `import("a").B`
+fn check_import_type(c: &mut Checker, node: Node) -> void {
+  check_element(c, c.tree.argument(node));
+  let attributes = c.tree.attributes(node);
+  if attributes.exists() {
+    check_attribute_values_grammar(c, attributes);
+    check_resolution_mode(c, attributes);
+  }
+  check_used_type(c, node);
+  check_import_attributes(c, node);
+}
+
+// Predicates.
+
+fn check_type_predicate(c: &mut Checker, node: Node) -> void {
+  check_element(c, c.tree.type_node(node));
+  let function = function_of_predicate(&c.tree, node);
+  if !function.exists() {
+    error(c, node, Message::A_type_predicate_is_only_allowed_in_return_type_position_for_functions_and_methods);
+    return;
+  }
+  let signature = signature_of_declaration(c, function);
+  let predicate = predicate_of(c, signature);
+  if !predicate.exists() || !is_about_parameter(c, predicate) {
+    return;
+  }
+  let name = c.tree.parameter_name(node);
+  let place = c.types.predicate(predicate).parameter;
+  if place < 0 {
+    check_predicate_name(c, function, name);
+    return;
+  }
+  let parameters = c.types.signature(signature).parameters;
+  if has_rest_parameter(c, signature) && place == c.symbol_lists.count(parameters) - 1 {
+    error(c, name, Message::A_type_predicate_cannot_reference_a_rest_parameter);
+    return;
+  }
+  let t = c.types.predicate(predicate).is_type;
+  if t.exists() {
+    let wanted = type_of_symbol(c, c.symbol_lists.at(parameters, place));
+    let mut errors = Vec<Diagnostic>::new();
+    if !compare_and_explain(c, t, wanted, Relation::Assignable, c.tree.type_node(node), Option<Message>::None, &mut errors) {
+      let whole = errors[0].under(Message::A_type_predicate_s_type_must_be_assignable_to_its_parameter_s_type, Vec<Vec<u8>>::new());
+      add_error(c, whole);
+    }
+  }
+}
+
+fn is_about_parameter(c: &Checker, predicate: TypePredicate) -> bool {
+  return match c.types.predicate(predicate).kind {
+    PredicateKind::Identifier => {
+      true
+    },
+    PredicateKind::AssertsIdentifier => {
+      true
+    },
+    _ => {
+      false
+    }
+  };
+}
+
+fn function_of_predicate(tree: &Tree, node: Node) -> Node {
+  let parent = tree.parent(node);
+  let kind = tree.kind(parent);
+  let is_method = kind == SyntaxKind::MethodDeclaration || kind == SyntaxKind::MethodSignature;
+  let is_type = kind == SyntaxKind::CallSignature || kind == SyntaxKind::FunctionType;
+  let is_function = is_function_value(kind) || kind == SyntaxKind::FunctionDeclaration;
+  return if (is_method || is_type || is_function) && tree.type_node(parent) == node {
+    parent
+  } else {
+    Node::none()
+  };
+}
+
+// Reports a name in a predicate that is not a parameter of the function.
+fn check_predicate_name(c: &mut Checker, function: Node, name: Node) -> void {
+  let word = c.tree.text(name);
+  for parameter in c.tree.nodes_of(c.tree.parameters(function)) {
+    let pattern = c.tree.name(parameter);
+    if is_binding_pattern(c.tree.kind(pattern)) && has_name_in_pattern(&c.tree, pattern, word) {
+      let text = text_of(c, word);
+      error1(c, name, Message::A_type_predicate_cannot_reference_element_0_in_a_binding_pattern, text);
+      return;
+    }
+  }
+  let text = text_of(c, word);
+  error1(c, name, Message::Cannot_find_parameter_0, text);
+}
+
+fn has_name_in_pattern(tree: &Tree, pattern: Node, word: Name) -> bool {
+  for element in tree.items(tree.elements(pattern)) {
+    let name = tree.name(element);
+    if tree.is(name, SyntaxKind::Identifier) && tree.text(name) == word {
+      return true;
+    }
+    if is_binding_pattern(tree.kind(name)) && has_name_in_pattern(tree, name, word) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Object types, tuples and others.
+
+fn check_type_literal(c: &mut Checker, node: Node) -> void {
+  check_elements(c, c.tree.members(node));
+  let t = type_from_node(c, node);
+  check_index_constraints(c, t, c.types.symbol(t), false);
+  check_duplicate_index_signatures(c, node);
+  check_duplicate_members(c, node, false);
+}
+
+fn check_tuple_type(c: &mut Checker, node: Node) -> void {
+  let elements = c.tree.elements(node);
+  let mut has_optional = false;
+  let mut has_rest = false;
+  for element in c.tree.nodes_of(elements) {
+    let mut flags = element_flags(&c.tree, element);
+    if flags & ELEMENT_VARIADIC != 0 {
+      let t = type_from_node(c, c.tree.type_node(element));
+      if !is_array_like_type(c, t) {
+        error(c, element, Message::A_rest_element_type_must_be_an_array_type);
+        break;
+      }
+      if is_array_type(c, t) || is_tuple_type(c, t) && has_rest_element(c, t) {
+        flags |= ELEMENT_REST;
+      }
+    }
+    if flags & ELEMENT_REST != 0 {
+      if has_rest {
+        grammar_error(c, element, Message::A_rest_element_cannot_follow_another_rest_element);
+        break;
+      }
+      has_rest = true;
+    } else if flags & ELEMENT_OPTIONAL != 0 {
+      if has_rest {
+        grammar_error(c, element, Message::An_optional_element_cannot_follow_a_rest_element);
+        break;
+      }
+      has_optional = true;
+    } else if flags & ELEMENT_REQUIRED != 0 && has_optional {
+      grammar_error(c, element, Message::A_required_element_cannot_follow_an_optional_element);
+      break;
+    }
+  }
+  check_elements(c, elements);
+  type_from_node(c, node);
+}
+
+fn has_rest_element(c: &Checker, t: Type) -> bool {
+  for element in tuple_elements_of(c, t).iter() {
+    if element.flags & ELEMENT_REST != 0 {
+      return true;
+    }
+  }
+  return false;
+}
+
+fn check_named_element(c: &mut Checker, node: Node) -> void {
+  let t = c.tree.type_node(node);
+  if c.tree.dot_dot_dot_token(node).exists() && c.tree.question_token(node).exists() {
+    grammar_error(c, node, Message::A_tuple_member_cannot_be_both_optional_and_rest);
+  }
+  if c.tree.is(t, SyntaxKind::OptionalType) {
+    grammar_error(c, t, Message::A_labeled_tuple_element_is_declared_as_optional_with_a_question_mark_after_the_name_and_before_the_colon_rather_than_after_the_type);
+  }
+  if c.tree.is(t, SyntaxKind::RestType) {
+    grammar_error(c, t, Message::A_labeled_tuple_element_is_declared_as_rest_with_a_before_the_name_rather_than_before_the_type);
+  }
+  check_element(c, t);
+  type_from_node(c, node);
+}
+
+fn check_infer_type(c: &mut Checker, node: Node) -> void {
+  if !is_in_extends_type(&c.tree, node) {
+    grammar_error(c, node, Message::X_infer_declarations_are_only_permitted_in_the_extends_clause_of_a_conditional_type);
+  }
+  let parameter = c.tree.type_parameter(node);
+  check_element(c, parameter);
+  let symbol = symbol_of(c, parameter);
+  let key = key1(CHECKED_INFER_TYPE, symbol.index());
+  if c.symbols.has_many_declarations(symbol) && !c.cache.has(key) {
+    c.cache.put_number(key, 1);
+    if !have_same_constraint(c, symbol) {
+      let name = symbol_text(c, symbol);
+      for declaration in c.symbols.all_declarations(symbol).iter() {
+        if c.tree.is(*declaration, SyntaxKind::TypeParameter) {
+          error1(c, c.tree.name(*declaration), Message::All_declarations_of_0_must_have_identical_constraints, copy_bytes(&name));
+        }
+      }
+    }
+  }
+  note_names_to_check(c, node);
+}
+
+// Whether the node is in the type after `extends` of a conditional type.
+fn is_in_extends_type(tree: &Tree, node: Node) -> bool {
+  let mut at = node;
+  while at.exists() {
+    let parent = tree.parent(at);
+    if tree.is(parent, SyntaxKind::ConditionalType) && tree.extends_type(parent) == at {
+      return true;
+    }
+    at = parent;
+  }
+  return false;
+}
+
+fn have_same_constraint(c: &mut Checker, symbol: Symbol) -> bool {
+  let mut own = Vec<Type>::new();
+  own.push(declared_type_of_parameter(c, symbol));
+  for declaration in c.symbols.all_declarations(symbol).iter() {
+    if !c.tree.is(*declaration, SyntaxKind::TypeParameter) {
+      continue;
+    }
+    let mut nodes = Vec<Node>::new();
+    nodes.push(*declaration);
+    if !are_same_type_parameters(c, &nodes, &own) {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn check_template_type(c: &mut Checker, node: Node) -> void {
+  for span in c.tree.nodes_of(c.tree.template_spans(node)) {
+    let part = c.tree.type_node(span);
+    check_element(c, part);
+    let t = type_from_node(c, part);
+    let wanted = c.template_constraint_type;
+    check_assignable_to(c, t, wanted, part);
+  }
+  type_from_node(c, node);
+}
+
+fn check_mapped_type(c: &mut Checker, node: Node) -> void {
+  check_mapped_type_grammar(c, node);
+  let parameter = c.tree.type_parameter(node);
+  let name_node = c.tree.name_type(node);
+  let value = c.tree.type_node(node);
+  check_element(c, parameter);
+  check_element(c, name_node);
+  check_element(c, value);
+  if !value.exists() {
+    let any = c.any_type;
+    report_implicit_any(c, node, any, AnySource::Declaration);
+  }
+  let t = type_from_node(c, node);
+  let wanted = c.string_number_symbol_type;
+  let name = name_of_mapped_type(c, t);
+  if name.exists() {
+    check_assignable_to(c, name, wanted, name_node);
+  } else {
+    let keys = keys_of_mapped_type(c, t);
+    check_assignable_to(c, keys, wanted, c.tree.constraint(parameter));
+  }
+}
+
+// Types of comments that are written in code: `?string`.
+fn check_comment_type(c: &mut Checker, node: Node) -> void {
+  if !c.tree.has_flag(node, NODE_JAVASCRIPT_FILE) {
+    report_comment_type(c, node);
+  }
+  check_parts(c, node);
+}
+
+fn report_comment_type(c: &mut Checker, node: Node) -> void {
+  let is_nullable = c.tree.is(node, SyntaxKind::JSDocNullableType);
+  if !is_nullable && !c.tree.is(node, SyntaxKind::JSDocNonNullableType) {
+    grammar_error(c, node, Message::JSDoc_types_can_only_be_used_inside_documentation_comments);
+    return;
+  }
+  let inner = c.tree.type_node(node);
+  let is_after = c.tree.start(node) == c.tree.start(inner);
+  let message = if is_after {
+    Message::X_0_at_the_end_of_a_type_is_not_valid_TypeScript_syntax_Did_you_mean_to_write_1
+  } else {
+    Message::X_0_at_the_start_of_a_type_is_not_valid_TypeScript_syntax_Did_you_mean_to_write_1
+  };
+  let mut t = type_from_node(c, inner);
+  if is_nullable && t != c.never_type && t != c.void_type {
+    t = union_of_two(c, t, c.undefined_type);
+    if !is_after {
+      t = union_of_two(c, t, c.null_type);
+    }
+  }
+  let text = type_text(c, t);
+  grammar_error_with(c, node, message, texts2(bytes_of(if is_nullable { "?" } else { "!" }), text));
+}

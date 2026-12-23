@@ -1,0 +1,468 @@
+// Changes the statements of a file or a namespace.
+//
+// A declaration that is not exported is only in the declaration file when something there names it. That is
+// known at the end. So the statements are visited once, and those that became visible are visited again.
+import core::marker;
+import core::option;
+import std::vec;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::constants;
+import tsvx::checking::resolve_alias;
+import tsvx::checking::visibility;
+import tsvx::declaring::added_members;
+import tsvx::declaring::classes;
+import tsvx::declaring::declarer;
+import tsvx::declaring::exports;
+import tsvx::declaring::imports;
+import tsvx::declaring::internal;
+import tsvx::declaring::members;
+import tsvx::declaring::modifiers;
+import tsvx::declaring::problems;
+import tsvx::diagnostics::messages;
+import tsvx::output::enums_and_namespaces;
+import tsvx::output::es_module;
+import tsvx::output::make;
+import tsvx::output::make_types;
+import tsvx::output::rewrite;
+import tsvx::output::visit;
+import tsvx::syntax::declarations;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::tree;
+
+/// A statement that is visited. `source` is the statement of the program whose result is found in
+/// `Declarer.changed` at the end, or none when `node` is the result.
+pub struct Placed {
+  source: Node,
+  node: Node,
+}
+
+impl Copy for Placed {}
+
+/// Visits the statements. All that they name becomes visible.
+pub fn visit_statements(c: &mut Checker, d: &mut Declarer, list: NodeList) -> Vec<Placed> {
+  let mut placed = Vec<Placed>::new();
+  for node in c.tree.nodes_of(list).iter() {
+    visit_statement(c, d, *node, &mut placed);
+  }
+  return placed;
+}
+
+fn visit_statement(
+  c: &mut Checker,
+  d: &mut Declarer,
+  node: Node,
+  placed: &mut Vec<Placed>
+) -> void {
+  let kind = c.tree.kind(node);
+  if is_internal(c, d, node) {
+    return;
+  }
+  if kind == SyntaxKind::ExportDeclaration {
+    if c.tree.is(c.tree.parent(node), SyntaxKind::SourceFile) {
+      d.has_module_mark = true;
+    }
+    d.has_scope_mark = true;
+    let name = module_name_for(d, c.tree.module_specifier(node));
+    let mut change = Change::of(d.own(node));
+    change.set(&mut d.w.draft, Field::ModuleSpecifier, name);
+    placed.push(Placed {
+      source: Node::none(),
+      node: change.result()
+    });
+    return;
+  }
+  if kind == SyntaxKind::ExportAssignment {
+    let is_equals = c.tree.has_detail(node, EXPORT_EQUALS);
+    let found = change_export_assignment(c, d, node, node, c.tree.expression(node), is_equals);
+    let mut nodes = Vec<Node>::new();
+    push_visited(&d.w.draft.tree, &mut nodes, found);
+    for i in 0..nodes.len() {
+      placed.push(Placed { source: Node::none(), node: nodes[i] });
+    }
+    return;
+  }
+  if kind == SyntaxKind::NamespaceExportDeclaration {
+    placed.push(Placed { source: Node::none(), node: d.own(node) });
+    return;
+  }
+  if can_become_visible(kind) {
+    if !has_result(d, node) {
+      let found = change_statement(c, d, node);
+      d.changed.insert(node.index(), found);
+    }
+    placed.push(Placed { source: node, node: Node::none() });
+  }
+}
+
+fn has_result(d: &Declarer, node: Node) -> bool {
+  return match d.changed.get(&node.index()) {
+    Option::Some(found) => {
+      found.exists()
+    },
+    Option::None => {
+      false
+    }
+  };
+}
+
+/// Visits the statements that became visible, and gives all statements as they are in the file.
+pub fn finish_statements(c: &mut Checker, d: &mut Declarer, placed: &Vec<Placed>) -> Vec<Node> {
+  while !d.waiting.is_empty() {
+    let next = d.waiting[0];
+    drop_waiting(d, next);
+    let old_needs_declare = d.needs_declare;
+    d.needs_declare = c.tree.is(c.tree.parent(next), SyntaxKind::SourceFile);
+    let found = change_statement(c, d, next);
+    d.needs_declare = old_needs_declare;
+    d.changed.insert(next.index(), found);
+  }
+  let mut statements = Vec<Node>::new();
+  for i in 0..placed.len() {
+    let source = placed[i].source;
+    if !source.exists() {
+      statements.push(placed[i].node);
+      continue;
+    }
+    let first = statements.len();
+    let found = match d.changed.get(&source.index()) {
+      Option::Some(node) => {
+        *node
+      },
+      Option::None => {
+        d.own(source)
+      }
+    };
+    push_visited(&d.w.draft.tree, &mut statements, found);
+    let is_at_top = c.tree.is(c.tree.parent(source), SyntaxKind::SourceFile);
+    for at in first..statements.len() {
+      let is_exported = is_export(d, statements[at]);
+      d.has_module_mark = d.has_module_mark || is_at_top && is_exported;
+      d.needs_scope_mark = d.needs_scope_mark || !is_exported && !is_ambient_module(&d.w.draft.tree, statements[at]);
+    }
+  }
+  return statements;
+}
+
+fn drop_waiting(d: &mut Declarer, node: Node) -> void {
+  let mut kept = Vec<Node>::new();
+  for i in 0..d.waiting.len() {
+    if d.waiting[i] != node {
+      kept.push(d.waiting[i]);
+    }
+  }
+  d.waiting = kept;
+}
+
+/// Whether a statement of the draft makes its file a module.
+fn is_export(d: &Declarer, node: Node) -> bool {
+  let kind = d.w.draft.tree.kind(node);
+  let is_import = kind == SyntaxKind::ImportDeclaration || kind == SyntaxKind::ImportEqualsDeclaration;
+  return is_import || is_export_statement(kind) || own_modifiers(d, node) & MODIFIER_EXPORT != 0;
+}
+
+fn is_export_statement(kind: SyntaxKind) -> bool {
+  return kind == SyntaxKind::ExportDeclaration || kind == SyntaxKind::ExportAssignment;
+}
+
+/// Changes a declaration. Gives none if it is not visible, or a group if it needs others.
+pub fn change_statement(c: &mut Checker, d: &mut Declarer, node: Node) -> Node {
+  drop_waiting(d, node);
+  if is_internal(c, d, node) {
+    return Node::none();
+  }
+  let kind = c.tree.kind(node);
+  if kind == SyntaxKind::ImportEqualsDeclaration {
+    return change_import_equals(c, d, node);
+  }
+  if kind == SyntaxKind::ImportDeclaration || kind == SyntaxKind::JSImportDeclaration {
+    return change_import(c, d, node);
+  }
+  if kind != SyntaxKind::VariableStatement && !is_visible(c, node) || is_overload_implementation(c, node) {
+    return Node::none();
+  }
+  if has_host(d, node) || has_hidden_members(d, node) {
+    return host_with_members(c, d, node);
+  }
+  let old_place = d.place;
+  let old_needs_declare = d.needs_declare;
+  if is_place(kind) {
+    d.place = node;
+  }
+  let mark = enter_subject(c, d, node);
+  let found = match kind {
+    SyntaxKind::InterfaceDeclaration => {
+      change_interface(c, d, node)
+    },
+    SyntaxKind::FunctionDeclaration => {
+      change_function(c, d, node)
+    },
+    SyntaxKind::ModuleDeclaration => {
+      change_namespace(c, d, node)
+    },
+    SyntaxKind::ClassDeclaration => {
+      change_class(c, d, node)
+    },
+    SyntaxKind::VariableStatement => {
+      change_variables(c, d, node)
+    },
+    SyntaxKind::EnumDeclaration => {
+      change_enum(c, d, node)
+    },
+    _ => {
+      change_type_alias(c, d, node)
+    }
+  };
+  leave_subject(d, mark);
+  d.place = old_place;
+  d.needs_declare = old_needs_declare;
+  return found;
+}
+
+fn change_type_alias(c: &mut Checker, d: &mut Declarer, node: Node) -> Node {
+  d.needs_declare = false;
+  let own = d.own(node);
+  let mut change = Change::of(own);
+  let written = visit(c, d, c.tree.type_node(node));
+  let type_node = if written.exists() {
+    written
+  } else {
+    new_keyword(&mut d.w.draft, SyntaxKind::AnyKeyword)
+  };
+  change.set(&mut d.w.draft, Field::Type, type_node);
+  let words = declared_modifiers_for(c, d, node);
+  change.set_list(&mut d.w.draft, Field::Modifiers, words);
+  visit_list_of(c, d, &mut change, node, Field::TypeParameters);
+  return change.result();
+}
+
+/// Changes all nodes of one of the lists of a statement.
+fn visit_list_of(
+  c: &mut Checker,
+  d: &mut Declarer,
+  change: &mut Change,
+  node: Node,
+  field: Field
+) -> void {
+  let own = d.w.draft.tree.list_at(d.own(node), field);
+  let list = visit_nodes(c, d, c.tree.list_at(node, field), own);
+  change.set_list(&mut d.w.draft, field, list);
+}
+
+fn change_interface(c: &mut Checker, d: &mut Declarer, node: Node) -> Node {
+  let mut change = Change::of(d.own(node));
+  let words = declared_modifiers_for(c, d, node);
+  change.set_list(&mut d.w.draft, Field::Modifiers, words);
+  visit_list_of(c, d, &mut change, node, Field::TypeParameters);
+  visit_list_of(c, d, &mut change, node, Field::HeritageClauses);
+  visit_list_of(c, d, &mut change, node, Field::Members);
+  return change.result();
+}
+
+fn change_function(c: &mut Checker, d: &mut Declarer, node: Node) -> Node {
+  if has_added_members(c, node) {
+    report_added_members(c, d, node);
+  }
+  let words = declared_modifiers_for(c, d, node);
+  return function_with(c, d, node, words);
+}
+
+/// A function declaration with other modifiers and without its code.
+pub fn function_with(c: &mut Checker, d: &mut Declarer, node: Node, words: NodeList) -> Node {
+  let mut change = Change::of(d.own(node));
+  change.set_list(&mut d.w.draft, Field::Modifiers, words);
+  change.set(&mut d.w.draft, Field::AsteriskToken, Node::none());
+  set_types_of_signature(c, d, &mut change, node);
+  drop_code(d, &mut change);
+  return change.result();
+}
+
+// Namespaces and modules.
+
+fn change_namespace(c: &mut Checker, d: &mut Declarer, node: Node) -> Node {
+  let own = d.own(node);
+  let mut change = Change::of(own);
+  let words = declared_modifiers_for(c, d, node);
+  change.set_list(&mut d.w.draft, Field::Modifiers, words);
+  let attributes = visit(c, d, c.tree.child(node, Field::Attributes));
+  change.set(&mut d.w.draft, Field::Attributes, attributes);
+  let body = c.tree.child(node, Field::Body);
+  let mut own_body = body;
+  if c.tree.is(body, SyntaxKind::ModuleBlock) {
+    own_body = change_namespace_body(c, d, node, body);
+  } else if body.exists() {
+    d.needs_declare = false;
+    // `namespace a.b { }`
+    own_body = change_statement(c, d, body);
+  }
+  change.set(&mut d.w.draft, Field::Body, own_body);
+  let mut found = change.result();
+  let keyword = c.tree.token(node);
+  if keyword != SyntaxKind::GlobalKeyword && keyword != SyntaxKind::NamespaceKeyword && !c.tree.is(c.tree.name(node), SyntaxKind::StringLiteral) {
+    if found == own {
+      found = d.w.draft.add_changed(own);
+    }
+    d.w.draft.tree.set_token(found, SyntaxKind::NamespaceKeyword);
+  }
+  return found;
+}
+
+fn change_namespace_body(c: &mut Checker, d: &mut Declarer, node: Node, body: Node) -> Node {
+  let old_needs_declare = d.needs_declare;
+  let old_needs_mark = d.needs_scope_mark;
+  let old_has_mark = d.has_scope_mark;
+  d.needs_declare = false;
+  d.needs_scope_mark = false;
+  d.has_scope_mark = false;
+  let placed = visit_statements(c, d, c.tree.statements(body));
+  let mut statements = finish_statements(c, d, &placed);
+  // All in a namespace that is only declared is exported, unless some statement such as `export { }` says
+  // which parts are.
+  let mut has_mark = d.has_scope_mark || is_global_augmentation(&c.tree, node);
+  for i in 0..statements.len() {
+    has_mark = has_mark || is_export_statement(d.w.draft.tree.kind(statements[i]));
+  }
+  if !has_mark {
+    if d.needs_scope_mark && !c.tree.has_flag(node, NODE_AMBIENT) {
+      statements.push(new_export_of(&mut d.w.draft, &Vec<Node>::new()));
+    } else {
+      for i in 0..statements.len() {
+        statements[i] = without_export(c, d, statements[i]);
+      }
+    }
+  }
+  d.needs_declare = old_needs_declare;
+  d.needs_scope_mark = old_needs_mark;
+  d.has_scope_mark = old_has_mark;
+  let own = d.own(body);
+  let old_list = d.w.draft.tree.statements(own);
+  let list = d.w.draft.add_list_at(&statements, old_list);
+  let mut change = Change::of(own);
+  change.set_list(&mut d.w.draft, Field::Statements, list);
+  return change.result();
+}
+
+/// The same statement of a namespace without the word `export`.
+fn without_export(c: &Checker, d: &mut Declarer, node: Node) -> Node {
+  let flags = own_modifiers(d, node);
+  let parsed = d.w.draft.parsed_node(node);
+  let is_default = parsed.exists() && all_modifiers_of(&c.tree, d.whole(parsed)) & MODIFIER_DEFAULT != 0;
+  let kind = d.w.draft.tree.kind(node);
+  // An import is not exported by itself. A type from a comment keeps the word too.
+  let must_keep = kind == SyntaxKind::ImportEqualsDeclaration || kind == SyntaxKind::JSTypeAliasDeclaration;
+  let is_kept = flags & MODIFIER_EXPORT == 0 || is_default || must_keep;
+  if is_kept {
+    return node;
+  }
+  let words = new_modifiers(d, flags & !MODIFIER_EXPORT);
+  let mut change = Change::of(node);
+  change.set_list(&mut d.w.draft, Field::Modifiers, words);
+  return change.result();
+}
+
+// Variables.
+
+fn change_variables(c: &mut Checker, d: &mut Declarer, node: Node) -> Node {
+  let list = c.tree.child(node, Field::DeclarationList);
+  let variables = c.tree.nodes_of(c.tree.list_at(list, Field::Declarations));
+  let mut has_visible = false;
+  for variable in variables.iter() {
+    has_visible = has_visible || is_name_visible(c, *variable);
+  }
+  if !has_visible {
+    return Node::none();
+  }
+  let mut imports = Vec<Node>::new();
+  let mut kept = Vec<Node>::new();
+  // Variables that are partly imported. Their imports come after the others.
+  let mut parts = Vec<Node>::new();
+  for variable in variables.iter() {
+    let is_required = d.is_commonjs && is_variable_of_require(&c.tree, *variable);
+    if is_required && can_import_all(&c.tree, *variable) {
+      let found = visit(c, d, *variable);
+      push_visited(&d.w.draft.tree, &mut imports, found);
+      continue;
+    }
+    kept.push(*variable);
+    if is_required {
+      parts.push(*variable);
+    }
+  }
+  for variable in parts.iter() {
+    if !is_internal(c, d, *variable) && is_name_visible(c, *variable) {
+      let found = import_of_require(c, d, *variable);
+      push_visited(&d.w.draft.tree, &mut imports, found);
+    }
+  }
+  let mut nodes = Vec<Node>::new();
+  for variable in kept.iter() {
+    let found = visit(c, d, *variable);
+    push_visited(&d.w.draft.tree, &mut nodes, found);
+  }
+  if nodes.is_empty() {
+    return if imports.is_empty() { Node::none() } else { new_group(&mut d.w.draft, &imports) };
+  }
+  let words = declared_modifiers_for(c, d, node);
+  let own_list = d.own(list);
+  let mut list_change = Change::of(own_list);
+  let new_list = d.w.draft.add_list(&nodes);
+  list_change.set_list(&mut d.w.draft, Field::Declarations, new_list);
+  let changed_list = list_change.result();
+  let flags = c.tree.flags(list);
+  if flags & NODE_BLOCK_SCOPED == NODE_USING || flags & NODE_BLOCK_SCOPED == NODE_AWAIT_USING {
+    d.w.draft.tree.clear_flags(changed_list, NODE_BLOCK_SCOPED);
+    d.w.draft.tree.add_flags(changed_list, NODE_CONST);
+  }
+  let mut change = Change::of(d.own(node));
+  change.set_list(&mut d.w.draft, Field::Modifiers, words);
+  change.set(&mut d.w.draft, Field::DeclarationList, changed_list);
+  if imports.is_empty() {
+    return change.result();
+  }
+  imports.push(change.result());
+  return new_group(&mut d.w.draft, &imports);
+}
+
+// Enums.
+
+fn change_enum(c: &mut Checker, d: &mut Declarer, node: Node) -> Node {
+  let mut change = Change::of(d.own(node));
+  let words = declared_modifiers_for(c, d, node);
+  change.set_list(&mut d.w.draft, Field::Modifiers, words);
+  let mut nodes = Vec<Node>::new();
+  for member in c.tree.nodes_of(c.tree.members(node)).iter() {
+    if !is_internal(c, d, *member) {
+      nodes.push(change_enum_member(c, d, *member));
+    }
+  }
+  let list = d.w.draft.add_list(&nodes);
+  change.set_list(&mut d.w.draft, Field::Members, list);
+  return change.result();
+}
+
+/// An enum member with its value, if that is known.
+fn change_enum_member(c: &mut Checker, d: &mut Declarer, node: Node) -> Node {
+  let constant = value_of_member(c, node);
+  let is_foreign = d.is_isolated && c.tree.initializer(node).exists() && constant.uses_others;
+  if is_foreign && !c.tree.is(c.tree.name(node), SyntaxKind::ComputedPropertyName) {
+    let message = Message::Enum_member_initializers_must_be_computable_without_references_to_external_symbols_with_isolatedDeclarations;
+    d.errors.push(message_at(c, node, message, Vec<Vec<u8>>::new()));
+  }
+  let value = match constant.value {
+    ConstantValue::Number(number) => {
+      new_number_expression(&mut d.w.draft, number)
+    },
+    ConstantValue::Text(text) => {
+      new_text_literal(&mut d.w.draft, SyntaxKind::StringLiteral, &c.names.bytes(text))
+    },
+    ConstantValue::Unknown => {
+      Node::none()
+    }
+  };
+  let mut change = Change::of(d.own(node));
+  change.set(&mut d.w.draft, Field::Initializer, value);
+  return change.result();
+}

@@ -15,6 +15,7 @@ import tsvx::output::printer;
 import tsvx::output::writer;
 import tsvx::syntax::fields;
 import tsvx::syntax::kind;
+import tsvx::syntax::node_flags;
 import tsvx::syntax::token_flags;
 import tsvx::syntax::tree;
 import tsvx::text::characters;
@@ -109,7 +110,7 @@ fn print_array_pattern(p: &mut Printer, node: Node) -> void {
 pkg fn print_literal(p: &mut Printer, node: Node) -> void {
   let visit = p.enter(node);
   if keeps_source_text(p, node) {
-    let start = p.word_start(node);
+    let start = p.own_text_start(node);
     let end = p.tree().end(node);
     p.out.lines(&p.text, start, end);
   } else {
@@ -122,6 +123,10 @@ pkg fn print_literal(p: &mut Printer, node: Node) -> void {
 /// Whether the text of a literal can be taken from the source.
 fn keeps_source_text(p: &Printer, node: Node) -> bool {
   if !p.has_source || p.draft.is_nowhere(node) || !p.tree().parent(node).exists() || p.draft.text_source(node).exists() {
+    return false;
+  }
+  // The text of a string that stands for a name in a comment has no quotes.
+  if p.tree().has_flag(node, NODE_REPARSER_TRANSFORMED_LITERAL) {
     return false;
   }
   let kind = p.tree().kind(node);
@@ -138,7 +143,7 @@ fn keeps_source_text(p: &Printer, node: Node) -> bool {
 pkg fn text_of_literal(p: &mut Printer, node: Node) -> Vec<u8> {
   let mut out = Vec<u8>::new();
   if keeps_source_text(p, node) {
-    push_range(&mut out, &p.text, p.word_start(node), p.tree().end(node));
+    push_range(&mut out, &p.text, p.own_text_start(node), p.tree().end(node));
     return out;
   }
   let keeps_non_ascii = p.options.keeps_non_ascii || p.has_flag(node, KEEP_NON_ASCII);
@@ -216,9 +221,10 @@ fn push_template_part(
     push_range(out, &p.text, p.word_start(source), p.tree().end(source));
     return;
   }
+  let keeps_non_ascii = p.options.keeps_non_ascii || p.has_flag(node, KEEP_NON_ASCII);
   let start = if follows_value { CLOSE_BRACE } else { BACKTICK };
   out.push(start as u8);
-  push_escaped(out, &p.draft.names.bytes(p.tree().text(node)), BACKTICK, p.options.keeps_non_ascii);
+  push_escaped(out, &p.draft.names.bytes(p.tree().text(node)), BACKTICK, keeps_non_ascii);
   if is_before_value {
     out.push(DOLLAR as u8);
     out.push(OPEN_BRACE as u8);

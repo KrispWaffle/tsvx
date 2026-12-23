@@ -1,0 +1,411 @@
+// The rules for functions, methods, accessors and index signatures, and for lists in `(..)` and `<..>`.
+import std::string;
+import std::vec;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::each_type;
+import tsvx::checking::generic_types;
+import tsvx::checking::index_infos;
+import tsvx::checking::late_members;
+import tsvx::checking::modifier_grammar;
+import tsvx::checking::type_nodes;
+import tsvx::diagnostics::messages;
+import tsvx::files::kinds;
+import tsvx::options::compiler_options;
+import tsvx::syntax::declarations;
+import tsvx::syntax::kind;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::syntax::trivia;
+import tsvx::text::bytes;
+import tsvx::text::characters;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+
+/// Reports a comma after the last one of a list.
+pub fn has_wrong_last_comma(c: &mut Checker, list: NodeList, message: Message) -> bool {
+  if !list.exists() || c.tree.is_empty(list) || !c.tree.has_last_comma(list) {
+    return false;
+  }
+  let end = c.tree.list_end(list);
+  return grammar_error_in(c, c.tree.first(list), end - 1, end, message);
+}
+
+// Reports `<>` without anything in it.
+fn is_empty_list(c: &mut Checker, node: Node, list: NodeList, message: Message) -> bool {
+  if !list.exists() || !c.tree.is_empty(list) {
+    return false;
+  }
+  let text = &c.program.files.get_ref(file_of(c, node)).text;
+  let end = skip_trivia(text, c.tree.list_end(list)) + 1;
+  return grammar_error_in(c, node, c.tree.list_start(list) - 1, end, message);
+}
+
+/// Checks `<T, U>` after the name of a declaration.
+pub fn check_type_parameters_grammar(c: &mut Checker, node: Node) -> bool {
+  return is_empty_list(c, node, c.tree.type_parameters(node), Message::Type_parameter_list_cannot_be_empty);
+}
+
+/// Checks `<T, U>` where the types are given.
+pub fn check_type_arguments_grammar(c: &mut Checker, node: Node) -> bool {
+  let list = c.tree.type_arguments(node);
+  return has_wrong_last_comma(c, list, Message::Trailing_comma_not_allowed) || is_empty_list(c, node, list, Message::Type_argument_list_cannot_be_empty);
+}
+
+// Functions.
+
+/// Checks what is written before the body of a function. It gives true after an error.
+pub fn check_function_grammar(c: &mut Checker, node: Node) -> bool {
+  if check_modifiers_grammar(c, node) || check_type_parameters_grammar(c, node) || check_parameters_grammar(c, node) {
+    return true;
+  }
+  if c.tree.is(node, SyntaxKind::ArrowFunction) && check_arrow_grammar(c, node) {
+    return true;
+  }
+  return is_function_declaration(c.tree.kind(node)) && check_use_strict_grammar(c, node);
+}
+
+fn check_parameters_grammar(c: &mut Checker, function: Node) -> bool {
+  let list = c.tree.parameters(function);
+  let last = c.tree.last(list);
+  let mut has_optional = false;
+  for node in c.tree.nodes_of(list) {
+    let dots = c.tree.dot_dot_dot_token(node);
+    let question = c.tree.question_token(node);
+    let value = c.tree.initializer(node);
+    let name = c.tree.name(node);
+    if dots.exists() {
+      if node != last {
+        return grammar_error(c, dots, Message::A_rest_parameter_must_be_last_in_a_parameter_list);
+      }
+      if !c.tree.has_flag(node, NODE_AMBIENT) {
+        has_wrong_last_comma(c, list, Message::A_rest_parameter_or_binding_pattern_may_not_have_a_trailing_comma);
+      }
+      if question.exists() {
+        return grammar_error(c, question, Message::A_rest_parameter_cannot_be_optional);
+      }
+      if value.exists() {
+        return grammar_error(c, name, Message::A_rest_parameter_cannot_have_an_initializer);
+      }
+    } else if question.exists() {
+      has_optional = true;
+      if value.exists() && !c.tree.has_flag(question, NODE_REPARSED) {
+        return grammar_error(c, name, Message::Parameter_cannot_have_question_mark_and_initializer);
+      }
+    } else if has_optional && !value.exists() {
+      return grammar_error(c, name, Message::A_required_parameter_cannot_follow_an_optional_parameter);
+    }
+  }
+  return false;
+}
+
+fn check_arrow_grammar(c: &mut Checker, node: Node) -> bool {
+  let list = c.tree.type_parameters(node);
+  if c.tree.count(list) == 1 && !c.tree.has_last_comma(list) && is_module_script(c, node) {
+    // `<T>() => ..` could be the start of an element of JSX.
+    let parameter = c.tree.first(list);
+    if !c.tree.constraint(parameter).exists() {
+      grammar_error(c, parameter, Message::This_syntax_is_reserved_in_files_with_the_mts_or_cts_extension_Add_a_trailing_comma_or_explicit_constraint);
+    }
+  }
+  let arrow = c.tree.equals_greater_than_token(node);
+  let text = &c.program.files.get_ref(file_of(c, node)).text;
+  let has_break = has_line_break(text, c.tree.start(arrow), c.tree.end(arrow));
+  return has_break && grammar_error(c, arrow, Message::Line_terminator_not_permitted_before_arrow);
+}
+
+// Whether there is more than one line from `start` to `end`.
+fn has_line_break(text: &Vec<u8>, start: i32, end: i32) -> bool {
+  let mut at = start;
+  while at < end {
+    let found = character_at(text, at);
+    if is_line_break(found.code) {
+      return true;
+    }
+    at += found.size;
+  }
+  return false;
+}
+
+/// Whether the name of the file ends in `.mts` or `.cts`.
+pub fn is_module_script(c: &Checker, node: Node) -> bool {
+  let path = &c.program.files.get_ref(file_of(c, node)).path;
+  return has_ending(path, String::from_literal(".mts")) || has_ending(path, String::from_literal(".cts"));
+}
+
+// The statement `"use strict"` at the start of the function, or none.
+fn use_strict_of(c: &Checker, function: Node) -> Node {
+  let body = c.tree.body(function);
+  if !c.tree.is(body, SyntaxKind::Block) {
+    return Node::none();
+  }
+  for statement in c.tree.items(c.tree.statements(body)) {
+    if !is_directive(&c.tree, statement) {
+      break;
+    }
+    let text = text_of_node(c, c.tree.expression(statement));
+    if is_text(&text, "\"use strict\"") || is_text(&text, "'use strict'") {
+      return statement;
+    }
+  }
+  return Node::none();
+}
+
+// Parameters with values or patterns would run before the function knows that its code is strict.
+fn check_use_strict_grammar(c: &mut Checker, function: Node) -> bool {
+  let directive = use_strict_of(c, function);
+  if c.target < TARGET_ES2016 || !directive.exists() {
+    return false;
+  }
+  let mut wrong = Vec<Node>::new();
+  for parameter in c.tree.items(c.tree.parameters(function)) {
+    let has_pattern = is_binding_pattern(c.tree.kind(c.tree.name(parameter)));
+    if has_pattern || c.tree.initializer(parameter).exists() || c.tree.dot_dot_dot_token(parameter).exists() {
+      wrong.push(parameter);
+    }
+  }
+  if wrong.is_empty() {
+    return false;
+  }
+  for parameter in wrong.iter() {
+    let number = error(c, *parameter, Message::This_parameter_is_not_allowed_with_use_strict_directive);
+    relate(c, number, directive, Message::X_use_strict_directive_used_here, Vec<Vec<u8>>::new());
+  }
+  let number = error(c, directive, Message::X_use_strict_directive_cannot_be_used_with_non_simple_parameter_list);
+  for i in 0..wrong.len() {
+    let message = if i == 0 {
+      Message::Non_simple_parameter_declared_here
+    } else {
+      Message::X_and_here
+    };
+    relate(c, number, wrong[i], message, Vec<Vec<u8>>::new());
+  }
+  return true;
+}
+
+/// Checks the `*` of a generator.
+pub fn check_generator_grammar(c: &mut Checker, node: Node) -> bool {
+  let star = c.tree.asterisk_token(node);
+  if !star.exists() {
+    return false;
+  }
+  if c.tree.has_flag(node, NODE_AMBIENT) {
+    return grammar_error(c, star, Message::Generators_are_not_allowed_in_an_ambient_context);
+  }
+  return !c.tree.body(node).exists() && grammar_error(c, star, Message::An_overload_signature_cannot_be_declared_as_a_generator);
+}
+
+/// Checks that a constructor has no type parameters.
+pub fn check_constructor_type_parameters_grammar(c: &mut Checker, node: Node) -> bool {
+  let list = c.tree.type_parameters(node);
+  if !list.exists() || has_syntax_errors(c, node) {
+    return false;
+  }
+  let start = c.tree.list_start(list);
+  let end = c.tree.list_end(list);
+  let message = Message::Type_parameters_cannot_appear_on_a_constructor_declaration;
+  let report = if start == end {
+    empty_message(c, node, start, message, Vec<Vec<u8>>::new())
+  } else {
+    message_in(c, node, start, end, message, Vec<Vec<u8>>::new())
+  };
+  add_error(c, report);
+  return true;
+}
+
+/// Checks that a constructor does not say what it returns.
+pub fn check_constructor_type_grammar(c: &mut Checker, node: Node) -> bool {
+  let written = c.tree.type_node(node);
+  return written.exists() && grammar_error(c, written, Message::Type_annotation_cannot_appear_on_a_constructor_declaration);
+}
+
+// Methods.
+
+fn has_token(tree: &Tree, node: Node, kind: SyntaxKind) -> bool {
+  return node.exists() && tree.is(node, kind);
+}
+
+/// Reports `?` after the name of a member that has to be there.
+pub fn has_wrong_question_mark(c: &mut Checker, node: Node, message: Message) -> bool {
+  let token = c.tree.postfix_token(node);
+  return has_token(&c.tree, token, SyntaxKind::QuestionToken) && grammar_error(c, token, message);
+}
+
+/// Reports `!` after the name of a member that is no field.
+pub fn has_wrong_exclamation_mark(c: &mut Checker, node: Node, message: Message) -> bool {
+  let token = c.tree.postfix_token(node);
+  return has_token(&c.tree, token, SyntaxKind::ExclamationToken) && grammar_error(c, token, message);
+}
+
+// Reports that the body of the function is not there.
+fn report_missing_body(c: &mut Checker, node: Node) -> bool {
+  if has_syntax_errors(c, node) {
+    return false;
+  }
+  let end = c.tree.end(node);
+  let report = message_in(c, node, end - 1, end, Message::X_0_expected, texts1(bytes_of("{")));
+  add_error(c, report);
+  return true;
+}
+
+pub fn check_method_grammar(c: &mut Checker, node: Node) -> bool {
+  if check_function_grammar(c, node) {
+    return true;
+  }
+  let is_declaration = c.tree.is(node, SyntaxKind::MethodDeclaration);
+  let parent = c.tree.kind(c.tree.parent(node));
+  let has_code = c.tree.body(node).exists();
+  if is_declaration && parent == SyntaxKind::ObjectLiteralExpression {
+    let modifiers = c.tree.modifiers(node);
+    let is_only_async = c.tree.count(modifiers) == 1 && c.tree.is(c.tree.first(modifiers), SyntaxKind::AsyncKeyword);
+    if !c.tree.is_empty(modifiers) && !is_only_async {
+      return grammar_error_at_token(c, node, Message::Modifiers_cannot_appear_here);
+    }
+    if has_wrong_question_mark(c, node, Message::An_object_member_cannot_be_declared_optional) || has_wrong_exclamation_mark(c, node, Message::A_definite_assignment_assertion_is_not_permitted_in_this_context) {
+      return true;
+    }
+    if !has_code {
+      return report_missing_body(c, node);
+    }
+  }
+  if is_declaration && check_generator_grammar(c, node) {
+    return true;
+  }
+  let name = c.tree.name(node);
+  if is_class(parent) {
+    if c.tree.has_flag(node, NODE_AMBIENT) {
+      return is_wrong_computed_name(c, name, Message::A_computed_property_name_in_an_ambient_context_must_refer_to_an_expression_whose_type_is_a_literal_type_or_a_unique_symbol_type);
+    }
+    return is_declaration && !has_code && is_wrong_computed_name(c, name, Message::A_computed_property_name_in_a_method_overload_must_refer_to_an_expression_whose_type_is_a_literal_type_or_a_unique_symbol_type);
+  }
+  if parent == SyntaxKind::InterfaceDeclaration {
+    return is_wrong_computed_name(c, name, Message::A_computed_property_name_in_an_interface_must_refer_to_an_expression_whose_type_is_a_literal_type_or_a_unique_symbol_type);
+  }
+  return parent == SyntaxKind::TypeLiteral && is_wrong_computed_name(c, name, Message::A_computed_property_name_in_a_type_literal_must_refer_to_an_expression_whose_type_is_a_literal_type_or_a_unique_symbol_type);
+}
+
+// Whether the name is written, not computed.
+fn is_known_name(tree: &Tree, name: Node) -> bool {
+  let value = match tree.kind(name) {
+    SyntaxKind::ComputedPropertyName => {
+      tree.expression(name)
+    },
+    SyntaxKind::ElementAccessExpression => {
+      skip_parentheses(tree, tree.argument_expression(name))
+    },
+    _ => {
+      return true;
+    },
+  };
+  return is_string_or_number(tree.kind(value)) || is_signed_number(tree, value);
+}
+
+/// Reports a name such as `[a + b]` that only the running program knows, where it has to be known.
+pub fn is_wrong_computed_name(c: &mut Checker, name: Node, message: Message) -> bool {
+  if is_known_name(&c.tree, name) || is_late_name(c, name) {
+    return false;
+  }
+  let inner = if c.tree.is(name, SyntaxKind::ElementAccessExpression) {
+    skip_parentheses(&c.tree, c.tree.argument_expression(name))
+  } else {
+    c.tree.expression(name)
+  };
+  return !is_entity_name(&c.tree, inner) && grammar_error(c, name, message);
+}
+
+// Accessors.
+
+pub fn check_accessor_grammar(c: &mut Checker, node: Node) -> bool {
+  let body = c.tree.body(node);
+  let parent = c.tree.kind(c.tree.parent(node));
+  let is_in_type = parent == SyntaxKind::TypeLiteral || parent == SyntaxKind::InterfaceDeclaration;
+  let is_abstract = has_modifier(&c.tree, node, MODIFIER_ABSTRACT);
+  if !body.exists() {
+    if !c.tree.has_flag(node, NODE_AMBIENT) && !is_in_type && !is_abstract {
+      return report_missing_body(c, node);
+    }
+  } else if is_abstract {
+    return grammar_error(c, node, Message::An_abstract_accessor_cannot_have_an_implementation);
+  } else if is_in_type {
+    return grammar_error(c, body, Message::An_implementation_cannot_be_declared_in_ambient_contexts);
+  }
+  let name = c.tree.name(node);
+  if c.tree.type_parameters(node).exists() {
+    return grammar_error(c, name, Message::An_accessor_cannot_have_type_parameters);
+  }
+  let is_getter = c.tree.is(node, SyntaxKind::GetAccessor);
+  let parameters = c.tree.parameters(node);
+  let count = c.tree.count(parameters);
+  let wanted = if is_getter { 0 } else { 1 };
+  let has_this = count == wanted + 1 && is_this_parameter(&c.tree, c.tree.first(parameters));
+  if count != wanted && !has_this {
+    return grammar_error(c, name, if is_getter {
+      Message::A_get_accessor_cannot_have_parameters
+    } else {
+      Message::A_set_accessor_must_have_exactly_one_parameter
+    });
+  }
+  if is_getter {
+    return false;
+  }
+  if c.tree.type_node(node).exists() {
+    return grammar_error(c, name, Message::A_set_accessor_cannot_have_a_return_type_annotation);
+  }
+  let parameter = c.tree.last(parameters);
+  let dots = c.tree.dot_dot_dot_token(parameter);
+  if dots.exists() {
+    return grammar_error(c, dots, Message::A_set_accessor_cannot_have_rest_parameter);
+  }
+  let question = c.tree.question_token(parameter);
+  if question.exists() {
+    return grammar_error(c, question, Message::A_set_accessor_cannot_have_an_optional_parameter);
+  }
+  return c.tree.initializer(parameter).exists() && grammar_error(c, name, Message::A_set_accessor_parameter_cannot_have_an_initializer);
+}
+
+// Index signatures.
+
+/// Checks `[name: string]: T`.
+pub fn check_index_signature_grammar(c: &mut Checker, node: Node) -> bool {
+  if check_modifiers_grammar(c, node) {
+    return true;
+  }
+  let list = c.tree.parameters(node);
+  let count = c.tree.count(list);
+  if count == 0 {
+    return grammar_error(c, node, Message::An_index_signature_must_have_exactly_one_parameter);
+  }
+  let parameter = c.tree.first(list);
+  let name = c.tree.name(parameter);
+  if count != 1 {
+    return grammar_error(c, name, Message::An_index_signature_must_have_exactly_one_parameter);
+  }
+  has_wrong_last_comma(c, list, Message::An_index_signature_cannot_have_a_trailing_comma);
+  let dots = c.tree.dot_dot_dot_token(parameter);
+  if dots.exists() {
+    return grammar_error(c, dots, Message::An_index_signature_cannot_have_a_rest_parameter);
+  }
+  if !c.tree.is_empty(c.tree.modifiers(parameter)) {
+    return grammar_error(c, name, Message::An_index_signature_parameter_cannot_have_an_accessibility_modifier);
+  }
+  let question = c.tree.question_token(parameter);
+  if question.exists() {
+    return grammar_error(c, question, Message::An_index_signature_parameter_cannot_have_a_question_mark);
+  }
+  if c.tree.initializer(parameter).exists() {
+    return grammar_error(c, name, Message::An_index_signature_parameter_cannot_have_an_initializer);
+  }
+  let written = c.tree.type_node(parameter);
+  if !written.exists() {
+    return grammar_error(c, name, Message::An_index_signature_parameter_must_have_a_type_annotation);
+  }
+  let t = type_from_node(c, written);
+  let has_literal = some_type(c, t, |k: &mut Checker, part: Type| k.types.is(part, TYPE_STRING_OR_NUMBER_LITERAL_OR_UNIQUE));
+  if has_literal || is_generic_type(c, t) {
+    return grammar_error(c, name, Message::An_index_signature_parameter_type_cannot_be_a_literal_type_or_generic_type_Consider_using_a_mapped_object_type_instead);
+  }
+  let is_fine = every_type(c, t, |k: &mut Checker, part: Type| is_valid_index_key(k, part));
+  return !is_fine && grammar_error(c, name, Message::An_index_signature_parameter_type_must_be_string_number_symbol_or_a_template_literal_type);
+}

@@ -26,7 +26,43 @@ import tsvx::types::type_flags;
 
 // The object literals next to each other that a literal is widened together with.
 struct Siblings {
+  // The group of the literals that have these in one of their properties, or -1.
+  outer: i32,
   types: Vec<Type>,
+  // All properties that they have together, once something asked for them.
+  has_properties: bool,
+  properties: Vec<Symbol>,
+}
+
+fn new_siblings(outer: i32, types: Vec<Type>) -> Siblings {
+  return Siblings {
+    outer: outer,
+    types: types,
+    has_properties: false,
+    properties: Vec<Symbol>::new()
+  };
+}
+
+// What is known while one type is widened. The groups of siblings have numbers, and -1 stands for none.
+struct Widening {
+  groups: Vec<Siblings>,
+  // The group for a property of the literals in a group, by the number of the group and the name.
+  inner_groups: HashMap<i64, i32>,
+  // Literals that were widened in a group before.
+  widened: HashMap<i64, Type>,
+}
+
+fn new_widening() -> Widening {
+  return Widening {
+    groups: Vec<Siblings>::new(),
+    inner_groups: HashMap<i64, i32>::new(),
+    widened: HashMap<i64, Type>::new()
+  };
+}
+
+// The key of something in a group.
+fn key_in_group(group: i32, number: i32) -> i64 {
+  return (group as i64) << 32 | number as i64;
 }
 
 /// The type that a variable gets when it starts with a value of type `t`.
@@ -39,13 +75,13 @@ pub fn widened_type(c: &mut Checker, t: Type) -> Type {
   if known.exists() {
     return known;
   }
-  let none = Siblings { types: Vec<Type>::new() };
-  let widened = widened_among(c, t, &none);
+  let mut widening = new_widening();
+  let widened = widened_among(c, &mut widening, t, -1);
   c.cache.put(key, widened);
   return widened;
 }
 
-fn widened_among(c: &mut Checker, t: Type, siblings: &Siblings) -> Type {
+fn widened_among(c: &mut Checker, w: &mut Widening, t: Type, group: i32) -> Type {
   if !c.types.has(t, OBJECT_REQUIRES_WIDENING) {
     return t;
   }
@@ -53,10 +89,10 @@ fn widened_among(c: &mut Checker, t: Type, siblings: &Siblings) -> Type {
     return c.any_type;
   }
   if c.types.has(t, OBJECT_OBJECT_LITERAL) {
-    return widened_object(c, t, siblings);
+    return widened_object(c, w, t, group);
   }
   if c.types.is(t, TYPE_UNION) {
-    return widened_union(c, t, siblings);
+    return widened_union(c, w, t, group);
   }
   if c.types.is(t, TYPE_INTERSECTION) {
     let mut parts = c.lists.elements(c.types.types_of(t));
@@ -76,19 +112,17 @@ fn widened_among(c: &mut Checker, t: Type, siblings: &Siblings) -> Type {
   return t;
 }
 
-fn widened_union(c: &mut Checker, t: Type, siblings: &Siblings) -> Type {
+fn widened_union(c: &mut Checker, w: &mut Widening, t: Type, group: i32) -> Type {
   let mut parts = c.lists.elements(c.types.types_of(t));
-  let own = Siblings {
-    types: c.lists.elements(c.types.types_of(t))
-  };
+  let mut own = group;
+  if own < 0 {
+    own = w.groups.len();
+    w.groups.push(new_siblings(-1, c.lists.elements(c.types.types_of(t))));
+  }
   let mut has_empty = false;
   for i in 0..parts.len() {
     if !c.types.is(parts[i], TYPE_NULLABLE) {
-      parts[i] = widened_among(c, parts[i], if siblings.types.is_empty() {
-        &own
-      } else {
-        siblings
-      });
+      parts[i] = widened_among(c, w, parts[i], own);
     }
     has_empty = has_empty || is_empty_object_type(c, parts[i]);
   }
@@ -96,19 +130,34 @@ fn widened_union(c: &mut Checker, t: Type, siblings: &Siblings) -> Type {
   return union_with(c, &parts, reduction, TypeAlias::none(), Type::none());
 }
 
-fn widened_object(c: &mut Checker, t: Type, siblings: &Siblings) -> Type {
+fn widened_object(c: &mut Checker, w: &mut Widening, t: Type, group: i32) -> Type {
+  let key = key_in_group(group, t.number());
+  match w.widened.get(&key) {
+    Option::Some(known) => {
+      return *known;
+    },
+    Option::None => {}
+  }
   let scope = c.symbols.add_scope();
   let properties = properties_of_object(c, t);
   for property in c.symbol_lists.elements(properties) {
     let name = c.symbols.name(property);
-    let widened = widened_property(c, property, siblings);
+    let widened = widened_property(c, w, property, group);
     c.symbols.put(scope, name, widened);
   }
-  for property in properties_of_siblings(c, siblings) {
-    let name = c.symbols.name(property);
-    if !c.symbols.find(scope, name).exists() {
-      let missing = missing_property(c, property);
-      c.symbols.put(scope, name, missing);
+  if group >= 0 {
+    if !w.groups.get_ref(group).has_properties {
+      let properties = properties_of_siblings(c, &w.groups.get_ref(group).types);
+      w.groups[group].properties = properties;
+      w.groups[group].has_properties = true;
+    }
+    for each in w.groups.get_ref(group).properties.iter() {
+      let property = *each;
+      let name = c.symbols.name(property);
+      if !c.symbols.find(scope, name).exists() {
+        let missing = missing_property(c, property);
+        c.symbols.put(scope, name, missing);
+      }
     }
   }
   let mut infos = Vec<IndexInfo>::new();
@@ -131,10 +180,13 @@ fn widened_object(c: &mut Checker, t: Type, siblings: &Siblings) -> Type {
   let made = anonymous_type(c, c.types.symbol(t), members);
   let kept = OBJECT_JS_LITERAL | OBJECT_NON_INFERRABLE_TYPE;
   c.types.add_object_flags(made, c.types.object_flags(t) & kept);
+  if group >= 0 && w.groups.get_ref(group).outer >= 0 {
+    w.widened.insert(key, made);
+  }
   return made;
 }
 
-fn widened_property(c: &mut Checker, property: Symbol, siblings: &Siblings) -> Symbol {
+fn widened_property(c: &mut Checker, w: &mut Widening, property: Symbol, group: i32) -> Symbol {
   if !c.symbols.has_flag(property, SYMBOL_PROPERTY) {
     // Methods stay what they are.
     return property;
@@ -143,33 +195,46 @@ fn widened_property(c: &mut Checker, property: Symbol, siblings: &Siblings) -> S
   if !c.types.has(t, OBJECT_REQUIRES_WIDENING) {
     return property;
   }
-  let own = siblings_in_property(c, siblings, c.symbols.name(property));
-  let widened = widened_among(c, t, &own);
+  let widened = if group < 0 {
+    widened_type(c, t)
+  } else {
+    let own = group_in_property(c, w, group, c.symbols.name(property));
+    widened_among(c, w, t, own)
+  };
   return if widened == t { property } else { symbol_with_type(c, property, widened) };
 }
 
-// What the literals have in the property with this name.
-fn siblings_in_property(c: &mut Checker, siblings: &Siblings, name: Name) -> Siblings {
+// The group with what the literals of a group have in the property with this name.
+fn group_in_property(c: &mut Checker, w: &mut Widening, group: i32, name: Name) -> i32 {
+  let key = key_in_group(group, name.index());
+  match w.inner_groups.get(&key) {
+    Option::Some(known) => {
+      return *known;
+    },
+    Option::None => {}
+  }
   let mut types = Vec<Type>::new();
-  for i in 0..siblings.types.len() {
-    let sibling = siblings.types[i];
-    if !c.types.has(sibling, OBJECT_OBJECT_LITERAL) {
+  for sibling in w.groups.get_ref(group).types.iter() {
+    if !c.types.has(*sibling, OBJECT_OBJECT_LITERAL) {
       continue;
     }
-    let property = property_of_object(c, sibling, name);
+    let property = property_of_object(c, *sibling, name);
     if property.exists() {
       let t = type_of_symbol(c, property);
       push_all_types(&mut types, &parts_of(c, t));
     }
   }
-  return Siblings { types: types };
+  let made = w.groups.len();
+  w.groups.push(new_siblings(group, types));
+  w.inner_groups.insert(key, made);
+  return made;
 }
 
-fn properties_of_siblings(c: &mut Checker, siblings: &Siblings) -> Vec<Symbol> {
+fn properties_of_siblings(c: &mut Checker, siblings: &Vec<Type>) -> Vec<Symbol> {
   let mut found = Vec<Symbol>::new();
   let mut places = HashMap<i32, i32>::new();
-  for i in 0..siblings.types.len() {
-    let sibling = siblings.types[i];
+  for i in 0..siblings.len() {
+    let sibling = siblings[i];
     if !c.types.has(sibling, OBJECT_OBJECT_LITERAL) || c.types.has(sibling, OBJECT_CONTAINS_SPREAD) {
       continue;
     }

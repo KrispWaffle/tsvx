@@ -1,0 +1,202 @@
+// The names that a type has inside of itself: `<T>(a: T) => typeof a`.
+//
+// The writer checks that each name means the same where the type will be. The parameters of the signatures
+// that it writes are not in the code there, so it makes nodes with these names and pretends that the type is
+// inside of them.
+import core::marker;
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::checker;
+import tsvx::checking::made_nodes;
+import tsvx::checking::resolve_name;
+import tsvx::checking::symbol_to_node;
+import tsvx::checking::type_writer;
+import tsvx::syntax::kind;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::text::bytes;
+import tsvx::text::names;
+import tsvx::text::number;
+import tsvx::types::numbers;
+
+/// What a name stood for in a scope, to put it back.
+struct OldName {
+  scope: Scope,
+  name: Name,
+  symbol: Symbol,
+}
+
+impl Copy for OldName {}
+
+/// Where the writer was before it entered a scope.
+pub struct ScopeMark {
+  place: Node,
+  mapper: Mapper,
+  name_count: i32,
+  scope_count: i32,
+  old_names: Vec<OldName>,
+}
+
+/// Enters the scope of a signature or type with this declaration, which can be none. `shown` are its
+/// parameters as the text has them, and `written` those of the code. They differ when the last one is
+/// `...a: [A, B]`.
+pub fn enter_scope(
+  c: &mut Checker,
+  w: &mut TypeWriter,
+  declaration: Node,
+  shown: &Vec<Symbol>,
+  written: &Vec<Symbol>,
+  type_parameters: &Vec<Type>,
+  mapper: Mapper
+) -> ScopeMark {
+  let mut mark = ScopeMark {
+    place: w.place,
+    mapper: w.mapper,
+    name_count: w.parameter_names.len(),
+    scope_count: w.made_scopes.len(),
+    old_names: Vec<OldName>::new()
+  };
+  if mapper.exists() {
+    w.mapper = mapper;
+  }
+  if !w.place.exists() || !declaration.exists() {
+    return mark;
+  }
+  if !shown.is_empty() {
+    let scope = scope_for(c, w, false);
+    for i in 0..shown.len() {
+      if i >= written.len() {
+        continue;
+      }
+      let node = c.symbols.value_declaration(written[i]);
+      let name = c.tree.name(node);
+      if written[i] == shown[i] && c.tree.is(node, SyntaxKind::Parameter) && is_binding_pattern(c.tree.kind(name)) {
+        add_pattern(c, scope, name, &mut mark);
+      } else {
+        let word = c.symbols.name(written[i]);
+        add_name(c, scope, word, written[i], &mut mark);
+      }
+    }
+  }
+  if w.has_flag(WRITE_DECLARATION) && !type_parameters.is_empty() {
+    let scope = scope_for(c, w, true);
+    for i in 0..type_parameters.len() {
+      let name = name_of_parameter(c, w, type_parameters[i]);
+      let symbol = c.types.symbol(type_parameters[i]);
+      add_name(c, scope, name, symbol, &mut mark);
+    }
+  }
+  return mark;
+}
+
+pub fn leave_scope(c: &mut Checker, w: &mut TypeWriter, mark: ScopeMark) -> void {
+  let mut i = mark.old_names.len() - 1;
+  while i >= 0 {
+    let old = mark.old_names[i];
+    c.symbols.put(old.scope, old.name, old.symbol);
+    i -= 1;
+  }
+  let place = mark.place;
+  let mapper = mark.mapper;
+  w.place = place;
+  w.mapper = mapper;
+  w.parameter_names.truncate(mark.name_count);
+  w.made_scopes.truncate(mark.scope_count);
+}
+
+/// The names for parameters or for type parameters. One node has them for all signatures around the writer,
+/// so that names are not looked up in ever more nodes.
+fn scope_for(c: &mut Checker, w: &mut TypeWriter, is_for_types: bool) -> Scope {
+  let parent = c.tree.parent(w.place);
+  for i in 0..w.made_scopes.len() {
+    let made = w.made_scopes[i];
+    if made.is_for_types == is_for_types && (made.node == w.place || made.node == parent) {
+      return c.nodes.locals(made.node);
+    }
+  }
+  let node = add_node(c, SyntaxKind::Block);
+  c.tree.set_flags(node, NODE_SYNTHESIZED);
+  c.tree.set_parent(node, w.place);
+  let scope = c.symbols.add_scope();
+  c.nodes.set_locals(node, scope);
+  w.made_scopes.push(MadeScope { node: node, is_for_types: is_for_types });
+  w.place = node;
+  return scope;
+}
+
+fn add_name(
+  c: &mut Checker,
+  scope: Scope,
+  name: Name,
+  symbol: Symbol,
+  mark: &mut ScopeMark
+) -> void {
+  let old = c.symbols.find(scope, name);
+  mark.old_names.push(OldName { scope: scope, name: name, symbol: old });
+  c.symbols.put(scope, name, symbol);
+}
+
+/// Adds the names in `{ a, b: [c] }`.
+fn add_pattern(c: &mut Checker, scope: Scope, pattern: Node, mark: &mut ScopeMark) -> void {
+  for element in c.tree.nodes_of(c.tree.elements(pattern)).iter() {
+    let name = c.tree.name(*element);
+    let symbol = c.nodes.symbol(*element);
+    if is_binding_pattern(c.tree.kind(name)) {
+      add_pattern(c, scope, name, mark);
+    } else if symbol.exists() {
+      let word = c.symbols.name(symbol);
+      add_name(c, scope, word, symbol, mark);
+    }
+  }
+}
+
+/// The place in the code where the type will be, without the nodes that the writer has made. The namespace
+/// for the members that code adds to a function counts as a place.
+pub fn place_in_code(c: &Checker, w: &TypeWriter) -> Node {
+  let mut place = w.place;
+  while c.tree.has_flag(place, NODE_SYNTHESIZED) && !c.tree.is(place, SyntaxKind::ModuleDeclaration) {
+    place = c.tree.parent(place);
+  }
+  return place;
+}
+
+/// The name that a type parameter gets in the text. In a declaration file it is `T_1` when `T` is another
+/// type parameter already.
+pub fn name_of_parameter(c: &mut Checker, w: &mut TypeWriter, t: Type) -> Name {
+  let is_unique = w.has_flag(WRITE_DECLARATION);
+  if is_unique {
+    for i in 0..w.parameter_names.len() {
+      if w.parameter_names[i].t == t {
+        return w.parameter_names[i].text;
+      }
+    }
+  }
+  let symbol = c.types.symbol(t);
+  let base = name_as_written(c, w, symbol);
+  let mut name = c.names.intern_all(&base);
+  if !is_unique {
+    return name;
+  }
+  let mut counter = 0;
+  while is_name_taken(c, w, name, symbol) {
+    counter += 1;
+    let mut text = copy_bytes(&base);
+    push_all(&mut text, &bytes_of("_"));
+    push_all(&mut text, &decimal_text(counter));
+    name = c.names.intern_all(&text);
+  }
+  w.parameter_names.push(ParameterName { t: t, text: name });
+  return name;
+}
+
+fn is_name_taken(c: &mut Checker, w: &TypeWriter, name: Name, symbol: Symbol) -> bool {
+  for i in 0..w.parameter_names.len() {
+    if w.parameter_names[i].text == name {
+      return true;
+    }
+  }
+  let found = resolve_name(c, w.place, name, SYMBOL_TYPE).symbol;
+  return found != symbol && c.symbols.has_flag(found, SYMBOL_TYPE_PARAMETER);
+}

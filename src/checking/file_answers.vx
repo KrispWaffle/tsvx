@@ -1,0 +1,461 @@
+// Answers the questions of the output about a file.
+//
+// The output only knows the file itself, with its own numbers for nodes and names. So the answers have
+// those numbers too, and say nothing about what is in other files.
+import core::marker;
+import core::option;
+import std::hash_map;
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::aliases;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::constants;
+import tsvx::checking::entity_names;
+import tsvx::checking::jsx_namespace;
+import tsvx::checking::late_members;
+import tsvx::checking::merge_symbols;
+import tsvx::checking::resolve_alias;
+import tsvx::checking::resolve_name;
+import tsvx::checking::type_values;
+import tsvx::checking::used_imports;
+import tsvx::output::answers;
+import tsvx::syntax::kind;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::syntax::value_places;
+import tsvx::text::names;
+
+/// The file that the answers are for.
+struct AskedFile {
+  number: i32,
+  root: Node,
+  // How many nodes the program has before those of the file, and how many the file has.
+  start: i32,
+  count: i32,
+}
+
+impl Copy for AskedFile {}
+
+impl AskedFile {
+  fn has(self: &AskedFile, node: Node) -> bool {
+    return node.index() > self.start && node.index() < self.start + self.count;
+  }
+
+  /// The number of the node in the file, or none for a node of another file.
+  fn own(self: &AskedFile, node: Node) -> Node {
+    return if self.has(node) { Node::at(node.index() - self.start) } else { Node::none() };
+  }
+}
+
+/// The part of an import that a symbol is from. None when it has a value in the file, or when `type` says
+/// that it has none.
+fn import_of(c: &mut Checker, symbol: Symbol) -> Node {
+  if !is_only_alias(&c.symbols, symbol, SYMBOL_VALUE) || type_only_alias_of(c, symbol, SYMBOL_VALUE).exists() {
+    return Node::none();
+  }
+  return declaration_of_alias(c, symbol);
+}
+
+/// Adds the answer about where the values of a symbol are from.
+fn add_source(c: &mut Checker, file: AskedFile, answers: &mut Answers, symbol: Symbol) -> i32 {
+  let imported = import_of(c, symbol);
+  let declared = exported_value(c, symbol);
+  let mut declarations = Vec<Node>::new();
+  for declaration in c.symbols.declarations(declared) {
+    if file.has(declaration) && can_declare_value(c.tree.kind(declaration)) {
+      declarations.push(file.own(declaration));
+    }
+  }
+  let value = file.own(c.symbols.value_declaration(declared));
+  return answers.add_source(file.own(imported), value, &declarations);
+}
+
+/// What the name of a value stands for at `start`, which is mostly the name itself.
+fn value_of_name(c: &mut Checker, name: Node, start: Node) -> Symbol {
+  let known = c.node_links.get(name).symbol;
+  if start == name && known.exists() {
+    return if known == c.unknown_symbol { Symbol::none() } else { known };
+  }
+  return value_at(c, c.tree.text(name), start);
+}
+
+fn value_at(c: &mut Checker, text: Name, start: Node) -> Symbol {
+  return resolve_name(c, start, text, SYMBOL_EXPORT_VALUE | SYMBOL_VALUE | SYMBOL_ALIAS).symbol;
+}
+
+/// A value that no module, namespace or enum of the file exports.
+fn no_place() -> ExportPlace {
+  return ExportPlace {
+    container: Node::none(),
+    has_local: false
+  };
+}
+
+/// Where the value of a name is exported that is used at `start`, which is mostly the name itself.
+fn export_place(c: &mut Checker, file: AskedFile, name: Node, start: Node) -> ExportPlace {
+  if c.tree.is_missing(name) && is_value_name(&c.tree, name) && !c.options.verbatim_module_syntax {
+    // The code has an error here. Such a name stands for nothing.
+    return no_place();
+  }
+  let parent = c.tree.parent(name);
+  let is_scope = c.tree.is(parent, SyntaxKind::ModuleDeclaration) || c.tree.is(parent, SyntaxKind::EnumDeclaration);
+  // What a namespace has in it does not count for its own name.
+  let symbol = if is_scope && c.tree.name(parent) == name {
+    value_at(c, c.tree.text(name), c.tree.parent(parent))
+  } else {
+    value_of_name(c, name, start)
+  };
+  return place_of_symbol(c, file, symbol, parent);
+}
+
+/// The same for what is already found, in the code of `around`.
+fn place_of_symbol(c: &mut Checker, file: AskedFile, found: Symbol, around: Node) -> ExportPlace {
+  let mut symbol = found;
+  let mut has_local = false;
+  if c.symbols.has_flag(symbol, SYMBOL_EXPORT_VALUE) {
+    symbol = exported_value(c, symbol);
+    has_local = c.symbols.has_flag(symbol, SYMBOL_EXPORT_HAS_LOCAL) && !c.symbols.has_flag(symbol, SYMBOL_VARIABLE);
+  }
+  let parent = c.symbols.parent(symbol);
+  if !parent.exists() {
+    return no_place();
+  }
+  let owner = merged_symbol(c, parent);
+  let module = c.symbols.value_declaration(owner);
+  if c.symbols.has_flag(owner, SYMBOL_VALUE_MODULE) && c.tree.is(module, SyntaxKind::SourceFile) {
+    // The names of `export as namespace` in another file are not exported here.
+    return ExportPlace {
+      container: file.own(module),
+      has_local: has_local
+    };
+  }
+  let mut container = around;
+  while container.exists() && !is_container(c, container, owner) {
+    container = c.tree.parent(container);
+  }
+  return ExportPlace {
+    container: file.own(container),
+    has_local: has_local
+  };
+}
+
+fn is_container(c: &mut Checker, node: Node, owner: Symbol) -> bool {
+  let can_export = c.tree.is(node, SyntaxKind::ModuleDeclaration) || c.tree.is(node, SyntaxKind::EnumDeclaration);
+  return can_export && symbol_of(c, node) == owner;
+}
+
+/// Whether something in a namespace or enum has the same name as the namespace or enum.
+fn hides_name(c: &Checker, declaration: Node) -> bool {
+  let tree = &c.tree;
+  let name = tree.text(tree.name(declaration));
+  let mut node = declaration;
+  // The nodes with names of their own follow each other in the order of the text.
+  while node.exists() && tree.start(node) >= tree.start(declaration) && tree.end(node) <= tree.end(declaration) {
+    let symbol = c.symbols.find(c.nodes.locals(node), name);
+    if c.symbols.has_flag(symbol, SYMBOL_VALUE | SYMBOL_EXPORT_VALUE | SYMBOL_ALIAS) {
+      return true;
+    }
+    node = c.nodes.next_scope(node);
+  }
+  return false;
+}
+
+/// Whether the name can stand for a value in the output.
+fn can_be_value(tree: &Tree, name: Node) -> bool {
+  let parent = tree.parent(name);
+  let kind = tree.kind(parent);
+  if kind == SyntaxKind::QualifiedName {
+    // `import a = b.c` becomes a variable with the value `b.c`.
+    let mut outer = parent;
+    let mut inner = name;
+    while tree.is(outer, SyntaxKind::QualifiedName) && tree.left(outer) == inner {
+      inner = outer;
+      outer = tree.parent(outer);
+    }
+    return tree.is(outer, SyntaxKind::ImportEqualsDeclaration);
+  }
+  if is_type(kind) || kind == SyntaxKind::TypeParameter {
+    return false;
+  }
+  let is_member_name = kind == SyntaxKind::PropertyAccessExpression || kind == SyntaxKind::PropertyAssignment || kind == SyntaxKind::EnumMember || kind == SyntaxKind::JsxAttribute || kind == SyntaxKind::PropertyDeclaration || kind == SyntaxKind::PropertySignature || is_method_or_accessor(kind) || kind == SyntaxKind::MethodSignature;
+  return !(is_member_name && tree.name(parent) == name);
+}
+
+fn can_declare_value(kind: SyntaxKind) -> bool {
+  let is_variable = kind == SyntaxKind::VariableDeclaration || kind == SyntaxKind::Parameter || kind == SyntaxKind::BindingElement;
+  let is_member = kind == SyntaxKind::PropertyDeclaration || kind == SyntaxKind::PropertyAssignment || kind == SyntaxKind::ShorthandPropertyAssignment || kind == SyntaxKind::EnumMember || is_method_or_accessor(kind);
+  let is_scope = is_class(kind) || kind == SyntaxKind::FunctionDeclaration || is_function_value(kind) || kind == SyntaxKind::EnumDeclaration || kind == SyntaxKind::ModuleDeclaration;
+  return is_variable || is_member || is_scope || kind == SyntaxKind::ObjectLiteralExpression;
+}
+
+/// The innermost block, namespace or file with the class in it. Metadata about the class uses names as
+/// code there does.
+fn block_around(tree: &Tree, class: Node) -> Node {
+  let mut node = tree.parent(class);
+  while node.exists() {
+    let kind = tree.kind(node);
+    if kind == SyntaxKind::Block || kind == SyntaxKind::ModuleBlock || kind == SyntaxKind::CaseBlock || kind == SyntaxKind::SourceFile {
+      break;
+    }
+    node = tree.parent(node);
+  }
+  return node;
+}
+
+/// The names in a file that the output asks about.
+struct AskedNames {
+  names: Vec<Node>,
+  // Where the name is used, which is mostly the name itself.
+  starts: Vec<Node>,
+  // The names of types in the metadata of decorators.
+  types: Vec<Node>,
+  // The namespaces and enums that have something in them with their own name.
+  hidden: Vec<Node>,
+  // Whether the output needs to know where the values of names are.
+  is_needed: bool,
+  has_const_enum: bool,
+}
+
+impl AskedNames {
+  fn add(self: &mut AskedNames, name: Node, start: Node) -> void {
+    self.names.push(name);
+    self.starts.push(start);
+  }
+}
+
+fn collect_names(c: &mut Checker, file: AskedFile, nodes: &Vec<Node>) -> AskedNames {
+  let mut asked = AskedNames {
+    names: Vec<Node>::new(),
+    starts: Vec<Node>::new(),
+    types: Vec<Node>::new(),
+    hidden: Vec<Node>::new(),
+    is_needed: c.is_module(file.root),
+    has_const_enum: false
+  };
+  for i in 0..nodes.len() {
+    let node = nodes[i];
+    match c.tree.kind(node) {
+      SyntaxKind::EnumDeclaration => {
+        asked.is_needed = true;
+        if hides_name(c, node) {
+          asked.hidden.push(node);
+        }
+      },
+      SyntaxKind::ModuleDeclaration => {
+        asked.is_needed = true;
+        if hides_name(c, node) {
+          asked.hidden.push(node);
+        }
+      },
+      // The name of a class can become a variable in the code of the class.
+      SyntaxKind::ClassDeclaration => {
+        asked.is_needed = true;
+      },
+      SyntaxKind::ClassExpression => {
+        asked.is_needed = true;
+      },
+      SyntaxKind::Identifier => {
+        if can_be_value(&c.tree, node) {
+          asked.add(node, node);
+        }
+      },
+      SyntaxKind::TypeReference => {
+        let class = class_around(&c.tree, node);
+        if c.options.emit_decorator_metadata && class.exists() {
+          let name = c.tree.type_name(node);
+          asked.types.push(name);
+          asked.add(first_name(&c.tree, name), block_around(&c.tree, class));
+        }
+      },
+      _ => {},
+    }
+  }
+  return asked;
+}
+
+/// Answers what the output of a file has to know. `number` is the place of the file in the program.
+pub fn answers_about(c: &mut Checker, number: i32) -> Answers {
+  let bound = &c.program.files.get_ref(number).bound;
+  let whole = c.files.get_ref(number);
+  let file = AskedFile {
+    number: number,
+    root: whole.root,
+    start: whole.start.nodes,
+    count: bound.file.tree.len()
+  };
+  let nodes = c.tree.nodes_in(file.root);
+  let mut answers = Answers::new(file.count);
+  note_unused(c, file, &mut answers, &nodes);
+  let asked = collect_names(c, file, &nodes);
+  for i in 0..asked.hidden.len() {
+    answers.add_hidden_name(file.own(asked.hidden[i]));
+  }
+  for i in 0..asked.types.len() {
+    let name = asked.types[i];
+    let place = class_around(&c.tree, name);
+    let value = value_of_type_name(c, name, place);
+    answers.set_type_value(file.own(name), value);
+  }
+  if asked.is_needed {
+    answer_names(c, file, &mut answers, &asked);
+    if c.options.replaces_jsx() {
+      answer_tags(c, file, &mut answers, &nodes);
+    }
+  }
+  answer_constants(c, file, &mut answers, &nodes);
+  return answers;
+}
+
+/// The numbers of the sources in the answers, by the number of the symbol.
+struct KnownSources {
+  numbers: HashMap<i32, i32>,
+}
+
+impl KnownSources {
+  fn note(
+    self: &mut KnownSources,
+    c: &mut Checker,
+    file: AskedFile,
+    answers: &mut Answers,
+    name: Node,
+    symbol: Symbol
+  ) -> void {
+    if !symbol.exists() {
+      return;
+    }
+    let mut number = match self.numbers.get(&symbol.index()) {
+      Option::Some(known) => {
+        *known
+      },
+      Option::None => {
+        0
+      }
+    };
+    if number == 0 {
+      number = add_source(c, file, answers, symbol);
+      self.numbers.insert(symbol.index(), number);
+    }
+    answers.set_source(file.own(name), number);
+  }
+}
+
+fn answer_names(
+  c: &mut Checker,
+  file: AskedFile,
+  answers: &mut Answers,
+  asked: &AskedNames
+) -> void {
+  let mut sources = KnownSources { numbers: HashMap<i32, i32>::new() };
+  for i in 0..asked.names.len() {
+    let name = asked.names[i];
+    let place = export_place(c, file, name, asked.starts[i]);
+    if place.container.exists() {
+      answers.set_export_place(file.own(name), place);
+    }
+    let symbol = value_of_name(c, name, asked.starts[i]);
+    sources.note(c, file, answers, name, symbol);
+  }
+}
+
+/// Answers where the functions are that make the elements of JSX.
+fn answer_tags(c: &mut Checker, file: AskedFile, answers: &mut Answers, nodes: &Vec<Node>) -> void {
+  let mut sources = KnownSources { numbers: HashMap<i32, i32>::new() };
+  for i in 0..nodes.len() {
+    let node = nodes[i];
+    let kind = c.tree.kind(node);
+    let is_fragment = kind == SyntaxKind::JsxFragment;
+    let is_opening = kind == SyntaxKind::JsxOpeningElement || kind == SyntaxKind::JsxSelfClosingElement || kind == SyntaxKind::JsxOpeningFragment;
+    if !is_fragment && !is_opening {
+      continue;
+    }
+    let text = if is_fragment {
+      fragment_owner(c, c.tree.opening_fragment(node))
+    } else {
+      let factory = jsx_factory(c, node);
+      factory[0]
+    };
+    let symbol = value_at(c, text, node);
+    let place = place_of_symbol(c, file, symbol, node);
+    if place.container.exists() {
+      answers.set_export_place(file.own(node), place);
+    }
+    sources.note(c, file, answers, node, symbol);
+  }
+}
+
+/// The first name of the function that makes fragments. It is `React` when only the option for elements is
+/// there, which is an error.
+fn fragment_owner(c: &mut Checker, opening: Node) -> Name {
+  let has_own = !c.jsx_of_files.get_ref(file_of(c, opening)).fragment_factory.is_empty();
+  if !has_own && c.jsx_of_program.fragment_factory.is_empty() && c.jsx_of_program.has_factory_option {
+    return name_of(c, "React");
+  }
+  return jsx_owner(c, opening);
+}
+
+/// Answers which values the members of enums have, and where the output has such a value in the place of
+/// a member of a `const enum`.
+fn answer_constants(
+  c: &mut Checker,
+  file: AskedFile,
+  answers: &mut Answers,
+  nodes: &Vec<Node>
+) -> void {
+  let is_replaced = !c.options.has_isolated_modules();
+  for i in 0..nodes.len() {
+    let node = nodes[i];
+    let kind = c.tree.kind(node);
+    if kind == SyntaxKind::EnumMember {
+      let mut constant = value_of_member(c, node);
+      constant.value = own_value(c, file, constant.value);
+      answers.set_enum_value(file.own(node), constant);
+    } else if is_replaced && (kind == SyntaxKind::PropertyAccessExpression || kind == SyntaxKind::ElementAccessExpression) {
+      let value = value_to_inline(c, node);
+      match value {
+        ConstantValue::Unknown => {},
+        _ => {
+          answers.set_constant(file.own(node), own_value(c, file, value));
+        }
+      }
+    }
+  }
+}
+
+/// The value with the number that its text has in the names of the file.
+fn own_value(c: &mut Checker, file: AskedFile, value: ConstantValue) -> ConstantValue {
+  return match value {
+    ConstantValue::Text(text) => {
+      let bytes = c.names.bytes(text);
+      ConstantValue::Text(c.program.files[file.number].bound.file.names.intern_all(&bytes))
+    },
+    _ => {
+      value
+    }
+  };
+}
+
+/// Finds the imports and exports that the output does not need.
+fn note_unused(c: &mut Checker, file: AskedFile, answers: &mut Answers, nodes: &Vec<Node>) -> void {
+  if c.options.verbatim_module_syntax {
+    return;
+  }
+  let mut aliases = Vec<Node>::new();
+  for i in 0..nodes.len() {
+    if is_alias_declaration(&c.tree, nodes[i]) && symbol_of(c, nodes[i]).exists() {
+      aliases.push(nodes[i]);
+    }
+  }
+  if aliases.is_empty() {
+    return;
+  }
+  for i in 0..nodes.len() {
+    note_used_aliases(c, nodes[i]);
+  }
+  for i in 0..aliases.len() {
+    if !keeps_alias(c, aliases[i]) {
+      answers.add_unused(file.own(aliases[i]));
+    }
+  }
+}

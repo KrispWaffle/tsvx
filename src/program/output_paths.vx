@@ -1,5 +1,6 @@
 // Which files a program writes, and where.
 import core::option;
+import std::string;
 import std::vec;
 import tsvx::files::kinds;
 import tsvx::files::path;
@@ -104,7 +105,7 @@ pub fn common_folder(paths: &Vec<Vec<u8>>) -> Vec<u8> {
 }
 
 /// The folder whose files go to `outDir`, when the user or `tsconfig.json` says so.
-fn chosen_source_folder(settings: &Settings) -> Vec<u8> {
+pub fn chosen_source_folder(settings: &Settings) -> Vec<u8> {
   if settings.has_text(OPTION_ROOT_DIR) {
     return settings.text(OPTION_ROOT_DIR);
   }
@@ -118,7 +119,7 @@ fn chosen_source_folder(settings: &Settings) -> Vec<u8> {
 /// Whether the program writes something for a file.
 pub fn is_written_out(program: &Program, number: i32) -> bool {
   let file = program.files.get_ref(number);
-  if file.format.is_declaration || file.is_from_packages {
+  if file.format.is_declaration || file.is_from_packages || program.referenced.source(&file.path).is_some() {
     return false;
   }
   if !file.format.is_json {
@@ -154,32 +155,25 @@ pub fn source_folder(program: &Program) -> Vec<u8> {
   return if paths.is_empty() { copy_bytes(&program.folder) } else { common_folder(&paths) };
 }
 
-/// Where the output of a file goes. `folder` is the common one of the sources.
+/// Where the output of a file of the program goes. `folder` is the common one of the sources.
 pub fn output_paths(program: &Program, number: i32, folder: &Vec<u8>) -> OutputPaths {
-  let settings = &program.settings;
-  let file = program.files.get_ref(number);
+  return output_paths_of(&program.settings, &program.files.get_ref(number).path, folder);
+}
+
+/// Where the output of a source file goes.
+pub fn output_paths_of(settings: &Settings, path: &Vec<u8>, folder: &Vec<u8>) -> OutputPaths {
+  let is_json = has_ending(path, String::from_literal(".json"));
   let mut paths = OutputPaths::none();
-  let has_folder = settings.has_text(OPTION_OUT_DIR);
-  let place = if has_folder {
-    moved_path(&file.path, folder, &settings.text(OPTION_OUT_DIR))
-  } else {
-    copy_bytes(&file.path)
-  };
-  let script = with_new_extension(&place, output_extension(&file.path, settings));
-  let is_same = file.format.is_json && script == file.path;
+  let script = script_path(settings, path, folder);
+  let is_same = is_json && &script == path;
   if !settings.is_on(OPTION_EMIT_DECLARATION_ONLY) && !is_same {
-    if !file.format.is_json && settings.is_on(OPTION_SOURCE_MAP) && !settings.is_on(OPTION_INLINE_SOURCE_MAP) {
+    if !is_json && settings.is_on(OPTION_SOURCE_MAP) && !settings.is_on(OPTION_INLINE_SOURCE_MAP) {
       paths.script_map = with_map(&script);
     }
     paths.script = script;
   }
-  if has_declarations(settings) && !file.format.is_json {
-    let own_place = if settings.has_text(OPTION_DECLARATION_DIR) {
-      moved_path(&file.path, folder, &settings.text(OPTION_DECLARATION_DIR))
-    } else {
-      place
-    };
-    paths.declaration = with_new_extension(&own_place, declaration_extension(&file.path));
+  if has_declarations(settings) && !is_json {
+    paths.declaration = declaration_path(settings, path, folder);
     if settings.is_on(OPTION_DECLARATION_MAP) {
       paths.declaration_map = with_map(&paths.declaration);
     }
@@ -187,9 +181,34 @@ pub fn output_paths(program: &Program, number: i32, folder: &Vec<u8>) -> OutputP
   return paths;
 }
 
+/// Where the JavaScript of a source file goes, whether the program writes it or not.
+pub fn script_path(settings: &Settings, path: &Vec<u8>, folder: &Vec<u8>) -> Vec<u8> {
+  let place = moved_to(settings, OPTION_OUT_DIR, path, folder);
+  return with_new_extension(&place, output_extension(path, settings));
+}
+
+/// Where the declarations of a source file go, whether the program writes them or not.
+pub fn declaration_path(settings: &Settings, path: &Vec<u8>, folder: &Vec<u8>) -> Vec<u8> {
+  let option = if settings.has_text(OPTION_DECLARATION_DIR) {
+    OPTION_DECLARATION_DIR
+  } else {
+    OPTION_OUT_DIR
+  };
+  return with_new_extension(&moved_to(settings, option, path, folder), declaration_extension(path));
+}
+
+/// The place of a file in the folder that an option names.
+fn moved_to(settings: &Settings, option: i32, path: &Vec<u8>, folder: &Vec<u8>) -> Vec<u8> {
+  return if settings.has_text(option) {
+    moved_path(path, folder, &settings.text(option))
+  } else {
+    copy_bytes(path)
+  };
+}
+
 /// The file for the next run of the compiler, with the option `incremental`. Empty when there is none.
 pub fn build_info_path(settings: &Settings) -> Vec<u8> {
-  if !settings.is_on(OPTION_INCREMENTAL) && !settings.is_on(OPTION_COMPOSITE) {
+  if !settings.is_on(OPTION_INCREMENTAL) && !settings.is_on(OPTION_COMPOSITE) && !settings.is_build {
     return Vec<u8>::new();
   }
   if settings.has_text(OPTION_TS_BUILD_INFO_FILE) {

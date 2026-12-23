@@ -1,0 +1,1296 @@
+// What a condition says about a reference: after `typeof x === "string"` it is a string, and after
+// `shape.kind === "circle"` the shape is a circle.
+import core::marker;
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::class_bases;
+import tsvx::checking::combined_properties;
+import tsvx::checking::constant_references;
+import tsvx::checking::constraints;
+import tsvx::checking::declared_types;
+import tsvx::checking::derived_types;
+import tsvx::checking::each_type;
+import tsvx::checking::effects;
+import tsvx::checking::empty_types;
+import tsvx::checking::expressions;
+import tsvx::checking::facts_of_types;
+import tsvx::checking::flow_references;
+import tsvx::checking::flow_types;
+import tsvx::checking::global_types;
+import tsvx::checking::identifiers;
+import tsvx::checking::index_infos;
+import tsvx::checking::intersections;
+import tsvx::checking::late_members;
+import tsvx::checking::literals;
+import tsvx::checking::matching_types;
+import tsvx::checking::merge_symbols;
+import tsvx::checking::names_in_code;
+import tsvx::checking::optional_types;
+import tsvx::checking::outer_parameters;
+import tsvx::checking::properties;
+import tsvx::checking::related_types;
+import tsvx::checking::relations;
+import tsvx::checking::resolve_alias;
+import tsvx::checking::signature_instances;
+import tsvx::checking::signatures;
+import tsvx::checking::symbol_types;
+import tsvx::checking::template_types;
+import tsvx::checking::unions;
+import tsvx::syntax::declarations;
+import tsvx::syntax::kind;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::numbered;
+import tsvx::syntax::optional_chains;
+import tsvx::syntax::tree;
+import tsvx::text::bytes;
+import tsvx::text::names;
+import tsvx::types::cache;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+import tsvx::types::type_facts;
+import tsvx::types::type_flags;
+import tsvx::types::types;
+
+// How many constants such as `const is_text = typeof x === "string"` are looked into, one in another.
+const MANY_CONSTANTS : i32 = 5;
+
+/// The type of the reference if the condition is true, or if it is false.
+pub fn narrow(c: &mut Checker, s: &mut FlowSearch, t: Type, node: Node, is_true: bool) -> Type {
+  let parent = c.tree.parent(node);
+  let outer = binary_operator(&c.tree, parent);
+  let has_fallback = outer == SyntaxKind::QuestionQuestionToken || outer == SyntaxKind::QuestionQuestionEqualsToken;
+  if is_before_question_dot(&c.tree, node) || has_fallback && c.tree.left(parent) == node {
+    return narrow_by_presence(c, s, t, node, is_true);
+  }
+  let kind = c.tree.kind(node);
+  if kind == SyntaxKind::Identifier {
+    let value = condition_in_constant(c, s, node);
+    if value.exists() {
+      c.constant_depth += 1;
+      let narrowed = narrow(c, s, t, value, is_true);
+      c.constant_depth -= 1;
+      return narrowed;
+    }
+    return narrow_by_truth(c, s, t, node, is_true);
+  }
+  if kind == SyntaxKind::ThisKeyword || kind == SyntaxKind::SuperKeyword || is_access(kind) {
+    return narrow_by_truth(c, s, t, node, is_true);
+  }
+  if kind == SyntaxKind::CallExpression {
+    return narrow_by_call(c, s, t, node, is_true);
+  }
+  if kind == SyntaxKind::ParenthesizedExpression || kind == SyntaxKind::NonNullExpression || kind == SyntaxKind::SatisfiesExpression {
+    return narrow(c, s, t, c.tree.expression(node), is_true);
+  }
+  if kind == SyntaxKind::BinaryExpression {
+    return narrow_by_operator(c, s, t, node, is_true);
+  }
+  if kind == SyntaxKind::PrefixUnaryExpression && c.tree.token(node) == SyntaxKind::ExclamationToken {
+    return narrow(c, s, t, c.tree.operand(node), !is_true);
+  }
+  return t;
+}
+
+// The condition that the constant has the value of, or none.
+fn condition_in_constant(c: &mut Checker, s: &FlowSearch, node: Node) -> Node {
+  if c.constant_depth >= MANY_CONSTANTS || is_same_place(c, s.reference, node) {
+    return Node::none();
+  }
+  let symbol = symbol_of_identifier(c, node);
+  if !is_constant_variable(c, symbol) {
+    return Node::none();
+  }
+  let declaration = c.symbols.value_declaration(symbol);
+  if !c.tree.is(declaration, SyntaxKind::VariableDeclaration) || c.tree.type_node(declaration).exists() {
+    return Node::none();
+  }
+  let value = c.tree.initializer(declaration);
+  return if value.exists() && is_constant_reference(c, s.reference) { value } else { Node::none() };
+}
+
+// `a?.b` and `a ?? b`
+fn narrow_by_presence(
+  c: &mut Checker,
+  s: &FlowSearch,
+  t: Type,
+  node: Node,
+  is_present: bool
+) -> Type {
+  let facts = if is_present { FACTS_NE_UNDEFINED_OR_NULL } else { FACTS_EQ_UNDEFINED_OR_NULL };
+  if is_same_place(c, s.reference, node) {
+    return narrowed_by_facts(c, t, facts);
+  }
+  let access = telling_access(c, s, node, t);
+  return if access.exists() { narrow_member_by_facts(c, t, access, facts) } else { t };
+}
+
+fn narrow_by_truth(c: &mut Checker, s: &FlowSearch, t: Type, node: Node, is_true: bool) -> Type {
+  let facts = if is_true { FACTS_TRUTHY } else { FACTS_FALSY };
+  if is_same_place(c, s.reference, node) {
+    return narrowed_by_facts(c, t, facts);
+  }
+  let is_in_chain = c.strict_null_checks && is_true && is_in_chain_of(c, node, s.reference);
+  let known = if is_in_chain { narrowed_by_facts(c, t, FACTS_NE_UNDEFINED_OR_NULL) } else { t };
+  let access = telling_access(c, s, node, known);
+  return if access.exists() { narrow_member_by_facts(c, known, access, facts) } else { known };
+}
+
+fn narrow_member_by_facts(c: &mut Checker, t: Type, access: Node, facts: i32) -> Type {
+  return narrow_by_member(
+    c,
+    t,
+    access,
+    |k: &mut Checker, member: Type| {
+      return type_with_facts(k, member, facts);
+    }
+  );
+}
+
+// Calls.
+
+fn narrow_by_call(c: &mut Checker, s: &FlowSearch, t: Type, call: Node, is_true: bool) -> Type {
+  if is_argument_of(c, call, s.reference) && (is_true || !is_optional_chain(&c.tree, call)) {
+    let signature = effects_signature(c, call);
+    let predicate = if signature.exists() {
+      predicate_of(c, signature)
+    } else {
+      TypePredicate::none()
+    };
+    if predicate.exists() && !c.types.predicate(predicate).kind.is_assertion() {
+      return narrow_by_predicate(c, s, t, predicate, call, is_true);
+    }
+  }
+  return if is_question_for_own_property(c, s, t, call) {
+    type_by_existence(c, t, is_true)
+  } else {
+    t
+  };
+}
+
+fn type_by_existence(c: &mut Checker, t: Type, exists: bool) -> Type {
+  return type_with_facts(c, t, if exists { FACTS_NE_UNDEFINED } else { FACTS_EQ_UNDEFINED });
+}
+
+// `a.hasOwnProperty("b")` for the reference `a.b`
+fn is_question_for_own_property(c: &mut Checker, s: &FlowSearch, t: Type, call: Node) -> bool {
+  let called = c.tree.expression(call);
+  let is_possible = contains_missing_type(c, t) && is_access(c.tree.kind(s.reference)) && c.tree.is(called, SyntaxKind::PropertyAccessExpression);
+  if !is_possible || c.tree.count(c.tree.arguments(call)) != 1 {
+    return false;
+  }
+  let word = name_of(c, "hasOwnProperty");
+  if c.tree.text(c.tree.name(called)) != word {
+    return false;
+  }
+  let object = place_of_value(&c.tree, c.tree.expression(called));
+  if !is_same_place(c, c.tree.expression(s.reference), object) {
+    return false;
+  }
+  let argument = c.tree.first(c.tree.arguments(call));
+  let name = name_of_member(c, s.reference);
+  return name.is_known && is_string_literal(c.tree.kind(argument)) && c.tree.text(argument) == name.name;
+}
+
+// `x is T`, for the argument that it is about.
+fn narrow_by_predicate(
+  c: &mut Checker,
+  s: &FlowSearch,
+  t: Type,
+  predicate: TypePredicate,
+  call: Node,
+  is_true: bool
+) -> Type {
+  let wanted = c.types.predicate(predicate).is_type;
+  let is_vague = wanted == c.global_object_type || wanted == c.global_function_type;
+  if !wanted.exists() || c.types.is(t, TYPE_ANY) && is_vague {
+    return t;
+  }
+  let argument = argument_of_predicate(c, predicate, call);
+  if !argument.exists() {
+    return t;
+  }
+  if is_same_place(c, s.reference, argument) {
+    return narrowed_type(c, t, wanted, is_true, false);
+  }
+  let mut known = t;
+  if c.strict_null_checks && is_in_chain_of(c, argument, s.reference) {
+    let says_present = if is_true {
+      !has_facts(c, wanted, FACTS_EQ_UNDEFINED)
+    } else {
+      every_type(
+        c,
+        wanted,
+        |k: &mut Checker, part: Type| {
+          return has_facts(k, part, FACTS_IS_UNDEFINED_OR_NULL);
+        }
+      )
+    };
+    if says_present {
+      known = narrowed_by_facts(c, t, FACTS_NE_UNDEFINED_OR_NULL);
+    }
+  }
+  let access = telling_access(c, s, argument, known);
+  if !access.exists() {
+    return known;
+  }
+  return narrow_by_member(
+    c,
+    known,
+    access,
+    |k: &mut Checker, member: Type| {
+      return narrowed_type(k, member, wanted, is_true, false);
+    }
+  );
+}
+
+fn argument_of_predicate(c: &Checker, predicate: TypePredicate, call: Node) -> Node {
+  let index = c.types.predicate(predicate).parameter;
+  let is_about_parameter = match c.types.predicate(predicate).kind {
+    PredicateKind::Identifier => {
+      true
+    },
+    PredicateKind::AssertsIdentifier => {
+      true
+    },
+    _ => {
+      false
+    }
+  };
+  if is_about_parameter {
+    let arguments = c.tree.arguments(call);
+    return if index >= 0 && index < c.tree.count(arguments) {
+      c.tree.item(arguments, index)
+    } else {
+      Node::none()
+    };
+  }
+  let called = skip_parentheses(&c.tree, c.tree.expression(call));
+  return if is_access(c.tree.kind(called)) {
+    skip_parentheses(&c.tree, c.tree.expression(called))
+  } else {
+    Node::none()
+  };
+}
+
+/// The type after a call of an assertion function: `asserts x is T` or only `asserts x`.
+pub fn type_after_assertion(
+  c: &mut Checker,
+  s: &mut FlowSearch,
+  t: Type,
+  predicate: TypePredicate,
+  call: Node
+) -> Type {
+  if c.types.predicate(predicate).is_type.exists() {
+    return narrow_by_predicate(c, s, t, predicate, call, true);
+  }
+  let is_about_this = match c.types.predicate(predicate).kind {
+    PredicateKind::AssertsThis => {
+      true
+    },
+    _ => {
+      false
+    }
+  };
+  if is_about_this {
+    return t;
+  }
+  let argument = argument_of_predicate(c, predicate, call);
+  return if argument.exists() { narrow_by_assertion(c, s, t, argument) } else { t };
+}
+
+// The type after `assert(node)`.
+fn narrow_by_assertion(c: &mut Checker, s: &mut FlowSearch, t: Type, node: Node) -> Type {
+  let inner = skip_parentheses(&c.tree, node);
+  if c.tree.is(inner, SyntaxKind::FalseKeyword) {
+    return c.unreachable_never_type;
+  }
+  let operator = binary_operator(&c.tree, inner);
+  if operator == SyntaxKind::AmpersandAmpersandToken {
+    let left = narrow_by_assertion(c, s, t, c.tree.left(inner));
+    return narrow_by_assertion(c, s, left, c.tree.right(inner));
+  }
+  if operator == SyntaxKind::BarBarToken {
+    let left = narrow_by_assertion(c, s, t, c.tree.left(inner));
+    let right = narrow_by_assertion(c, s, t, c.tree.right(inner));
+    return union_of_two(c, left, right);
+  }
+  return narrow(c, s, t, inner, true);
+}
+
+// Operators.
+
+fn narrow_by_operator(
+  c: &mut Checker,
+  s: &mut FlowSearch,
+  t: Type,
+  node: Node,
+  is_true: bool
+) -> Type {
+  let operator = binary_operator(&c.tree, node);
+  let left = c.tree.left(node);
+  let right = c.tree.right(node);
+  if operator == SyntaxKind::EqualsToken || is_logical_assignment(operator) {
+    let given = narrow(c, s, t, right, is_true);
+    return narrow_by_truth(c, s, given, left, is_true);
+  }
+  if is_equality(operator) {
+    return narrow_by_equality(c, s, t, node, is_true);
+  }
+  if operator == SyntaxKind::InstanceOfKeyword {
+    return narrow_by_class(c, s, t, node, is_true);
+  }
+  if operator == SyntaxKind::InKeyword {
+    return narrow_by_in(c, s, t, node, is_true);
+  }
+  if operator == SyntaxKind::CommaToken {
+    return narrow(c, s, t, right, is_true);
+  }
+  let is_and = operator == SyntaxKind::AmpersandAmpersandToken;
+  if !is_and && operator != SyntaxKind::BarBarToken {
+    return t;
+  }
+  let first = narrow(c, s, t, left, is_true);
+  if is_and == is_true {
+    // Both parts have that answer.
+    return narrow(c, s, first, right, is_true);
+  }
+  let second = narrow(c, s, t, right, is_true);
+  return union_of_two(c, first, second);
+}
+
+fn is_equality(operator: SyntaxKind) -> bool {
+  return is_double_equality(operator) || operator == SyntaxKind::EqualsEqualsEqualsToken || operator == SyntaxKind::ExclamationEqualsEqualsToken;
+}
+
+fn is_double_equality(operator: SyntaxKind) -> bool {
+  return operator == SyntaxKind::EqualsEqualsToken || operator == SyntaxKind::ExclamationEqualsToken;
+}
+
+fn is_inequality(operator: SyntaxKind) -> bool {
+  return operator == SyntaxKind::ExclamationEqualsToken || operator == SyntaxKind::ExclamationEqualsEqualsToken;
+}
+
+/// A comparison with `==`, `!=`, `===` or `!==`.
+struct Equality {
+  is_double: bool,
+  // Whether the values are the same.
+  is_equal: bool,
+}
+
+impl Copy for Equality {}
+
+fn narrow_by_equality(
+  c: &mut Checker,
+  s: &mut FlowSearch,
+  original: Type,
+  node: Node,
+  is_true: bool
+) -> Type {
+  let operator = binary_operator(&c.tree, node);
+  let how = Equality {
+    is_double: is_double_equality(operator),
+    is_equal: is_inequality(operator) != is_true
+  };
+  let left = place_of_value(&c.tree, c.tree.left(node));
+  let right = place_of_value(&c.tree, c.tree.right(node));
+  if c.tree.is(left, SyntaxKind::TypeOfExpression) && is_string_literal(c.tree.kind(right)) {
+    return narrow_by_typeof(c, s, original, left, right, how.is_equal);
+  }
+  if c.tree.is(right, SyntaxKind::TypeOfExpression) && is_string_literal(c.tree.kind(left)) {
+    return narrow_by_typeof(c, s, original, right, left, how.is_equal);
+  }
+  if is_same_place(c, s.reference, left) {
+    return narrow_by_value(c, original, right, how);
+  }
+  if is_same_place(c, s.reference, right) {
+    return narrow_by_value(c, original, left, how);
+  }
+  let mut t = original;
+  if c.strict_null_checks {
+    if is_in_chain_of(c, left, s.reference) {
+      t = narrow_start_of_chain(c, t, right, how);
+    } else if is_in_chain_of(c, right, s.reference) {
+      t = narrow_start_of_chain(c, t, left, how);
+    }
+  }
+  let left_access = telling_access(c, s, left, t);
+  if left_access.exists() {
+    return narrow_by_member_value(c, t, left_access, right, how);
+  }
+  let right_access = telling_access(c, s, right, t);
+  if right_access.exists() {
+    return narrow_by_member_value(c, t, right_access, left, how);
+  }
+  if is_constructor_of_reference(c, s, left) {
+    return narrow_by_constructor(c, t, right, how);
+  }
+  if is_constructor_of_reference(c, s, right) {
+    return narrow_by_constructor(c, t, left, how);
+  }
+  if is_boolean_literal(c.tree.kind(right)) && !is_access(c.tree.kind(left)) {
+    return narrow(c, s, t, left, c.tree.is(right, SyntaxKind::TrueKeyword) == how.is_equal);
+  }
+  if is_boolean_literal(c.tree.kind(left)) && !is_access(c.tree.kind(right)) {
+    return narrow(c, s, t, right, c.tree.is(left, SyntaxKind::TrueKeyword) == how.is_equal);
+  }
+  return t;
+}
+
+// `x === value`
+fn narrow_by_value(c: &mut Checker, t: Type, node: Node, how: Equality) -> Type {
+  if c.types.is(t, TYPE_ANY) {
+    return t;
+  }
+  let value = type_of_expression(c, node);
+  if c.types.is(value, TYPE_NULLABLE) {
+    if !c.strict_null_checks {
+      return t;
+    }
+    return narrowed_by_facts(c, t, facts_of_comparison(how, c.types.is(value, TYPE_NULL)));
+  }
+  if how.is_equal {
+    return type_equal_to(c, t, value, how.is_double);
+  }
+  if !is_unit_type(c, value) {
+    return t;
+  }
+  if is_uniform_union(c, t) {
+    let regular = regular_type(c, value);
+    let others = remove_type(c, t, regular);
+    if others != t {
+      return others;
+    }
+  }
+  return filter_type(
+    c,
+    t,
+    |k: &mut Checker, part: Type| {
+      return !is_unit_like_type(k, part) || !are_types_comparable(k, part, value);
+    }
+  );
+}
+
+fn facts_of_comparison(how: Equality, is_null: bool) -> i32 {
+  if how.is_double {
+    return if how.is_equal { FACTS_EQ_UNDEFINED_OR_NULL } else { FACTS_NE_UNDEFINED_OR_NULL };
+  }
+  if is_null {
+    return if how.is_equal { FACTS_EQ_NULL } else { FACTS_NE_NULL };
+  }
+  return if how.is_equal { FACTS_EQ_UNDEFINED } else { FACTS_NE_UNDEFINED };
+}
+
+fn type_equal_to(c: &mut Checker, t: Type, value: Type, is_double: bool) -> Type {
+  if !is_double {
+    if c.types.is(t, TYPE_UNKNOWN) || has_empty_object(c, t) {
+      if c.types.is(value, TYPE_PRIMITIVE | TYPE_NON_PRIMITIVE) || is_empty_anonymous(c, value) {
+        return value;
+      }
+      if c.types.is(value, TYPE_OBJECT) {
+        return c.non_primitive_type;
+      }
+    }
+    if c.types.is(value, TYPE_PRIMITIVE) && is_uniform_union(c, t) {
+      let regular = regular_type(c, value);
+      if union_covers(c, t, regular) {
+        return regular;
+      }
+    }
+  }
+  let similar = filter_type(
+    c,
+    t,
+    |k: &mut Checker, part: Type| {
+      return are_types_comparable(k, part, value) || is_double && is_equal_after_conversion(k, part, value);
+    }
+  );
+  return with_literals_of(c, similar, value);
+}
+
+fn has_empty_object(c: &mut Checker, t: Type) -> bool {
+  return some_type(
+    c,
+    t,
+    |k: &mut Checker, part: Type| {
+      return is_empty_anonymous(k, part);
+    }
+  );
+}
+
+// `1 == "1"`
+fn is_equal_after_conversion(c: &Checker, source: Type, target: Type) -> bool {
+  return c.types.is(source, TYPE_NUMBER | TYPE_STRING | TYPE_BOOLEAN_LITERAL) && c.types.is(target, TYPE_NUMBER | TYPE_STRING | TYPE_BOOLEAN);
+}
+
+/// Whether it is a union of members of only one enum, or of literals that belong to none. A value of
+/// such a union is only equal to the same type in it.
+pub fn is_uniform_union(c: &mut Checker, t: Type) -> bool {
+  if !c.types.has(t, OBJECT_PRIMITIVE_UNION) {
+    return false;
+  }
+  if !c.types.has(t, OBJECT_IS_UNIFORM_ENUM_COMPUTED) {
+    let found = if are_uniform_types(c, &parts_of(c, t)) { OBJECT_IS_UNIFORM_ENUM } else { 0 };
+    c.types.add_object_flags(t, OBJECT_IS_UNIFORM_ENUM_COMPUTED | found);
+  }
+  return c.types.has(t, OBJECT_IS_UNIFORM_ENUM);
+}
+
+fn are_uniform_types(c: &mut Checker, types: &Vec<Type>) -> bool {
+  let mut owner = Symbol::none();
+  let mut has_literal = false;
+  for t in types.iter() {
+    if c.types.is(*t, TYPE_ENUM_LIKE) {
+      let own = parent_symbol(c, c.types.symbol(*t));
+      if has_literal || owner.exists() && owner != own {
+        return false;
+      }
+      owner = own;
+    } else if c.types.is(*t, TYPE_STRING_LITERAL | TYPE_NUMBER_LITERAL) {
+      if owner.exists() {
+        return false;
+      }
+      has_literal = true;
+    }
+  }
+  return true;
+}
+
+/// Whether the union has the literal type, or the primitive type that it belongs to.
+pub fn union_covers(c: &Checker, union: Type, t: Type) -> bool {
+  let types = c.types.types_of(union);
+  if c.lists.has(types, t) {
+    return true;
+  }
+  if t == c.missing_type {
+    return c.lists.has(types, c.undefined_type);
+  }
+  if t == c.undefined_type {
+    return c.lists.has(types, c.missing_type);
+  }
+  if c.types.is(t, TYPE_STRING_LITERAL) {
+    return c.lists.has(types, c.string_type);
+  }
+  if c.types.is(t, TYPE_ENUM | TYPE_NUMBER_LITERAL) {
+    return c.lists.has(types, c.number_type);
+  }
+  return c.types.is(t, TYPE_BIGINT_LITERAL) && c.lists.has(types, c.bigint_type);
+}
+
+/// The type with `string`, `number` and `bigint` replaced by the literals of that kind in `literals`.
+pub fn with_literals_of(c: &mut Checker, t: Type, literals: Type) -> Type {
+  let has_wide = may_be(c, t, TYPE_STRING | TYPE_TEMPLATE_LITERAL | TYPE_NUMBER | TYPE_BIGINT);
+  let literal_kinds = TYPE_STRING_LITERAL | TYPE_TEMPLATE_LITERAL | TYPE_STRING_MAPPING | TYPE_NUMBER_LITERAL | TYPE_BIGINT_LITERAL;
+  if !has_wide || !may_be(c, literals, literal_kinds) {
+    return t;
+  }
+  return map_type(
+    c,
+    t,
+    |k: &mut Checker, part: Type| {
+      if k.types.is(part, TYPE_STRING) {
+        return types_of_kind(k, literals, TYPE_STRING | TYPE_STRING_LITERAL | TYPE_TEMPLATE_LITERAL | TYPE_STRING_MAPPING);
+      }
+      if is_pattern_type(k, part) && !may_be(k, literals, TYPE_STRING | TYPE_TEMPLATE_LITERAL | TYPE_STRING_MAPPING) {
+        return types_of_kind(k, literals, TYPE_STRING_LITERAL);
+      }
+      if k.types.is(part, TYPE_NUMBER) {
+        return types_of_kind(k, literals, TYPE_NUMBER | TYPE_NUMBER_LITERAL);
+      }
+      return if k.types.is(part, TYPE_BIGINT) {
+        types_of_kind(k, literals, TYPE_BIGINT | TYPE_BIGINT_LITERAL)
+      } else {
+        part
+      };
+    }
+  );
+}
+
+fn types_of_kind(c: &mut Checker, t: Type, kinds: i32) -> Type {
+  return filter_type(
+    c,
+    t,
+    |k: &mut Checker, part: Type| {
+      return k.types.is(part, kinds);
+    }
+  );
+}
+
+// `a?.b === 1` means that `a` is there.
+fn narrow_start_of_chain(c: &mut Checker, t: Type, node: Node, how: Equality) -> Type {
+  let missing = if how.is_double { TYPE_NULLABLE } else { TYPE_UNDEFINED };
+  let value = type_of_expression(c, node);
+  let says_present = if how.is_equal {
+    !has_part_of_kind(c, value, TYPE_ANY_OR_UNKNOWN | missing)
+  } else {
+    are_all_of_kind(c, value, missing)
+  };
+  return if says_present { narrowed_by_facts(c, t, FACTS_NE_UNDEFINED_OR_NULL) } else { t };
+}
+
+fn has_part_of_kind(c: &Checker, t: Type, kinds: i32) -> bool {
+  for part in parts_of(c, t).iter() {
+    if c.types.is(*part, kinds) {
+      return true;
+    }
+  }
+  return false;
+}
+
+fn are_all_of_kind(c: &Checker, t: Type, kinds: i32) -> bool {
+  for part in parts_of(c, t).iter() {
+    if !c.types.is(*part, kinds) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// `typeof x === "string"`
+fn narrow_by_typeof(
+  c: &mut Checker,
+  s: &FlowSearch,
+  t: Type,
+  node: Node,
+  literal: Node,
+  is_equal: bool
+) -> Type {
+  let word = c.tree.text(literal);
+  let place = place_of_value(&c.tree, c.tree.expression(node));
+  if is_same_place(c, s.reference, place) {
+    return narrow_by_type_word(c, t, word, is_equal);
+  }
+  let undefined = name_of(c, "undefined");
+  let mut known = t;
+  if c.strict_null_checks && is_in_chain_of(c, place, s.reference) && is_equal == (word != undefined) {
+    known = narrowed_by_facts(c, t, FACTS_NE_UNDEFINED_OR_NULL);
+  }
+  let access = telling_access(c, s, place, known);
+  if !access.exists() {
+    return known;
+  }
+  return narrow_by_member(
+    c,
+    known,
+    access,
+    |k: &mut Checker, member: Type| {
+      return narrow_by_type_word(k, member, word, is_equal);
+    }
+  );
+}
+
+fn narrow_by_type_word(c: &mut Checker, t: Type, word: Name, is_equal: bool) -> Type {
+  if is_equal {
+    return type_with_word(c, t, word);
+  }
+  let facts = facts_without_word(c, word);
+  return narrowed_by_facts(c, t, facts);
+}
+
+/// What is known about a value for which `typeof` does not give the word.
+pub fn facts_without_word(c: &Checker, word: Name) -> i32 {
+  let text = c.names.bytes(word);
+  if is_text(&text, "string") {
+    return FACTS_TYPEOF_NE_STRING;
+  }
+  if is_text(&text, "number") {
+    return FACTS_TYPEOF_NE_NUMBER;
+  }
+  if is_text(&text, "bigint") {
+    return FACTS_TYPEOF_NE_BIGINT;
+  }
+  if is_text(&text, "boolean") {
+    return FACTS_TYPEOF_NE_BOOLEAN;
+  }
+  if is_text(&text, "symbol") {
+    return FACTS_TYPEOF_NE_SYMBOL;
+  }
+  if is_text(&text, "undefined") {
+    return FACTS_NE_UNDEFINED;
+  }
+  if is_text(&text, "object") {
+    return FACTS_TYPEOF_NE_OBJECT;
+  }
+  return if is_text(&text, "function") {
+    FACTS_TYPEOF_NE_FUNCTION
+  } else {
+    FACTS_TYPEOF_NE_HOST_OBJECT
+  };
+}
+
+/// The part of the type for which `typeof` gives the word.
+pub fn type_with_word(c: &mut Checker, t: Type, word: Name) -> Type {
+  let text = c.names.bytes(word);
+  if is_text(&text, "string") {
+    return type_with_implied(c, t, c.string_type, FACTS_TYPEOF_EQ_STRING);
+  }
+  if is_text(&text, "number") {
+    return type_with_implied(c, t, c.number_type, FACTS_TYPEOF_EQ_NUMBER);
+  }
+  if is_text(&text, "bigint") {
+    return type_with_implied(c, t, c.bigint_type, FACTS_TYPEOF_EQ_BIGINT);
+  }
+  if is_text(&text, "boolean") {
+    return type_with_implied(c, t, c.boolean_type, FACTS_TYPEOF_EQ_BOOLEAN);
+  }
+  if is_text(&text, "symbol") {
+    return type_with_implied(c, t, c.symbol_type, FACTS_TYPEOF_EQ_SYMBOL);
+  }
+  if is_text(&text, "undefined") {
+    return type_with_implied(c, t, c.undefined_type, FACTS_EQ_UNDEFINED);
+  }
+  let is_object = is_text(&text, "object");
+  if c.types.is(t, TYPE_ANY) && (is_object || is_text(&text, "function")) {
+    return t;
+  }
+  if is_object {
+    let object = type_with_implied(c, t, c.non_primitive_type, FACTS_TYPEOF_EQ_OBJECT);
+    let null = type_with_implied(c, t, c.null_type, FACTS_EQ_NULL);
+    return union_of_two(c, object, null);
+  }
+  if is_text(&text, "function") {
+    return type_with_implied(c, t, c.global_function_type, FACTS_TYPEOF_EQ_FUNCTION);
+  }
+  return type_with_implied(c, t, c.non_primitive_type, FACTS_TYPEOF_EQ_HOST_OBJECT);
+}
+
+fn type_with_implied(c: &mut Checker, t: Type, implied: Type, facts: i32) -> Type {
+  return map_type(
+    c,
+    t,
+    |k: &mut Checker, part: Type| {
+      if is_type_strict_subtype_of(k, part, implied) {
+        return if has_facts(k, part, facts) { part } else { k.never_type };
+      }
+      if is_type_subtype_of(k, implied, part) {
+        return implied;
+      }
+      return if has_facts(k, part, facts) {
+        intersection_of_two(k, part, implied)
+      } else {
+        k.never_type
+      };
+    }
+  );
+}
+
+// Members that tell the types of a union apart.
+
+/// The access, or the part of a pattern, by which `node` tells something about the reference `s`: in
+/// `x.kind === "a"` that is `x.kind` for the reference `x`. None if it tells nothing.
+pub fn telling_access(c: &mut Checker, s: &FlowSearch, node: Node, t: Type) -> Node {
+  let is_union = c.types.is(s.declared, TYPE_UNION);
+  if !is_union && !c.types.is(t, TYPE_UNION) {
+    return Node::none();
+  }
+  let access = access_in_reference(c, s, node);
+  if !access.exists() {
+    return access;
+  }
+  let name = name_of_member(c, access);
+  if !name.is_known {
+    return Node::none();
+  }
+  let whole = if is_union && is_subset_of(c, t, s.declared) { s.declared } else { t };
+  return if is_discriminant(c, whole, name.name) { access } else { Node::none() };
+}
+
+fn access_in_reference(c: &mut Checker, s: &FlowSearch, node: Node) -> Node {
+  let none = Node::none();
+  let kind = c.tree.kind(s.reference);
+  let is_name = c.tree.is(node, SyntaxKind::Identifier);
+  if is_binding_pattern(kind) || is_function_value(kind) || is_object_method(&c.tree, s.reference) {
+    if !is_name {
+      return none;
+    }
+    // A name that comes from the pattern or the parameters that the search is for.
+    let used = symbol_of_identifier(c, node);
+    let declaration = c.symbols.value_declaration(exported_value(c, used));
+    let is_part = c.tree.is(declaration, SyntaxKind::BindingElement) || c.tree.is(declaration, SyntaxKind::Parameter);
+    let is_own = is_part && c.tree.parent(declaration) == s.reference;
+    let is_whole = is_own && !c.tree.initializer(declaration).exists() && !c.tree.dot_dot_dot_token(declaration).exists();
+    return if is_whole { declaration } else { none };
+  }
+  if is_access(c.tree.kind(node)) {
+    return if is_same_place(c, s.reference, c.tree.expression(node)) { node } else { none };
+  }
+  if !is_name {
+    return none;
+  }
+  // `const kind = x.kind;` and `const { kind } = x;`
+  let symbol = symbol_of_identifier(c, node);
+  if !is_constant_variable(c, symbol) {
+    return none;
+  }
+  let declaration = c.symbols.value_declaration(symbol);
+  let value = untyped_value(&c.tree, declaration);
+  if is_access(c.tree.kind(value)) && is_same_place(c, s.reference, c.tree.expression(value)) {
+    return value;
+  }
+  if !c.tree.is(declaration, SyntaxKind::BindingElement) || c.tree.initializer(declaration).exists() {
+    return none;
+  }
+  let whole = untyped_value(&c.tree, c.tree.parent(c.tree.parent(declaration)));
+  let is_place = c.tree.is(whole, SyntaxKind::Identifier) || is_access(c.tree.kind(whole));
+  return if is_place && is_same_place(c, s.reference, whole) { declaration } else { none };
+}
+
+// The value of a variable that has no type.
+fn untyped_value(tree: &Tree, declaration: Node) -> Node {
+  if !tree.is(declaration, SyntaxKind::VariableDeclaration) || tree.type_node(declaration).exists() {
+    return Node::none();
+  }
+  let value = tree.initializer(declaration);
+  return if value.exists() { skip_parentheses(tree, value) } else { value };
+}
+
+/// The types of a union whose member can be what `f` makes of the types of that member.
+pub fn narrow_by_member(
+  c: &mut Checker,
+  t: Type,
+  access: Node,
+  f: Closure2<&mut Checker, Type, Type>
+) -> Type {
+  let known = name_of_member(c, access);
+  if !known.is_known {
+    return t;
+  }
+  let name = known.name;
+  let is_chain = is_optional_chain(&c.tree, access);
+  let allows_missing = is_chain || is_access(c.tree.kind(access)) && c.tree.is(c.tree.expression(access), SyntaxKind::NonNullExpression);
+  let has_missing = c.strict_null_checks && allows_missing && may_be(c, t, TYPE_NULLABLE);
+  let present = if has_missing { type_with_facts(c, t, FACTS_NE_UNDEFINED_OR_NULL) } else { t };
+  let mut member = type_of_property(c, present, name);
+  if !member.exists() {
+    return t;
+  }
+  if has_missing && is_chain {
+    member = optional_type(c, member, false);
+  }
+  let call = f.func;
+  let narrowed = call(f.env, c, member);
+  let is_never = c.types.is(narrowed, TYPE_NEVER);
+  return filter_type(
+    c,
+    t,
+    |k: &mut Checker, part: Type| {
+      if is_never {
+        return false;
+      }
+      let own = type_of_member_or_index(k, part, name);
+      let member_type = if own.exists() { own } else { k.unknown_type };
+      return !k.types.is(member_type, TYPE_NEVER) && are_types_comparable(k, narrowed, member_type);
+    }
+  );
+}
+
+fn type_of_member_or_index(c: &mut Checker, t: Type, name: Name) -> Type {
+  let own = type_of_property(c, t, name);
+  if own.exists() {
+    return own;
+  }
+  let info = info_for_name(c, t, name);
+  if !info.exists() {
+    return own;
+  }
+  let value = c.types.info(info).value;
+  return optional_type(c, value, true);
+}
+
+// `x.kind === "a"`
+fn narrow_by_member_value(
+  c: &mut Checker,
+  t: Type,
+  access: Node,
+  value: Node,
+  how: Equality
+) -> Type {
+  if !how.is_double && c.types.is(t, TYPE_UNION) {
+    let key = key_property_name(c, t);
+    let name = if key == Name::empty() { KnownName::none() } else { name_of_member(c, access) };
+    if name.is_known && name.name == key {
+      let wanted = type_of_expression(c, value);
+      let candidate = type_with_key(c, t, wanted);
+      if candidate.exists() {
+        if how.is_equal {
+          return candidate;
+        }
+        let own = type_of_property(c, candidate, key);
+        return if own.exists() && is_unit_type(c, own) { remove_type(c, t, candidate) } else { t };
+      }
+    }
+  }
+  return narrow_by_member(
+    c,
+    t,
+    access,
+    |k: &mut Checker, member: Type| {
+      return narrow_by_value(k, member, value, how);
+    }
+  );
+}
+
+// Classes.
+
+// `x.constructor`
+fn is_constructor_of_reference(c: &mut Checker, s: &FlowSearch, node: Node) -> bool {
+  let kind = c.tree.kind(node);
+  if !is_access(kind) {
+    return false;
+  }
+  let is_element = kind == SyntaxKind::ElementAccessExpression;
+  let name = if is_element { c.tree.argument_expression(node) } else { c.tree.name(node) };
+  if is_element && !is_string_literal(c.tree.kind(name)) {
+    return false;
+  }
+  let word = name_of(c, "constructor");
+  return c.tree.text(name) == word && is_same_place(c, s.reference, c.tree.expression(node));
+}
+
+fn narrow_by_constructor(c: &mut Checker, t: Type, node: Node, how: Equality) -> Type {
+  if !how.is_equal {
+    return t;
+  }
+  let class = type_of_expression(c, node);
+  if !is_function_type(c, class) && !is_constructor_type(c, class) {
+    return t;
+  }
+  let word = name_of(c, "prototype");
+  let instance = type_of_property(c, class, word);
+  if !instance.exists() || c.types.is(instance, TYPE_ANY) || instance == c.global_object_type || instance == c.global_function_type {
+    return t;
+  }
+  if c.types.is(t, TYPE_ANY) {
+    return instance;
+  }
+  return filter_type(
+    c,
+    t,
+    |k: &mut Checker, part: Type| {
+      if k.types.is_object(part, OBJECT_CLASS) || k.types.is_object(instance, OBJECT_CLASS) {
+        return k.types.symbol(part) == k.types.symbol(instance);
+      }
+      return is_type_subtype_of(k, part, instance);
+    }
+  );
+}
+
+pub fn is_function_type(c: &mut Checker, t: Type) -> bool {
+  if !c.types.is(t, TYPE_OBJECT) {
+    return false;
+  }
+  let signatures = signatures_of_type(c, t, false);
+  return !c.signature_lists.is_empty(signatures);
+}
+
+// `x instanceof A`
+fn narrow_by_class(c: &mut Checker, s: &FlowSearch, t: Type, node: Node, is_true: bool) -> Type {
+  let left = place_of_value(&c.tree, c.tree.left(node));
+  if !is_same_place(c, s.reference, left) {
+    let is_present = is_true && c.strict_null_checks && is_in_chain_of(c, left, s.reference);
+    return if is_present { narrowed_by_facts(c, t, FACTS_NE_UNDEFINED_OR_NULL) } else { t };
+  }
+  let class = type_of_expression(c, c.tree.right(node));
+  let object = c.global_object_type;
+  let function = c.global_function_type;
+  if !is_derived_from(c, class, object) {
+    return t;
+  }
+  // The class can have its own function `[Symbol.hasInstance]`.
+  let signature = effects_signature(c, node);
+  let predicate = if signature.exists() {
+    predicate_of(c, signature)
+  } else {
+    TypePredicate::none()
+  };
+  if predicate.exists() && c.types.predicate(predicate).parameter == 0 && is_plain_predicate(c, predicate) {
+    let wanted = c.types.predicate(predicate).is_type;
+    return narrowed_type(c, t, wanted, is_true, true);
+  }
+  if !is_derived_from(c, class, function) {
+    return t;
+  }
+  let instance = map_type(
+    c,
+    class,
+    |k: &mut Checker, part: Type| {
+      return instance_type(k, part);
+    }
+  );
+  if c.types.is(t, TYPE_ANY) && (instance == object || instance == function) {
+    return t;
+  }
+  if !is_true && (!c.types.is(instance, TYPE_OBJECT) || is_empty_anonymous(c, instance)) {
+    return t;
+  }
+  return narrowed_type(c, t, instance, is_true, true);
+}
+
+fn is_plain_predicate(c: &Checker, predicate: TypePredicate) -> bool {
+  return match c.types.predicate(predicate).kind {
+    PredicateKind::Identifier => {
+      true
+    },
+    _ => {
+      false
+    }
+  };
+}
+
+// The type of what `new` makes with the constructor.
+fn instance_type(c: &mut Checker, class: Type) -> Type {
+  let word = name_of(c, "prototype");
+  let prototype = type_of_property(c, class, word);
+  if prototype.exists() && !c.types.is(prototype, TYPE_ANY) {
+    return prototype;
+  }
+  let signatures = signatures_of_type(c, class, true);
+  if c.signature_lists.is_empty(signatures) {
+    return c.empty_object_type;
+  }
+  let mut results = Vec<Type>::new();
+  for signature in c.signature_lists.elements(signatures).iter() {
+    let erased = erased_signature(c, *signature);
+    results.push(return_type_of(c, erased));
+  }
+  return union_type(c, &results);
+}
+
+// `"a" in x` and `#a in x`
+fn narrow_by_in(c: &mut Checker, s: &FlowSearch, t: Type, node: Node, is_true: bool) -> Type {
+  let left = c.tree.left(node);
+  let object = place_of_value(&c.tree, c.tree.right(node));
+  if c.tree.is(left, SyntaxKind::PrivateIdentifier) {
+    return if is_same_place(c, s.reference, object) {
+      narrow_by_private_name(c, t, left, is_true)
+    } else {
+      t
+    };
+  }
+  if contains_missing_type(c, t) && is_access(c.tree.kind(s.reference)) && is_same_place(c, c.tree.expression(s.reference), object) {
+    let key = type_of_expression(c, left);
+    let name = if can_name_property(c, key) {
+      name_of_member(c, s.reference)
+    } else {
+      KnownName::none()
+    };
+    if name.is_known && name.name == property_name_of(c, key) {
+      return type_by_existence(c, t, is_true);
+    }
+  }
+  if !is_same_place(c, s.reference, object) {
+    return t;
+  }
+  let key = type_of_expression(c, left);
+  return if can_name_property(c, key) { narrow_by_property(c, t, key, is_true) } else { t };
+}
+
+fn narrow_by_private_name(c: &mut Checker, t: Type, name: Node, is_true: bool) -> Type {
+  let symbol = symbol_of_private_name(c, name);
+  if !symbol.exists() {
+    return t;
+  }
+  let class = c.symbols.parent(symbol);
+  let is_of_class = is_static(&c.tree, c.symbols.value_declaration(symbol));
+  let wanted = if is_of_class {
+    type_of_symbol(c, class)
+  } else {
+    declared_type_of_symbol(c, class)
+  };
+  return narrowed_type(c, t, wanted, is_true, true);
+}
+
+fn narrow_by_property(c: &mut Checker, t: Type, key: Type, is_true: bool) -> Type {
+  let name = property_name_of(c, key);
+  let is_known = some_type(
+    c,
+    t,
+    |k: &mut Checker, part: Type| {
+      return can_have_property(k, part, name, true);
+    }
+  );
+  if is_known {
+    return filter_type(
+      c,
+      t,
+      |k: &mut Checker, part: Type| {
+        return can_have_property(k, part, name, is_true);
+      }
+    );
+  }
+  if !is_true {
+    return t;
+  }
+  let record = needed_alias(c, "Record", 2);
+  if !record.exists() {
+    return t;
+  }
+  let unknown = c.unknown_type;
+  let added = alias_instance(c, record, &both_types(key, unknown), TypeAlias::none());
+  return intersection_of_two(c, t, added);
+}
+
+fn can_have_property(c: &mut Checker, t: Type, name: Name, is_true: bool) -> bool {
+  let property = property_of_type(c, t, name);
+  if property.exists() {
+    return is_true || c.symbols.has_flag(property, SYMBOL_OPTIONAL) || made_flags(c, property) & MADE_PARTIAL != 0;
+  }
+  let info = info_for_name(c, t, name);
+  return info.exists() || !is_true;
+}
+
+// Types.
+
+/// What is left of `t` when the value is of the type `wanted`, or when it is not. For classes `is_derived`
+/// asks for one that extends the other, not only for one with the same members.
+pub fn narrowed_type(
+  c: &mut Checker,
+  t: Type,
+  wanted: Type,
+  is_true: bool,
+  is_derived: bool
+) -> Type {
+  if !c.types.is(t, TYPE_UNION) {
+    return find_narrowed_type(c, t, wanted, is_true, is_derived);
+  }
+  let how = (if is_true { 1 } else { 0 }) + if is_derived {
+    2
+  } else {
+    0
+  };
+  let key = key3(CACHED_NARROWED, t.number(), wanted.number(), how);
+  let known = c.cache.get(key);
+  if known.exists() {
+    return known;
+  }
+  let found = find_narrowed_type(c, t, wanted, is_true, is_derived);
+  c.cache.put(key, found);
+  return found;
+}
+
+fn find_narrowed_type(
+  c: &mut Checker,
+  t: Type,
+  wanted: Type,
+  is_true: bool,
+  is_derived: bool
+) -> Type {
+  if !is_true {
+    return type_without(c, t, wanted, is_derived);
+  }
+  if t == wanted || c.types.is(t, TYPE_ANY_OR_UNKNOWN) {
+    return wanted;
+  }
+  let key = if c.types.is(t, TYPE_UNION) { key_property_name(c, t) } else { Name::empty() };
+  let narrowed = map_type(
+    c,
+    wanted,
+    |k: &mut Checker, part: Type| {
+      return narrowed_to_one(k, t, part, key, is_derived);
+    }
+  );
+  if !c.types.is(narrowed, TYPE_NEVER) {
+    return narrowed;
+  }
+  if is_type_subtype_of(c, wanted, t) {
+    return wanted;
+  }
+  if is_type_assignable_to(c, t, wanted) {
+    return t;
+  }
+  if is_type_assignable_to(c, wanted, t) {
+    return wanted;
+  }
+  return intersection_of_two(c, t, wanted);
+}
+
+fn type_without(c: &mut Checker, t: Type, wanted: Type, is_derived: bool) -> Type {
+  if t == wanted {
+    return c.never_type;
+  }
+  if is_derived {
+    return filter_type(
+      c,
+      t,
+      |k: &mut Checker, part: Type| {
+        return !is_derived_from(k, part, wanted);
+      }
+    );
+  }
+  let whole = if c.types.is(t, TYPE_UNKNOWN) { c.unknown_union_type } else { t };
+  let removed = narrowed_type(c, whole, wanted, true, false);
+  let rest = filter_type(
+    c,
+    whole,
+    |k: &mut Checker, part: Type| {
+      return !is_subset_of(k, part, removed);
+    }
+  );
+  return if rest == c.unknown_union_type { c.unknown_type } else { rest };
+}
+
+// The types of `t` that are a `wanted`, or that a `wanted` can be.
+fn narrowed_to_one(c: &mut Checker, t: Type, wanted: Type, key: Name, is_derived: bool) -> Type {
+  let mut similar = t;
+  if key != Name::empty() {
+    let own = type_of_property(c, wanted, key);
+    let found = if own.exists() { type_with_key(c, t, own) } else { own };
+    if found.exists() {
+      similar = found;
+    }
+  }
+  let related = map_type(
+    c,
+    similar,
+    |k: &mut Checker, part: Type| {
+      return if is_derived {
+        more_derived_of(k, part, wanted)
+      } else {
+        smaller_of(k, part, wanted)
+      };
+    }
+  );
+  if !c.types.is(related, TYPE_NEVER) {
+    return related;
+  }
+  // A type parameter can be a type that fits to its constraint.
+  return map_type(
+    c,
+    t,
+    |k: &mut Checker, part: Type| {
+      if !may_be(k, part, TYPE_INSTANTIABLE) {
+        return k.never_type;
+      }
+      let known = base_constraint_of(k, part);
+      let constraint = if known.exists() { known } else { k.unknown_type };
+      let fits = if is_derived {
+        is_derived_from(k, wanted, constraint)
+      } else {
+        is_type_subtype_of(k, wanted, constraint)
+      };
+      return if fits { intersection_of_two(k, part, wanted) } else { k.never_type };
+    }
+  );
+}
+
+fn more_derived_of(c: &mut Checker, t: Type, wanted: Type) -> Type {
+  if is_derived_from(c, t, wanted) {
+    return t;
+  }
+  return if is_derived_from(c, wanted, t) { wanted } else { c.never_type };
+}
+
+fn smaller_of(c: &mut Checker, t: Type, wanted: Type) -> Type {
+  if is_type_strict_subtype_of(c, t, wanted) {
+    return t;
+  }
+  if is_type_strict_subtype_of(c, wanted, t) {
+    return wanted;
+  }
+  if is_type_subtype_of(c, t, wanted) {
+    return t;
+  }
+  return if is_type_subtype_of(c, wanted, t) { wanted } else { c.never_type };
+}

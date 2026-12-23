@@ -1,0 +1,489 @@
+// Reads the `.tsbuildinfo` file of an earlier run.
+import core::option;
+import std::vec;
+import tsvx::diagnostics::diagnostic;
+import tsvx::diagnostics::messages;
+import tsvx::files::path;
+import tsvx::incremental::build_state;
+import tsvx::incremental::changed_options;
+import tsvx::incremental::output_work;
+import tsvx::incremental::write_state;
+import tsvx::options::compiler_options;
+import tsvx::options::option_table;
+import tsvx::options::settings;
+import tsvx::syntax::json_file;
+import tsvx::syntax::kind;
+import tsvx::syntax::source_file;
+import tsvx::syntax::tree;
+import tsvx::text::bytes;
+import tsvx::text::number;
+import tsvx::text::strict_json;
+
+/// A file that the user named, in the last run.
+pub struct EarlierRoot {
+  pub path: Vec<u8>,
+  // The file that was read. It is a declaration file when `path` is in another project.
+  pub read_path: Vec<u8>,
+  // The hash of its text, or empty when the file does not have it.
+  pub version: Vec<u8>,
+}
+
+pub struct EarlierRun {
+  pub state: BuildState,
+  // Whether the file has the whole state, and not only whether there were errors.
+  pub is_whole: bool,
+  // The version of the compiler that wrote it, and whether that is this one.
+  pub version: Vec<u8>,
+  pub has_same_version: bool,
+  // Whether this run can start with it.
+  pub is_usable: bool,
+  pub roots: Vec<EarlierRoot>,
+}
+
+struct StateReader {
+  json: SourceFile,
+  root: Node,
+  // The folder of the file.
+  folder: Vec<u8>,
+  // Where the files of the library are.
+  library_folder: Vec<u8>,
+}
+
+/// What a `.tsbuildinfo` file says, or nothing when it is not one.
+pub fn read_state(text: &Vec<u8>, path: &Vec<u8>, library_folder: &Vec<u8>) -> Option<EarlierRun> {
+  if !is_strict_json(text) {
+    return Option<EarlierRun>::None;
+  }
+  let json = parse_json_file(text);
+  let root = json_root(&json);
+  if !is_json_object(&json, root) {
+    return Option<EarlierRun>::None;
+  }
+  let r = StateReader {
+    json: json,
+    root: root,
+    folder: folder_of(path),
+    library_folder: copy_bytes(library_folder)
+  };
+  let mut state = BuildState::new(&r.settings());
+  state.has_errors = r.has_flag("errors");
+  state.has_type_errors = r.has_flag("semanticErrors");
+  state.is_check_pending = r.has_flag("checkPending");
+  state.packages = r.paths("packageJsons");
+  state.missing_packages = r.paths("missingPackageJsons");
+  let latest = r.text(r.field("latestChangedDtsFile"));
+  if !latest.is_empty() {
+    state.latest_declaration = absolute(&latest, &r.folder);
+  }
+  let names = r.elements(r.field("fileNames"));
+  let is_whole = !names.is_empty();
+  for i in 0..names.len() {
+    let _number = state.add_path(&r.path_of(&r.text(names[i])));
+  }
+  let is_right = !is_whole || state.paths.len() == names.len() && r.read_files(&mut state);
+  let version = r.text(r.field("version"));
+  let has_version = version == version_of_language();
+  let roots = r.roots(&state);
+  return Option<EarlierRun>::Some(EarlierRun {
+    state: state,
+    is_whole: is_whole,
+    version: version,
+    has_same_version: has_version,
+    is_usable: has_version && is_right,
+    roots: roots
+  });
+}
+
+impl StateReader {
+  fn field(self: &StateReader, name: *const i8) -> Node {
+    return json_field(&self.json, self.root, name);
+  }
+
+  fn text(self: &StateReader, value: Node) -> Vec<u8> {
+    return if is_json_text(&self.json, value) {
+      json_text(&self.json, value)
+    } else {
+      Vec<u8>::new()
+    };
+  }
+
+  fn is_true(self: &StateReader, value: Node) -> bool {
+    return self.json.tree.is(value, SyntaxKind::TrueKeyword);
+  }
+
+  fn has_flag(self: &StateReader, name: *const i8) -> bool {
+    return self.is_true(self.field(name));
+  }
+
+  fn number(self: &StateReader, value: Node) -> i32 {
+    if !self.json.tree.is(value, SyntaxKind::NumericLiteral) {
+      return 0;
+    }
+    let text = json_text(&self.json, value);
+    return number_from_text(&text, 0, text.len()) as i32;
+  }
+
+  fn is_list(self: &StateReader, value: Node) -> bool {
+    return is_json_array(&self.json, value);
+  }
+
+  fn elements(self: &StateReader, value: Node) -> Vec<Node> {
+    let mut list = Vec<Node>::new();
+    if self.is_list(value) {
+      for element in self.json.tree.items(self.json.tree.elements(value)) {
+        list.push(element);
+      }
+    }
+    return list;
+  }
+
+  fn texts(self: &StateReader, value: Node) -> Vec<Vec<u8>> {
+    let elements = self.elements(value);
+    let mut texts = Vec<Vec<u8>>::with_capacity(elements.len());
+    for i in 0..elements.len() {
+      texts.push(self.text(elements[i]));
+    }
+    return texts;
+  }
+
+  fn paths(self: &StateReader, name: *const i8) -> Vec<Vec<u8>> {
+    return self.absolute_paths(self.field(name));
+  }
+
+  fn absolute_paths(self: &StateReader, value: Node) -> Vec<Vec<u8>> {
+    let texts = self.texts(value);
+    let mut paths = Vec<Vec<u8>>::with_capacity(texts.len());
+    for i in 0..texts.len() {
+      paths.push(absolute(texts.get_ref(i), &self.folder));
+    }
+    return paths;
+  }
+
+  /// The path of a file in the list. The files of the library only have their names there.
+  fn path_of(self: &StateReader, name: &Vec<u8>) -> Vec<u8> {
+    let is_library = !is_dotted(name) && !is_rooted(name);
+    return absolute(name, if is_library { &self.library_folder } else { &self.folder });
+  }
+
+  /// The files that the user named.
+  fn roots(self: &StateReader, state: &BuildState) -> Vec<EarlierRoot> {
+    let values = self.elements(self.field("root"));
+    let mut roots = Vec<EarlierRoot>::new();
+    for i in 0..values.len() {
+      let value = values[i];
+      if is_json_text(&self.json, value) {
+        let path = absolute(&self.text(value), &self.folder);
+        roots.push(EarlierRoot {
+          path: copy_bytes(&path),
+          read_path: path,
+          version: Vec<u8>::new()
+        });
+        continue;
+      }
+      let ends = self.elements(value);
+      let start = if ends.len() == 2 { self.number(ends[0]) } else { self.number(value) };
+      let end = if ends.len() == 2 { self.number(ends[1]) } else { start };
+      for number in start..end + 1 {
+        if number >= 1 && number <= state.files.len() {
+          let path = state.paths.get_ref(number - 1);
+          let other = self.named_as(state, number);
+          let named = if other.is_empty() { copy_bytes(path) } else { other };
+          roots.push(EarlierRoot {
+            path: named,
+            read_path: copy_bytes(path),
+            version: copy_bytes(&state.files.get_ref(number - 1).version)
+          });
+        }
+      }
+    }
+    return roots;
+  }
+
+  /// The source file that the user named to have the file with this number read, or nothing when it is the same.
+  fn named_as(self: &StateReader, state: &BuildState, number: i32) -> Vec<u8> {
+    let pairs = self.elements(self.field("resolvedRoot"));
+    for i in 0..pairs.len() {
+      let ends = self.elements(pairs[i]);
+      if ends.len() == 2 && self.number(ends[0]) == number {
+        let source = self.number(ends[1]);
+        if source >= 1 && source <= state.paths.len() {
+          return copy_bytes(state.paths.get_ref(source - 1));
+        }
+      }
+    }
+    return Vec<u8>::new();
+  }
+
+  fn settings(self: &StateReader) -> Settings {
+    let mut settings = Settings::new();
+    let object = self.field("options");
+    if !is_json_object(&self.json, object) {
+      return settings;
+    }
+    let table = all_options();
+    let options = kept_options();
+    for i in 0..options.len() {
+      let option = options[i];
+      let value = json_property(&self.json, object, &table.get_ref(option).name);
+      if !value.exists() {
+        continue;
+      }
+      match table.get_ref(option).kind {
+        OptionKind::Flag => {
+          settings.set_flag(option, self.is_true(value));
+        },
+        OptionKind::Number => {
+          settings.set_number(option, self.number(value));
+        },
+        OptionKind::Choice => {
+          settings.set_number(option, choice_from_kept(option, self.number(value)));
+        },
+        OptionKind::Text => {
+          settings.set_text(option, self.text(value));
+        },
+        OptionKind::Path => {
+          settings.set_text(option, absolute(&self.text(value), &self.folder));
+        },
+        OptionKind::Paths => {
+          settings.set_texts(option, self.absolute_paths(value));
+        },
+        OptionKind::Object => {
+          let folder = self.text(json_field(&self.json, object, "pathsBasePath"));
+          let place = if folder.is_empty() { folder } else { absolute(&folder, &self.folder) };
+          settings.set_paths(self.path_mappings(value), place);
+        },
+        _ => {
+          settings.set_texts(option, self.texts(value));
+        }
+      }
+    }
+    return settings;
+  }
+
+  fn path_mappings(self: &StateReader, object: Node) -> Vec<PathMapping> {
+    let mut mappings = Vec<PathMapping>::new();
+    if !is_json_object(&self.json, object) {
+      return mappings;
+    }
+    for property in self.json.tree.items(self.json.tree.properties(object)) {
+      mappings.push(PathMapping {
+        pattern: json_key(&self.json, property),
+        targets: self.texts(self.json.tree.initializer(property))
+      });
+    }
+    return mappings;
+  }
+
+  /// Reads all about the files. Says whether it fits together.
+  fn read_files(self: &StateReader, state: &mut BuildState) -> bool {
+    let infos = self.elements(self.field("fileInfos"));
+    if infos.len() > state.paths.len() {
+      return false;
+    }
+    let is_composite = state.settings.is_on(OPTION_COMPOSITE);
+    for i in 0..infos.len() {
+      let mut file = self.file(infos[i]);
+      file.is_checked = true;
+      if is_composite {
+        file.written = WrittenDeclaration::of(copy_bytes(&file.signature));
+      }
+      state.files.push(file);
+    }
+    return self.read_uses(state) && self.read_changes(state) && self.read_all_errors(state) && self.read_work(state) && self.read_written(state);
+  }
+
+  fn file(self: &StateReader, info: Node) -> FileState {
+    if is_json_text(&self.json, info) {
+      let mut file = FileState::new(self.text(info));
+      file.signature = copy_bytes(&file.version);
+      file.format = MODULE_COMMONJS;
+      return file;
+    }
+    let mut file = FileState::new(self.text(json_field(&self.json, info, "version")));
+    if !self.is_true(json_field(&self.json, info, "noSignature")) {
+      let signature = self.text(json_field(&self.json, info, "signature"));
+      let known = if signature.is_empty() { copy_bytes(&file.version) } else { signature };
+      file.signature = known;
+    }
+    file.is_global = self.is_true(json_field(&self.json, info, "affectsGlobalScope"));
+    file.format = self.number(json_field(&self.json, info, "impliedNodeFormat"));
+    return file;
+  }
+
+  /// The place of a file from its number in the JSON, or -1.
+  fn file_at(self: &StateReader, state: &BuildState, value: Node) -> i32 {
+    let number = self.number(value);
+    return if number <= state.files.len() { number - 1 } else { -1 };
+  }
+
+  fn read_uses(self: &StateReader, state: &mut BuildState) -> bool {
+    let lists = self.elements(self.field("fileIdsList"));
+    let entries = self.elements(self.field("referencedMap"));
+    for i in 0..entries.len() {
+      let parts = self.elements(entries[i]);
+      if parts.len() != 2 {
+        return false;
+      }
+      let file = self.file_at(state, parts[0]);
+      let list = self.number(parts[1]) - 1;
+      if file < 0 || list < 0 || list >= lists.len() {
+        return false;
+      }
+      let numbers = self.elements(lists[list]);
+      let mut uses = Vec<i32>::with_capacity(numbers.len());
+      for j in 0..numbers.len() {
+        let number = self.number(numbers[j]) - 1;
+        if number < 0 || number >= state.paths.len() {
+          return false;
+        }
+        uses.push(number);
+      }
+      state.files[file].uses = uses;
+    }
+    return true;
+  }
+
+  fn read_changes(self: &StateReader, state: &mut BuildState) -> bool {
+    let changes = self.elements(self.field("changeFileSet"));
+    for i in 0..changes.len() {
+      let file = self.file_at(state, changes[i]);
+      if file < 0 {
+        return false;
+      }
+      state.files[file].is_changed = true;
+      state.files[file].is_checked = false;
+    }
+    return true;
+  }
+
+  fn read_all_errors(self: &StateReader, state: &mut BuildState) -> bool {
+    let entries = self.elements(self.field("semanticDiagnosticsPerFile"));
+    for i in 0..entries.len() {
+      if !self.is_list(entries[i]) {
+        let unchecked = self.file_at(state, entries[i]);
+        if unchecked < 0 {
+          return false;
+        }
+        state.files[unchecked].is_checked = false;
+        continue;
+      }
+      let parts = self.elements(entries[i]);
+      let file = if parts.len() == 2 { self.file_at(state, parts[0]) } else { -1 };
+      if file < 0 {
+        return false;
+      }
+      let errors = self.errors(state, file, parts[1]);
+      state.files[file].errors = errors;
+      state.files[file].is_checked = true;
+    }
+    let others = self.elements(self.field("emitDiagnosticsPerFile"));
+    for i in 0..others.len() {
+      let parts = self.elements(others[i]);
+      let file = if parts.len() == 2 { self.file_at(state, parts[0]) } else { -1 };
+      if file < 0 {
+        return false;
+      }
+      let errors = self.errors(state, file, parts[1]);
+      state.files[file].declaration_errors = errors;
+    }
+    return true;
+  }
+
+  fn errors(self: &StateReader, state: &BuildState, file: i32, list: Node) -> Vec<Diagnostic> {
+    let values = self.elements(list);
+    let mut errors = Vec<Diagnostic>::with_capacity(values.len());
+    for i in 0..values.len() {
+      let value = values[i];
+      match Message::with_code(self.number(json_field(&self.json, value, "code"))) {
+        Option::Some(message) => {
+          errors.push(self.error(state, file, value, message));
+        },
+        Option::None => {}
+      }
+    }
+    return errors;
+  }
+
+  fn error(
+    self: &StateReader,
+    state: &BuildState,
+    file: i32,
+    value: Node,
+    message: Message
+  ) -> Diagnostic {
+    let other = self.number(json_field(&self.json, value, "file"));
+    let place = if other >= 1 && other <= state.paths.len() {
+      other - 1
+    } else if self.is_true(json_field(&self.json, value, "noFile")) {
+      NO_FILE
+    } else {
+      file
+    };
+    let start = self.number(json_field(&self.json, value, "pos"));
+    let end = self.number(json_field(&self.json, value, "end"));
+    let arguments = self.texts(json_field(&self.json, value, "messageArgs"));
+    let mut error = Diagnostic::at(place, message, start, end - start, arguments);
+    let details = self.errors(state, file, json_field(&self.json, value, "messageChain"));
+    for i in 0..details.len() {
+      error.explain(details.get_ref(i).copy());
+    }
+    error.set_related(self.errors(state, file, json_field(&self.json, value, "relatedInformation")));
+    let advice = json_field(&self.json, value, "repopulateInfo");
+    if advice.exists() {
+      error.advice = Option<ModuleAdvice>::Some(ModuleAdvice {
+        module: self.text(json_field(&self.json, advice, "moduleReference")),
+        mode: self.number(json_field(&self.json, advice, "mode")),
+        package: self.text(json_field(&self.json, advice, "packageName"))
+      });
+    }
+    return error;
+  }
+
+  fn read_work(self: &StateReader, state: &mut BuildState) -> bool {
+    let whole = work_of(&state.settings);
+    let entries = self.elements(self.field("affectedFilesPendingEmit"));
+    for i in 0..entries.len() {
+      let parts = self.elements(entries[i]);
+      let file = self.file_at(state, if parts.is_empty() { entries[i] } else { parts[0] });
+      if file < 0 {
+        return false;
+      }
+      state.files[file].work = if parts.is_empty() {
+        whole
+      } else if parts.len() == 1 {
+        WORK_DECLARATION_WITHOUT_MAP
+      } else {
+        self.number(parts[1])
+      };
+    }
+    return true;
+  }
+
+  fn read_written(self: &StateReader, state: &mut BuildState) -> bool {
+    let entries = self.elements(self.field("emitSignatures"));
+    for i in 0..entries.len() {
+      let parts = self.elements(entries[i]);
+      let file = self.file_at(state, if parts.is_empty() { entries[i] } else { parts[0] });
+      if file < 0 || parts.len() == 1 {
+        return false;
+      }
+      if parts.is_empty() {
+        state.files[file].written = WrittenDeclaration::none();
+      } else if self.is_list(parts[1]) {
+        let hashes = self.texts(parts[1]);
+        let hash = if hashes.is_empty() {
+          copy_bytes(&state.files.get_ref(file).written.hash)
+        } else {
+          copy_bytes(hashes.get_ref(0))
+        };
+        state.files[file].written = WrittenDeclaration { hash: hash, has_other_map: true };
+      } else {
+        state.files[file].written = WrittenDeclaration {
+          hash: self.text(parts[1]),
+          has_other_map: false
+        };
+      }
+    }
+    return true;
+  }
+}

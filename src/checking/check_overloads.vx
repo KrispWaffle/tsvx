@@ -1,0 +1,440 @@
+// Checks whether all declarations of a function or method fit together: its overloads and the one with
+// the code.
+import std::vec;
+import tsvx::binding::binder;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::constraints;
+import tsvx::checking::declared_types;
+import tsvx::checking::each_type;
+import tsvx::checking::late_members;
+import tsvx::checking::object_literals;
+import tsvx::checking::related_signatures;
+import tsvx::checking::relations;
+import tsvx::checking::signature_instances;
+import tsvx::checking::signatures;
+import tsvx::checking::type_nodes;
+import tsvx::checking::type_references;
+import tsvx::checking::type_text;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::declarations;
+import tsvx::syntax::decorators;
+import tsvx::syntax::kind;
+import tsvx::syntax::known_names;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::text::bytes;
+import tsvx::text::names;
+import tsvx::types::cache;
+import tsvx::types::numbers;
+
+/// The declarations of one function.
+struct Overloads {
+  // All declarations of the symbol, also those that are not functions.
+  all: Vec<Node>,
+  functions: Vec<Node>,
+  // The first one with code.
+  implementation: Node,
+  has_overload: bool,
+  has_second_implementation: bool,
+  // The last one that is not only a type.
+  last: Node,
+}
+
+/// Checks all declarations of a function, method or constructor. It does so only once for each symbol.
+pub fn check_overloads(c: &mut Checker, symbol: Symbol) -> void {
+  let key = key1(CHECKED_OVERLOADS, symbol.index());
+  if c.cache.has(key) {
+    return;
+  }
+  c.cache.put_number(key, 1);
+  let is_constructor = c.symbols.has_flag(symbol, SYMBOL_CONSTRUCTOR);
+  let found = collect_overloads(c, symbol, is_constructor);
+  if found.has_second_implementation {
+    for node in found.functions.iter() {
+      if is_constructor {
+        error(c, *node, Message::Multiple_constructor_implementations_are_not_allowed);
+      } else {
+        error(c, name_or_node(&c.tree, *node), Message::Duplicate_function_implementation);
+      }
+    }
+  }
+  if !is_constructor && c.symbols.has_flag(symbol, SYMBOL_FUNCTION) && has_real_class(&c.tree, &found.all) {
+    report_class_with_function(c, symbol, &found.all);
+  }
+  let last = found.last;
+  if last.exists() && !c.tree.body(last).exists() && !has_modifier(&c.tree, last, MODIFIER_ABSTRACT) && !has_question(&c.tree, last) {
+    report_missing_implementation(c, last, is_constructor);
+  }
+  if !found.has_overload {
+    return;
+  }
+  check_same_modifiers(c, &found);
+  check_same_question(c, &found);
+  if found.implementation.exists() {
+    check_implementation_fits(c, symbol, found.implementation);
+  }
+}
+
+fn name_or_node(tree: &Tree, node: Node) -> Node {
+  let name = name_of_declaration(tree, node);
+  return if name.exists() { name } else { node };
+}
+
+fn collect_overloads(c: &mut Checker, symbol: Symbol, is_constructor: bool) -> Overloads {
+  let mut found = Overloads {
+    all: c.symbols.all_declarations(symbol),
+    functions: Vec<Node>::new(),
+    implementation: Node::none(),
+    has_overload: false,
+    has_second_implementation: false,
+    last: Node::none(),
+  };
+  let mut previous = Node::none();
+  for node in c.symbols.all_declarations(symbol).iter() {
+    let kind = c.tree.kind(*node);
+    let parent = c.tree.parent(*node);
+    let is_in_type = c.tree.is(parent, SyntaxKind::InterfaceDeclaration) || c.tree.is(parent, SyntaxKind::TypeLiteral);
+    let is_only_type = is_in_type || c.tree.has_flag(*node, NODE_AMBIENT);
+    if is_only_type {
+      previous = Node::none();
+    }
+    let is_method = kind == SyntaxKind::MethodDeclaration || kind == SyntaxKind::MethodSignature;
+    if !is_method && kind != SyntaxKind::FunctionDeclaration && kind != SyntaxKind::Constructor {
+      continue;
+    }
+    found.functions.push(*node);
+    let has_code = has_body(&c.tree, *node);
+    if has_code && found.implementation.exists() {
+      found.has_second_implementation = true;
+    } else if previous.exists() && c.tree.parent(previous) == parent && c.tree.end(previous) != c.tree.start(*node) && !c.tree.has_flag(previous, NODE_REPARSED) {
+      report_missing_implementation(c, previous, is_constructor);
+    }
+    if !has_code {
+      found.has_overload = true;
+    } else if !found.implementation.exists() {
+      let first = *node;
+      found.implementation = first;
+    }
+    previous = *node;
+    if !is_only_type {
+      let latest = *node;
+      found.last = latest;
+    }
+  }
+  return found;
+}
+
+fn has_real_class(tree: &Tree, nodes: &Vec<Node>) -> bool {
+  for node in nodes.iter() {
+    if is_class(tree.kind(*node)) && !tree.has_flag(*node, NODE_AMBIENT) {
+      return true;
+    }
+  }
+  return false;
+}
+
+fn report_class_with_function(c: &mut Checker, symbol: Symbol, nodes: &Vec<Node>) -> void {
+  let name = text_of(c, c.symbols.name(symbol));
+  for node in nodes.iter() {
+    let is_class_node = c.tree.is(*node, SyntaxKind::ClassDeclaration);
+    if !is_class_node && !c.tree.is(*node, SyntaxKind::FunctionDeclaration) {
+      continue;
+    }
+    let message = if is_class_node {
+      Message::Class_declaration_cannot_implement_overload_list_for_0
+    } else {
+      Message::Function_with_bodies_can_only_merge_with_classes_that_are_ambient
+    };
+    let mut found = message_at(c, name_or_node(&c.tree, *node), message, texts1(copy_bytes(&name)));
+    for class in nodes.iter() {
+      if c.tree.is(*class, SyntaxKind::ClassDeclaration) {
+        found.relate(message_at(c, *class, Message::Consider_adding_a_declare_modifier_to_this_class, Vec<Vec<u8>>::new()));
+      }
+    }
+    add_error(c, found);
+  }
+}
+
+// Reports a declaration without code that is not followed by the next one of the same function.
+fn report_missing_implementation(c: &mut Checker, node: Node, is_constructor: bool) -> void {
+  let name = c.tree.name(node);
+  if name.exists() && c.tree.is_missing(name) {
+    return;
+  }
+  let is_abstract = has_modifier(&c.tree, node, MODIFIER_ABSTRACT);
+  let next = node_after(&c.tree, node);
+  if next.exists() && c.tree.start(next) == c.tree.end(node) && c.tree.kind(next) == c.tree.kind(node) {
+    let next_name = c.tree.name(next);
+    let place = if next_name.exists() { next_name } else { next };
+    if have_same_name(c, name, next_name) {
+      let is_of_class = is_static(&c.tree, node);
+      let is_method = c.tree.is(node, SyntaxKind::MethodDeclaration) || c.tree.is(node, SyntaxKind::MethodSignature);
+      if is_method && is_of_class != is_static(&c.tree, next) {
+        error(c, place, if is_of_class {
+          Message::Function_overload_must_be_static
+        } else {
+          Message::Function_overload_must_not_be_static
+        });
+      }
+      return;
+    }
+    if has_body(&c.tree, next) && !is_abstract {
+      let text = written_name(c, name);
+      error1(c, place, Message::Function_implementation_name_must_be_0, text);
+      return;
+    }
+  }
+  let message = if is_constructor {
+    Message::Constructor_implementation_is_missing
+  } else if is_abstract {
+    Message::All_declarations_of_an_abstract_method_must_be_consecutive
+  } else {
+    Message::Function_implementation_is_missing_or_not_immediately_following_the_declaration
+  };
+  error(c, if name.exists() { name } else { node }, message);
+}
+
+// The part of the same node that comes after this one.
+fn node_after(tree: &Tree, node: Node) -> Node {
+  let mut is_next = false;
+  for part in tree.children(tree.parent(node)) {
+    if is_next {
+      return part;
+    }
+    is_next = part == node;
+  }
+  return Node::none();
+}
+
+fn have_same_name(c: &mut Checker, a: Node, b: Node) -> bool {
+  if !a.exists() || !b.exists() {
+    return false;
+  }
+  let kind = c.tree.kind(a);
+  let other = c.tree.kind(b);
+  if kind == SyntaxKind::ComputedPropertyName && other == SyntaxKind::ComputedPropertyName {
+    let first = check_computed_name(c, a);
+    let second = check_computed_name(c, b);
+    return is_type_identical_to(c, first, second);
+  }
+  let is_private = kind == SyntaxKind::PrivateIdentifier && other == SyntaxKind::PrivateIdentifier;
+  return (is_private || is_plain_name(kind) && is_plain_name(other)) && c.tree.text(a) == c.tree.text(b);
+}
+
+fn is_plain_name(kind: SyntaxKind) -> bool {
+  return kind == SyntaxKind::Identifier || is_string_or_number(kind);
+}
+
+/// The modifiers of a declaration, with those that it has because of where it is.
+pub fn modifiers_in_place(c: &Checker, node: Node) -> i32 {
+  let mut modifiers = all_modifiers_of(&c.tree, node);
+  let parent = c.tree.parent(node);
+  let kind = c.tree.kind(parent);
+  if kind != SyntaxKind::InterfaceDeclaration && !is_class(kind) && c.tree.has_flag(node, NODE_AMBIENT) {
+    let container = container_of(&c.tree, node);
+    let is_exported = container.exists() && c.tree.has_flag(container, NODE_EXPORT_CONTEXT) && modifiers & MODIFIER_AMBIENT == 0;
+    let is_global = kind == SyntaxKind::ModuleBlock && is_global_augmentation(&c.tree, c.tree.parent(parent));
+    if is_exported && !is_global {
+      modifiers |= MODIFIER_EXPORT;
+    }
+    modifiers |= MODIFIER_AMBIENT;
+  }
+  return modifiers;
+}
+
+fn compared_modifiers(c: &Checker, node: Node) -> i32 {
+  return modifiers_in_place(c, node) & (MODIFIER_EXPORT | MODIFIER_AMBIENT | MODIFIER_PRIVATE | MODIFIER_PROTECTED | MODIFIER_ABSTRACT);
+}
+
+// The declaration that the others are compared with.
+fn leading_overload(tree: &Tree, nodes: &Vec<Node>, implementation: Node) -> Node {
+  let is_together = implementation.exists() && tree.parent(implementation) == tree.parent(nodes[0]);
+  return if is_together { implementation } else { nodes[0] };
+}
+
+fn check_same_modifiers(c: &mut Checker, found: &Overloads) -> void {
+  let mut some = 0;
+  let mut are_same = true;
+  for node in found.functions.iter() {
+    let own = compared_modifiers(c, *node);
+    are_same = are_same && (*node == found.functions[0] || own == some);
+    some = own;
+  }
+  if are_same {
+    return;
+  }
+  let wanted = compared_modifiers(c, leading_overload(&c.tree, &found.all, found.implementation));
+  for node in found.all.iter() {
+    // `export` and `declare` only have to be the same in one file.
+    let mut in_file = Vec<Node>::new();
+    let file = file_of(c, *node);
+    for other in found.all.iter() {
+      if file_of(c, *other) == file {
+        in_file.push(*other);
+      }
+    }
+    let wanted_in_file = compared_modifiers(c, leading_overload(&c.tree, &in_file, found.implementation));
+    let own = compared_modifiers(c, *node);
+    let other = own ^ wanted;
+    let other_in_file = own ^ wanted_in_file;
+    let place = name_or_node(&c.tree, *node);
+    if other_in_file & MODIFIER_EXPORT != 0 {
+      error(c, place, Message::Overload_signatures_must_all_be_exported_or_non_exported);
+    } else if other_in_file & MODIFIER_AMBIENT != 0 {
+      error(c, place, Message::Overload_signatures_must_all_be_ambient_or_non_ambient);
+    } else if other & (MODIFIER_PRIVATE | MODIFIER_PROTECTED) != 0 {
+      error(c, place, Message::Overload_signatures_must_all_be_public_private_or_protected);
+    } else if other & MODIFIER_ABSTRACT != 0 {
+      error(c, place, Message::Overload_signatures_must_all_be_abstract_or_non_abstract);
+    }
+  }
+}
+
+fn check_same_question(c: &mut Checker, found: &Overloads) -> void {
+  let mut has_with = false;
+  let mut has_without = false;
+  for node in found.functions.iter() {
+    if has_question(&c.tree, *node) {
+      has_with = true;
+    } else {
+      has_without = true;
+    }
+  }
+  if !has_with || !has_without {
+    return;
+  }
+  let wanted = has_question(&c.tree, leading_overload(&c.tree, &found.all, found.implementation));
+  for node in found.all.iter() {
+    if has_question(&c.tree, *node) != wanted {
+      error(c, name_of_declaration(&c.tree, *node), Message::Overload_signatures_must_all_be_optional_or_required);
+    }
+  }
+}
+
+// Whether every overload can be called with the code that there is.
+fn check_implementation_fits(c: &mut Checker, symbol: Symbol, implementation: Node) -> void {
+  let own = signature_of_declaration(c, implementation);
+  let signatures = signatures_of_symbol(c, symbol);
+  for signature in c.signature_lists.elements(signatures).iter() {
+    if !fits_to_overload(c, own, *signature) {
+      let place = c.types.signature(*signature).declaration;
+      let number = error(c, place, Message::This_overload_signature_is_not_compatible_with_its_implementation_signature);
+      relate(c, number, implementation, Message::The_implementation_signature_is_declared_here, Vec<Vec<u8>>::new());
+      return;
+    }
+  }
+}
+
+fn fits_to_overload(c: &mut Checker, implementation: Signature, overload: Signature) -> bool {
+  let source = erased_signature(c, implementation);
+  let target = erased_signature(c, overload);
+  let source_result = return_type_of(c, source);
+  let target_result = return_type_of(c, target);
+  let is_fine = target_result == c.void_type || is_type_assignable_to(c, target_result, source_result) || is_type_assignable_to(c, source_result, target_result);
+  return is_fine && is_signature_assignable_to(c, source, target, true);
+}
+
+// Declarations of a class or an interface in several places.
+
+/// Checks whether all declarations of a class or an interface have the same type parameters.
+pub fn check_same_type_parameters(c: &mut Checker, symbol: Symbol) -> void {
+  if !c.symbols.has_many_declarations(symbol) || !c.cache.is_first(key1(CHECKED_TYPE_PARAMETERS, symbol.index())) {
+    return;
+  }
+  let mut nodes = Vec<Node>::new();
+  for node in c.symbols.all_declarations(symbol).iter() {
+    let kind = c.tree.kind(*node);
+    if kind == SyntaxKind::ClassDeclaration || kind == SyntaxKind::InterfaceDeclaration {
+      nodes.push(*node);
+    }
+  }
+  if nodes.len() <= 1 {
+    return;
+  }
+  let t = declared_type_of_symbol(c, symbol);
+  let wanted = local_parameters(c, t);
+  let mut are_same = true;
+  for node in nodes.iter() {
+    are_same = are_same && are_same_type_parameters(c, &c.tree.nodes_of(c.tree.type_parameters(*node)), &wanted);
+  }
+  if are_same {
+    return;
+  }
+  let name = symbol_text(c, symbol);
+  for node in nodes.iter() {
+    error1(c, c.tree.name(*node), Message::All_declarations_of_0_must_have_identical_type_parameters, copy_bytes(&name));
+  }
+}
+
+/// Whether the declarations `nodes` say the same as the type parameters `wanted`.
+pub fn are_same_type_parameters(c: &mut Checker, nodes: &Vec<Node>, wanted: &Vec<Type>) -> bool {
+  if nodes.len() < least_argument_count(c, wanted) || nodes.len() > wanted.len() {
+    return false;
+  }
+  for i in 0..nodes.len() {
+    let parameter = wanted[i];
+    if c.tree.text(c.tree.name(nodes[i])) != c.symbols.name(c.types.symbol(parameter)) {
+      return false;
+    }
+    let constraint = constraint_of_type_parameter(c, parameter);
+    if !is_same_written_type(c, c.tree.constraint(nodes[i]), constraint) {
+      return false;
+    }
+    let default = default_of_type_parameter(c, parameter);
+    if !is_same_written_type(c, c.tree.default_type(nodes[i]), default) {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn is_same_written_type(c: &mut Checker, node: Node, wanted: Type) -> bool {
+  if !node.exists() || !wanted.exists() {
+    return true;
+  }
+  let t = type_from_node(c, node);
+  return is_type_identical_to(c, t, wanted);
+}
+
+/// Reports index signatures for the same type of key.
+pub fn check_duplicate_index_signatures(c: &mut Checker, node: Node) -> void {
+  let owner = symbol_of(c, node);
+  let scope = members_of_symbol(c, owner);
+  let symbol = c.symbols.find(scope, Name::at(NAME_FOR_INDEX));
+  if !symbol.exists() || !c.cache.is_first(key1(CHECKED_INDEX_SIGNATURES, symbol.index())) || !c.symbols.has_many_declarations(symbol) {
+    return;
+  }
+  let mut keys = Vec<Type>::new();
+  let mut nodes = Vec<Node>::new();
+  for declaration in c.symbols.all_declarations(symbol).iter() {
+    let parameters = c.tree.parameters(*declaration);
+    if !c.tree.is(*declaration, SyntaxKind::IndexSignature) || c.tree.count(parameters) != 1 {
+      continue;
+    }
+    let written = c.tree.type_node(c.tree.first(parameters));
+    if written.exists() {
+      let t = type_from_node(c, written);
+      // `never` stands for no key at all.
+      let parts = if t == c.never_type { Vec<Type>::new() } else { parts_of(c, t) };
+      for part in parts.iter() {
+        keys.push(*part);
+        nodes.push(*declaration);
+      }
+    }
+  }
+  for i in 0..keys.len() {
+    let mut is_double = false;
+    for j in 0..keys.len() {
+      is_double = is_double || i != j && keys[i] == keys[j];
+    }
+    if is_double {
+      let text = type_text(c, keys[i]);
+      error1(c, nodes[i], Message::Duplicate_index_signature_for_type_0, text);
+    }
+  }
+}

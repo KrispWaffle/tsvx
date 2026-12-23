@@ -1,0 +1,980 @@
+// The choice between the signatures of a function.
+//
+// Each signature is tried in the order of the declarations. The first one that the arguments fit to is
+// taken. Functions among the arguments can need the types of the parameters, so they are left out at
+// first and looked at again when the others fit.
+import core::option;
+import std::vec;
+import tsvx::binding::symbols;
+import tsvx::checking::arrays;
+import tsvx::checking::call_arguments;
+import tsvx::checking::call_errors;
+import tsvx::checking::calls;
+import tsvx::checking::check_element;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::combined_properties;
+import tsvx::checking::comparison;
+import tsvx::checking::constraints;
+import tsvx::checking::contextual_functions;
+import tsvx::checking::contextual_types;
+import tsvx::checking::each_type;
+import tsvx::checking::elaborate;
+import tsvx::checking::expressions;
+import tsvx::checking::facts_of_types;
+import tsvx::checking::index_infos;
+import tsvx::checking::infer_types;
+import tsvx::checking::inference;
+import tsvx::checking::instantiate;
+import tsvx::checking::intersections;
+import tsvx::checking::jsx_attributes;
+import tsvx::checking::late_members;
+import tsvx::checking::made_nodes;
+import tsvx::checking::mappers;
+import tsvx::checking::optional_types;
+import tsvx::checking::parameters;
+import tsvx::checking::promises;
+import tsvx::checking::reduced_types;
+import tsvx::checking::relations;
+import tsvx::checking::signature_instances;
+import tsvx::checking::signatures;
+import tsvx::checking::symbol_types;
+import tsvx::checking::tuples;
+import tsvx::checking::type_nodes;
+import tsvx::checking::type_references;
+import tsvx::checking::type_text;
+import tsvx::checking::unions;
+import tsvx::checking::widening;
+import tsvx::diagnostics::diagnostic;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::declarations;
+import tsvx::syntax::kind;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::numbered;
+import tsvx::syntax::optional_chains;
+import tsvx::syntax::tree;
+import tsvx::syntax::trivia;
+import tsvx::text::bytes;
+import tsvx::text::characters;
+import tsvx::types::cache;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+import tsvx::types::relation;
+import tsvx::types::type_flags;
+import tsvx::types::types;
+
+/// One search for the signature that a call means.
+pub struct CallSearch {
+  pub node: Node,
+  pub arguments: Vec<Node>,
+  pub type_arguments: NodeList,
+  candidates: Vec<Signature>,
+  // `MODE_..`, for the first look at the arguments.
+  mode: i32,
+  // Whether there is one signature, and that is not generic.
+  is_only_one: bool,
+  // Whether the call is a part of its own arguments.
+  is_recursive: bool,
+  // The signatures that did not fit, for the messages.
+  pub with_wrong_argument: Vec<Signature>,
+  pub with_wrong_count: Signature,
+  pub with_wrong_type_argument: Signature,
+}
+
+/// The one of the signatures that the call means. `chain` is a `SIGNATURE_IS_.._CALL_CHAIN` flag for a call
+/// in `a?.b()`. `message` comes first in the errors.
+pub fn resolve_call(
+  c: &mut Checker,
+  node: Node,
+  signatures: &Vec<Signature>,
+  chain: i32,
+  message: Option<Message>,
+  mode: i32
+) -> Signature {
+  let kind = c.tree.kind(node);
+  let called = c.tree.expression(node);
+  let is_super = kind == SyntaxKind::CallExpression && c.tree.is(called, SyntaxKind::SuperKeyword);
+  let mut written = NodeList::none();
+  if can_have_type_arguments(kind) && !is_super {
+    written = c.tree.type_arguments(node);
+    check_elements(c, written);
+  }
+  let candidates = candidates_in_order(c, signatures, chain);
+  if candidates.is_empty() {
+    return c.unknown_signature;
+  }
+  let arguments = arguments_of_call(c, node);
+  let is_only_one = candidates.len() == 1 && !is_generic_signature(c, candidates[0]);
+  let mut first_mode = MODE_NORMAL;
+  if kind != SyntaxKind::Decorator && !is_only_one {
+    for argument in arguments.iter() {
+      if is_context_sensitive(c, *argument) {
+        first_mode = MODE_SKIP_CONTEXT_SENSITIVE;
+      }
+    }
+  }
+  let mut search = CallSearch {
+    node: node,
+    arguments: arguments,
+    type_arguments: written,
+    candidates: candidates,
+    mode: first_mode,
+    is_only_one: is_only_one,
+    is_recursive: is_call_open(c, node),
+    with_wrong_argument: Vec<Signature>::new(),
+    with_wrong_count: Signature::none(),
+    with_wrong_type_argument: Signature::none()
+  };
+  c.open_calls.push(node);
+  let mut result = Signature::none();
+  if search.candidates.len() > 1 {
+    result = choose_signature(c, &mut search, Relation::Subtype);
+  }
+  if !result.exists() {
+    result = choose_signature(c, &mut search, Relation::Assignable);
+  }
+  c.open_calls.pop();
+  if result.exists() {
+    return result;
+  }
+  result = signature_after_failure(c, &mut search, mode);
+  set_resolved_signature(c, node, result);
+  let mut head = message;
+  if head.is_none() && kind == SyntaxKind::BinaryExpression {
+    head = Option<Message>::Some(Message::The_left_hand_side_of_an_instanceof_expression_must_be_assignable_to_the_first_argument_of_the_right_hand_side_s_Symbol_hasInstance_method);
+  }
+  report_call(c, &mut search, signatures, head);
+  return result;
+}
+
+fn is_call_open(c: &Checker, node: Node) -> bool {
+  for i in 0..c.open_calls.len() {
+    if c.open_calls[i] == node {
+      return true;
+    }
+  }
+  return false;
+}
+
+// The signatures of later declarations of an interface come before those of earlier ones, and those with
+// literal types before all others.
+fn candidates_in_order(c: &mut Checker, signatures: &Vec<Signature>, chain: i32) -> Vec<Signature> {
+  let mut ordered = Vec<Signature>::with_capacity(signatures.len());
+  let mut last_parent = Node::none();
+  let mut last_symbol = Symbol::none();
+  let mut index = 0;
+  let mut cutoff = 0;
+  let mut special_count = 0;
+  for signature in signatures.iter() {
+    let record = c.types.signature(*signature);
+    let declaration = record.declaration;
+    let symbol = if declaration.exists() { symbol_of(c, declaration) } else { Symbol::none() };
+    let parent = c.tree.parent(declaration);
+    if !last_symbol.exists() || symbol == last_symbol {
+      if last_parent.exists() && parent == last_parent {
+        index += 1;
+      } else {
+        last_parent = parent;
+        index = cutoff;
+      }
+    } else {
+      index = ordered.len();
+      cutoff = ordered.len();
+      last_parent = parent;
+    }
+    last_symbol = symbol;
+    let mut place = index;
+    if record.flags & SIGNATURE_HAS_LITERAL_TYPES != 0 {
+      place = special_count;
+      special_count += 1;
+      cutoff += 1;
+    }
+    let own = if chain == SIGNATURE_NONE {
+      *signature
+    } else {
+      signature_in_chain(c, *signature, chain)
+    };
+    put_signature(&mut ordered, place, own);
+  }
+  return ordered;
+}
+
+fn put_signature(signatures: &mut Vec<Signature>, place: i32, signature: Signature) -> void {
+  signatures.push(signature);
+  let mut i = signatures.len() - 1;
+  while i > place {
+    signatures.swap(i, i - 1);
+    i -= 1;
+  }
+}
+
+// The signature of a function in `a?.b()`, whose result can be `undefined`.
+fn signature_in_chain(c: &mut Checker, signature: Signature, chain: i32) -> Signature {
+  if c.types.signature(signature).flags & SIGNATURE_CALL_CHAIN_FLAGS == chain {
+    return signature;
+  }
+  let key = key2(CACHED_CHAIN_SIGNATURE, signature, chain);
+  if c.cache.has(key) {
+    return Signature::of_number(c.cache.number(key));
+  }
+  let made = clone_signature(c, signature);
+  let own = c.types.edit_signature(made);
+  own.flags |= chain;
+  c.cache.put_number(key, made.number());
+  return made;
+}
+
+fn choose_signature(c: &mut Checker, search: &mut CallSearch, relation: Relation) -> Signature {
+  search.with_wrong_argument.clear();
+  search.with_wrong_count = Signature::none();
+  search.with_wrong_type_argument = Signature::none();
+  if search.is_only_one {
+    let only = search.candidates[0];
+    if c.tree.count(search.type_arguments) > 0 || !has_right_count(c, search, only) {
+      return Signature::none();
+    }
+    if !fits_arguments(c, search, only, relation, MODE_NORMAL) {
+      search.with_wrong_argument.push(only);
+      return Signature::none();
+    }
+    return only;
+  }
+  for i in 0..search.candidates.len() {
+    let found = try_signature(c, search, search.candidates[i], relation);
+    if found.exists() {
+      search.candidates[i] = found;
+      return found;
+    }
+  }
+  return Signature::none();
+}
+
+// The instance of the signature for the arguments, or none if they do not fit.
+fn try_signature(
+  c: &mut Checker,
+  search: &mut CallSearch,
+  candidate: Signature,
+  relation: Relation
+) -> Signature {
+  let none = Signature::none();
+  if !has_right_type_count(c, candidate, search.type_arguments) || !has_right_count(c, search, candidate) {
+    return none;
+  }
+  let is_generic = is_generic_signature(c, candidate);
+  let mut context = InferenceContext::none();
+  let mut checked = candidate;
+  if is_generic {
+    let mut types = Vec<Type>::new();
+    if c.tree.count(search.type_arguments) > 0 {
+      types = check_type_arguments(c, candidate, search.type_arguments, false, Option<Message>::None);
+      if types.is_empty() {
+        search.with_wrong_type_argument = candidate;
+        return none;
+      }
+    } else {
+      let skips_constraints = search.is_recursive && search.candidates.len() == 1;
+      let is_javascript = c.tree.has_flag(search.node, NODE_JAVASCRIPT_FILE);
+      let flags = (if skips_constraints {
+        INFERENCE_NO_CONSTRAINT_CHECKS
+      } else {
+        INFERENCE_NONE
+      }) | (if is_javascript { INFERENCE_ANY_DEFAULT } else { INFERENCE_NONE });
+      context = new_inference_with(c, c.types.signature(candidate).type_parameters, candidate, flags, Comparison::by(Relation::Assignable));
+      types = infer_type_arguments(c, search, candidate, search.mode | MODE_SKIP_GENERIC_FUNCTIONS, context);
+      if context_record(c, context).flags & INFERENCE_SKIPPED_GENERIC_FUNCTION != 0 {
+        search.mode |= MODE_SKIP_GENERIC_FUNCTIONS;
+      }
+    }
+    checked = instance_for_call(c, candidate, &types, context);
+    if !still_has_right_count(c, search, candidate, checked) {
+      return none;
+    }
+  }
+  if !fits_arguments(c, search, checked, relation, search.mode) {
+    search.with_wrong_argument.push(checked);
+    return none;
+  }
+  if search.mode == MODE_NORMAL {
+    return checked;
+  }
+  // Now with everything that was left out.
+  search.mode = MODE_NORMAL;
+  if context.exists() {
+    let types = infer_type_arguments(c, search, candidate, MODE_NORMAL, context);
+    checked = instance_for_call(c, candidate, &types, context);
+    if !still_has_right_count(c, search, candidate, checked) {
+      return none;
+    }
+  }
+  if !fits_arguments(c, search, checked, relation, MODE_NORMAL) {
+    search.with_wrong_argument.push(checked);
+    return none;
+  }
+  return checked;
+}
+
+fn instance_for_call(
+  c: &mut Checker,
+  candidate: Signature,
+  types: &Vec<Type>,
+  context: InferenceContext
+) -> Signature {
+  let is_javascript = c.tree.has_flag(c.types.signature(candidate).declaration, NODE_JAVASCRIPT_FILE);
+  let kept = if context.exists() {
+    context_record(c, context).kept_parameters
+  } else {
+    TypeList::none()
+  };
+  return signature_with_inferred(c, candidate, types, is_javascript, kept);
+}
+
+// A rest parameter whose type is a type parameter can turn out to be a tuple.
+fn still_has_right_count(
+  c: &mut Checker,
+  search: &mut CallSearch,
+  candidate: Signature,
+  instance: Signature
+) -> bool {
+  if open_rest_type(c, candidate).exists() && !has_right_count(c, search, instance) {
+    search.with_wrong_count = instance;
+    return false;
+  }
+  return true;
+}
+
+// The type of a rest parameter if it is not an array, or none.
+fn open_rest_type(c: &mut Checker, signature: Signature) -> Type {
+  let rest = variable_rest_type(c, signature);
+  let is_plain = !rest.exists() || is_array_type(c, rest) || c.types.is(rest, TYPE_ANY);
+  return if is_plain { Type::none() } else { rest };
+}
+
+/// Whether the signature can have so many type arguments.
+pub fn has_right_type_count(c: &Checker, signature: Signature, written: NodeList) -> bool {
+  let count = c.tree.count(written);
+  let parameters = type_parameters_of(c, signature);
+  return count == 0 || count >= least_argument_count(c, &parameters) && count <= parameters.len();
+}
+
+fn has_right_count(c: &mut Checker, search: &CallSearch, signature: Signature) -> bool {
+  let node = search.node;
+  let kind = c.tree.kind(node);
+  if kind == SyntaxKind::JsxOpeningFragment {
+    return true;
+  }
+  let mut count = search.arguments.len();
+  let mut most = parameter_count(c, signature);
+  let mut least = least_arguments(c, signature);
+  let mut is_unfinished = false;
+  if kind == SyntaxKind::TaggedTemplateExpression {
+    let template = c.tree.template(node);
+    let last = if c.tree.is(template, SyntaxKind::TemplateExpression) {
+      c.tree.literal(c.tree.last(c.tree.template_spans(template)))
+    } else {
+      template
+    };
+    is_unfinished = c.tree.is_missing(last) || is_open_template(c, last);
+  } else if kind == SyntaxKind::Decorator {
+    count = decorator_argument_count(c, node, signature);
+  } else if kind == SyntaxKind::BinaryExpression {
+    count = 1;
+  } else if kind == SyntaxKind::JsxOpeningElement || kind == SyntaxKind::JsxSelfClosingElement {
+    if c.tree.end(c.tree.attributes(node)) == c.tree.end(node) {
+      return true;
+    }
+    // The attributes are one argument. A function can have a second parameter, which nobody checks.
+    if count > 0 {
+      most = 1;
+    }
+    count = if least == 0 { count } else { 1 };
+    if least > 1 {
+      least = 1;
+    }
+  } else if kind == SyntaxKind::NewExpression && !c.tree.arguments(node).exists() {
+    return least == 0;
+  } else {
+    is_unfinished = c.tree.list_end(c.tree.arguments(node)) == c.tree.end(node);
+    let spread = first_spread(&c.tree, &search.arguments);
+    if spread >= 0 {
+      return spread >= least && (takes_any_count(c, signature) || spread < most);
+    }
+  }
+  if count > most && !takes_any_count(c, signature) {
+    return false;
+  }
+  if is_unfinished {
+    return true;
+  }
+  // What is missing must be able to be `void`.
+  for i in count..least {
+    let t = type_at(c, signature, i);
+    if !some_type(c, t, |k: &mut Checker, part: Type| k.types.is(part, TYPE_VOID)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Whether the closing `` ` `` is missing.
+fn is_open_template(c: &Checker, node: Node) -> bool {
+  let text = &c.program.files.get_ref(file_of(c, node)).text;
+  let last = c.tree.end(node) - 1;
+  // In "`" alone, the last character is the one that opens the text. In "`a\\`" it is part of the text.
+  if code_at(text, last) != BACKTICK || skip_trivia(text, c.tree.start(node)) == last {
+    return true;
+  }
+  let mut at = last;
+  while code_at(text, at - 1) == BACKSLASH {
+    at -= 1;
+  }
+  return (last - at) % 2 == 1;
+}
+
+/// How many arguments a decorator gets when the program runs.
+pub fn decorator_argument_count(c: &mut Checker, node: Node, signature: Signature) -> i32 {
+  let count = parameter_count(c, signature);
+  if !c.legacy_decorators {
+    return if count >= 2 { 2 } else { 1 };
+  }
+  let target = c.tree.parent(node);
+  let kind = c.tree.kind(target);
+  if is_class(kind) {
+    return 1;
+  }
+  if kind == SyntaxKind::PropertyDeclaration {
+    return if has_modifier(&c.tree, target, MODIFIER_ACCESSOR) { 3 } else { 2 };
+  }
+  return if kind == SyntaxKind::Parameter || count > 2 { 3 } else { 2 };
+}
+
+/// The written type arguments and the defaults for the others. The list is empty if one does not fit to the
+/// constraint of its parameter. `message` comes first in the errors.
+pub fn check_type_arguments(
+  c: &mut Checker,
+  signature: Signature,
+  written: NodeList,
+  reports: bool,
+  message: Option<Message>
+) -> Vec<Type> {
+  let parameters = type_parameters_of(c, signature);
+  let nodes = c.tree.nodes_of(written);
+  let mut given = Vec<Type>::new();
+  for node in nodes {
+    given.push(type_from_node(c, node));
+  }
+  let is_javascript = c.tree.has_flag(c.types.signature(signature).declaration, NODE_JAVASCRIPT_FILE);
+  let all = fill_type_arguments(c, &given, &parameters, is_javascript);
+  let sources = c.lists.list(&parameters);
+  let targets = c.lists.list(&all);
+  let mapper = type_mapper(c, sources, targets);
+  for i in 0..given.len() {
+    let constraint = constraint_of_type_parameter(c, parameters[i]);
+    if !constraint.exists() {
+      continue;
+    }
+    let instance = instantiate_type(c, constraint, mapper);
+    let wanted = with_this_type(c, instance, all[i], false);
+    let place = if reports { c.tree.item(written, i) } else { Node::none() };
+    let head = match message {
+      Option::Some(own) => {
+        own
+      },
+      Option::None => {
+        Message::Type_0_does_not_satisfy_the_constraint_1
+      }
+    };
+    let mut errors = Vec<Diagnostic>::new();
+    if compare_and_explain(c, all[i], wanted, Relation::Assignable, place, Option<Message>::Some(head), &mut errors) {
+      continue;
+    }
+    if !errors.is_empty() {
+      let first = errors.get_ref(0).copy();
+      if message.is_none() {
+        add_error(c, first);
+      } else {
+        let own = type_text(c, all[i]);
+        let limit = type_text(c, wanted);
+        add_error(c, first.under(Message::Type_0_does_not_satisfy_the_constraint_1, texts2(own, limit)));
+      }
+    }
+    return Vec<Type>::new();
+  }
+  return all;
+}
+
+// What the type parameters stand for.
+
+/// The type arguments that follow from the arguments of a call.
+pub fn infer_type_arguments(
+  c: &mut Checker,
+  search: &CallSearch,
+  signature: Signature,
+  mode: i32,
+  context: InferenceContext
+) -> Vec<Type> {
+  let node = search.node;
+  let kind = c.tree.kind(node);
+  if kind == SyntaxKind::JsxOpeningElement || kind == SyntaxKind::JsxSelfClosingElement {
+    return infer_jsx_type_arguments(c, node, signature, mode, context);
+  }
+  if kind != SyntaxKind::Decorator && kind != SyntaxKind::BinaryExpression {
+    infer_from_expected_result(c, node, signature, context);
+  }
+  let arguments = &search.arguments;
+  let mut count = arguments.len();
+  let rest = open_rest_type(c, signature);
+  if rest.exists() {
+    let fixed = parameter_count(c, signature) - 1;
+    if fixed < count {
+      count = fixed;
+    }
+    note_count_of_rest(c, search, rest, count, context);
+  }
+  let this = this_type_of_signature(c, signature);
+  if this.exists() && has_type_variables(c, this) {
+    let holder = this_argument(c, node);
+    let own = type_of_this_argument(c, holder);
+    infer_types(c, context, own, this, PRIORITY_NONE);
+  }
+  for i in 0..count {
+    if c.tree.is(arguments[i], SyntaxKind::OmittedExpression) {
+      continue;
+    }
+    let wanted = type_at(c, signature, i);
+    if has_type_variables(c, wanted) {
+      let t = check_expression_in_context(c, arguments[i], wanted, context, mode);
+      infer_types(c, context, t, wanted, PRIORITY_NONE);
+    }
+  }
+  if rest.exists() && has_type_variables(c, rest) {
+    let t = type_of_rest_arguments(c, arguments, count, arguments.len(), rest, context, mode);
+    infer_types(c, context, t, rest, PRIORITY_NONE);
+  }
+  return inferred_types(c, context);
+}
+
+// Remembers how many arguments a rest parameter of an open type gets.
+fn note_count_of_rest(
+  c: &mut Checker,
+  search: &CallSearch,
+  rest: Type,
+  start: i32,
+  context: InferenceContext
+) -> void {
+  let place = if c.types.is(rest, TYPE_TYPE_PARAMETER) {
+    place_of_inference(c, context, rest)
+  } else {
+    -1
+  };
+  if place < 0 {
+    return;
+  }
+  for i in start..search.arguments.len() {
+    if is_spread_argument(&c.tree, search.arguments[i]) {
+      return;
+    }
+  }
+  let mut inference = inference_at(c, context, place);
+  inference.implied_count = search.arguments.len() - start;
+  set_inference(c, context, place, inference);
+}
+
+// What is expected of the result says something about the type parameters too, but less than the arguments.
+fn infer_from_expected_result(
+  c: &mut Checker,
+  node: Node,
+  signature: Signature,
+  context: InferenceContext
+) -> void {
+  let mut have_defaults = true;
+  for parameter in type_parameters_of(c, signature).iter() {
+    have_defaults = have_defaults && default_of_type_parameter(c, *parameter).exists();
+  }
+  let expected = contextual_type(c, node, if have_defaults {
+    CONTEXT_SKIP_BINDING_PATTERNS
+  } else {
+    CONTEXT_NONE
+  });
+  if !expected.exists() {
+    return;
+  }
+  let result = return_type_of(c, signature);
+  if !has_type_variables(c, result) {
+    return;
+  }
+  let outer = inference_around(c, node);
+  let is_from_pattern = !have_defaults && contextual_type(c, node, CONTEXT_SKIP_BINDING_PATTERNS) != expected;
+  if !is_from_pattern {
+    let copy = clone_context(c, outer, INFERENCE_NO_DEFAULT);
+    let mapper = if copy.exists() { fixing_mapper(c, copy) } else { Mapper::none() };
+    let instance = instantiate_type(c, expected, mapper);
+    let function = single_call_signature(c, instance);
+    let mut source = instance;
+    if function.exists() && is_generic_signature(c, function) {
+      let own = signature_with_arguments(c, function, &type_parameters_of(c, function), false);
+      source = type_of_signature(c, own);
+    }
+    infer_types(c, context, source, result, PRIORITY_RETURN_TYPE);
+  }
+  // The types that are expected of the arguments come from this second context.
+  let record = context_record(c, context);
+  let list = c.types.signature(signature).type_parameters;
+  let returned = new_inference_with(c, list, signature, record.flags, Comparison::by(Relation::Assignable));
+  let outer_mapper = if outer.exists() { outer_returned_mapper(c, outer) } else { Mapper::none() };
+  let source = instantiate_type(c, expected, outer_mapper);
+  infer_types(c, returned, source, result, PRIORITY_RETURN_TYPE);
+  let found = clone_found_part(c, returned);
+  let mapper = if found.exists() { fixing_mapper(c, found) } else { Mapper::none() };
+  set_returned_mapper(c, context, mapper);
+}
+
+// Whether the arguments fit.
+
+fn fits_arguments(
+  c: &mut Checker,
+  search: &CallSearch,
+  signature: Signature,
+  relation: Relation,
+  mode: i32
+) -> bool {
+  let mut errors = Vec<Diagnostic>::new();
+  return compare_arguments(c, search, signature, relation, mode, false, &mut errors);
+}
+
+/// Whether the arguments fit to the parameters of the signature. With `reports` the first reason why not is
+/// added to `errors`.
+pub fn compare_arguments(
+  c: &mut Checker,
+  search: &CallSearch,
+  signature: Signature,
+  relation: Relation,
+  mode: i32,
+  reports: bool,
+  errors: &mut Vec<Diagnostic>
+) -> bool {
+  let node = search.node;
+  let kind = c.tree.kind(node);
+  if kind == SyntaxKind::JsxOpeningElement || kind == SyntaxKind::JsxSelfClosingElement || kind == SyntaxKind::JsxOpeningFragment {
+    return compare_jsx_attributes(c, node, signature, relation, mode, reports, errors);
+  }
+  if !fits_this(c, node, signature, relation, reports, errors) {
+    return false;
+  }
+  let message = Message::Argument_of_type_0_is_not_assignable_to_parameter_of_type_1;
+  let arguments = &search.arguments;
+  let rest = open_rest_type(c, signature);
+  let mut count = arguments.len();
+  if rest.exists() {
+    let fixed = parameter_count(c, signature) - 1;
+    if fixed < count {
+      count = fixed;
+    }
+  }
+  for i in 0..count {
+    let argument = arguments[i];
+    if c.tree.is(argument, SyntaxKind::OmittedExpression) {
+      continue;
+    }
+    let wanted = type_at(c, signature, i);
+    let whole = check_expression_in_context(c, argument, wanted, InferenceContext::none(), mode);
+    let is_first_look = mode & MODE_SKIP_CONTEXT_SENSITIVE != 0;
+    let t = if is_first_look { regular_object_type(c, whole) } else { whole };
+    let value = value_of_argument(&c.tree, argument);
+    let place = if reports { value } else { Node::none() };
+    let how = Wanted {
+      relation: relation,
+      node: place,
+      value: value,
+      message: Option<Message>::Some(message)
+    };
+    if !compare_value(c, t, wanted, how, errors) {
+      hint_at_await(c, argument, t, wanted, relation, errors);
+      return false;
+    }
+  }
+  if !rest.exists() {
+    return true;
+  }
+  let t = type_of_rest_arguments(c, arguments, count, arguments.len(), rest, InferenceContext::none(), mode);
+  let mut place = Node::none();
+  if reports {
+    let extra = arguments.len() - count;
+    if extra == 0 {
+      place = node;
+    } else if extra == 1 {
+      place = value_of_argument(&c.tree, arguments[count]);
+    } else {
+      place = made_argument(c, node, t, false, Node::none());
+      let start = c.tree.start(arguments[count]);
+      let end = c.tree.end(arguments[arguments.len() - 1]);
+      c.tree.set_range(place, start, end);
+    }
+  }
+  if compare_and_explain(c, t, rest, relation, place, Option<Message>::Some(message), errors) {
+    return true;
+  }
+  hint_at_await(c, place, t, rest, relation, errors);
+  return false;
+}
+
+fn fits_this(
+  c: &mut Checker,
+  node: Node,
+  signature: Signature,
+  relation: Relation,
+  reports: bool,
+  errors: &mut Vec<Diagnostic>
+) -> bool {
+  let wanted = this_type_of_signature(c, signature);
+  let called = c.tree.expression(node);
+  let is_member_of_super = c.tree.is(node, SyntaxKind::CallExpression) && is_access(c.tree.kind(called)) && c.tree.is(c.tree.expression(called), SyntaxKind::SuperKeyword);
+  if !wanted.exists() || wanted == c.void_type || c.tree.is(node, SyntaxKind::NewExpression) || is_member_of_super {
+    return true;
+  }
+  let holder = this_argument(c, node);
+  let own = type_of_this_argument(c, holder);
+  let place = if !reports {
+    Node::none()
+  } else if holder.exists() {
+    holder
+  } else {
+    node
+  };
+  return compare_and_explain(c, own, wanted, relation, place, Option<Message>::Some(Message::The_this_context_of_type_0_is_not_assignable_to_method_s_this_of_type_1), errors);
+}
+
+// The expression that becomes `this` in the function: `a` in `a.b()`. None if there is no such.
+fn this_argument(c: &Checker, node: Node) -> Node {
+  let kind = c.tree.kind(node);
+  if kind == SyntaxKind::BinaryExpression {
+    return c.tree.right(node);
+  }
+  let mut called = Node::none();
+  if kind == SyntaxKind::CallExpression || kind == SyntaxKind::Decorator && !c.legacy_decorators {
+    called = c.tree.expression(node);
+  } else if kind == SyntaxKind::TaggedTemplateExpression {
+    called = c.tree.tag(node);
+  }
+  let inner = skip_outer(&c.tree, called);
+  return if is_access(c.tree.kind(inner)) { c.tree.expression(inner) } else { Node::none() };
+}
+
+fn type_of_this_argument(c: &mut Checker, node: Node) -> Type {
+  if !node.exists() {
+    return c.void_type;
+  }
+  let t = check_expression(c, node);
+  let parent = c.tree.parent(node);
+  if c.tree.question_dot_token(parent).exists() {
+    return without_null(c, t);
+  }
+  return if is_optional_chain(&c.tree, parent) { remove_chain_mark(c, t) } else { t };
+}
+
+fn hint_at_await(
+  c: &mut Checker,
+  place: Node,
+  source: Type,
+  target: Type,
+  relation: Relation,
+  errors: &mut Vec<Diagnostic>
+) -> void {
+  if !place.exists() || errors.is_empty() || awaited_type_of_promise(c, target).exists() {
+    return;
+  }
+  let awaited = awaited_type_of_promise(c, source);
+  if awaited.exists() && is_related_to(c, awaited, target, relation) {
+    let hint = message_at(c, place, Message::Did_you_forget_to_use_await, Vec<Vec<u8>>::new());
+    errors[0].relate(hint);
+  }
+}
+
+// When no signature fits, the checker goes on with the one that is the most like the call.
+
+fn signature_after_failure(c: &mut Checker, search: &mut CallSearch, mode: i32) -> Signature {
+  check_later(c, search.node);
+  let mut is_generic = false;
+  for candidate in search.candidates.iter() {
+    is_generic = is_generic || is_generic_signature(c, *candidate);
+  }
+  if search.candidates.len() == 1 || is_generic {
+    return longest_signature(c, search, mode);
+  }
+  return union_of_signatures(c, &search.candidates);
+}
+
+fn longest_signature(c: &mut Checker, search: &mut CallSearch, mode: i32) -> Signature {
+  let place = place_of_longest(c, &search.candidates, search.arguments.len());
+  let candidate = search.candidates[place];
+  let parameters = type_parameters_of(c, candidate);
+  if parameters.is_empty() {
+    return candidate;
+  }
+  let written = if can_have_type_arguments(c.tree.kind(search.node)) {
+    c.tree.type_arguments(search.node)
+  } else {
+    NodeList::none()
+  };
+  let mut types = Vec<Type>::new();
+  if c.tree.count(written) > 0 {
+    types = types_for_parameters(c, written, &parameters);
+  } else {
+    let is_javascript = c.tree.has_flag(search.node, NODE_JAVASCRIPT_FILE);
+    let flags = if is_javascript { INFERENCE_ANY_DEFAULT } else { INFERENCE_NONE };
+    let context = new_inference_with(c, c.types.signature(candidate).type_parameters, candidate, flags, Comparison::by(Relation::Assignable));
+    types = infer_type_arguments(c, search, candidate, mode | MODE_SKIP_CONTEXT_SENSITIVE | MODE_SKIP_GENERIC_FUNCTIONS, context);
+  }
+  let instance = own_signature_with_arguments(c, candidate, &types);
+  search.candidates[place] = instance;
+  return instance;
+}
+
+fn place_of_longest(c: &mut Checker, candidates: &Vec<Signature>, count: i32) -> i32 {
+  let mut longest = 0;
+  let mut most = -1;
+  for i in 0..candidates.len() {
+    let own = parameter_count(c, candidates[i]);
+    if own >= count || takes_any_count(c, candidates[i]) {
+      return i;
+    }
+    if own > most {
+      most = own;
+      longest = i;
+    }
+  }
+  return longest;
+}
+
+fn types_for_parameters(c: &mut Checker, written: NodeList, parameters: &Vec<Type>) -> Vec<Type> {
+  let mut types = Vec<Type>::new();
+  for node in c.tree.nodes_of(written) {
+    if types.len() < parameters.len() {
+      types.push(type_from_node(c, node));
+    }
+  }
+  while types.len() < parameters.len() {
+    let parameter = parameters[types.len()];
+    let mut t = default_of_type_parameter(c, parameter);
+    if !t.exists() {
+      t = constraint_of_type_parameter(c, parameter);
+    }
+    types.push(if t.exists() { t } else { c.unknown_type });
+  }
+  return types;
+}
+
+// A signature that takes what one of the signatures takes.
+fn union_of_signatures(c: &mut Checker, candidates: &Vec<Signature>) -> Signature {
+  let mut this_symbols = Vec<Symbol>::new();
+  let mut this_types = Vec<Type>::new();
+  let mut rest_symbols = Vec<Symbol>::new();
+  let mut rest_types = Vec<Type>::new();
+  let mut results = Vec<Type>::new();
+  let mut most = 0;
+  let mut least = -1;
+  let mut flags = SIGNATURE_IS_SIGNATURE_CANDIDATE_FOR_OVERLOAD_FAILURE;
+  for candidate in candidates.iter() {
+    let record = c.types.signature(*candidate);
+    let this = record.this_parameter;
+    if this.exists() {
+      this_symbols.push(this);
+      this_types.push(type_of_parameter_symbol(c, this));
+    }
+    let mut count = c.symbol_lists.count(record.parameters);
+    if has_rest_parameter(c, *candidate) {
+      count -= 1;
+      rest_symbols.push(c.symbol_lists.last(record.parameters));
+      let element = element_of_rest(c, *candidate);
+      if element.exists() {
+        rest_types.push(element);
+      }
+    }
+    most = if count > most { count } else { most };
+    least = if least < 0 || count < least { count } else { least };
+    flags |= record.flags & SIGNATURE_HAS_LITERAL_TYPES;
+    results.push(return_type_of(c, *candidate));
+  }
+  let mut parameters = Vec<Symbol>::new();
+  for i in 0..most {
+    let mut symbols = Vec<Symbol>::new();
+    let mut types = Vec<Type>::new();
+    for candidate in candidates.iter() {
+      let list = c.types.signature(*candidate).parameters;
+      if i < c.symbol_lists.count(list) {
+        symbols.push(c.symbol_lists.at(list, i));
+      } else if has_rest_parameter(c, *candidate) {
+        symbols.push(c.symbol_lists.last(list));
+      }
+      let t = type_at_or_none(c, *candidate, i);
+      if t.exists() {
+        types.push(t);
+      }
+    }
+    parameters.push(joined_symbol(c, &symbols, &types));
+  }
+  let mut record = no_signature();
+  if !rest_symbols.is_empty() {
+    let element = union_with(c, &rest_types, REDUCE_SUBTYPES, TypeAlias::none(), Type::none());
+    let t = array_type(c, element);
+    parameters.push(symbol_with_type(c, rest_symbols[0], t));
+    flags |= SIGNATURE_HAS_REST_PARAMETER;
+  }
+  record.flags = flags;
+  record.min_count = least;
+  let declaration = c.types.signature(candidates[0]).declaration;
+  record.declaration = declaration;
+  if !this_symbols.is_empty() {
+    record.this_parameter = joined_symbol(c, &this_symbols, &this_types);
+  }
+  record.parameters = c.symbol_lists.list(&parameters);
+  record.return_type = intersection_type(c, &results);
+  return c.types.add_signature(record);
+}
+
+fn joined_symbol(c: &mut Checker, symbols: &Vec<Symbol>, types: &Vec<Type>) -> Symbol {
+  let t = union_with(c, types, REDUCE_SUBTYPES, TypeAlias::none(), Type::none());
+  return symbol_with_type(c, symbols[0], t);
+}
+
+// The type of each argument for the rest parameter, or none.
+fn element_of_rest(c: &mut Checker, signature: Signature) -> Type {
+  let list = c.types.signature(signature).parameters;
+  let mut rest = type_of_symbol(c, c.symbol_lists.last(list));
+  if is_tuple_type(c, rest) {
+    rest = rest_of_tuple(c, rest);
+    if !rest.exists() {
+      return rest;
+    }
+  }
+  let number = c.number_type;
+  return type_of_index(c, rest, number);
+}
+
+/// Whether the arguments of the search fit to another signature.
+pub fn would_fit(c: &mut Checker, search: &CallSearch, signature: Signature) -> bool {
+  let mut candidates = Vec<Signature>::new();
+  candidates.push(signature);
+  let mut other = CallSearch {
+    node: search.node,
+    arguments: copy_nodes(&search.arguments),
+    type_arguments: search.type_arguments,
+    candidates: candidates,
+    mode: search.mode,
+    is_only_one: !is_generic_signature(c, signature),
+    is_recursive: search.is_recursive,
+    with_wrong_argument: Vec<Signature>::new(),
+    with_wrong_count: Signature::none(),
+    with_wrong_type_argument: Signature::none()
+  };
+  return choose_signature(c, &mut other, Relation::Assignable).exists();
+}
+
+fn copy_nodes(nodes: &Vec<Node>) -> Vec<Node> {
+  let mut copy = Vec<Node>::with_capacity(nodes.len());
+  for node in nodes.iter() {
+    copy.push(*node);
+  }
+  return copy;
+}

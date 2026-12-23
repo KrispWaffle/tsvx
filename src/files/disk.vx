@@ -1,6 +1,4 @@
 // The folders and files of the computer, by their paths.
-import core::convert;
-import core::ptr;
 import core::result;
 import std::fs;
 import std::string;
@@ -15,6 +13,9 @@ extern "C" {
   fn closedir(folder: *mut i8) -> i32;
   fn getcwd(out: *mut i8, size: i64) -> *mut i8;
   fn realpath(path: *const i8, out: *mut i8) -> *mut i8;
+  fn stat(path: *const i8, out: *mut i64) -> i32;
+  fn utimensat(folder: i32, path: *const i8, times: *mut i64, flags: i32) -> i32;
+  fn clock_gettime(clock: i32, out: *mut i64) -> i32;
 }
 
 /// The longest path that Linux has, with the zero at its end.
@@ -22,6 +23,18 @@ const LONGEST_PATH : i32 = 4097;
 
 /// Where the name of a file is in what `readdir` gives, on Linux with 64 bits.
 const NAME_OFFSET : i64 = 19;
+
+/// How many numbers of 64 bits `stat` needs room for, and where the time of the last change is among them.
+const STAT_SIZE : i32 = 32;
+const STAT_TIME : i32 = 11;
+
+/// For `utimensat`: a path without a folder counts from the current one.
+const CURRENT_FOLDER : i32 = -100;
+
+/// Instead of the part of a second, for `utimensat`: leave this time as it is.
+const LEAVE_TIME : i64 = 1073741822i64;
+
+const NANOSECONDS : i64 = 1000000000i64;
 
 /// What is directly in a folder, in the order of the names.
 pub struct Listing {
@@ -190,4 +203,52 @@ pub fn real_path(_files: &Files, path: &Vec<u8>) -> Vec<u8> {
     return copy_bytes(path);
   }
   return up_to_zero(&room);
+}
+
+fn numbers(count: i32) -> Vec<i64> {
+  let mut list = Vec<i64>::with_capacity(count);
+  for _i in 0..count {
+    list.push(0i64);
+  }
+  return list;
+}
+
+/// When a file was last changed, in nanoseconds since 1970. It is 0 when there is no such file.
+pub fn time_of(_files: &Files, path: &Vec<u8>) -> i64 {
+  let mut text = copy_bytes(path);
+  text.push(0);
+  let mut room = numbers(STAT_SIZE);
+  // `text` ends with a zero, and `room` is longer than what `stat` writes.
+  let result = unsafe {
+    stat(text.as_mut_ptr() as *const i8, room.as_mut_ptr())
+  };
+  if result != 0 {
+    return 0i64;
+  }
+  return room[STAT_TIME] * NANOSECONDS + room[STAT_TIME + 1];
+}
+
+/// Changes when a file was last changed. Says whether that worked.
+pub fn set_time(_files: &Files, path: &Vec<u8>, time: i64) -> bool {
+  let mut text = copy_bytes(path);
+  text.push(0);
+  // The time of the last look at the file, and that of its last change.
+  let mut times = Vec<i64>::new();
+  times.push(0i64);
+  times.push(LEAVE_TIME);
+  times.push(time / NANOSECONDS);
+  times.push(time % NANOSECONDS);
+  // `text` ends with a zero, and there are two times of two numbers.
+  let result = unsafe {
+    utimensat(CURRENT_FOLDER, text.as_mut_ptr() as *const i8, times.as_mut_ptr(), 0)
+  };
+  return result == 0;
+}
+
+/// The time now, in nanoseconds since 1970.
+pub fn time_now(_files: &Files) -> i64 {
+  let mut room = numbers(2);
+  // The clock 0 counts from 1970, and gives two numbers.
+  let _result = unsafe { clock_gettime(0, room.as_mut_ptr()) };
+  return room[0] * NANOSECONDS + room[1];
 }

@@ -10,6 +10,8 @@ import tsvx::checking::whole_program;
 import tsvx::diagnostics::diagnostic;
 import tsvx::diagnostics::messages;
 import tsvx::syntax::error_range;
+import tsvx::syntax::kind;
+import tsvx::syntax::node_flags;
 import tsvx::syntax::tree;
 import tsvx::syntax::trivia;
 import tsvx::text::bytes;
@@ -21,6 +23,16 @@ pub struct ErrorNumber {
 }
 
 impl Copy for ErrorNumber {}
+
+impl ErrorNumber {
+  pub fn none() -> ErrorNumber {
+    return ErrorNumber { number: -1 };
+  }
+
+  pub fn exists(self: ErrorNumber) -> bool {
+    return self.number >= 0;
+  }
+}
 
 pub fn texts1(a: Vec<u8>) -> Vec<Vec<u8>> {
   let mut texts = Vec<Vec<u8>>::new();
@@ -42,7 +54,13 @@ pub fn texts3(a: Vec<u8>, b: Vec<u8>, c: Vec<u8>) -> Vec<Vec<u8>> {
 
 /// The number of the file that the node is in.
 pub fn file_of(c: &Checker, node: Node) -> i32 {
-  return file_of_node(&c.files, node);
+  // The checker makes some nodes itself, for an argument that is not written in the code or for the names of
+  // a type.
+  let mut place = node;
+  while c.tree.is(place, SyntaxKind::SyntheticExpression) || c.tree.has_flag(place, NODE_SYNTHESIZED) {
+    place = c.tree.parent(place);
+  }
+  return file_of_node(&c.files, place);
 }
 
 /// The text of a node, as it is written.
@@ -51,6 +69,9 @@ pub fn text_of_node(c: &Checker, node: Node) -> Vec<u8> {
   let start = c.tree.start(node);
   if start < 0 {
     return c.names.bytes(c.tree.text(node));
+  }
+  if c.tree.is_missing(node) {
+    return Vec<u8>::new();
   }
   return part_of(text, skip_trivia(text, start), c.tree.end(node));
 }
@@ -75,14 +96,152 @@ pub fn message_at(
   }
   let file = file_of(c, node);
   let text = &c.program.files.get_ref(file).text;
-  let range = error_range(text, c.files.get_ref(file).script, &c.tree, node);
+  let script = c.files.get_ref(file).script;
+  let tag = satisfies_tag(c, file, node);
+  let range = if tag.exists() {
+    range_of_token(text, script, c.tree.start(c.tree.tag_name(tag)))
+  } else {
+    error_range(text, script, &c.tree, node)
+  };
   let mut found = Diagnostic::with(message, range.start, range.end - range.start, arguments);
   found.set_file(file);
   return found;
 }
 
-/// Keeps an error, unless there is an equal one.
+// The tag `@satisfies {T}` in a comment that the expression comes from, or none.
+fn satisfies_tag(c: &Checker, file: i32, node: Node) -> Node {
+  let written = c.tree.type_node(node);
+  let is_from_comment = c.tree.is(node, SyntaxKind::SatisfiesExpression) && c.tree.has_flag(written, NODE_REPARSED);
+  let mut around = if is_from_comment { c.tree.parent(node) } else { Node::none() };
+  while around.exists() {
+    let mut first = Node::none();
+    let mut has_comment = false;
+    for about in c.files.get_ref(file).comments.iter() {
+      if about.node != around {
+        continue;
+      }
+      has_comment = true;
+      for tag in c.tree.items(c.tree.tags(about.comment)) {
+        if !c.tree.is(tag, SyntaxKind::JSDocSatisfiesTag) {
+          continue;
+        }
+        first = if first.exists() { first } else { tag };
+        let own = c.tree.type_node(c.tree.type_expression(tag));
+        if own.exists() && c.tree.start(own) == c.tree.start(written) && c.tree.end(own) == c.tree.end(written) {
+          return tag;
+        }
+      }
+    }
+    if has_comment {
+      return first;
+    }
+    around = c.tree.parent(around);
+  }
+  return around;
+}
+
+/// Whether the file of a node has errors in its syntax. Then some other errors are only noise.
+pub fn has_syntax_errors(c: &Checker, node: Node) -> bool {
+  return c.program.files.get_ref(file_of(c, node)).bound.file.errors.len() > 0;
+}
+
+/// Reports something that the grammar does not allow, unless the file has errors in its syntax.
+pub fn grammar_error(c: &mut Checker, node: Node, message: Message) -> bool {
+  if has_syntax_errors(c, node) {
+    return false;
+  }
+  error(c, node, message);
+  return true;
+}
+
+/// The same for a message that names the node.
+pub fn grammar_error1(c: &mut Checker, node: Node, message: Message) -> bool {
+  if has_syntax_errors(c, node) {
+    return false;
+  }
+  let text = text_of_node(c, node);
+  error1(c, node, message, text);
+  return true;
+}
+
+/// The same with the texts for the message.
+pub fn grammar_error_with(
+  c: &mut Checker,
+  node: Node,
+  message: Message,
+  arguments: Vec<Vec<u8>>
+) -> bool {
+  if has_syntax_errors(c, node) {
+    return false;
+  }
+  error_with(c, node, message, arguments);
+  return true;
+}
+
+/// The same for only the first token of the node.
+pub fn grammar_error_at_token(c: &mut Checker, node: Node, message: Message) -> bool {
+  let start = c.tree.start(node);
+  return grammar_error_in(c, node, start, start, message);
+}
+
+/// The same for a range of the file of the node. With `from == to` it is the token that starts there.
+pub fn grammar_error_in(c: &mut Checker, node: Node, from: i32, to: i32, message: Message) -> bool {
+  if has_syntax_errors(c, node) {
+    return false;
+  }
+  let mut start = from;
+  let mut end = to;
+  if from == to {
+    let file = file_of(c, node);
+    let range = range_of_token(&c.program.files.get_ref(file).text, c.files.get_ref(file).script, from);
+    start = range.start;
+    end = range.end;
+  }
+  let found = message_in(c, node, start, end, message, Vec<Vec<u8>>::new());
+  add_error(c, found);
+  return true;
+}
+
+/// A message about a range of the file of a node.
+pub fn message_in(
+  c: &Checker,
+  node: Node,
+  from: i32,
+  to: i32,
+  message: Message,
+  arguments: Vec<Vec<u8>>
+) -> Diagnostic {
+  let file = file_of(c, node);
+  let start = skip_trivia(&c.program.files.get_ref(file).text, from);
+  let end = if to == from { to + 1 } else { to };
+  let mut found = Diagnostic::with(message, start, if end > start {
+    end - start
+  } else {
+    0
+  }, arguments);
+  found.file = file;
+  return found;
+}
+
+/// A message about a place of the file of a node with nothing in it.
+pub fn empty_message(
+  c: &Checker,
+  node: Node,
+  at: i32,
+  message: Message,
+  arguments: Vec<Vec<u8>>
+) -> Diagnostic {
+  let mut found = Diagnostic::with(message, at, 0, arguments);
+  found.file = file_of(c, node);
+  return found;
+}
+
+/// Keeps an error, unless there is an equal one. Errors that are found while the types of two others are
+/// written are left out.
 pub fn add_error(c: &mut Checker, error: Diagnostic) -> ErrorNumber {
+  if c.writing_depth >= DEEPEST_WRITING {
+    return ErrorNumber::none();
+  }
   let place = (error.file as i64 + 1) * 4294967296i64 + error.start as i64;
   let mut found = match c.error_places.get(&place) {
     Option::Some(number) => {
@@ -164,7 +323,14 @@ pub fn error3(
   return error_with(c, node, message, texts3(a, b, d));
 }
 
-/// Adds another place to an error, with a message about it.
+/// Adds what is already a message about another place.
+pub fn relate_error(c: &mut Checker, number: ErrorNumber, more: Diagnostic) -> void {
+  if number.exists() {
+    c.errors[number.number].relate(more);
+  }
+}
+
+/// Adds a message about another place to an error.
 pub fn relate(
   c: &mut Checker,
   number: ErrorNumber,
@@ -173,7 +339,9 @@ pub fn relate(
   arguments: Vec<Vec<u8>>
 ) -> void {
   let more = message_at(c, node, message, arguments);
-  c.errors[number.number].relate(more);
+  if number.exists() {
+    c.errors[number.number].relate(more);
+  }
 }
 
 pub fn relate1(
@@ -188,11 +356,14 @@ pub fn relate1(
 
 /// How many places have been added to an error.
 pub fn related_count(c: &Checker, number: ErrorNumber) -> i32 {
-  return c.errors.get_ref(number.number).related.len();
+  return if number.exists() { c.errors.get_ref(number.number).related.len() } else { 0 };
 }
 
 /// Whether the error has this message about the place of a node already.
 pub fn is_related(c: &Checker, number: ErrorNumber, other: &Diagnostic) -> bool {
+  if !number.exists() {
+    return false;
+  }
   let error = c.errors.get_ref(number.number);
   for i in 0..error.related.len() {
     if is_same_error(error.related.get_ref(i), other) {

@@ -1,0 +1,74 @@
+// The output of a project as its options say it, without its program.
+import std::fs;
+import std::hash_set;
+import std::vec;
+import tsvx::building::projects;
+import tsvx::files::disk;
+import tsvx::files::kinds;
+import tsvx::incremental::start_state;
+import tsvx::options::option_table;
+import tsvx::options::settings;
+import tsvx::program::output_paths;
+import tsvx::text::bytes;
+
+fn push_path(list: &mut Vec<Vec<u8>>, path: Vec<u8>) -> void {
+  if !path.is_empty() {
+    list.push(path);
+  }
+}
+
+/// All files that come from the source files, without the `.tsbuildinfo` file.
+pub fn output_files(settings: &Settings, sources: &Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+  let folder = chosen_source_folder(settings);
+  let mut list = Vec<Vec<u8>>::new();
+  for i in 0..sources.len() {
+    let source = sources.get_ref(i);
+    if is_declaration_file(source) {
+      continue;
+    }
+    let paths = output_paths_of(settings, source, &folder);
+    push_path(&mut list, paths.script);
+    push_path(&mut list, paths.script_map);
+    push_path(&mut list, paths.declaration);
+    push_path(&mut list, paths.declaration_map);
+  }
+  return list;
+}
+
+/// The output of a project that is there, and that is not one of its source files.
+pub fn files_to_delete(files: &Files, project: &BuildProject) -> Vec<Vec<u8>> {
+  let mut sources = HashSet<Vec<u8>>::new();
+  for i in 0..project.files.len() {
+    let _is_new = sources.insert(copy_bytes(project.files.get_ref(i)));
+  }
+  let mut candidates = output_files(&project.settings, &project.files);
+  candidates.push(build_info_path(&project.settings));
+  let mut list = Vec<Vec<u8>>::new();
+  for i in 0..candidates.len() {
+    let path = candidates.get_ref(i);
+    if !sources.contains(path) && has_file(files, path) {
+      list.push(copy_bytes(path));
+    }
+  }
+  return list;
+}
+
+/// The files that get a new time when the project is built and they are not written.
+pub fn files_to_touch(project: &BuildProject, written: &Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+  let settings = &project.settings;
+  // The state says all about the other files when the project keeps one.
+  let has_times = !settings.is_on(OPTION_NO_EMIT) && !keeps_state(settings);
+  let mut candidates = if has_times {
+    output_files(settings, &project.files)
+  } else {
+    Vec<Vec<u8>>::new()
+  };
+  candidates.push(build_info_path(settings));
+  let mut list = Vec<Vec<u8>>::new();
+  for i in 0..candidates.len() {
+    if !has_text(written, candidates.get_ref(i)) {
+      list.push(copy_bytes(candidates.get_ref(i)));
+    }
+  }
+  return list;
+}

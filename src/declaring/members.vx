@@ -1,0 +1,752 @@
+// Changes the members of classes and interfaces, the types that are written in the code, and all in them.
+//
+// Most nodes stay as they are. The names in them are checked: what a declaration names must be in the file
+// too.
+import core::convert;
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::global_types;
+import tsvx::checking::identifiers;
+import tsvx::checking::late_members;
+import tsvx::checking::merge_symbols;
+import tsvx::checking::resolve_alias;
+import tsvx::checking::signatures;
+import tsvx::checking::visibility;
+import tsvx::declaring::declared_types;
+import tsvx::declaring::declarer;
+import tsvx::declaring::imports;
+import tsvx::declaring::internal;
+import tsvx::declaring::modifiers;
+import tsvx::declaring::problems;
+import tsvx::diagnostics::messages;
+import tsvx::output::draft;
+import tsvx::output::make;
+import tsvx::output::make_types;
+import tsvx::output::print_flags;
+import tsvx::output::rewrite;
+import tsvx::output::visit;
+import tsvx::syntax::declarations;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::text::bytes;
+import tsvx::text::characters;
+import tsvx::types::checker_flags;
+
+/// Changes a member or a type for the declaration file. Gives the node of the draft, or none if it must not be
+/// there.
+pub fn visit(c: &mut Checker, d: &mut Declarer, node: Node) -> Node {
+  if !node.exists() || is_internal(c, d, node) {
+    return Node::none();
+  }
+  let kind = c.tree.kind(node);
+  if c.tree.part_count(node) == 0 {
+    return if kind == SyntaxKind::SemicolonClassElement { Node::none() } else { d.own(node) };
+  }
+  let is_dynamic = has_computed_name(&c.tree, node);
+  if is_hidden(c, node) || is_dynamic && drops_computed_name(c, d, node) || is_overload_implementation(c, node) {
+    return Node::none();
+  }
+  let old_place = d.place;
+  if is_place(kind) {
+    d.place = node;
+  }
+  let mark = enter_subject(c, d, node);
+  let found = change_node(c, d, node);
+  if found.exists() && is_dynamic && can_be_subject(&c.tree, node) {
+    check_computed_name_of(c, d, node);
+  }
+  leave_subject(d, mark);
+  d.place = old_place;
+  return found;
+}
+
+/// Changes all nodes of a list. `own` is the same list in the draft.
+pub fn visit_nodes(c: &mut Checker, d: &mut Declarer, list: NodeList, own: NodeList) -> NodeList {
+  if !list.exists() {
+    return own;
+  }
+  let mut is_changed = false;
+  let mut nodes = Vec<Node>::new();
+  for node in c.tree.nodes_of(list).iter() {
+    let found = visit(c, d, *node);
+    is_changed = is_changed || found != d.own(*node);
+    push_visited(&d.w.draft.tree, &mut nodes, found);
+  }
+  return if is_changed { d.w.draft.add_list_at(&nodes, own) } else { own };
+}
+
+/// Changes a node by changing all its parts.
+pub fn visit_parts(c: &mut Checker, d: &mut Declarer, node: Node) -> Node {
+  let own = d.own(node);
+  let mut change = Change::of(own);
+  for i in 0..c.tree.part_count(node) {
+    let part = c.tree.part(node, i);
+    if part.is_list() {
+      let own_list = d.w.draft.tree.part(own, i).list();
+      let list = visit_nodes(c, d, part.list(), own_list);
+      change.put(&mut d.w.draft, i, Part::of_list(list));
+    } else if part.node().exists() {
+      let found = visit(c, d, part.node());
+      change.put(&mut d.w.draft, i, Part::of_node(found));
+    }
+  }
+  return change.result();
+}
+
+/// Whether types inside of the node can name what it declares.
+pub fn is_place(kind: SyntaxKind) -> bool {
+  let is_statement = kind == SyntaxKind::SourceFile || kind == SyntaxKind::TypeAliasDeclaration || kind == SyntaxKind::JSTypeAliasDeclaration || kind == SyntaxKind::ModuleDeclaration || kind == SyntaxKind::ClassDeclaration || kind == SyntaxKind::InterfaceDeclaration;
+  return is_statement || is_function_like(kind) || kind == SyntaxKind::IndexSignature || kind == SyntaxKind::MappedType || kind == SyntaxKind::VariableDeclaration;
+}
+
+fn is_hidden(c: &mut Checker, node: Node) -> bool {
+  let kind = c.tree.kind(node);
+  if kind == SyntaxKind::VariableDeclaration {
+    return !is_name_visible(c, node);
+  }
+  return kind == SyntaxKind::ClassStaticBlockDeclaration;
+}
+
+/// Whether a variable, or a name in its pattern, is visible outside of the file.
+pub fn is_name_visible(c: &mut Checker, node: Node) -> bool {
+  let name = if c.tree.is(node, SyntaxKind::OmittedExpression) {
+    Node::none()
+  } else {
+    c.tree.name(node)
+  };
+  if !name.exists() {
+    return false;
+  }
+  if !is_binding_pattern(c.tree.kind(name)) {
+    return is_visible(c, node);
+  }
+  for element in c.tree.nodes_of(c.tree.elements(name)).iter() {
+    if is_name_visible(c, *element) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// Whether a member with a name such as `[a]` must not be in the file, because the name is not known. Reports
+/// that if the settings ask for types that are clear from the code.
+fn drops_computed_name(c: &mut Checker, d: &mut Declarer, node: Node) -> bool {
+  let key = c.tree.expression(c.tree.name(node));
+  if !d.is_isolated {
+    let symbol = symbol_of(c, node);
+    let is_known = symbol.exists() && made_flags(c, symbol) & MADE_LATE != 0;
+    return !is_known || !is_entity_name(&c.tree, key);
+  }
+  if is_member_of_global_symbol(c, key) {
+    return false;
+  }
+  let around = c.tree.kind(c.tree.parent(node));
+  if around == SyntaxKind::ClassDeclaration || around == SyntaxKind::ObjectLiteralExpression {
+    let message = Message::Computed_property_names_on_class_or_object_literals_cannot_be_inferred_with_isolatedDeclarations;
+    d.errors.push(message_at(c, node, message, Vec<Vec<u8>>::new()));
+    return true;
+  }
+  let is_type = around == SyntaxKind::InterfaceDeclaration || around == SyntaxKind::TypeLiteral;
+  if is_type && !is_entity_name(&c.tree, key) {
+    let message = Message::Computed_properties_must_be_number_or_string_literals_variables_or_dotted_expressions_with_isolatedDeclarations;
+    d.errors.push(message_at(c, node, message, Vec<Vec<u8>>::new()));
+    return true;
+  }
+  return false;
+}
+
+/// Whether this is `Symbol.a` or `globalThis.Symbol.a`, and not of another `Symbol`.
+fn is_member_of_global_symbol(c: &mut Checker, node: Node) -> bool {
+  let is_member = c.tree.is(node, SyntaxKind::PropertyAccessExpression) && c.tree.is(c.tree.name(node), SyntaxKind::Identifier);
+  if !is_member {
+    return false;
+  }
+  let word = name_of(c, "Symbol");
+  let object = c.tree.expression(node);
+  if c.tree.is(object, SyntaxKind::Identifier) {
+    if c.tree.text(object) != word {
+      return false;
+    }
+    let symbol = symbol_of_identifier(c, object);
+    return symbol == global_symbol(c, word, SYMBOL_VALUE | SYMBOL_EXPORT_VALUE, false);
+  }
+  if !c.tree.is(object, SyntaxKind::PropertyAccessExpression) || c.tree.text(c.tree.name(object)) != word {
+    return false;
+  }
+  let first = c.tree.expression(object);
+  if !c.tree.is(first, SyntaxKind::Identifier) || !is_text(&text_of(c, c.tree.text(first)), "globalThis") {
+    return false;
+  }
+  return symbol_of_identifier(c, first) == c.global_this_symbol;
+}
+
+/// Checks the names in the computed name of a member.
+pub fn check_computed_name_of(c: &mut Checker, d: &mut Declarer, node: Node) -> void {
+  let old_subject = d.subject;
+  let old_named = d.named;
+  if !d.keeps_subject {
+    d.subject = Subject::NameOf(node);
+  }
+  let name = c.tree.name(node);
+  d.named = name;
+  check_written_name(c, d, c.tree.expression(name));
+  d.subject = old_subject;
+  d.named = old_named;
+}
+
+/// Whether the function has the code for other signatures, which are in the file instead of its own.
+pub fn is_overload_implementation(c: &mut Checker, node: Node) -> bool {
+  let kind = c.tree.kind(node);
+  let body = if is_function_like(kind) { c.tree.child(node, Field::Body) } else { Node::none() };
+  if !body.exists() || c.tree.is_missing(body) || is_accessor(kind) {
+    return false;
+  }
+  let symbol = symbol_of(c, node);
+  let signatures = signatures_of_symbol(c, symbol);
+  let all = c.signature_lists.elements(signatures);
+  if all.len() != 1 {
+    return all.len() > 1;
+  }
+  let full = signature_in_comment(c, node);
+  if all[0] == full {
+    return false;
+  }
+  let declaration = c.types.signature(all[0]).declaration;
+  return declaration != node && !c.tree.has_flag(declaration, NODE_JSDOC);
+}
+
+fn change_node(c: &mut Checker, d: &mut Declarer, node: Node) -> Node {
+  return match c.tree.kind(node) {
+    SyntaxKind::MappedType => {
+      change_mapped_type(c, d, node)
+    },
+    SyntaxKind::HeritageClause => {
+      change_bases(c, d, node)
+    },
+    SyntaxKind::MethodSignature => {
+      change_method(c, d, node)
+    },
+    SyntaxKind::MethodDeclaration => {
+      change_method(c, d, node)
+    },
+    SyntaxKind::ConstructSignature => {
+      change_signature(c, d, node)
+    },
+    SyntaxKind::CallSignature => {
+      change_signature(c, d, node)
+    },
+    SyntaxKind::Constructor => {
+      change_constructor(c, d, node)
+    },
+    SyntaxKind::GetAccessor => {
+      change_accessor(c, d, node)
+    },
+    SyntaxKind::SetAccessor => {
+      change_accessor(c, d, node)
+    },
+    SyntaxKind::PropertyDeclaration => {
+      change_property(c, d, node)
+    },
+    SyntaxKind::PropertySignature => {
+      change_property(c, d, node)
+    },
+    SyntaxKind::IndexSignature => {
+      change_index_signature(c, d, node)
+    },
+    SyntaxKind::VariableDeclaration => {
+      change_variable(c, d, node)
+    },
+    SyntaxKind::TypeParameter => {
+      change_type_parameter(c, d, node)
+    },
+    SyntaxKind::ExpressionWithTypeArguments => {
+      if is_entity_name(&c.tree, c.tree.expression(node)) {
+        check_written_name(c, d, c.tree.expression(node));
+      }
+      visit_parts(c, d, node)
+    },
+    SyntaxKind::TypeReference => {
+      check_written_name(c, d, c.tree.type_name(node));
+      visit_parts(c, d, node)
+    },
+    SyntaxKind::TypeQuery => {
+      check_written_name(c, d, c.tree.child(node, Field::ExprName));
+      visit_parts(c, d, node)
+    },
+    SyntaxKind::ConditionalType => {
+      change_conditional_type(c, d, node)
+    },
+    SyntaxKind::FunctionType => {
+      change_function_type(c, d, node)
+    },
+    SyntaxKind::ConstructorType => {
+      change_function_type(c, d, node)
+    },
+    SyntaxKind::ImportType => {
+      change_import_type(c, d, node)
+    },
+    SyntaxKind::QualifiedName => {
+      let right = c.tree.right(node);
+      if c.tree.is(right, SyntaxKind::PrivateIdentifier) {
+        let message = Message::Declaration_emit_elides_private_members_but_0_refers_to_a_private_member_Write_an_explicit_type_here;
+        d.errors.push(message_at(c, node, message, texts1(text_of(c, c.tree.text(right)))));
+      }
+      visit_parts(c, d, node)
+    },
+    SyntaxKind::TupleType => {
+      let found = visit_parts(c, d, node);
+      if d.lines.is_same(c.tree.start(node), c.tree.end(node)) {
+        d.w.draft.add_print_flags(found, PRINT_ON_ONE_LINE);
+      }
+      found
+    },
+    SyntaxKind::JSDocTypeExpression => {
+      visit(c, d, c.tree.type_node(node))
+    },
+    SyntaxKind::JSDocNonNullableType => {
+      visit(c, d, c.tree.type_node(node))
+    },
+    SyntaxKind::JSDocAllType => {
+      new_keyword(&mut d.w.draft, SyntaxKind::AnyKeyword)
+    },
+    SyntaxKind::JSDocNullableType => {
+      let inner = visit(c, d, c.tree.type_node(node));
+      let word = d.w.draft.add(SyntaxKind::NullKeyword);
+      let other = new_literal_type(&mut d.w.draft, word);
+      new_union_of(d, inner, other)
+    },
+    SyntaxKind::JSDocOptionalType => {
+      let inner = visit(c, d, c.tree.type_node(node));
+      let other = new_keyword(&mut d.w.draft, SyntaxKind::UndefinedKeyword);
+      new_union_of(d, inner, other)
+    },
+    SyntaxKind::JSDocVariadicType => {
+      let inner = visit(c, d, c.tree.type_node(node));
+      new_array_type(&mut d.w.draft, inner)
+    },
+    _ => {
+      visit_parts(c, d, node)
+    }
+  };
+}
+
+fn new_union_of(d: &mut Declarer, first: Node, second: Node) -> Node {
+  let types = d.w.draft.add_list(&two(first, second));
+  return new_combined_type(&mut d.w.draft, SyntaxKind::UnionType, types);
+}
+
+// Types.
+
+fn change_mapped_type(c: &mut Checker, d: &mut Declarer, node: Node) -> Node {
+  let mut change = Change::of(d.own(node));
+  let written = c.tree.type_node(node);
+  let type_node = if written.exists() {
+    visit(c, d, written)
+  } else {
+    new_keyword(&mut d.w.draft, SyntaxKind::AnyKeyword)
+  };
+  change.set(&mut d.w.draft, Field::Type, type_node);
+  let parameter = visit(c, d, c.tree.child(node, Field::TypeParameter));
+  change.set(&mut d.w.draft, Field::TypeParameter, parameter);
+  let name = visit(c, d, c.tree.child(node, Field::NameType));
+  change.set(&mut d.w.draft, Field::NameType, name);
+  change.set_list(&mut d.w.draft, Field::Members, NodeList::none());
+  return change.result();
+}
+
+fn change_conditional_type(c: &mut Checker, d: &mut Declarer, node: Node) -> Node {
+  let mut change = Change::of(d.own(node));
+  let check = visit(c, d, c.tree.child(node, Field::CheckType));
+  change.set(&mut d.w.draft, Field::CheckType, check);
+  let extended = visit(c, d, c.tree.child(node, Field::ExtendsType));
+  change.set(&mut d.w.draft, Field::ExtendsType, extended);
+  // The names of `infer A` are only known in the first branch.
+  let old_place = d.place;
+  let when_true = c.tree.child(node, Field::TrueType);
+  d.place = when_true;
+  let first = visit(c, d, when_true);
+  d.place = old_place;
+  change.set(&mut d.w.draft, Field::TrueType, first);
+  let second = visit(c, d, c.tree.child(node, Field::FalseType));
+  change.set(&mut d.w.draft, Field::FalseType, second);
+  return change.result();
+}
+
+fn change_function_type(c: &mut Checker, d: &mut Declarer, node: Node) -> Node {
+  let own = d.own(node);
+  let mut change = Change::of(own);
+  if c.tree.is(node, SyntaxKind::ConstructorType) {
+    let words = declared_modifiers_for(c, d, node);
+    change.set_list(&mut d.w.draft, Field::Modifiers, words);
+  }
+  let own_parameters = d.w.draft.tree.type_parameters(own);
+  let type_parameters = visit_nodes(c, d, c.tree.type_parameters(node), own_parameters);
+  change.set_list(&mut d.w.draft, Field::TypeParameters, type_parameters);
+  let parameters = parameters_for(c, d, node);
+  change.set_list(&mut d.w.draft, Field::Parameters, parameters);
+  let result = visit(c, d, c.tree.type_node(node));
+  change.set(&mut d.w.draft, Field::Type, result);
+  return change.result();
+}
+
+fn change_import_type(c: &mut Checker, d: &mut Declarer, node: Node) -> Node {
+  let own = d.own(node);
+  let mut change = Change::of(own);
+  let own_arguments = d.w.draft.tree.list_at(own, Field::TypeArguments);
+  let arguments = visit_nodes(c, d, c.tree.list_at(node, Field::TypeArguments), own_arguments);
+  change.set_list(&mut d.w.draft, Field::TypeArguments, arguments);
+  return change.result();
+}
+
+fn change_type_parameter(c: &mut Checker, d: &mut Declarer, node: Node) -> Node {
+  let owner = c.tree.parent(node);
+  if !c.tree.is(owner, SyntaxKind::MethodDeclaration) || !is_private(c, owner) {
+    return visit_parts(c, d, node);
+  }
+  let mut change = Change::of(d.own(node));
+  change.set(&mut d.w.draft, Field::Constraint, Node::none());
+  change.set(&mut d.w.draft, Field::DefaultType, Node::none());
+  return change.result();
+}
+
+/// `extends A` or `implements B, C`. Expressions are left out. A class whose base is one gets a constant for it.
+fn change_bases(c: &mut Checker, d: &mut Declarer, node: Node) -> Node {
+  let types = c.tree.list_at(node, Field::Types);
+  let count = c.tree.count(types);
+  if count == 0 || count == 1 && c.tree.is_missing(c.tree.first(types)) {
+    return Node::none();
+  }
+  let mut kept = Vec<Node>::new();
+  for base in c.tree.items(types) {
+    if is_known_base(&c.tree, node, base) {
+      kept.push(base);
+    }
+  }
+  if kept.is_empty() {
+    return Node::none();
+  }
+  if kept.len() == count {
+    return visit_parts(c, d, node);
+  }
+  let mut nodes = Vec<Node>::new();
+  for base in kept.iter() {
+    let found = visit(c, d, *base);
+    if found.exists() {
+      nodes.push(found);
+    }
+  }
+  let list = d.w.draft.add_list(&nodes);
+  let mut change = Change::of(d.own(node));
+  change.set_list(&mut d.w.draft, Field::Types, list);
+  return change.result();
+}
+
+fn is_known_base(tree: &Tree, clause: Node, base: Node) -> bool {
+  if tree.is(base, SyntaxKind::TypeReference) {
+    return true;
+  }
+  let expression = tree.expression(base);
+  let is_null = tree.token(clause) == SyntaxKind::ExtendsKeyword && tree.is(expression, SyntaxKind::NullKeyword);
+  return is_null || is_entity_name(tree, expression);
+}
+
+// Members.
+
+fn has_private_name(c: &Checker, node: Node) -> bool {
+  return c.tree.is(c.tree.name(node), SyntaxKind::PrivateIdentifier);
+}
+
+fn change_property(c: &mut Checker, d: &mut Declarer, node: Node) -> Node {
+  if has_private_name(c, node) {
+    return Node::none();
+  }
+  let mut change = Change::of(d.own(node));
+  let words = declared_modifiers_for(c, d, node);
+  change.set_list(&mut d.w.draft, Field::Modifiers, words);
+  if c.tree.is(c.tree.child(node, Field::PostfixToken), SyntaxKind::ExclamationToken) && c.tree.is(node, SyntaxKind::PropertyDeclaration) {
+    change.set(&mut d.w.draft, Field::PostfixToken, Node::none());
+  }
+  let type_node = type_for(c, d, node, false);
+  change.set(&mut d.w.draft, Field::Type, type_node);
+  let value = literal_value_for(c, d, node);
+  change.set(&mut d.w.draft, Field::Initializer, value);
+  let found = change.result();
+  if c.tree.is(node, SyntaxKind::PropertySignature) && c.tree.has_flag(node, NODE_REPARSED) {
+    add_description(c, d, found, node);
+  }
+  return found;
+}
+
+/// Gives a property from a comment, `@property {T} name text`, a comment with the text.
+fn add_description(c: &Checker, d: &mut Declarer, node: Node, original: Node) -> void {
+  let mut description = Vec<u8>::new();
+  for about in c.files.get_ref(d.file).comments.iter() {
+    if about.node == original {
+      for part in c.tree.items(c.tree.list_at(about.comment, Field::Comment)) {
+        let text = if c.tree.is(part, SyntaxKind::JSDocText) {
+          text_of(c, c.tree.text(part))
+        } else {
+          text_of_node(c, part)
+        };
+        push_all(&mut description, &text);
+      }
+      break;
+    }
+  }
+  let mut end = description.len();
+  while end > 0 && is_white_space(i32::from(description[end - 1])) {
+    end -= 1;
+  }
+  if end == 0 {
+    return;
+  }
+  description.truncate(end);
+  let mut text = bytes_of("*\n * ");
+  push_all(&mut text, &replaced(&description, &bytes_of("\n"), &bytes_of("\n * "), true));
+  push_all(&mut text, &bytes_of("\n "));
+  let name = d.w.draft.names.intern_all(&text);
+  d.w.draft.add_comment(AddedComment {
+    node: node,
+    text: name,
+    is_line: false,
+    starts_line: false,
+    ends_line: true,
+    is_before: true
+  });
+}
+
+fn is_white_space(code: i32) -> bool {
+  return code == SPACE || code == TAB || code == LINE_FEED || code == CARRIAGE_RETURN || code == VERTICAL_TAB || code == FORM_FEED;
+}
+
+/// A private method is only a name in the file. Only the first of its declarations is there.
+fn private_method_name(c: &mut Checker, d: &mut Declarer, node: Node) -> Node {
+  let symbol = c.nodes.symbol(node);
+  if symbol.exists() && c.symbols.first_declaration(symbol) != node {
+    return Node::none();
+  }
+  let words = declared_modifiers_for(c, d, node);
+  let is_signature = c.tree.is(node, SyntaxKind::MethodSignature);
+  let name = d.own(c.tree.name(node));
+  let made = new_member(d, is_signature, words, name, Node::none(), Node::none());
+  d.take_comments(made, node);
+  return made;
+}
+
+/// `name?: T;`
+pub fn new_member(
+  d: &mut Declarer,
+  is_signature: bool,
+  words: NodeList,
+  name: Node,
+  mark: Node,
+  type_node: Node
+) -> Node {
+  let kind = if is_signature {
+    SyntaxKind::PropertySignature
+  } else {
+    SyntaxKind::PropertyDeclaration
+  };
+  let made = d.w.draft.add(kind);
+  d.w.draft.tree.attach_list(made, Field::Modifiers, words);
+  d.w.draft.tree.attach(made, Field::Name, name);
+  d.w.draft.tree.attach(made, Field::PostfixToken, mark);
+  d.w.draft.tree.attach(made, Field::Type, type_node);
+  return made;
+}
+
+fn change_method(c: &mut Checker, d: &mut Declarer, node: Node) -> Node {
+  if is_private(c, node) {
+    return private_method_name(c, d, node);
+  }
+  if has_private_name(c, node) {
+    return Node::none();
+  }
+  let mut change = Change::of(d.own(node));
+  let words = declared_modifiers_for(c, d, node);
+  change.set_list(&mut d.w.draft, Field::Modifiers, words);
+  if c.tree.is(node, SyntaxKind::MethodDeclaration) {
+    change.set(&mut d.w.draft, Field::AsteriskToken, Node::none());
+    change.set(&mut d.w.draft, Field::FullSignature, Node::none());
+    change.set(&mut d.w.draft, Field::Body, Node::none());
+  }
+  set_types_of_signature(c, d, &mut change, node);
+  return change.result();
+}
+
+/// Changes the type parameters, the parameters and the result of a function or signature.
+pub fn set_types_of_signature(
+  c: &mut Checker,
+  d: &mut Declarer,
+  change: &mut Change,
+  node: Node
+) -> void {
+  let type_parameters = type_parameters_for(c, d, node);
+  change.set_list(&mut d.w.draft, Field::TypeParameters, type_parameters);
+  let parameters = parameters_for(c, d, node);
+  change.set_list(&mut d.w.draft, Field::Parameters, parameters);
+  let result = type_for(c, d, node, false);
+  change.set(&mut d.w.draft, Field::Type, result);
+}
+
+fn change_signature(c: &mut Checker, d: &mut Declarer, node: Node) -> Node {
+  let mut change = Change::of(d.own(node));
+  set_types_of_signature(c, d, &mut change, node);
+  return change.result();
+}
+
+fn change_index_signature(c: &mut Checker, d: &mut Declarer, node: Node) -> Node {
+  let mut change = Change::of(d.own(node));
+  let written = visit(c, d, c.tree.type_node(node));
+  let type_node = if written.exists() {
+    written
+  } else {
+    new_keyword(&mut d.w.draft, SyntaxKind::AnyKeyword)
+  };
+  change.set(&mut d.w.draft, Field::Type, type_node);
+  let words = declared_modifiers_for(c, d, node);
+  change.set_list(&mut d.w.draft, Field::Modifiers, words);
+  let parameters = parameters_for(c, d, node);
+  change.set_list(&mut d.w.draft, Field::Parameters, parameters);
+  return change.result();
+}
+
+fn change_constructor(c: &mut Checker, d: &mut Declarer, node: Node) -> Node {
+  let mut change = Change::of(d.own(node));
+  let words = declared_modifiers_for(c, d, node);
+  change.set_list(&mut d.w.draft, Field::Modifiers, words);
+  change.set_list(&mut d.w.draft, Field::TypeParameters, NodeList::none());
+  let parameters = parameters_for(c, d, node);
+  change.set_list(&mut d.w.draft, Field::Parameters, parameters);
+  drop_code(d, &mut change);
+  change.set(&mut d.w.draft, Field::Type, Node::none());
+  return change.result();
+}
+
+/// Leaves out the code of a function.
+pub fn drop_code(d: &mut Declarer, change: &mut Change) -> void {
+  change.set(&mut d.w.draft, Field::FullSignature, Node::none());
+  change.set(&mut d.w.draft, Field::Body, Node::none());
+}
+
+fn change_accessor(c: &mut Checker, d: &mut Declarer, node: Node) -> Node {
+  if has_private_name(c, node) {
+    return Node::none();
+  }
+  let is_getter = c.tree.is(node, SyntaxKind::GetAccessor);
+  let mut change = Change::of(d.own(node));
+  let words = declared_modifiers_for(c, d, node);
+  change.set_list(&mut d.w.draft, Field::Modifiers, words);
+  change.set_list(&mut d.w.draft, Field::TypeParameters, NodeList::none());
+  let parameters = accessor_parameters(c, d, node, is_getter);
+  change.set_list(&mut d.w.draft, Field::Parameters, parameters);
+  let type_node = if is_getter { type_for(c, d, node, false) } else { Node::none() };
+  change.set(&mut d.w.draft, Field::Type, type_node);
+  drop_code(d, &mut change);
+  return change.result();
+}
+
+fn accessor_parameters(c: &mut Checker, d: &mut Declarer, node: Node, is_getter: bool) -> NodeList {
+  let written = c.tree.nodes_of(c.tree.parameters(node));
+  let shows_types = !is_private(c, node);
+  let mut parameters = Vec<Node>::new();
+  let has_this = written.len() > 0 && is_this_parameter(&c.tree, written[0]);
+  if shows_types && has_this {
+    parameters.push(parameter_for(c, d, written[0]));
+  }
+  if is_getter {
+    return d.w.draft.add_list(&parameters);
+  }
+  let value = if has_this { 1 } else { 0 };
+  if shows_types && value < written.len() {
+    parameters.push(parameter_for(c, d, written[value]));
+  } else {
+    let type_node = if shows_types {
+      new_keyword(&mut d.w.draft, SyntaxKind::AnyKeyword)
+    } else {
+      Node::none()
+    };
+    let name = new_name_of_text(&mut d.w.draft, &bytes_of("value"));
+    parameters.push(new_parameter(&mut d.w.draft, NodeList::none(), false, name, false, type_node));
+  }
+  return d.w.draft.add_list(&parameters);
+}
+
+// Variables.
+
+/// Changes one variable. A pattern with default values becomes a group of variables, one for each name.
+fn change_variable(c: &mut Checker, d: &mut Declarer, node: Node) -> Node {
+  let name = c.tree.name(node);
+  if d.is_commonjs && is_variable_of_require(&c.tree, node) {
+    if can_import_all(&c.tree, node) {
+      return import_of_require(c, d, node);
+    }
+    // The other names are imported.
+    let mut elements = Vec<Node>::new();
+    for element in c.tree.items(c.tree.elements(name)) {
+      if !can_import_element(&c.tree, element) {
+        elements.push(element);
+      }
+    }
+    return variables_of_elements(c, d, &elements);
+  }
+  if is_binding_pattern(c.tree.kind(name)) && has_default_values(&c.tree, name) {
+    return variables_of_elements(c, d, &c.tree.nodes_of(c.tree.elements(name)));
+  }
+  d.keeps_subject = true;
+  let mut change = Change::of(d.own(node));
+  let own_name = visit_name(c, d, name);
+  change.set(&mut d.w.draft, Field::Name, own_name);
+  change.set(&mut d.w.draft, Field::ExclamationToken, Node::none());
+  let type_node = type_for(c, d, node, false);
+  change.set(&mut d.w.draft, Field::Type, type_node);
+  let value = literal_value_for(c, d, node);
+  change.set(&mut d.w.draft, Field::Initializer, value);
+  return change.result();
+}
+
+fn has_default_values(tree: &Tree, pattern: Node) -> bool {
+  for element in tree.items(tree.elements(pattern)) {
+    if !tree.is(element, SyntaxKind::BindingElement) {
+      continue;
+    }
+    let is_pattern = is_binding_pattern(tree.kind(tree.name(element)));
+    if tree.initializer(element).exists() || is_pattern && has_default_values(tree, tree.name(element)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+fn variables_of_elements(c: &mut Checker, d: &mut Declarer, elements: &Vec<Node>) -> Node {
+  let mut variables = Vec<Node>::new();
+  add_variables(c, d, elements, &mut variables);
+  return new_replacement(&mut d.w.draft, &variables);
+}
+
+fn add_variables(
+  c: &mut Checker,
+  d: &mut Declarer,
+  elements: &Vec<Node>,
+  variables: &mut Vec<Node>
+) -> void {
+  for element in elements.iter() {
+    let name = c.tree.child(*element, Field::Name);
+    if !name.exists() || !is_name_visible(c, *element) {
+      continue;
+    }
+    if is_binding_pattern(c.tree.kind(name)) {
+      add_variables(c, d, &c.tree.nodes_of(c.tree.elements(name)), variables);
+      continue;
+    }
+    let type_node = type_for(c, d, *element, false);
+    let variable = new_variable(&mut d.w.draft, d.own(name), Node::none());
+    d.w.draft.tree.attach(variable, Field::Type, type_node);
+    variables.push(variable);
+  }
+}

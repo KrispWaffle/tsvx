@@ -1,0 +1,354 @@
+// Finds out what a change in some files means for the others.
+//
+// A file with a change gets a new signature. When it is the same as before, no other file can see the change.
+// Otherwise the files that use it are looked at too, and so on.
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::resolve_alias;
+import tsvx::incremental::build_state;
+import tsvx::incremental::output_work;
+import tsvx::incremental::signatures;
+import tsvx::options::option_table;
+import tsvx::program::file_errors;
+import tsvx::program::output_paths;
+import tsvx::text::bytes;
+
+/// What is found out about the files. The state only gets it at the end, because the old one is needed until then.
+struct Findings {
+  // The new signatures. An empty one is not known.
+  signatures: Vec<Vec<u8>>,
+  // Whether the change can be seen in the file, or in something that it uses.
+  is_affected: Vec<bool>,
+  loses_errors: Vec<bool>,
+  // The output that has to be written again.
+  work: Vec<i32>,
+  // Which files use a file.
+  users: Vec<Vec<i32>>,
+  // How far the users of a file were followed: not at all, for the declarations, or for all output.
+  followed: Vec<i32>,
+  // Whether a change can be seen by every file.
+  is_everywhere: bool,
+  declarations: MadeDeclarations,
+}
+
+const NOT_FOLLOWED : i32 = 0;
+const FOLLOWED_FOR_DECLARATIONS : i32 = 1;
+const FOLLOWED_FOR_ALL : i32 = 2;
+
+/// Which files use each file.
+fn users_of_files(state: &BuildState) -> Vec<Vec<i32>> {
+  let mut users = Vec<Vec<i32>>::new();
+  for _i in 0..state.files.len() {
+    users.push(Vec<i32>::new());
+  }
+  for i in 0..state.files.len() {
+    let uses = &state.files.get_ref(i).uses;
+    for j in 0..uses.len() {
+      if uses[j] < users.len() {
+        users[uses[j]].push(i);
+      }
+    }
+  }
+  return users;
+}
+
+fn start_findings(state: &BuildState, declarations: MadeDeclarations) -> Findings {
+  let mut findings = Findings {
+    signatures: Vec<Vec<u8>>::new(),
+    is_affected: Vec<bool>::new(),
+    loses_errors: Vec<bool>::new(),
+    work: Vec<i32>::new(),
+    users: users_of_files(state),
+    followed: Vec<i32>::new(),
+    is_everywhere: false,
+    declarations: declarations
+  };
+  for _i in 0..state.files.len() {
+    findings.signatures.push(Vec<u8>::new());
+    findings.is_affected.push(false);
+    findings.loses_errors.push(false);
+    findings.work.push(WORK_NONE);
+    findings.followed.push(NOT_FOLLOWED);
+  }
+  return findings;
+}
+
+/// Takes the changes of all files into account: errors that can be others are forgotten, and output that can be
+/// other output has to be written again. Gives the declarations that were made for that.
+pub fn follow_changes(
+  c: &mut Checker,
+  state: &mut BuildState,
+  declarations: MadeDeclarations
+) -> MadeDeclarations {
+  if !state.has_changes() {
+    return declarations;
+  }
+  let mut f = start_findings(state, declarations);
+  for i in 0..state.files.len() {
+    if state.files.get_ref(i).is_changed {
+      find_affected(c, state, &mut f, i);
+    }
+  }
+  let work = work_of(&state.settings);
+  for i in 0..state.files.len() {
+    if f.is_affected[i] {
+      f.work.set(i, f.work[i] | work);
+      handle_affected(c, state, &mut f, i);
+    }
+  }
+  for i in 0..state.files.len() {
+    if !f.signatures.get_ref(i).is_empty() {
+      state.files[i].signature = copy_bytes(f.signatures.get_ref(i));
+    }
+    if f.loses_errors[i] {
+      state.files[i].forget_errors();
+    }
+    if f.work[i] != WORK_NONE {
+      state.add_work(i, f.work[i]);
+    }
+    state.files[i].is_changed = false;
+  }
+  state.needs_writing = true;
+  return f.declarations;
+}
+
+/// Finds the signature of a file, unless it is known. Says whether it is another one than before. With
+/// `takes_version`, the hash of the text stands for it, which is faster and not as exact.
+fn update_signature(
+  c: &mut Checker,
+  state: &BuildState,
+  f: &mut Findings,
+  file: i32,
+  takes_version: bool
+) -> bool {
+  if f.signatures.get_ref(file).is_empty() {
+    let source = c.program.files.get_ref(file);
+    let has_own = !takes_version && !source.format.is_declaration && !source.format.is_json && !source.is_from_packages;
+    let signature = if has_own {
+      f.declarations.make(c, file);
+      signature_of(&c.program, file, f.declarations.get(file))
+    } else {
+      copy_bytes(&state.files.get_ref(file).version)
+    };
+    f.signatures.set(file, signature);
+  }
+  return has_new_signature(state, f, file);
+}
+
+fn has_new_signature(state: &BuildState, f: &Findings, file: i32) -> bool {
+  return f.signatures.get_ref(file) != &state.files.get_ref(file).signature;
+}
+
+/// Marks a file with a change, and those that can see the change.
+fn find_affected(c: &mut Checker, state: &BuildState, f: &mut Findings, file: i32) -> void {
+  let is_new = update_signature(c, state, f, file, false);
+  if is_new && state.files.get_ref(file).is_global {
+    f.is_everywhere = true;
+    for i in 0..state.files.len() {
+      if !c.program.files.get_ref(i).is_library {
+        f.is_affected[i] = true;
+      }
+    }
+    return;
+  }
+  f.is_affected[file] = true;
+  if !is_new || state.settings.is_on(OPTION_ISOLATED_MODULES) {
+    return;
+  }
+  let mut waiting = Vec<i32>::new();
+  waiting.push(file);
+  while !waiting.is_empty() {
+    let next = waiting.pop().expect("the list is not empty");
+    let count = f.users.get_ref(next).len();
+    for i in 0..count {
+      let user = f.users.get_ref(next)[i];
+      if f.is_affected[user] {
+        continue;
+      }
+      f.is_affected[user] = true;
+      if update_signature(c, state, f, user, false) {
+        waiting.push(user);
+      }
+    }
+  }
+}
+
+/// What a file has to do again after a change that it can see.
+fn handle_affected(c: &mut Checker, state: &BuildState, f: &mut Findings, file: i32) -> void {
+  f.loses_errors[file] = true;
+  if f.is_everywhere {
+    forget_library_errors(c, f);
+    // Its signature was not looked at, because all files count as affected.
+    let _is_new = update_signature(c, state, f, file, false);
+    return;
+  }
+  if state.settings.is_on(OPTION_ASSUME_CHANGES_ONLY_AFFECT_DIRECT_DEPENDENCIES) {
+    return;
+  }
+  if !state.files.get_ref(file).is_changed || !has_new_signature(state, f, file) {
+    return;
+  }
+  if state.settings.is_on(OPTION_ISOLATED_MODULES) {
+    follow_isolated(c, state, f, file);
+  }
+  let changes_scripts = exports_const_enum(c, file);
+  let count = f.users.get_ref(file).len();
+  for i in 0..count {
+    let user = f.users.get_ref(file)[i];
+    if handle_if_global(c, state, f, user, changes_scripts) {
+      return;
+    }
+    // The users of a file are affected themselves. Here it is about those that use them.
+    let next_count = f.users.get_ref(user).len();
+    for j in 0..next_count {
+      let next = f.users.get_ref(user)[j];
+      if handle_with_users(c, state, f, next, changes_scripts) {
+        return;
+      }
+    }
+  }
+}
+
+fn forget_library_errors(c: &Checker, f: &mut Findings) -> void {
+  for i in 0..f.loses_errors.len() {
+    if c.program.files.get_ref(i).is_library && !never_checks(&c.program, i) {
+      f.loses_errors[i] = true;
+    }
+  }
+}
+
+/// With `isolatedModules`, the scripts of the users stay the same, but not their errors and declarations.
+fn follow_isolated(c: &mut Checker, state: &BuildState, f: &mut Findings, file: i32) -> void {
+  let mut is_seen = Vec<bool>::new();
+  for i in 0..state.files.len() {
+    is_seen.push(i == file);
+  }
+  let mut waiting = Vec<i32>::new();
+  push_users(f, file, &mut waiting);
+  while !waiting.is_empty() {
+    let next = waiting.pop().expect("the list is not empty");
+    if is_seen[next] {
+      continue;
+    }
+    is_seen[next] = true;
+    if handle_if_global(c, state, f, next, false) {
+      return;
+    }
+    handle(c, state, f, next, false);
+    if !f.signatures.get_ref(next).is_empty() && has_new_signature(state, f, next) {
+      push_users(f, next, &mut waiting);
+    }
+  }
+}
+
+fn push_users(f: &Findings, file: i32, waiting: &mut Vec<i32>) -> void {
+  let users = f.users.get_ref(file);
+  for i in 0..users.len() {
+    waiting.push(users[i]);
+  }
+}
+
+/// Whether a file exports a `const enum`, whose values are in the scripts of other files.
+fn exports_const_enum(c: &mut Checker, file: i32) -> bool {
+  let module = c.nodes.symbol(c.files.get_ref(file).root);
+  if !module.exists() {
+    return false;
+  }
+  let bindings = c.symbols.bindings(c.symbols.exports(module));
+  for i in 0..bindings.len() {
+    let exported = bindings[i].symbol;
+    if c.symbols.has_flag(exported, SYMBOL_CONST_ENUM) {
+      return true;
+    }
+    if !c.symbols.has_flag(exported, SYMBOL_ALIAS) {
+      continue;
+    }
+    let target = resolve_alias(c, exported);
+    if target != exported && c.symbols.has_flag(target, SYMBOL_CONST_ENUM) && is_declared_in(c, target, file) {
+      return true;
+    }
+  }
+  return false;
+}
+
+fn is_declared_in(c: &Checker, symbol: Symbol, file: i32) -> bool {
+  for node in c.symbols.declarations(symbol) {
+    if file_of(c, node) == file {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// Handles a file and all that use it. Says whether that was every file.
+fn handle_with_users(
+  c: &mut Checker,
+  state: &BuildState,
+  f: &mut Findings,
+  file: i32,
+  changes_scripts: bool
+) -> bool {
+  let depth = if changes_scripts { FOLLOWED_FOR_ALL } else { FOLLOWED_FOR_DECLARATIONS };
+  if f.followed[file] >= depth {
+    return false;
+  }
+  f.followed[file] = depth;
+  if handle_if_global(c, state, f, file, changes_scripts) {
+    return true;
+  }
+  handle(c, state, f, file, changes_scripts);
+  let count = f.users.get_ref(file).len();
+  for i in 0..count {
+    let user = f.users.get_ref(file)[i];
+    if handle_with_users(c, state, f, user, changes_scripts) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// When all files can see a file, a change in what it uses is a change for them all.
+fn handle_if_global(
+  c: &mut Checker,
+  state: &BuildState,
+  f: &mut Findings,
+  file: i32,
+  changes_scripts: bool
+) -> bool {
+  if !state.files.get_ref(file).is_global {
+    return false;
+  }
+  for i in 0..state.files.len() {
+    if !c.program.files.get_ref(i).is_library {
+      handle(c, state, f, i, changes_scripts);
+    }
+  }
+  forget_library_errors(c, f);
+  return true;
+}
+
+/// A file that has not changed, but that uses one with other declarations.
+fn handle(
+  c: &mut Checker,
+  state: &BuildState,
+  f: &mut Findings,
+  file: i32,
+  changes_scripts: bool
+) -> void {
+  if state.files.get_ref(file).is_changed {
+    return;
+  }
+  f.loses_errors[file] = true;
+  let _is_new = update_signature(c, state, f, file, true);
+  let settings = &state.settings;
+  if changes_scripts {
+    f.work.set(file, work_of(settings));
+  } else if has_declarations(settings) {
+    let has_map = settings.is_on(OPTION_DECLARATION_MAP);
+    let added = if has_map { WORK_ALL_DECLARATION } else { WORK_DECLARATION_WITHOUT_MAP };
+    f.work.set(file, f.work[file] | added);
+  }
+}

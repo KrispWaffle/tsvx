@@ -3,16 +3,21 @@
 //
 // The nodes go into a draft, and the printer writes them. A type can be very long, or hold itself. So the
 // writer counts how long the text gets, and leaves something out when that is too much.
+import core::marker;
 import std::hash_map;
 import std::vec;
 import tsvx::binding::symbols;
-import tsvx::checking::global_types;
+import tsvx::checking::sketches;
+import tsvx::checking::writer_notes;
+import tsvx::checking::written_types;
 import tsvx::output::draft;
 import tsvx::output::make_types;
 import tsvx::syntax::kind;
 import tsvx::syntax::numbered;
 import tsvx::syntax::tree;
 import tsvx::text::bytes;
+import tsvx::text::names;
+import tsvx::text::number;
 import tsvx::types::numbers;
 
 /// Write types of any length.
@@ -33,6 +38,14 @@ pub const WRITE_ONLY_OWN_NAME : i32 = 64;
 pub const WRITE_NO_INDEXED_NAMES : i32 = 128;
 /// This is the first name of a chain such as `a.b.c`.
 pub const WRITING_FIRST_NAME : i32 = 256;
+/// Write for a declaration file: only what code can have, with what the names need as notes.
+pub const WRITE_DECLARATION : i32 = 512;
+/// Write a class expression as a type literal with its members.
+pub const WRITE_CLASS_MEMBERS : i32 = 1024;
+/// These are the members of a type literal, in which `this` is not the class around it.
+pub const WRITING_MEMBERS : i32 = 2048;
+/// Do not note that the type of a node is not clear from its own code.
+pub const WRITE_GUESSES : i32 = 4096;
 
 /// How long the text of a type can get, about, before the writer leaves out parts.
 const LONGEST : i32 = 160;
@@ -60,7 +73,51 @@ pub struct TypeWriter {
   pub depths: HashMap<i32, i32>,
   // The properties of reverse mapped types around this one.
   pub reverse_mapped: Vec<Symbol>,
+  // The file that the text is for, or -1.
+  pub file: i32,
+  // What was found out on the way, and the attempts to copy a type that are going on.
+  pub notes: Vec<WriterNote>,
+  pub attempts: Vec<Attempt>,
+  // Whether there is no way to write the type.
+  pub has_failed: bool,
+  // A class expression that may have its own name in its members, and whether it does.
+  pub watched_class: Symbol,
+  pub is_watched_class_used: bool,
+  // The names of the type parameters that the text has so far.
+  pub parameter_names: Vec<ParameterName>,
+  // The nodes with the names that signatures around this place add.
+  pub made_scopes: Vec<MadeScope>,
+  // Symbols whose types are being written, with these types.
+  pub symbol_types: Vec<TypeOfSymbol>,
+  // What the code says about types.
+  pub sketches: Sketches,
+  // The names that the type has so far, and the types that were written before.
+  pub used_names: Vec<UsedName>,
+  pub written: WrittenTypes,
 }
+
+/// The name that a type parameter has in the text.
+pub struct ParameterName {
+  pub t: Type,
+  pub text: Name,
+}
+
+impl Copy for ParameterName {}
+
+/// A node that is not in the code, with the names of parameters or of type parameters.
+pub struct MadeScope {
+  pub node: Node,
+  pub is_for_types: bool,
+}
+
+impl Copy for MadeScope {}
+
+pub struct TypeOfSymbol {
+  pub symbol: Symbol,
+  pub t: Type,
+}
+
+impl Copy for TypeOfSymbol {}
 
 impl TypeWriter {
   pub fn new(flags: i32, place: Node) -> TypeWriter {
@@ -74,8 +131,41 @@ impl TypeWriter {
       infer_parameters: TypeList::none(),
       visited: Vec<i32>::new(),
       depths: HashMap<i32, i32>::new(),
-      reverse_mapped: Vec<Symbol>::new()
+      reverse_mapped: Vec<Symbol>::new(),
+      file: -1,
+      notes: Vec<WriterNote>::new(),
+      attempts: Vec<Attempt>::new(),
+      has_failed: false,
+      watched_class: Symbol::none(),
+      is_watched_class_used: false,
+      parameter_names: Vec<ParameterName>::new(),
+      made_scopes: Vec<MadeScope>::new(),
+      symbol_types: Vec<TypeOfSymbol>::new(),
+      sketches: Sketches::new(),
+      used_names: Vec<UsedName>::new(),
+      written: WrittenTypes::new()
     };
+  }
+
+  /// Prepares the writer for another type at another place. The draft, the watched class and
+  /// the written types stay.
+  pub fn start_again(self: &mut TypeWriter, flags: i32, place: Node) -> void {
+    self.flags = flags;
+    self.place = place;
+    self.length = 0;
+    self.is_too_long = false;
+    self.mapper = Mapper::none();
+    self.infer_parameters = TypeList::none();
+    self.visited.clear();
+    self.depths = HashMap<i32, i32>::new();
+    self.reverse_mapped.clear();
+    self.notes.clear();
+    self.attempts = Vec<Attempt>::new();
+    self.has_failed = false;
+    self.parameter_names.clear();
+    self.made_scopes.clear();
+    self.symbol_types.clear();
+    self.used_names.clear();
   }
 
   pub fn has_flag(self: &TypeWriter, flag: i32) -> bool {
@@ -87,6 +177,18 @@ impl TypeWriter {
     let longest = if self.has_flag(WRITE_ALL) { LONGEST_OF_ALL } else { LONGEST };
     self.is_too_long = self.is_too_long || self.length > longest;
     return self.is_too_long;
+  }
+
+  /// The type of the symbol when that is being written right now, or none.
+  pub fn type_of(self: &TypeWriter, symbol: Symbol) -> Type {
+    let mut i = self.symbol_types.len() - 1;
+    while i >= 0 {
+      if self.symbol_types[i].symbol == symbol {
+        return self.symbol_types[i].t;
+      }
+      i -= 1;
+    }
+    return Type::none();
   }
 
   pub fn is_visiting(self: &TypeWriter, t: Type) -> bool {

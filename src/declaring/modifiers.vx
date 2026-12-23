@@ -1,0 +1,93 @@
+// The modifiers that declarations have in a declaration file.
+import std::vec;
+import tsvx::checking::checker;
+import tsvx::checking::visibility;
+import tsvx::declaring::declarer;
+import tsvx::syntax::declarations;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::kind_groups;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::tree;
+
+/// The modifiers that the declaration must have, as flags.
+pub fn modifier_flags_for(c: &Checker, d: &Declarer, node: Node) -> i32 {
+  let is_at_top = c.tree.is(c.tree.parent(node), SyntaxKind::SourceFile);
+  let mut kept = all_modifiers_of(&c.tree, node) & MODIFIER_ALL;
+  kept &= !(MODIFIER_PUBLIC | MODIFIER_ASYNC | MODIFIER_OVERRIDE);
+  if !is_at_top {
+    kept &= !MODIFIER_AMBIENT;
+  } else if d.needs_declare && !c.tree.is(node, SyntaxKind::InterfaceDeclaration) {
+    kept |= MODIFIER_AMBIENT;
+  }
+  if is_exported_by_comment(c, node) {
+    kept |= MODIFIER_EXPORT;
+  }
+  if kept & MODIFIER_DEFAULT != 0 {
+    // `default` needs `export`, and makes `declare` an error.
+    kept |= MODIFIER_EXPORT;
+    kept &= !MODIFIER_AMBIENT;
+  }
+  return kept;
+}
+
+/// The modifiers of the declaration as nodes, without decorators.
+pub fn declared_modifiers_for(c: &Checker, d: &mut Declarer, node: Node) -> NodeList {
+  let flags = modifier_flags_for(c, d, node);
+  if flags != all_modifiers_of(&c.tree, node) & MODIFIER_ALL {
+    return new_modifiers(d, flags);
+  }
+  let written = c.tree.modifiers(node);
+  if !written.exists() {
+    return written;
+  }
+  let mut own = Vec<Node>::new();
+  for modifier in c.tree.items(written) {
+    if is_modifier(c.tree.kind(modifier)) {
+      if c.tree.has_flag(modifier, NODE_REPARSED) {
+        return new_modifiers(d, flags);
+      }
+      own.push(d.own(modifier));
+    }
+  }
+  return d.w.draft.add_list(&own);
+}
+
+/// The words for these flags, in the usual order. None if there are none.
+pub fn new_modifiers(d: &mut Declarer, flags: i32) -> NodeList {
+  let mut words = Vec<Node>::new();
+  add_word(d, &mut words, flags & MODIFIER_EXPORT, SyntaxKind::ExportKeyword);
+  add_word(d, &mut words, flags & MODIFIER_AMBIENT, SyntaxKind::DeclareKeyword);
+  add_word(d, &mut words, flags & MODIFIER_DEFAULT, SyntaxKind::DefaultKeyword);
+  add_word(d, &mut words, flags & MODIFIER_CONST, SyntaxKind::ConstKeyword);
+  add_word(d, &mut words, flags & MODIFIER_PUBLIC, SyntaxKind::PublicKeyword);
+  add_word(d, &mut words, flags & MODIFIER_PRIVATE, SyntaxKind::PrivateKeyword);
+  add_word(d, &mut words, flags & MODIFIER_PROTECTED, SyntaxKind::ProtectedKeyword);
+  add_word(d, &mut words, flags & MODIFIER_ABSTRACT, SyntaxKind::AbstractKeyword);
+  add_word(d, &mut words, flags & MODIFIER_STATIC, SyntaxKind::StaticKeyword);
+  add_word(d, &mut words, flags & MODIFIER_OVERRIDE, SyntaxKind::OverrideKeyword);
+  add_word(d, &mut words, flags & MODIFIER_READONLY, SyntaxKind::ReadonlyKeyword);
+  add_word(d, &mut words, flags & MODIFIER_ACCESSOR, SyntaxKind::AccessorKeyword);
+  add_word(d, &mut words, flags & MODIFIER_ASYNC, SyntaxKind::AsyncKeyword);
+  add_word(d, &mut words, flags & MODIFIER_IN, SyntaxKind::InKeyword);
+  add_word(d, &mut words, flags & MODIFIER_OUT, SyntaxKind::OutKeyword);
+  return if words.is_empty() { NodeList::none() } else { d.w.draft.add_list(&words) };
+}
+
+fn add_word(d: &mut Declarer, words: &mut Vec<Node>, flag: i32, kind: SyntaxKind) -> void {
+  if flag != 0 {
+    words.push(d.w.draft.add(kind));
+  }
+}
+
+/// The modifiers of a node of the draft, as flags.
+pub fn own_modifiers(d: &Declarer, node: Node) -> i32 {
+  return modifiers_of(&d.w.draft.tree, node);
+}
+
+/// Gives a node of the draft these modifiers.
+pub fn set_modifiers(d: &mut Declarer, node: Node, flags: i32) -> void {
+  let words = new_modifiers(d, flags);
+  d.w.draft.tree.attach_list(node, Field::Modifiers, words);
+}

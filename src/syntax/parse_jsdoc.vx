@@ -17,10 +17,11 @@ import tsvx::syntax::node_flags;
 import tsvx::syntax::parse_jsdoc_tags;
 import tsvx::syntax::parser;
 import tsvx::syntax::tree;
+import tsvx::text::bytes;
 import tsvx::text::characters;
 import tsvx::text::names;
 
-/// Reads the comments about `node`, and adds the types in them to the tree.
+/// Reads the comments about `node`. In a JavaScript file the types in them are added to the tree.
 pkg fn read_jsdoc(p: &mut Parser, node: Node) -> void {
   let found = comments_about(p, node);
   if found.len() == 0 {
@@ -41,7 +42,9 @@ pkg fn read_jsdoc(p: &mut Parser, node: Node) -> void {
     p.tree.add_flags(node, NODE_POSSIBLY_CONTAINS_DEPRECATED_TAG);
   }
   let list = p.tree.add_list(p.tree.start(comments[0]), start, &comments, 0);
-  add_types_of_comments(p, node, list);
+  if p.script.is_javascript() {
+    add_types_of_comments(p, node, list);
+  }
   p.jsdoc.push(JsdocOfNode::new(node, list));
 }
 
@@ -96,8 +99,10 @@ fn parse_comment(p: &mut Parser, comment: Comment, start: i32) -> Node {
   p.finish_at(node, start, comment.end);
   p.open_lists.pop();
   let errors = p.scanner.errors_mut().take_from(error_count);
-  for i in 0..errors.len() {
-    p.jsdoc_errors.push(errors.get_ref(i).copy());
+  if p.script.is_javascript() {
+    for i in 0..errors.len() {
+      p.jsdoc_errors.push(errors.get_ref(i).copy());
+    }
   }
   p.scanner.set_limit(limit);
   p.scanner.rewind(state);
@@ -304,6 +309,8 @@ pkg struct TagStart {
   pkg indent: i32,
   // The white space before the text, when it is on another line than the tag. If not, this is empty.
   pkg space: Space,
+  // Whether the text is needed for the declaration file, and not only the links in it.
+  pkg keeps_text: bool,
 }
 
 impl Copy for TagStart {}
@@ -326,10 +333,62 @@ impl Space {
   }
 }
 
+/// The text after a tag without the stars and the margin at the start of its lines.
+struct WrittenText {
+  is_needed: bool,
+  text: Vec<u8>,
+}
+
+impl WrittenText {
+  fn new(is_needed: bool) -> WrittenText {
+    return WrittenText {
+      is_needed: is_needed,
+      text: Vec<u8>::new()
+    };
+  }
+
+  fn add(self: &mut WrittenText, source: &Vec<u8>, from: i32, to: i32) -> void {
+    if self.is_needed {
+      push_range(&mut self.text, source, from, to);
+    }
+  }
+
+  /// Gives the text so far and starts a new one. The last text of a tag has no white space at its end.
+  fn take(self: &mut WrittenText, is_last: bool) -> Vec<u8> {
+    let mut from = 0;
+    let mut to = self.text.len();
+    while is_last && from < to && is_line_end(self.text[from]) {
+      from += 1;
+    }
+    while is_last && to > from && is_white_space(i32::from(self.text[to - 1])) {
+      to -= 1;
+    }
+    let taken = part_of(&self.text, from, to);
+    self.text.clear();
+    return taken;
+  }
+}
+
+/// Makes a node of the text, or none when it is empty.
+fn text_node(p: &mut Parser, text: Vec<u8>) -> Node {
+  if text.len() == 0 {
+    return Node::none();
+  }
+  let node = p.tree.add(SyntaxKind::JSDocText);
+  let name = p.scanner.intern_text(text);
+  p.tree.set_text(node, name);
+  let place = p.position();
+  return p.finish_at(node, place, place);
+}
+
+fn is_line_end(byte: u8) -> bool {
+  return byte == LINE_FEED as u8 || byte == CARRIAGE_RETURN as u8;
+}
+
 /// The text after a tag. It is there if it is more than white space.
 pkg struct TagText {
   pkg exists: bool,
-  // The links in the text, or no list.
+  // The links in the text, or no list. If the tag keeps its text, this is all of it.
   pkg links: NodeList,
 }
 
@@ -341,16 +400,19 @@ pkg fn parse_text_after_tag(p: &mut Parser, tag: TagStart, end: i32) -> TagText 
   let margin = if length == 0 { tag.indent + end - tag.at } else { tag.indent };
   let mut text = CommentText::new(LinePlace::AfterAsterisk, margin);
   if margin >= length {
-    return parse_tag_text(p, text, -1, false);
+    return parse_tag_text(p, text, -1, false, WrittenText::new(tag.keeps_text));
   }
   let has_text = !is_all_white_space(p.scanner.text(), tag.space.start + margin, tag.space.end);
   text.indent = length;
-  return parse_tag_text(p, text, margin, has_text);
+  let mut written = WrittenText::new(tag.keeps_text);
+  written.add(p.scanner.text(), tag.space.start + margin, tag.space.end);
+  return parse_tag_text(p, text, margin, has_text, written);
 }
 
 /// Reads the text after a tag whose name comes before its text, from the next line on.
 pkg fn parse_text_before_children(p: &mut Parser, tag: TagStart) -> TagText {
-  return parse_tag_text(p, CommentText::new(LinePlace::Start, tag.indent), -1, false);
+  let start = CommentText::new(LinePlace::Start, tag.indent);
+  return parse_tag_text(p, start, -1, false, WrittenText::new(tag.keeps_text));
 }
 
 fn is_all_white_space(text: &Vec<u8>, from: i32, to: i32) -> bool {
@@ -371,8 +433,10 @@ fn parse_tag_text(
   p: &mut Parser,
   start: CommentText,
   first_margin: i32,
-  has_text: bool
+  has_text: bool,
+  first_text: WrittenText
 ) -> TagText {
+  let mut written = first_text;
   let mut text = start;
   let mut margin = first_margin;
   let mut has_text_now = has_text;
@@ -387,9 +451,12 @@ fn parse_tag_text(
     }
     if p.at(SyntaxKind::NewLineTrivia) {
       text.start_line();
+      written.add(p.scanner.text(), p.scanner.start(), p.scanner.end());
     } else if p.at(SyntaxKind::WhitespaceTrivia) {
       let length = token_length(p);
       if margin >= 0 && text.indent + length > margin {
+        let skipped = if margin > text.indent { margin - text.indent } else { 0 };
+        written.add(p.scanner.text(), p.scanner.start() + skipped, p.scanner.end());
         text.place = if text.in_code { LinePlace::InBackticks } else { LinePlace::InText };
       }
       text.indent += length;
@@ -402,9 +469,14 @@ fn parse_tag_text(
       let link = parse_link_in(p, text);
       if link.exists() {
         text.place = LinePlace::InText;
+        let before = text_node(p, written.take(false));
+        if before.exists() {
+          links.push(before);
+        }
         links.push(link);
       } else {
         text.add_text(p.token, token_length(p));
+        written.add(p.scanner.text(), p.scanner.start(), p.scanner.end());
         has_text_now = has_text_now || is_text;
         margin = if margin < 0 { indent } else { margin };
       }
@@ -414,6 +486,10 @@ fn parse_tag_text(
   if has_text_now {
     // In TypeScript the text is a node, so an error before it does not count for the tag.
     p.forget_error();
+  }
+  let last = text_node(p, written.take(true));
+  if last.exists() {
+    links.push(last);
   }
   if links.len() == 0 {
     return TagText {

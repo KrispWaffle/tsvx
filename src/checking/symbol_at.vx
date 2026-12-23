@@ -1,0 +1,109 @@
+// What a name anywhere in the code stands for.
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::checker;
+import tsvx::checking::declaration_types;
+import tsvx::checking::entity_names;
+import tsvx::checking::expressions;
+import tsvx::checking::find_name;
+import tsvx::checking::late_members;
+import tsvx::checking::names_in_code;
+import tsvx::checking::properties;
+import tsvx::checking::resolve_alias;
+import tsvx::checking::signatures;
+import tsvx::syntax::declarations;
+import tsvx::syntax::kind;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::syntax::value_places;
+import tsvx::types::checker_flags;
+
+/// The symbol that a name, `this`, `super` or `a.b` stands for, or none. It reports no errors that the
+/// check of the name itself does not report.
+pub fn symbol_at(c: &mut Checker, node: Node) -> Symbol {
+  let parent = c.tree.parent(node);
+  let kind = c.tree.kind(node);
+  if c.tree.has_flag(node, NODE_IN_WITH_STATEMENT) {
+    return Symbol::none();
+  }
+  if name_of_declaration(&c.tree, parent) == node && c.nodes.symbol(parent).exists() {
+    return symbol_of(c, parent);
+  }
+  if is_import_or_export_specifier(c.tree.kind(parent)) && c.tree.property_name(parent) == node {
+    let symbol = symbol_of(c, parent);
+    return immediate_target(c, symbol);
+  }
+  if kind == SyntaxKind::ThisKeyword {
+    let container = this_container(&c.tree, node, false, false);
+    if is_function_like(c.tree.kind(container)) {
+      let signature = signature_of_declaration(c, container);
+      let own = c.types.signature(signature).this_parameter;
+      if own.exists() {
+        return own;
+      }
+    }
+  }
+  if kind == SyntaxKind::ThisKeyword || kind == SyntaxKind::SuperKeyword || kind == SyntaxKind::MetaProperty {
+    let t = check_expression(c, node);
+    return c.types.symbol(t);
+  }
+  if c.tree.is(parent, SyntaxKind::BindingElement) && c.tree.property_name(parent) == node && c.tree.is(c.tree.parent(parent), SyntaxKind::ObjectBindingPattern) {
+    let whole = c.tree.parent(c.tree.parent(parent));
+    let t = type_of_variable_like(c, whole, true, MODE_NORMAL);
+    return if t.exists() { property_of_type(c, t, c.tree.text(node)) } else { Symbol::none() };
+  }
+  let is_name = kind == SyntaxKind::Identifier || kind == SyntaxKind::PrivateIdentifier;
+  let is_member = kind == SyntaxKind::PropertyAccessExpression || kind == SyntaxKind::QualifiedName;
+  return if is_name || is_member { symbol_of_name(c, node) } else { Symbol::none() };
+}
+
+fn is_import_or_export_specifier(kind: SyntaxKind) -> bool {
+  return kind == SyntaxKind::ImportSpecifier || kind == SyntaxKind::ExportSpecifier;
+}
+
+fn symbol_of_name(c: &mut Checker, name: Node) -> Symbol {
+  // `b` in `a.b` stands for the same as `a.b`.
+  let mut node = name;
+  loop {
+    let parent = c.tree.parent(node);
+    let is_right = c.tree.is(parent, SyntaxKind::QualifiedName) && c.tree.right(parent) == node || c.tree.is(parent, SyntaxKind::PropertyAccessExpression) && c.tree.name(parent) == node;
+    if !is_right {
+      break;
+    }
+    node = parent;
+  }
+  if c.tree.is(c.tree.parent(node), SyntaxKind::ExportAssignment) && is_entity_name(&c.tree, node) {
+    let all = SYMBOL_VALUE | SYMBOL_TYPE | SYMBOL_NAMESPACE | SYMBOL_ALIAS;
+    let found = look_up_entity(c, node, all, false, Node::none());
+    if found.exists() && found != c.unknown_symbol {
+      return found;
+    }
+  }
+  if !is_expression_node(&c.tree, node) {
+    let is_type = c.tree.is(c.tree.parent(node), SyntaxKind::TypeReference);
+    let is_entity = c.tree.is(node, SyntaxKind::Identifier) || c.tree.is(node, SyntaxKind::QualifiedName);
+    let meaning = if is_type { SYMBOL_TYPE } else { SYMBOL_NAMESPACE };
+    return if is_entity {
+      look_up_entity(c, node, meaning, true, Node::none())
+    } else {
+      Symbol::none()
+    };
+  }
+  if c.tree.is(node, SyntaxKind::Identifier) {
+    return look_up_entity(c, node, SYMBOL_VALUE, true, Node::none());
+  }
+  if c.tree.is(node, SyntaxKind::PrivateIdentifier) {
+    return symbol_of_private_name(c, node);
+  }
+  let known = c.node_links.get(node).symbol;
+  if known.exists() {
+    return known;
+  }
+  check_expression(c, node);
+  let found = c.node_links.get(node).symbol;
+  if found.exists() || !c.tree.is(node, SyntaxKind::PropertyAccessExpression) || c.tree.is(c.tree.name(node), SyntaxKind::PrivateIdentifier) {
+    return found;
+  }
+  return Symbol::none();
+}

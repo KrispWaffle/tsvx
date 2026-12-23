@@ -72,6 +72,14 @@ func visit(c *checker.Checker, node *ast.Node) bool {
 	return node.ForEachChild(func(child *ast.Node) bool { return visit(c, child) })
 }
 
+// showExpressions writes the types of all expressions.
+func showExpressions(c *checker.Checker, node *ast.Node) bool {
+	if ast.IsExpressionNode(node) {
+		fmt.Fprintf(out, "%d %d %s\n", node.Pos(), node.End(), c.TypeToString(c.TypeOfExpression(node)))
+	}
+	return node.ForEachChild(func(child *ast.Node) bool { return showExpressions(c, child) })
+}
+
 const mostCompared = 14
 
 // The types that are declared or written in a file, without those that are there already.
@@ -102,7 +110,7 @@ func showError(problem *ast.Diagnostic, depth int) {
 	for _, detail := range problem.MessageChain() {
 		showError(detail, depth+1)
 	}
-	if depth > 1 {
+	if depth > 0 {
 		return // They are the same as those of the whole.
 	}
 	for _, related := range problem.RelatedInformation() {
@@ -152,9 +160,24 @@ func show(folder tspath.RootedDirectoryPath, arguments []string, library string)
 			fmt.Fprintln(out, "file", file.FileName())
 			if mode == "relations" {
 				showRelations(c, file.AsNode())
+			} else if mode == "errors" {
+				problems := c.GetDiagnostics(context.Background(), file)
+				for _, problem := range compiler.FilterNoEmitSemanticDiagnostics(problems, program.Options()) {
+					fmt.Fprintf(out, "%d %d ", problem.Pos(), problem.Len())
+					showError(problem, 0)
+				}
+			} else if mode == "expressions" {
+				showExpressions(c, file.AsNode())
 			} else {
 				visit(c, file.AsNode())
 			}
+		}
+	}
+	if problems := c.GetGlobalDiagnostics(); mode == "errors" && len(problems) != 0 {
+		fmt.Fprintln(out, "file (none)")
+		for _, problem := range problems {
+			fmt.Fprint(out, "0 0 ")
+			showError(problem, 0)
 		}
 	}
 }

@@ -115,7 +115,7 @@ write('syntax/fields.vx', lines)
 # Messages.
 found = re.findall(r'^var (\w+) = &Message\{code: (\d+), category: Category(\w+), key: "([^\n]*?)", text: ("(?:[^"\\]|\\.)*")(.*)\}$',
                    read('diagnostics/diagnostics_generated.go'), re.M)
-lines = [NOTE + '//', '// The messages of the compiler. A `{0}` in a text stands for the first argument.', 'import core::marker;', 'import std::string;', '',
+lines = [NOTE + '//', '// The messages of the compiler. A `{0}` in a text stands for the first argument.', 'import core::marker;', 'import core::option;', 'import std::string;', '',
          '/// How serious a message is.', 'pub enum Category {', '  Warning,', '  Error,', '  Suggestion,', '  Message,', '}', '',
          'impl Copy for Category {}', '', '/// A message, without its arguments.', 'pub enum Message {'] + \
         [f'  {m[0]},' for m in found] + ['}', '', 'impl Copy for Message {}', '', 'impl Message {']
@@ -130,6 +130,8 @@ def quoted(s):
 
 
 lines += method('The text, with `{0}` for the first argument.', 'text', 'String', ('Message', [(m[0], f'String::from_literal({quoted(m[4])})') for m in found]))
+lines += ['', '  /// The message with a number, or none.', '  pub fn with_code(code: i32) -> Option<Message> {', '    return match code {'] + \
+         [f'      {m[1]} => {{ Option<Message>::Some(Message::{m[0]}) }},' for m in found] + ['      _ => { Option<Message>::None },', '    };', '  }']
 lines += ['}']
 write('diagnostics/messages.vx', lines)
 

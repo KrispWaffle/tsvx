@@ -1,10 +1,10 @@
 // The text of messages, as the user sees them.
 import core::convert;
-import std::string;
 import std::vec;
 import tsvx::diagnostics::diagnostic;
 import tsvx::diagnostics::messages;
 import tsvx::diagnostics::sources;
+import tsvx::diagnostics::words;
 import tsvx::files::path;
 import tsvx::output::writer;
 import tsvx::text::bytes;
@@ -21,14 +21,18 @@ const CYAN : i32 = 96;
 const REVERSED : i32 = 7;
 const PLAIN : i32 = 0;
 
-const ESCAPE : i32 = 27;
 
 /// More lines than this are not all shown, only the first two and the last two.
 const MOST_LINES : i32 = 4;
 
 /// Writes the text of a message with its arguments in it.
-pub fn push_message(out: &mut Vec<u8>, message: Message, arguments: &Vec<Vec<u8>>) -> void {
-  let text = message.text().to_bytes();
+fn push_message(
+  out: &mut Vec<u8>,
+  words: &Words,
+  message: Message,
+  arguments: &Vec<Vec<u8>>
+) -> void {
+  let text = words.text_of(message);
   let mut at = 0;
   while at < text.len() {
     let is_hole = i32::from(text[at]) == OPEN_BRACE && at + 2 < text.len() && i32::from(text[at + 2]) == CLOSE_BRACE;
@@ -44,24 +48,26 @@ pub fn push_message(out: &mut Vec<u8>, message: Message, arguments: &Vec<Vec<u8>
 }
 
 /// Writes the messages that say more, each on a line of its own.
-fn push_details(out: &mut Vec<u8>, details: &Vec<Diagnostic>, depth: i32) -> void {
+fn push_details(out: &mut Vec<u8>, words: &Words, details: &Vec<Diagnostic>, depth: i32) -> void {
   for i in 0..details.len() {
     let detail = details.get_ref(i);
     out.push(LINE_FEED as u8);
     for _ in 0..depth {
       push_all(out, &bytes_of("  "));
     }
-    push_message(out, detail.message, &detail.arguments);
-    push_details(out, &detail.details, depth + 1);
+    push_message(out, words, detail.message, &detail.arguments);
+    push_details(out, words, &detail.details, depth + 1);
   }
 }
 
-pub fn push_words(out: &mut Vec<u8>, error: &Diagnostic) -> void {
-  push_message(out, error.message, &error.arguments);
-  push_details(out, &error.details, 1);
+/// Writes the text of a message with all that it says.
+pub fn push_words(out: &mut Vec<u8>, words: &Words, error: &Diagnostic) -> void {
+  push_message(out, words, error.message, &error.arguments);
+  push_details(out, words, &error.details, 1);
 }
 
-fn category_name(category: Category) -> Vec<u8> {
+/// How serious a message is, as the user sees it.
+pub fn category_name(category: Category) -> Vec<u8> {
   return match category {
     Category::Error => {
       bytes_of("error")
@@ -102,6 +108,7 @@ fn push_whole(out: &mut Vec<u8>, number: i32) -> void {
 /// Writes an error on one line, such as `src/a.ts(1,5): error TS2322: ..`. Paths are seen from `folder`.
 pub fn push_plain(
   out: &mut Vec<u8>,
+  words: &Words,
   error: &Diagnostic,
   sources: &Sources,
   folder: &Vec<u8>
@@ -121,7 +128,7 @@ pub fn push_plain(
   push_all(out, &bytes_of(" TS"));
   push_whole(out, error.message.code());
   push_all(out, &bytes_of(": "));
-  push_words(out, error);
+  push_words(out, words, error);
   out.push(LINE_FEED as u8);
 }
 
@@ -245,6 +252,7 @@ fn push_source(
 /// Writes an error with colors and the lines of the source, for a terminal.
 pub fn push_pretty(
   out: &mut Vec<u8>,
+  words: &Words,
   error: &Diagnostic,
   sources: &Sources,
   folder: &Vec<u8>
@@ -260,7 +268,7 @@ pub fn push_pretty(
   push_whole(out, error.message.code());
   push_all(out, &bytes_of(": "));
   push_color(out, PLAIN);
-  push_words(out, error);
+  push_words(out, words, error);
   if error.file != NO_FILE && error.message.code() != Message::File_appears_to_be_binary.code() {
     out.push(LINE_FEED as u8);
     push_source(out, error, sources, color, "");
@@ -272,12 +280,41 @@ pub fn push_pretty(
       push_all(out, &bytes_of("\n  "));
       push_place(out, related, sources, folder);
       push_all(out, &bytes_of(" - "));
-      push_words(out, related);
+      push_words(out, words, related);
       push_source(out, related, sources, CYAN, "    ");
     }
     out.push(LINE_FEED as u8);
   }
   out.push(LINE_FEED as u8);
+}
+
+/// Empties the terminal, with all that is above it.
+pub fn push_clear(out: &mut Vec<u8>) -> void {
+  let parts = split_at_code(&bytes_of("[2J [3J [H"), SPACE);
+  for i in 0..parts.len() {
+    out.push(ESCAPE as u8);
+    push_all(out, parts.get_ref(i));
+  }
+}
+
+/// Writes what the compiler does at a time.
+pub fn push_status(
+  out: &mut Vec<u8>,
+  words: &Words,
+  time: &Vec<u8>,
+  message: &Diagnostic,
+  has_colors: bool
+) -> void {
+  if has_colors {
+    push_all(out, &bytes_of("["));
+    push_colored(out, time, GREY);
+    push_all(out, &bytes_of("] "));
+  } else {
+    push_all(out, time);
+    push_all(out, &bytes_of(" - "));
+  }
+  push_words(out, words, message);
+  push_all(out, &bytes_of("\n\n"));
 }
 
 /// The errors of one file.
@@ -302,9 +339,30 @@ fn push_first_place(
   push_color(out, PLAIN);
 }
 
-/// Writes how many errors there are, and in which files. The errors are sorted.
+/// The place of a file in the list, or -1.
+fn place_among(files: &Vec<FileErrors>, file: i32) -> i32 {
+  // Most errors are in the same file as the one before.
+  let mut place = files.len() - 1;
+  while place >= 0 && files.get_ref(place).file != file {
+    place -= 1;
+  }
+  return place;
+}
+
+fn sort_by_path(files: &mut Vec<FileErrors>, sources: &Sources) -> void {
+  for i in 1..files.len() {
+    let mut at = i;
+    while at > 0 && is_before(sources.path(files.get_ref(at).file), sources.path(files.get_ref(at - 1).file)) {
+      files.swap(at, at - 1);
+      at -= 1;
+    }
+  }
+}
+
+/// Writes how many errors there are, and in which files. The errors of one file are sorted.
 pub fn push_summary(
   out: &mut Vec<u8>,
+  words: &Words,
   errors: &Vec<Diagnostic>,
   sources: &Sources,
   folder: &Vec<u8>
@@ -320,9 +378,9 @@ pub fn push_summary(
     if error.file == NO_FILE {
       continue;
     }
-    let last = files.len() - 1;
-    if last >= 0 && files.get_ref(last).file == error.file {
-      files[last].count += 1;
+    let place = place_among(&files, error.file);
+    if place >= 0 {
+      files[place].count += 1;
     } else {
       files.push(FileErrors {
         file: error.file,
@@ -334,6 +392,7 @@ pub fn push_summary(
   if count == 0 {
     return;
   }
+  sort_by_path(&mut files, sources);
   let mut arguments = Vec<Vec<u8>>::new();
   let mut first_place = Vec<u8>::new();
   if files.len() > 0 {
@@ -342,7 +401,7 @@ pub fn push_summary(
   out.push(LINE_FEED as u8);
   if count == 1 {
     arguments.push(first_place);
-    push_message(out, if files.len() == 0 {
+    push_message(out, words, if files.len() == 0 {
       Message::Found_1_error
     } else {
       Message::Found_1_error_in_0
@@ -352,6 +411,7 @@ pub fn push_summary(
     arguments.push(first_place);
     push_message(
       out,
+      words,
       if files.len() == 0 {
         Message::Found_0_errors
       } else {
@@ -362,17 +422,18 @@ pub fn push_summary(
   } else {
     arguments.push(whole_text(count));
     arguments.push(whole_text(files.len()));
-    push_message(out, Message::Found_0_errors_in_1_files, &arguments);
+    push_message(out, words, Message::Found_0_errors_in_1_files, &arguments);
   }
   push_all(out, &bytes_of("\n\n"));
   if files.len() > 1 {
-    push_file_table(out, &files, sources, folder);
+    push_file_table(out, words, &files, sources, folder);
   }
 }
 
 /// Writes how many errors each file has.
 fn push_file_table(
   out: &mut Vec<u8>,
+  words: &Words,
   files: &Vec<FileErrors>,
   sources: &Sources,
   folder: &Vec<u8>
@@ -383,7 +444,7 @@ fn push_file_table(
     most = if length > most { length } else { most };
   }
   let mut title = Vec<u8>::new();
-  push_message(&mut title, Message::Errors_Files, &Vec<Vec<u8>>::new());
+  push_message(&mut title, words, Message::Errors_Files, &Vec<Vec<u8>>::new());
   let title_width = find_code(&title, 0, SPACE);
   let width = if most > title_width { most } else { title_width };
   push_times(out, SPACE, width - title_width);

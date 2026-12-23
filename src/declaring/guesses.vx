@@ -1,0 +1,293 @@
+// The errors for types that are not clear from the code of a file alone. With the setting `isolatedDeclarations`
+// each file must say its types itself, so that other tools can make its declarations without a checker.
+import core::option;
+import std::vec;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::declared_to_node;
+import tsvx::checking::late_members;
+import tsvx::diagnostics::diagnostic;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::syntax::type_places;
+
+fn no_texts() -> Vec<Vec<u8>> {
+  return Vec<Vec<u8>>::new();
+}
+
+/// The error for a node whose type is not clear.
+pub fn guess_error(c: &mut Checker, node: Node) -> Diagnostic {
+  let kind = c.tree.kind(node);
+  if nearest(&c.tree, node, SyntaxKind::HeritageClause).exists() {
+    return message_at(c, node, Message::Extends_clause_can_t_contain_an_expression_with_isolatedDeclarations, no_texts());
+  }
+  let is_name = kind == SyntaxKind::Identifier || kind == SyntaxKind::QualifiedName || is_entity_name(&c.tree, node);
+  if is_name || is_part_of_type(&c.tree, node) || kind == SyntaxKind::TypeQuery {
+    let message = Message::Type_containing_private_name_0_can_t_be_used_with_isolatedDeclarations;
+    let mut error = message_at(c, node, message, texts1(text_of_node(c, node)));
+    relate_declaration(c, &mut error, node);
+    return error;
+  }
+  if is_accessor(kind) {
+    return accessor_error(c, node);
+  }
+  let is_object_member = kind == SyntaxKind::ComputedPropertyName || kind == SyntaxKind::ShorthandPropertyAssignment || kind == SyntaxKind::SpreadAssignment;
+  if is_object_member || kind == SyntaxKind::ArrayLiteralExpression || kind == SyntaxKind::SpreadElement {
+    let mut error = message_at(c, node, problem_of_kind(kind), no_texts());
+    relate_declaration(c, &mut error, node);
+    return error;
+  }
+  let is_function = kind == SyntaxKind::MethodDeclaration || kind == SyntaxKind::ConstructSignature || is_function_value(kind) || kind == SyntaxKind::FunctionDeclaration;
+  if is_function {
+    let mut error = message_at(c, node, problem_of_kind(kind), no_texts());
+    relate_declaration(c, &mut error, node);
+    error.relate(message_at(c, node, advice_for_kind(kind), no_texts()));
+    return error;
+  }
+  if kind == SyntaxKind::BindingElement {
+    let message = Message::Binding_elements_with_initializers_can_t_be_exported_directly_with_isolatedDeclarations;
+    return message_at(c, node, message, no_texts());
+  }
+  if kind == SyntaxKind::PropertyDeclaration || kind == SyntaxKind::VariableDeclaration {
+    let mut error = message_at(c, node, problem_of_kind(kind), no_texts());
+    error.relate(message_at(c, node, advice_for_kind(kind), texts1(text_of_node(c, c.tree.name(node)))));
+    return error;
+  }
+  if kind == SyntaxKind::Parameter {
+    return parameter_error(c, node);
+  }
+  if kind == SyntaxKind::PropertyAssignment {
+    return expression_error(c, c.tree.initializer(node), Option<Message>::None());
+  }
+  if kind == SyntaxKind::ClassExpression {
+    let message = Message::Inference_from_class_expressions_is_not_supported_with_isolatedDeclarations;
+    return expression_error(c, node, Option<Message>::Some(message));
+  }
+  return expression_error(c, node, Option<Message>::None());
+}
+
+fn accessor_error(c: &mut Checker, node: Node) -> Diagnostic {
+  let kind = c.tree.kind(node);
+  let is_getter = kind == SyntaxKind::GetAccessor;
+  let other_kind = if is_getter { SyntaxKind::SetAccessor } else { SyntaxKind::GetAccessor };
+  let symbol = symbol_of(c, node);
+  let mut other = Node::none();
+  for declaration in c.symbols.declarations(symbol) {
+    if !other.exists() && c.tree.is(declaration, other_kind) {
+      other = declaration;
+    }
+  }
+  let getter = if is_getter { node } else { other };
+  let setter = if is_getter { other } else { node };
+  let parameters = c.tree.parameters(node);
+  let place = if is_getter || c.tree.is_empty(parameters) {
+    node
+  } else {
+    c.tree.first(parameters)
+  };
+  let mut error = message_at(c, place, problem_of_kind(kind), no_texts());
+  if setter.exists() {
+    error.relate(message_at(c, setter, advice_for_kind(SyntaxKind::SetAccessor), no_texts()));
+  }
+  if getter.exists() {
+    error.relate(message_at(c, getter, advice_for_kind(SyntaxKind::GetAccessor), no_texts()));
+  }
+  return error;
+}
+
+fn parameter_error(c: &mut Checker, node: Node) -> Diagnostic {
+  let function = c.tree.parent(node);
+  if c.tree.is(function, SyntaxKind::SetAccessor) {
+    return accessor_error(c, function);
+  }
+  let adds_undefined = takes_undefined(c, node, Node::none());
+  let value = c.tree.initializer(node);
+  if !adds_undefined && value.exists() {
+    return expression_error(c, value, Option<Message>::None());
+  }
+  let message = if adds_undefined {
+    Message::Declaration_emit_for_this_parameter_requires_implicitly_adding_undefined_to_its_type_This_is_not_supported_with_isolatedDeclarations
+  } else {
+    problem_of_kind(SyntaxKind::Parameter)
+  };
+  let mut error = message_at(c, node, message, no_texts());
+  let name = text_of_node(c, c.tree.name(node));
+  error.relate(message_at(c, node, advice_for_kind(SyntaxKind::Parameter), texts1(name)));
+  return error;
+}
+
+/// The error for an expression. `message` is for a kind of expression that has its own.
+fn expression_error(c: &Checker, node: Node, message: Option<Message>) -> Diagnostic {
+  let declaration = nearest_declaration(&c.tree, node);
+  let is_direct = declaration.exists() && declaration == user_of_expression(&c.tree, node);
+  let shown = match message {
+    Option::Some(own) => {
+      own
+    },
+    Option::None => {
+      if is_direct {
+        problem_of_kind(c.tree.kind(declaration))
+      } else {
+        Message::Expression_type_can_t_be_inferred_with_isolatedDeclarations
+      }
+    }
+  };
+  let mut error = message_at(c, node, shown, no_texts());
+  relate_declaration(c, &mut error, node);
+  if declaration.exists() && !is_direct {
+    let advice = Message::Add_satisfies_and_a_type_assertion_to_this_expression_satisfies_T_as_T_to_make_the_type_explicit;
+    error.relate(message_at(c, node, advice, no_texts()));
+  }
+  return error;
+}
+
+/// The node that uses the value of an expression, without parentheses and `as T`. None if that is a statement.
+fn user_of_expression(tree: &Tree, node: Node) -> Node {
+  let mut around = tree.parent(node);
+  while around.exists() {
+    let kind = tree.kind(around);
+    if kind == SyntaxKind::ExportAssignment {
+      return around;
+    }
+    if is_any_statement(kind) {
+      return Node::none();
+    }
+    let is_wrapper = kind == SyntaxKind::ParenthesizedExpression || kind == SyntaxKind::TypeAssertionExpression || kind == SyntaxKind::AsExpression;
+    if !is_wrapper {
+      return around;
+    }
+    around = tree.parent(around);
+  }
+  return around;
+}
+
+fn is_any_statement(kind: SyntaxKind) -> bool {
+  return is_statement(kind) || is_declaration_statement(kind) || kind == SyntaxKind::Block;
+}
+
+/// The declaration that needs a type because of this node, or none.
+fn nearest_declaration(tree: &Tree, node: Node) -> Node {
+  let mut around = node;
+  while around.exists() {
+    let kind = tree.kind(around);
+    if kind == SyntaxKind::ExportAssignment || kind == SyntaxKind::VariableDeclaration || kind == SyntaxKind::PropertyDeclaration || kind == SyntaxKind::Parameter {
+      return around;
+    }
+    if kind == SyntaxKind::ReturnStatement {
+      while around.exists() && !is_function_with_result(tree.kind(around)) {
+        around = tree.parent(around);
+      }
+      return around;
+    }
+    if is_any_statement(kind) {
+      return Node::none();
+    }
+    around = tree.parent(around);
+  }
+  return around;
+}
+
+fn is_function_with_result(kind: SyntaxKind) -> bool {
+  return is_function_declaration(kind) && kind != SyntaxKind::Constructor;
+}
+
+/// Adds the advice to give the declaration around the node a type.
+fn relate_declaration(c: &Checker, error: &mut Diagnostic, node: Node) -> void {
+  let declaration = nearest_declaration(&c.tree, node);
+  if !declaration.exists() {
+    return;
+  }
+  let kind = c.tree.kind(declaration);
+  let name = if kind == SyntaxKind::ExportAssignment {
+    Node::none()
+  } else {
+    c.tree.child(declaration, Field::Name)
+  };
+  let text = if name.exists() { text_of_node(c, name) } else { Vec<u8>::new() };
+  error.relate(message_at(c, declaration, advice_for_kind(kind), texts1(text)));
+}
+
+fn advice_for_kind(kind: SyntaxKind) -> Message {
+  return match kind {
+    SyntaxKind::ArrowFunction => {
+      Message::Add_a_return_type_to_the_function_expression
+    },
+    SyntaxKind::FunctionExpression => {
+      Message::Add_a_return_type_to_the_function_expression
+    },
+    SyntaxKind::MethodDeclaration => {
+      Message::Add_a_return_type_to_the_method
+    },
+    SyntaxKind::GetAccessor => {
+      Message::Add_a_return_type_to_the_get_accessor_declaration
+    },
+    SyntaxKind::SetAccessor => {
+      Message::Add_a_type_to_parameter_of_the_set_accessor_declaration
+    },
+    SyntaxKind::Parameter => {
+      Message::Add_a_type_annotation_to_the_parameter_0
+    },
+    SyntaxKind::VariableDeclaration => {
+      Message::Add_a_type_annotation_to_the_variable_0
+    },
+    SyntaxKind::PropertyDeclaration => {
+      Message::Add_a_type_annotation_to_the_property_0
+    },
+    SyntaxKind::ExportAssignment => {
+      Message::Move_the_expression_in_default_export_to_a_variable_and_add_a_type_annotation_to_it
+    },
+    _ => {
+      Message::Add_a_return_type_to_the_function_declaration
+    }
+  };
+}
+
+fn problem_of_kind(kind: SyntaxKind) -> Message {
+  return match kind {
+    SyntaxKind::MethodDeclaration => {
+      Message::Method_must_have_an_explicit_return_type_annotation_with_isolatedDeclarations
+    },
+    SyntaxKind::ConstructSignature => {
+      Message::Method_must_have_an_explicit_return_type_annotation_with_isolatedDeclarations
+    },
+    SyntaxKind::GetAccessor => {
+      Message::At_least_one_accessor_must_have_an_explicit_type_annotation_with_isolatedDeclarations
+    },
+    SyntaxKind::SetAccessor => {
+      Message::At_least_one_accessor_must_have_an_explicit_type_annotation_with_isolatedDeclarations
+    },
+    SyntaxKind::Parameter => {
+      Message::Parameter_must_have_an_explicit_type_annotation_with_isolatedDeclarations
+    },
+    SyntaxKind::VariableDeclaration => {
+      Message::Variable_must_have_an_explicit_type_annotation_with_isolatedDeclarations
+    },
+    SyntaxKind::PropertyDeclaration => {
+      Message::Property_must_have_an_explicit_type_annotation_with_isolatedDeclarations
+    },
+    SyntaxKind::ComputedPropertyName => {
+      Message::Computed_property_names_on_class_or_object_literals_cannot_be_inferred_with_isolatedDeclarations
+    },
+    SyntaxKind::SpreadAssignment => {
+      Message::Objects_that_contain_spread_assignments_can_t_be_inferred_with_isolatedDeclarations
+    },
+    SyntaxKind::ShorthandPropertyAssignment => {
+      Message::Objects_that_contain_shorthand_properties_can_t_be_inferred_with_isolatedDeclarations
+    },
+    SyntaxKind::ArrayLiteralExpression => {
+      Message::Only_const_arrays_can_be_inferred_with_isolatedDeclarations
+    },
+    SyntaxKind::ExportAssignment => {
+      Message::Default_exports_can_t_be_inferred_with_isolatedDeclarations
+    },
+    SyntaxKind::SpreadElement => {
+      Message::Arrays_with_spread_elements_can_t_inferred_with_isolatedDeclarations
+    },
+    _ => {
+      Message::Function_must_have_an_explicit_return_type_annotation_with_isolatedDeclarations
+    }
+  };
+}

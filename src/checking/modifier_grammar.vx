@@ -1,0 +1,598 @@
+// The rules for words before a declaration, such as `export`, `static` and `async`, and for decorators.
+import std::vec;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::late_members;
+import tsvx::checking::module_formats;
+import tsvx::checking::properties;
+import tsvx::diagnostics::messages;
+import tsvx::options::compiler_options;
+import tsvx::syntax::declarations;
+import tsvx::syntax::decorators;
+import tsvx::syntax::kind;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::text::bytes;
+
+/// What was before the modifier that is being checked.
+struct Before {
+  node: Node,
+  // `MODIFIER_..` flags of the words.
+  words: i32,
+  last_static: Node,
+  last_declare: Node,
+  last_async: Node,
+  last_override: Node,
+  first_decorator: Node,
+  // Whether a decorator comes before all words.
+  starts_with_decorator: bool,
+  // Whether a decorator comes after `export`.
+  has_late_decorator: bool,
+}
+
+/// Checks the modifiers and decorators of `node`. It gives true after an error.
+pub fn check_modifiers_grammar(c: &mut Checker, node: Node) -> bool {
+  let modifiers = c.tree.nodes_of(c.tree.modifiers(node));
+  if modifiers.is_empty() || has_syntax_errors(c, node) {
+    return false;
+  }
+  if report_misplaced_modifier(c, node, &modifiers) {
+    return true;
+  }
+  if is_this_parameter(&c.tree, node) {
+    return grammar_error_at_token(c, node, Message::Neither_decorators_nor_modifiers_may_be_applied_to_this_parameters);
+  }
+  let mut before = Before {
+    node: node,
+    words: 0,
+    last_static: Node::none(),
+    last_declare: Node::none(),
+    last_async: Node::none(),
+    last_override: Node::none(),
+    first_decorator: Node::none(),
+    starts_with_decorator: false,
+    has_late_decorator: false
+  };
+  for modifier in modifiers.iter() {
+    let is_wrong = if c.tree.is(*modifier, SyntaxKind::Decorator) {
+      is_wrong_decorator(c, &mut before, *modifier)
+    } else {
+      is_wrong_place(c, node, *modifier) || is_wrong_word(c, &mut before, *modifier)
+    };
+    if is_wrong {
+      return true;
+    }
+  }
+  return are_wrong_together(c, &before);
+}
+
+// Reports.
+
+fn report_word(c: &mut Checker, node: Node, message: Message, word: *const i8) -> bool {
+  return grammar_error_with(c, node, message, texts1(bytes_of(word)));
+}
+
+fn report_words(
+  c: &mut Checker,
+  node: Node,
+  message: Message,
+  word: *const i8,
+  other: *const i8
+) -> bool {
+  return grammar_error_with(c, node, message, texts2(bytes_of(word), bytes_of(other)));
+}
+
+fn is_seen_twice(
+  c: &mut Checker,
+  before: &Before,
+  modifier: Node,
+  flag: i32,
+  word: *const i8
+) -> bool {
+  return before.words & flag != 0 && report_word(c, modifier, Message::X_0_modifier_already_seen, word);
+}
+
+// Reports `word` if `other`, which has to come after it, is already there.
+fn is_too_late(
+  c: &mut Checker,
+  before: &Before,
+  modifier: Node,
+  word: *const i8,
+  flag: i32,
+  other: *const i8
+) -> bool {
+  // The words from JSDoc tags have no order.
+  let is_wrong = before.words & flag != 0 && !c.tree.has_flag(modifier, NODE_REPARSED);
+  return is_wrong && report_words(c, modifier, Message::X_0_modifier_must_precede_1_modifier, word, other);
+}
+
+fn is_with(
+  c: &mut Checker,
+  before: &Before,
+  modifier: Node,
+  flag: i32,
+  word: *const i8,
+  other: *const i8
+) -> bool {
+  return before.words & flag != 0 && report_words(c, modifier, Message::X_0_modifier_cannot_be_used_with_1_modifier, word, other);
+}
+
+fn is_on_parameter(c: &mut Checker, before: &Before, modifier: Node, word: *const i8) -> bool {
+  return c.tree.is(before.node, SyntaxKind::Parameter) && report_word(c, modifier, Message::X_0_modifier_cannot_appear_on_a_parameter, word);
+}
+
+// Modifiers and decorators in places where there can be none at all.
+
+fn report_misplaced_modifier(c: &mut Checker, node: Node, modifiers: &Vec<Node>) -> bool {
+  let kind = c.tree.kind(node);
+  if !can_have_decorators(kind) && kind != SyntaxKind::TypeParameter {
+    for modifier in modifiers.iter() {
+      if c.tree.is(*modifier, SyntaxKind::Decorator) {
+        return grammar_error_at_token(c, *modifier, Message::Decorators_are_not_valid_here);
+      }
+    }
+  }
+  let allowed = allowed_modifier(&c.tree, node);
+  if allowed == SyntaxKind::Unknown {
+    return false;
+  }
+  for modifier in modifiers.iter() {
+    if c.tree.is(*modifier, SyntaxKind::Decorator) {
+      continue;
+    }
+    // Only the first one counts.
+    return !c.tree.is(*modifier, allowed) && grammar_error_at_token(c, *modifier, Message::Modifiers_cannot_appear_here);
+  }
+  return false;
+}
+
+// The only modifier that the node can have. It is `Unknown` when more of them are possible, and
+// `EndOfFile` when there are none.
+fn allowed_modifier(tree: &Tree, node: Node) -> SyntaxKind {
+  let kind = tree.kind(node);
+  let is_never = kind == SyntaxKind::ClassStaticBlockDeclaration || kind == SyntaxKind::PropertyAssignment || kind == SyntaxKind::ShorthandPropertyAssignment;
+  if is_never || kind == SyntaxKind::NamespaceExportDeclaration || kind == SyntaxKind::MissingDeclaration {
+    return SyntaxKind::EndOfFile;
+  }
+  let parent = tree.kind(tree.parent(node));
+  if parent == SyntaxKind::ModuleBlock || parent == SyntaxKind::SourceFile {
+    return SyntaxKind::Unknown;
+  }
+  return match kind {
+    SyntaxKind::FunctionDeclaration => {
+      SyntaxKind::AsyncKeyword
+    },
+    SyntaxKind::ClassDeclaration => {
+      SyntaxKind::AbstractKeyword
+    },
+    SyntaxKind::ConstructorType => {
+      SyntaxKind::AbstractKeyword
+    },
+    SyntaxKind::EnumDeclaration => {
+      SyntaxKind::ConstKeyword
+    },
+    SyntaxKind::ClassExpression => {
+      SyntaxKind::EndOfFile
+    },
+    SyntaxKind::InterfaceDeclaration => {
+      SyntaxKind::EndOfFile
+    },
+    SyntaxKind::TypeAliasDeclaration => {
+      SyntaxKind::EndOfFile
+    },
+    SyntaxKind::VariableStatement => {
+      if tree.has_flag(tree.declaration_list(node), NODE_USING) {
+        SyntaxKind::AwaitKeyword
+      } else {
+        SyntaxKind::EndOfFile
+      }
+    },
+    _ => {
+      SyntaxKind::Unknown
+    }
+  };
+}
+
+// Decorators.
+
+fn is_wrong_decorator(c: &mut Checker, before: &mut Before, decorator: Node) -> bool {
+  let node = before.node;
+  let kind = c.tree.kind(node);
+  if !can_be_decorated(&c.tree, node, c.legacy_decorators) {
+    let is_overload = kind == SyntaxKind::MethodDeclaration && !has_body(&c.tree, node);
+    return grammar_error_at_token(c, node, if is_overload {
+      Message::A_decorator_can_only_decorate_a_method_implementation_not_an_overload
+    } else {
+      Message::Decorators_are_not_valid_here
+    });
+  }
+  if c.legacy_decorators && is_accessor(kind) && is_second_with_decorators(c, node) {
+    return grammar_error_at_token(c, node, Message::Decorators_cannot_be_applied_to_multiple_get_Slashset_accessors_of_the_same_name);
+  }
+  if before.words & !MODIFIER_EXPORT_DEFAULT != 0 {
+    return grammar_error(c, decorator, Message::Decorators_are_not_valid_here);
+  }
+  if before.starts_with_decorator && before.words != 0 {
+    let number = error(c, decorator, Message::Decorators_may_not_appear_after_export_or_export_default_if_they_also_appear_before_export);
+    relate(c, number, before.first_decorator, Message::Decorator_used_before_export_here, Vec<Vec<u8>>::new());
+    return true;
+  }
+  if before.words == 0 {
+    before.starts_with_decorator = true;
+  } else if before.words & MODIFIER_EXPORT != 0 {
+    before.has_late_decorator = true;
+  }
+  if !before.first_decorator.exists() {
+    before.first_decorator = decorator;
+  }
+  return false;
+}
+
+// Whether the accessor comes after the other one of its pair, which has decorators.
+fn is_second_with_decorators(c: &mut Checker, node: Node) -> bool {
+  let other_kind = if c.tree.is(node, SyntaxKind::GetAccessor) {
+    SyntaxKind::SetAccessor
+  } else {
+    SyntaxKind::GetAccessor
+  };
+  let other = declaration_of_kind(c, symbol_of(c, node), other_kind);
+  return other.exists() && c.tree.start(other) < c.tree.start(node) && has_modifier(&c.tree, other, MODIFIER_DECORATOR);
+}
+
+// Words.
+
+fn is_wrong_place(c: &mut Checker, node: Node, modifier: Node) -> bool {
+  let kind = c.tree.kind(node);
+  let word = c.tree.kind(modifier);
+  let text = texts1(word.text().to_bytes());
+  if word != SyntaxKind::ReadonlyKeyword {
+    if kind == SyntaxKind::PropertySignature || kind == SyntaxKind::MethodSignature {
+      return grammar_error_with(c, modifier, Message::X_0_modifier_cannot_appear_on_a_type_member, text);
+    }
+    let is_static_in_class = word == SyntaxKind::StaticKeyword && is_class(c.tree.kind(c.tree.parent(node)));
+    if kind == SyntaxKind::IndexSignature && !is_static_in_class {
+      return grammar_error_with(c, modifier, Message::X_0_modifier_cannot_appear_on_an_index_signature, text);
+    }
+  }
+  let is_for_type_parameter = word == SyntaxKind::InKeyword || word == SyntaxKind::OutKeyword || word == SyntaxKind::ConstKeyword;
+  return kind == SyntaxKind::TypeParameter && !is_for_type_parameter && grammar_error_with(c, modifier, Message::X_0_modifier_cannot_appear_on_a_type_parameter, text);
+}
+
+fn is_wrong_word(c: &mut Checker, before: &mut Before, modifier: Node) -> bool {
+  return match c.tree.kind(modifier) {
+    SyntaxKind::ConstKeyword => {
+      is_wrong_const(c, before.node, modifier)
+    },
+    SyntaxKind::OverrideKeyword => {
+      is_wrong_override(c, before, modifier)
+    },
+    SyntaxKind::PublicKeyword => {
+      is_wrong_access(c, before, modifier, "public", MODIFIER_PUBLIC)
+    },
+    SyntaxKind::ProtectedKeyword => {
+      is_wrong_access(c, before, modifier, "protected", MODIFIER_PROTECTED)
+    },
+    SyntaxKind::PrivateKeyword => {
+      is_wrong_access(c, before, modifier, "private", MODIFIER_PRIVATE)
+    },
+    SyntaxKind::StaticKeyword => {
+      is_wrong_static(c, before, modifier)
+    },
+    SyntaxKind::AccessorKeyword => {
+      is_wrong_accessor(c, before, modifier)
+    },
+    SyntaxKind::ReadonlyKeyword => {
+      is_wrong_readonly(c, before, modifier)
+    },
+    SyntaxKind::ExportKeyword => {
+      is_wrong_export(c, before, modifier)
+    },
+    SyntaxKind::DefaultKeyword => {
+      is_wrong_default(c, before, modifier)
+    },
+    SyntaxKind::DeclareKeyword => {
+      is_wrong_declare(c, before, modifier)
+    },
+    SyntaxKind::AbstractKeyword => {
+      is_wrong_abstract(c, before, modifier)
+    },
+    SyntaxKind::AsyncKeyword => {
+      is_wrong_async(c, before, modifier)
+    },
+    SyntaxKind::InKeyword => {
+      is_wrong_variance(c, before, modifier, "in", MODIFIER_IN)
+    },
+    SyntaxKind::OutKeyword => {
+      is_wrong_variance(c, before, modifier, "out", MODIFIER_OUT)
+    },
+    _ => {
+      false
+    }
+  };
+}
+
+fn is_wrong_const(c: &mut Checker, node: Node, modifier: Node) -> bool {
+  let kind = c.tree.kind(node);
+  if kind == SyntaxKind::EnumDeclaration {
+    return false;
+  }
+  if kind != SyntaxKind::TypeParameter {
+    return report_word(c, node, Message::A_class_member_cannot_have_the_0_keyword, "const");
+  }
+  let owner = c.tree.kind(c.tree.parent(node));
+  let is_signature = owner == SyntaxKind::FunctionType || owner == SyntaxKind::ConstructorType || owner == SyntaxKind::CallSignature || owner == SyntaxKind::ConstructSignature || owner == SyntaxKind::MethodSignature;
+  let is_fine = is_function_declaration(owner) || is_class(owner) || is_signature;
+  return !is_fine && report_word(c, modifier, Message::X_0_modifier_can_only_appear_on_a_type_parameter_of_a_function_method_or_class, "const");
+}
+
+fn is_wrong_override(c: &mut Checker, before: &mut Before, modifier: Node) -> bool {
+  let word = "override";
+  let is_wrong = is_seen_twice(c, before, modifier, MODIFIER_OVERRIDE, word) || is_with(c, before, modifier, MODIFIER_AMBIENT, word, "declare") || is_too_late(c, before, modifier, word, MODIFIER_READONLY, "readonly") || is_too_late(c, before, modifier, word, MODIFIER_ACCESSOR, "accessor") || is_too_late(c, before, modifier, word, MODIFIER_ASYNC, "async");
+  before.words |= MODIFIER_OVERRIDE;
+  before.last_override = modifier;
+  return is_wrong;
+}
+
+fn is_in_module(tree: &Tree, node: Node) -> bool {
+  let parent = tree.kind(tree.parent(node));
+  return parent == SyntaxKind::ModuleBlock || parent == SyntaxKind::SourceFile;
+}
+
+fn has_private_name(tree: &Tree, node: Node) -> bool {
+  let kind = tree.kind(node);
+  let is_member = kind == SyntaxKind::PropertyDeclaration || is_method_or_accessor(kind);
+  return is_member && tree.is(tree.name(node), SyntaxKind::PrivateIdentifier);
+}
+
+// `public`, `protected` or `private`
+fn is_wrong_access(
+  c: &mut Checker,
+  before: &mut Before,
+  modifier: Node,
+  word: *const i8,
+  flag: i32
+) -> bool {
+  if before.words & MODIFIER_ACCESSIBILITY != 0 {
+    return grammar_error(c, modifier, Message::Accessibility_modifier_already_seen);
+  }
+  if is_too_late(c, before, modifier, word, MODIFIER_OVERRIDE, "override") || is_too_late(c, before, modifier, word, MODIFIER_STATIC, "static") || is_too_late(c, before, modifier, word, MODIFIER_ACCESSOR, "accessor") || is_too_late(c, before, modifier, word, MODIFIER_READONLY, "readonly") || is_too_late(c, before, modifier, word, MODIFIER_ASYNC, "async") {
+    return true;
+  }
+  if is_in_module(&c.tree, before.node) {
+    return report_word(c, modifier, Message::X_0_modifier_cannot_appear_on_a_module_or_namespace_element, word);
+  }
+  if before.words & MODIFIER_ABSTRACT != 0 {
+    let is_wrong = if flag == MODIFIER_PRIVATE {
+      report_words(c, modifier, Message::X_0_modifier_cannot_be_used_with_1_modifier, word, "abstract")
+    } else {
+      is_too_late(c, before, modifier, word, MODIFIER_ABSTRACT, "abstract")
+    };
+    if is_wrong {
+      return true;
+    }
+  } else if has_private_name(&c.tree, before.node) {
+    return grammar_error(c, modifier, Message::An_accessibility_modifier_cannot_be_used_with_a_private_identifier);
+  }
+  before.words |= flag;
+  return false;
+}
+
+fn is_wrong_static(c: &mut Checker, before: &mut Before, modifier: Node) -> bool {
+  let word = "static";
+  if is_seen_twice(c, before, modifier, MODIFIER_STATIC, word) || is_too_late(c, before, modifier, word, MODIFIER_READONLY, "readonly") || is_too_late(c, before, modifier, word, MODIFIER_ASYNC, "async") || is_too_late(c, before, modifier, word, MODIFIER_ACCESSOR, "accessor") {
+    return true;
+  }
+  if is_in_module(&c.tree, before.node) {
+    return report_word(c, modifier, Message::X_0_modifier_cannot_appear_on_a_module_or_namespace_element, word);
+  }
+  let is_wrong = is_on_parameter(c, before, modifier, word) || is_with(c, before, modifier, MODIFIER_ABSTRACT, word, "abstract") || is_too_late(c, before, modifier, word, MODIFIER_OVERRIDE, "override");
+  before.words |= MODIFIER_STATIC;
+  before.last_static = modifier;
+  return is_wrong;
+}
+
+fn is_wrong_accessor(c: &mut Checker, before: &mut Before, modifier: Node) -> bool {
+  let word = "accessor";
+  if is_seen_twice(c, before, modifier, MODIFIER_ACCESSOR, word) || is_with(c, before, modifier, MODIFIER_READONLY, word, "readonly") || is_with(c, before, modifier, MODIFIER_AMBIENT, word, "declare") {
+    return true;
+  }
+  before.words |= MODIFIER_ACCESSOR;
+  return !c.tree.is(before.node, SyntaxKind::PropertyDeclaration) && grammar_error(c, modifier, Message::X_accessor_modifier_can_only_appear_on_a_property_declaration);
+}
+
+fn is_wrong_readonly(c: &mut Checker, before: &mut Before, modifier: Node) -> bool {
+  if is_seen_twice(c, before, modifier, MODIFIER_READONLY, "readonly") {
+    return true;
+  }
+  let kind = c.tree.kind(before.node);
+  if kind != SyntaxKind::PropertyDeclaration && kind != SyntaxKind::PropertySignature && kind != SyntaxKind::IndexSignature && kind != SyntaxKind::Parameter {
+    return grammar_error(c, modifier, Message::X_readonly_modifier_can_only_appear_on_a_property_declaration_or_index_signature);
+  }
+  let is_wrong = is_with(c, before, modifier, MODIFIER_ACCESSOR, "readonly", "accessor");
+  before.words |= MODIFIER_READONLY;
+  return is_wrong;
+}
+
+// Reports `export using a = b` and the like.
+fn is_on_using(c: &mut Checker, before: &Before, modifier: Node, word: *const i8) -> bool {
+  if !c.tree.is(before.node, SyntaxKind::VariableStatement) {
+    return false;
+  }
+  let scope = c.tree.flags(c.tree.declaration_list(before.node)) & NODE_BLOCK_SCOPED;
+  if scope == NODE_USING {
+    return report_word(c, modifier, Message::X_0_modifier_cannot_appear_on_a_using_declaration, word);
+  }
+  return scope == NODE_AWAIT_USING && report_word(c, modifier, Message::X_0_modifier_cannot_appear_on_an_await_using_declaration, word);
+}
+
+fn is_wrong_export(c: &mut Checker, before: &mut Before, modifier: Node) -> bool {
+  let word = "export";
+  let node = before.node;
+  let kind = c.tree.kind(node);
+  let parent = c.tree.parent(node);
+  let is_value = kind != SyntaxKind::TypeAliasDeclaration && kind != SyntaxKind::InterfaceDeclaration && kind != SyntaxKind::ModuleDeclaration && !c.tree.has_flag(node, NODE_AMBIENT);
+  if c.options.verbatim_module_syntax && is_value && c.tree.is(parent, SyntaxKind::SourceFile) && output_format(c, node).module == MODULE_COMMONJS {
+    return grammar_error(c, modifier, Message::A_top_level_export_modifier_cannot_be_used_on_value_declarations_in_a_CommonJS_module_when_verbatimModuleSyntax_is_enabled);
+  }
+  if is_seen_twice(c, before, modifier, MODIFIER_EXPORT, word) || is_too_late(c, before, modifier, word, MODIFIER_AMBIENT, "declare") || is_too_late(c, before, modifier, word, MODIFIER_ABSTRACT, "abstract") || is_too_late(c, before, modifier, word, MODIFIER_ASYNC, "async") {
+    return true;
+  }
+  if is_class(c.tree.kind(parent)) && kind != SyntaxKind::JSTypeAliasDeclaration {
+    return report_word(c, modifier, Message::X_0_modifier_cannot_appear_on_class_elements_of_this_kind, word);
+  }
+  before.words |= MODIFIER_EXPORT;
+  return is_on_parameter(c, before, modifier, word) || is_on_using(c, before, modifier, word);
+}
+
+fn is_wrong_default(c: &mut Checker, before: &mut Before, modifier: Node) -> bool {
+  let parent = c.tree.parent(before.node);
+  let container = if c.tree.is(parent, SyntaxKind::SourceFile) {
+    parent
+  } else {
+    c.tree.parent(parent)
+  };
+  if c.tree.is(container, SyntaxKind::ModuleDeclaration) && !is_ambient_module(&c.tree, container) {
+    return grammar_error(c, modifier, Message::A_default_export_can_only_be_used_in_an_ECMAScript_style_module);
+  }
+  if is_on_using(c, before, modifier, "default") {
+    return true;
+  }
+  if before.words & MODIFIER_EXPORT == 0 && !c.tree.has_flag(modifier, NODE_REPARSED) {
+    return report_words(c, modifier, Message::X_0_modifier_must_precede_1_modifier, "export", "default");
+  }
+  before.words |= MODIFIER_DEFAULT;
+  return before.has_late_decorator && grammar_error(c, before.first_decorator, Message::Decorators_are_not_valid_here);
+}
+
+fn is_wrong_declare(c: &mut Checker, before: &mut Before, modifier: Node) -> bool {
+  let word = "declare";
+  let node = before.node;
+  let parent = c.tree.parent(node);
+  if is_seen_twice(c, before, modifier, MODIFIER_AMBIENT, word) || is_too_late(c, before, modifier, word, MODIFIER_ABSTRACT, "abstract") {
+    return true;
+  }
+  if before.words & MODIFIER_ASYNC != 0 {
+    return report_word(c, modifier, Message::X_0_modifier_cannot_be_used_in_an_ambient_context, "async");
+  }
+  if before.words & MODIFIER_OVERRIDE != 0 {
+    return report_word(c, modifier, Message::X_0_modifier_cannot_be_used_in_an_ambient_context, "override");
+  }
+  if is_class(c.tree.kind(parent)) && !c.tree.is(node, SyntaxKind::PropertyDeclaration) {
+    return report_word(c, modifier, Message::X_0_modifier_cannot_appear_on_class_elements_of_this_kind, word);
+  }
+  if is_on_parameter(c, before, modifier, word) || is_on_using(c, before, modifier, word) {
+    return true;
+  }
+  if c.tree.has_flag(parent, NODE_AMBIENT) && c.tree.is(parent, SyntaxKind::ModuleBlock) {
+    return grammar_error(c, modifier, Message::A_declare_modifier_cannot_be_used_in_an_already_ambient_context);
+  }
+  if has_private_name(&c.tree, node) {
+    return report_word(c, modifier, Message::X_0_modifier_cannot_be_used_with_a_private_identifier, word);
+  }
+  let is_wrong = is_with(c, before, modifier, MODIFIER_ACCESSOR, word, "accessor");
+  before.words |= MODIFIER_AMBIENT;
+  before.last_declare = modifier;
+  return is_wrong;
+}
+
+fn is_wrong_abstract(c: &mut Checker, before: &mut Before, modifier: Node) -> bool {
+  let word = "abstract";
+  if is_seen_twice(c, before, modifier, MODIFIER_ABSTRACT, word) {
+    return true;
+  }
+  let node = before.node;
+  let kind = c.tree.kind(node);
+  if kind != SyntaxKind::ClassDeclaration && kind != SyntaxKind::ConstructorType {
+    if kind != SyntaxKind::PropertyDeclaration && !is_method_or_accessor(kind) {
+      return grammar_error(c, modifier, Message::X_abstract_modifier_can_only_appear_on_a_class_method_or_property_declaration);
+    }
+    let class = c.tree.parent(node);
+    if !c.tree.is(class, SyntaxKind::ClassDeclaration) || !has_modifier(&c.tree, class, MODIFIER_ABSTRACT) {
+      return grammar_error(c, modifier, if kind == SyntaxKind::PropertyDeclaration {
+        Message::Abstract_properties_can_only_appear_within_an_abstract_class
+      } else {
+        Message::Abstract_methods_can_only_appear_within_an_abstract_class
+      });
+    }
+    let last_async = before.last_async;
+    if is_with(c, before, modifier, MODIFIER_STATIC, "static", word) || is_with(c, before, modifier, MODIFIER_PRIVATE, "private", word) || is_with(c, before, last_async, MODIFIER_ASYNC, "async", word) {
+      return true;
+    }
+    if is_too_late(c, before, modifier, word, MODIFIER_OVERRIDE, "override") || is_too_late(c, before, modifier, word, MODIFIER_ACCESSOR, "accessor") {
+      return true;
+    }
+  }
+  before.words |= MODIFIER_ABSTRACT;
+  let has_name = kind != SyntaxKind::ConstructorType && c.tree.is(c.tree.name(node), SyntaxKind::PrivateIdentifier);
+  return has_name && report_word(c, modifier, Message::X_0_modifier_cannot_be_used_with_a_private_identifier, word);
+}
+
+fn is_wrong_async(c: &mut Checker, before: &mut Before, modifier: Node) -> bool {
+  let word = "async";
+  if is_seen_twice(c, before, modifier, MODIFIER_ASYNC, word) {
+    return true;
+  }
+  if before.words & MODIFIER_AMBIENT != 0 || c.tree.has_flag(c.tree.parent(before.node), NODE_AMBIENT) {
+    return report_word(c, modifier, Message::X_0_modifier_cannot_be_used_in_an_ambient_context, word);
+  }
+  let is_wrong = is_on_parameter(c, before, modifier, word) || is_with(c, before, modifier, MODIFIER_ABSTRACT, word, "abstract");
+  before.words |= MODIFIER_ASYNC;
+  before.last_async = modifier;
+  return is_wrong;
+}
+
+// `in` and `out` of a type parameter
+fn is_wrong_variance(
+  c: &mut Checker,
+  before: &mut Before,
+  modifier: Node,
+  word: *const i8,
+  flag: i32
+) -> bool {
+  let owner = c.tree.kind(c.tree.parent(before.node));
+  let can_vary = owner == SyntaxKind::InterfaceDeclaration || is_class(owner) || owner == SyntaxKind::TypeAliasDeclaration || owner == SyntaxKind::JSTypeAliasDeclaration;
+  if !c.tree.is(before.node, SyntaxKind::TypeParameter) || !can_vary {
+    return report_word(c, modifier, Message::X_0_modifier_can_only_appear_on_a_type_parameter_of_a_class_interface_or_type_alias, word);
+  }
+  if is_seen_twice(c, before, modifier, flag, word) {
+    return true;
+  }
+  if flag == MODIFIER_IN && before.words & MODIFIER_OUT != 0 {
+    return report_words(c, modifier, Message::X_0_modifier_must_precede_1_modifier, "in", "out");
+  }
+  before.words |= flag;
+  return false;
+}
+
+// Rules about all modifiers of a node.
+fn are_wrong_together(c: &mut Checker, before: &Before) -> bool {
+  let node = before.node;
+  let kind = c.tree.kind(node);
+  let words = before.words;
+  if kind == SyntaxKind::Constructor {
+    let message = Message::X_0_modifier_cannot_appear_on_a_constructor_declaration;
+    if words & MODIFIER_STATIC != 0 {
+      return report_word(c, before.last_static, message, "static");
+    }
+    if words & MODIFIER_OVERRIDE != 0 {
+      return report_word(c, before.last_override, message, "override");
+    }
+    return words & MODIFIER_ASYNC != 0 && report_word(c, before.last_async, message, "async");
+  }
+  let is_import = kind == SyntaxKind::ImportDeclaration || kind == SyntaxKind::JSImportDeclaration || kind == SyntaxKind::ImportEqualsDeclaration;
+  if is_import && words & MODIFIER_AMBIENT != 0 {
+    return report_word(c, before.last_declare, Message::A_0_modifier_cannot_be_used_with_an_import_declaration, "declare");
+  }
+  if kind == SyntaxKind::Parameter && words & MODIFIER_PARAMETER_PROPERTY != 0 {
+    if is_binding_pattern(c.tree.kind(c.tree.name(node))) {
+      return grammar_error(c, node, Message::A_parameter_property_may_not_be_declared_using_a_binding_pattern);
+    }
+    if c.tree.dot_dot_dot_token(node).exists() {
+      return grammar_error(c, node, Message::A_parameter_property_cannot_be_declared_using_a_rest_parameter);
+    }
+  }
+  let can_be_async = kind == SyntaxKind::MethodDeclaration || kind == SyntaxKind::FunctionDeclaration || is_function_value(kind);
+  return words & MODIFIER_ASYNC != 0 && !can_be_async && report_word(c, before.last_async, Message::X_0_modifier_cannot_be_used_here, "async");
+}
