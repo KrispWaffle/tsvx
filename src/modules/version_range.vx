@@ -1,0 +1,313 @@
+// Ranges of versions, such as `>=4.2 <6` or `^5.1`, as `package.json` has them. The only question is
+// whether this compiler is in a range, so a range is not kept.
+import core::convert;
+import core::marker;
+import std::vec;
+import tsvx::text::bytes;
+import tsvx::text::characters;
+
+/// The version of TypeScript that this compiler follows.
+const MAJOR : i32 = 7;
+const MINOR : i32 = 1;
+const PATCH : i32 = 2;
+
+pub fn version_text() -> Vec<u8> {
+  return bytes_of("7.1.2");
+}
+
+pub fn short_version_text() -> Vec<u8> {
+  return bytes_of("7.1");
+}
+
+/// What a text says about this compiler.
+pub enum RangeAnswer {
+  Inside,
+  Outside,
+  // The text is not a range.
+  Wrong,
+}
+
+impl Copy for RangeAnswer {}
+
+/// A version where the last numbers can be open, as in `4.x`.
+struct PartialVersion {
+  major: i32,
+  minor: i32,
+  patch: i32,
+  // How many of the numbers there are.
+  count: i32,
+  // Whether it is a version before the release, such as `5.0.0-beta`.
+  is_early: bool,
+}
+
+impl Copy for PartialVersion {}
+
+fn is_space_code(code: i32) -> bool {
+  return code == SPACE || code == TAB || code == LINE_FEED || code == CARRIAGE_RETURN;
+}
+
+fn answer(is_inside: bool) -> RangeAnswer {
+  return if is_inside { RangeAnswer::Inside } else { RangeAnswer::Outside };
+}
+
+/// Whether this compiler is in one of the ranges between the `||`.
+pub fn is_in_range(text: &Vec<u8>) -> RangeAnswer {
+  let mut has_ranges = false;
+  let mut is_inside = false;
+  let mut start = 0;
+  while start <= text.len() {
+    let mut end = start;
+    while end < text.len() && !starts_with_bars(text, end) {
+      end += 1;
+    }
+    let words = words_in(&part_of(text, start, end));
+    if words.len() > 0 {
+      has_ranges = true;
+      match is_in_simple_range(&words) {
+        RangeAnswer::Inside => {
+          is_inside = true;
+        },
+        RangeAnswer::Outside => {},
+        RangeAnswer::Wrong => {
+          return RangeAnswer::Wrong;
+        }
+      }
+    }
+    start = end + 2;
+  }
+  return answer(is_inside || !has_ranges);
+}
+
+fn starts_with_bars(text: &Vec<u8>, at: i32) -> bool {
+  return at + 1 < text.len() && i32::from(text[at]) == BAR && i32::from(text[at + 1]) == BAR;
+}
+
+fn words_in(text: &Vec<u8>) -> Vec<Vec<u8>> {
+  let mut words = Vec<Vec<u8>>::new();
+  let mut start = 0;
+  for at in 0..text.len() + 1 {
+    if at == text.len() || is_space_code(i32::from(text[at])) {
+      if at > start {
+        words.push(part_of(text, start, at));
+      }
+      start = at + 1;
+    }
+  }
+  return words;
+}
+
+/// All the words have to hold.
+fn is_in_simple_range(words: &Vec<Vec<u8>>) -> RangeAnswer {
+  if words.len() == 3 && is_text(words.get_ref(1), "-") {
+    return is_between(words.get_ref(0), words.get_ref(2));
+  }
+  let mut is_inside = true;
+  for i in 0..words.len() {
+    match is_in_comparison(words.get_ref(i)) {
+      RangeAnswer::Inside => {},
+      RangeAnswer::Outside => {
+        is_inside = false;
+      },
+      RangeAnswer::Wrong => {
+        return RangeAnswer::Wrong;
+      }
+    }
+  }
+  return answer(is_inside);
+}
+
+/// `4.1 - 5.2`
+fn is_between(first: &Vec<u8>, last: &Vec<u8>) -> RangeAnswer {
+  let from = match partial_version(first, 0) {
+    Option::Some(version) => {
+      version
+    },
+    Option::None => {
+      return RangeAnswer::Wrong;
+    }
+  };
+  let to = match partial_version(last, 0) {
+    Option::Some(version) => {
+      version
+    },
+    Option::None => {
+      return RangeAnswer::Wrong;
+    }
+  };
+  // An open number at the end stands for all that it can be.
+  let is_late_enough = from.count == 0 || compare_to(from) >= 0;
+  let is_early_enough = to.count == 0 || if to.count == 3 {
+    compare_to(to) <= 0
+  } else {
+    compare_to(next_version(to, to.count)) < 0
+  };
+  return answer(is_late_enough && is_early_enough);
+}
+
+/// One version, with a sign such as `>=` or `^` before it.
+fn is_in_comparison(word: &Vec<u8>) -> RangeAnswer {
+  let first = i32::from(word[0]);
+  let second = if word.len() > 1 { i32::from(word[1]) } else { 0 };
+  let is_angle = first == LESS_THAN || first == GREATER_THAN;
+  let has_sign = is_angle || first == EQUALS || first == CARET || first == TILDE;
+  let has_equals = is_angle && second == EQUALS;
+  let start = if has_equals {
+    2
+  } else if has_sign {
+    1
+  } else {
+    0
+  };
+  let version = match partial_version(word, start) {
+    Option::Some(version) => {
+      version
+    },
+    Option::None => {
+      return RangeAnswer::Wrong;
+    }
+  };
+  if version.count == 0 {
+    // Nothing is before or after every version.
+    return answer(!is_angle || has_equals);
+  }
+  let place = compare_to(version);
+  if first == TILDE {
+    let count = if version.count == 1 { 1 } else { 2 };
+    return answer(place >= 0 && compare_to(next_version(version, count)) < 0);
+  }
+  if first == CARET {
+    return answer(place >= 0 && compare_to(next_version(version, same_numbers(version))) < 0);
+  }
+  if version.count == 3 {
+    return answer(is_right_place(place, first, has_equals));
+  }
+  let is_before_end = compare_to(next_version(version, version.count)) < 0;
+  if !is_angle {
+    return answer(place >= 0 && is_before_end);
+  }
+  if first == LESS_THAN {
+    return answer(if has_equals { is_before_end } else { place < 0 });
+  }
+  return answer(if has_equals { place >= 0 } else { !is_before_end });
+}
+
+/// How many numbers have to stay the same after a `^`: up to the first one that is not 0.
+fn same_numbers(version: PartialVersion) -> i32 {
+  if version.major > 0 || version.count == 1 {
+    return 1;
+  }
+  return if version.minor > 0 || version.count == 2 { 2 } else { 3 };
+}
+
+fn is_right_place(place: i32, sign: i32, has_equals: bool) -> bool {
+  if place == 0 {
+    return has_equals || sign != LESS_THAN && sign != GREATER_THAN;
+  }
+  return if place < 0 { sign == LESS_THAN } else { sign == GREATER_THAN };
+}
+
+/// The version after all those that start with the same `count` numbers.
+fn next_version(version: PartialVersion, count: i32) -> PartialVersion {
+  return PartialVersion {
+    major: if count == 1 { version.major + 1 } else { version.major },
+    minor: if count == 1 {
+      0
+    } else if count == 2 {
+      version.minor + 1
+    } else {
+      version.minor
+    },
+    patch: if count == 3 { version.patch + 1 } else { 0 },
+    count: 3,
+    is_early: false
+  };
+}
+
+/// Less than 0 when this compiler comes before the version, 0 when it has it, and more when it comes
+/// after it.
+fn compare_to(version: PartialVersion) -> i32 {
+  if MAJOR != version.major {
+    return MAJOR - version.major;
+  }
+  if MINOR != version.minor {
+    return MINOR - version.minor;
+  }
+  if PATCH != version.patch {
+    return PATCH - version.patch;
+  }
+  return if version.is_early { 1 } else { 0 };
+}
+
+/// Reads the version at `start`, which goes to the end of the text.
+fn partial_version(text: &Vec<u8>, start: i32) -> Option<PartialVersion> {
+  let wrong = Option<PartialVersion>::None;
+  let mut numbers = Vec<i32>::new();
+  let mut at = start;
+  loop {
+    let from = at;
+    let code = if at < text.len() { i32::from(text[at]) } else { 0 };
+    if code == ASTERISK || code == LOWER_X || code == UPPER_X {
+      numbers.push(-1);
+      at += 1;
+    } else {
+      let mut number = 0;
+      while at < text.len() && is_digit(i32::from(text[at])) {
+        // No version has a number that is this large.
+        number = if number > 99999999 {
+          number
+        } else {
+          number * 10 + i32::from(text[at]) - DIGIT_0
+        };
+        at += 1;
+      }
+      let has_zero_first = code == DIGIT_0 && at > from + 1;
+      if at == from || has_zero_first {
+        return wrong;
+      }
+      numbers.push(number);
+    }
+    if at == text.len() || i32::from(text[at]) != DOT || numbers.len() == 3 {
+      break;
+    }
+    at += 1;
+  }
+  let has_more = at < text.len() && numbers.len() == 3;
+  let is_early = has_more && i32::from(text[at]) == MINUS;
+  if at < text.len() && !(has_more && is_tail(text, at)) {
+    return wrong;
+  }
+  let mut count = 0;
+  while count < numbers.len() && numbers[count] >= 0 {
+    count += 1;
+  }
+  return Option<PartialVersion>::Some(PartialVersion {
+    major: if count > 0 { numbers[0] } else { 0 },
+    minor: if count > 1 { numbers[1] } else { 0 },
+    patch: if count > 2 { numbers[2] } else { 0 },
+    count: count,
+    is_early: is_early
+  });
+}
+
+/// Whether the text from `at` on is like `-beta.1+build`.
+fn is_tail(text: &Vec<u8>, at: i32) -> bool {
+  let first = i32::from(text[at]);
+  if first != MINUS && first != PLUS {
+    return false;
+  }
+  let mut has_plus = first == PLUS;
+  let mut length = 0;
+  for i in at + 1..text.len() {
+    let code = i32::from(text[i]);
+    if code == PLUS && !has_plus && length > 0 {
+      has_plus = true;
+      length = 0;
+      continue;
+    }
+    if !is_ascii_letter(code) && !is_digit(code) && code != DOT && code != MINUS {
+      return false;
+    }
+    length += 1;
+  }
+  return length > 0;
+}

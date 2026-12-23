@@ -1,0 +1,233 @@
+// Finds modules with the options `paths` and `rootDirs`, and with `typesVersions` of a `package.json`.
+import core::convert;
+import std::fs;
+import std::vec;
+import tsvx::diagnostics::messages;
+import tsvx::files::disk;
+import tsvx::files::path;
+import tsvx::modules::found;
+import tsvx::modules::package_file;
+import tsvx::modules::resolve_files;
+import tsvx::modules::resolve_packages;
+import tsvx::modules::resolver;
+import tsvx::options::settings;
+import tsvx::text::bytes;
+import tsvx::text::characters;
+
+/// How to go on with a path that a pattern gives.
+enum LoaderKind {
+  // As with an import of that path.
+  Relative,
+  // As with `main` of a package.
+  Main,
+  // As with a part of a package.
+  Part,
+}
+
+pub struct Loader {
+  kind: LoaderKind,
+  package: PackageNumber,
+  // What `main` says.
+  written: Vec<u8>,
+}
+
+impl Loader {
+  fn relative() -> Loader {
+    return Loader {
+      kind: LoaderKind::Relative,
+      package: PackageNumber::none(),
+      written: Vec<u8>::new()
+    };
+  }
+
+  pkg fn for_main(package: PackageNumber, written: Vec<u8>) -> Loader {
+    return Loader {
+      kind: LoaderKind::Main,
+      package: package,
+      written: written
+    };
+  }
+
+  pkg fn for_part(package: PackageNumber) -> Loader {
+    return Loader {
+      kind: LoaderKind::Part,
+      package: package,
+      written: Vec<u8>::new()
+    };
+  }
+
+  fn load(self: &Loader, r: &mut Resolver, files: &Files, wanted: Wanted, place: &Place) -> Found {
+    return match self.kind {
+      LoaderKind::Relative => {
+        load_relative(r, files, wanted, place, true)
+      },
+      LoaderKind::Main => {
+        load_main(r, files, wanted, place, self.package, &self.written)
+      },
+      LoaderKind::Part => {
+        load_part(r, files, wanted, place, self.package, true)
+      }
+    };
+  }
+}
+
+/// Finds a module with the options of `tsconfig.json`.
+pkg fn find_by_options(r: &mut Resolver, files: &Files) -> Found {
+  let name = copy_bytes(&r.search.name);
+  if r.options.paths.len() > 0 && !is_dotted(&name) {
+    r.trace(Message::X_paths_option_is_specified_looking_for_a_pattern_to_match_module_name_0, &name);
+    let number = find_mapping(&r.options.paths, &name);
+    if number >= 0 {
+      let folder = copy_bytes(&r.options.paths_folder);
+      let mut mapping = Vec<PathMapping>::new();
+      mapping.push(PathMapping {
+        pattern: copy_bytes(&r.options.paths.get_ref(number).pattern),
+        targets: copy_texts(&r.options.paths.get_ref(number).targets)
+      });
+      let found = find_by_paths(r, files, r.search.wanted, &name, &folder, &mapping, &Loader::relative());
+      if found.is_final {
+        return found;
+      }
+    }
+  }
+  return if is_relative_name(&name) {
+    find_in_root_folders(r, files, &name)
+  } else {
+    Found::not_yet()
+  };
+}
+
+fn is_right_pattern(pattern: &Vec<u8>) -> bool {
+  let star = find_code(pattern, 0, ASTERISK);
+  return star < 0 || find_code(pattern, star + 1, ASTERISK) < 0;
+}
+
+/// Whether `name` is like `pattern`, which has a `*` at `star`.
+pkg fn is_like(name: &Vec<u8>, pattern: &Vec<u8>, star: i32) -> bool {
+  let rest = pattern.len() - star - 1;
+  if name.len() < star + rest {
+    return false;
+  }
+  return part_of(name, 0, star) == part_of(pattern, 0, star) && part_of(name, name.len() - rest, name.len()) == part_of(pattern, star + 1, pattern.len());
+}
+
+/// The number of the pattern that says the most about a name, or -1.
+fn find_mapping(paths: &Vec<PathMapping>, name: &Vec<u8>) -> i32 {
+  let mut best = -1;
+  let mut longest = -1;
+  for i in 0..paths.len() {
+    let pattern = &paths.get_ref(i).pattern;
+    let star = find_code(pattern, 0, ASTERISK);
+    if star < 0 && pattern == name {
+      return i;
+    }
+    if star > longest && is_right_pattern(pattern) && is_like(name, pattern, star) {
+      best = i;
+      longest = star;
+    }
+  }
+  return best;
+}
+
+/// Tries the paths that the best pattern for a name has.
+pkg fn find_by_paths(
+  r: &mut Resolver,
+  files: &Files,
+  wanted: Wanted,
+  name: &Vec<u8>,
+  folder: &Vec<u8>,
+  paths: &Vec<PathMapping>,
+  loader: &Loader
+) -> Found {
+  let number = find_mapping(paths, name);
+  if number < 0 {
+    return Found::not_yet();
+  }
+  let pattern = &paths.get_ref(number).pattern;
+  let targets = &paths.get_ref(number).targets;
+  let star = find_code(pattern, 0, ASTERISK);
+  let part = if star < 0 {
+    Vec<u8>::new()
+  } else {
+    part_of(name, star, name.len() - pattern.len() + star + 1)
+  };
+  r.trace_two(Message::Module_name_0_matched_pattern_1, name, pattern);
+  for i in 0..targets.len() {
+    let target = targets.get_ref(i);
+    let path = replaced(target, &bytes_of("*"), &part, false);
+    let place = Place::from_name(&path, folder);
+    r.trace_two(Message::Trying_substitution_0_candidate_module_location_Colon_1, target, &path);
+    let extension = extension_of(target);
+    if extension.len() > 0 && !place.is_folder {
+      let there = try_file(r, files, &place.path);
+      if there.len() > 0 {
+        return Found::file(there, extension);
+      }
+    }
+    let was_given = r.search.is_ending_given;
+    r.search.is_ending_given = was_given || extension.len() > 0;
+    let found = loader.load(r, files, wanted, &place);
+    r.search.is_ending_given = was_given;
+    if found.is_final {
+      return found;
+    }
+  }
+  return Found::not_yet();
+}
+
+/// The folders of `rootDirs` count as one, so a relative name can lead from one to another.
+fn find_in_root_folders(r: &mut Resolver, files: &Files, name: &Vec<u8>) -> Found {
+  let roots = copy_texts(&r.options.root_folders);
+  if roots.is_empty() {
+    return Found::not_yet();
+  }
+  r.trace(Message::X_rootDirs_option_is_set_using_it_to_resolve_relative_module_name_0, name);
+  let place = Place::from_name(name, &r.search.folder);
+  let mut own = -1;
+  for i in 0..roots.len() {
+    let root = roots.get_ref(i);
+    let is_inside = is_in_folder(&place.path, root) && (place.is_folder || &place.path != root);
+    let is_longest = is_inside && (own < 0 || roots.get_ref(own).len() < root.len());
+    r.trace_three(Message::Checking_if_0_is_the_longest_matching_prefix_for_1_2, &with_slash(root), &place.text(), &if is_longest {
+      bytes_of("true")
+    } else {
+      bytes_of("false")
+    });
+    if is_longest {
+      own = i;
+    }
+  }
+  if own < 0 {
+    return Found::not_yet();
+  }
+  let root = with_slash(roots.get_ref(own));
+  r.trace_two(Message::Longest_matching_prefix_for_0_is_1, &place.text(), &root);
+  let inside = relative_path(&place.path, roots.get_ref(own));
+  let suffix = if place.is_folder && inside.len() > 0 {
+    with_slash(&inside)
+  } else {
+    copy_bytes(&inside)
+  };
+  r.trace_three(Message::Loading_0_from_the_root_dir_1_candidate_location_2, &suffix, &root, &place.text());
+  let first = load_relative(r, files, r.search.wanted, &place, true);
+  if first.is_final {
+    return first;
+  }
+  r.trace_plain(Message::Trying_other_entries_in_rootDirs);
+  for i in 0..roots.len() {
+    if i == own {
+      continue;
+    }
+    let other = Place {
+      path: absolute(&inside, roots.get_ref(i)),
+      is_folder: place.is_folder || inside.len() == 0
+    };
+    r.trace_three(Message::Loading_0_from_the_root_dir_1_candidate_location_2, &suffix, roots.get_ref(i), &other.text());
+    let found = load_relative(r, files, r.search.wanted, &other, true);
+    if found.is_final {
+      return found;
+    }
+  }
+  r.trace_plain(Message::Module_resolution_using_rootDirs_has_failed);
+  return Found::not_yet();
+}

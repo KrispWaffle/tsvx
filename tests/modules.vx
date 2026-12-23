@@ -1,0 +1,135 @@
+// Prints which files the names of modules mean, and how the search for them went.
+//
+// The list has a line `case <folder> <arguments>` for each program. The lines after it are
+// `module <file> <mode> <name>` or `types <file> <mode> <name>`. There are tabs between the parts.
+import core::convert;
+import std::fs;
+import std::root;
+import std::string;
+import std::vec;
+import tsvx::diagnostics::diagnostic;
+import tsvx::diagnostics::messages;
+import tsvx::diagnostics::sources;
+import tsvx::files::path;
+import tsvx::files::read;
+import tsvx::modules::found;
+import tsvx::modules::resolver;
+import tsvx::options::command_line;
+import tsvx::options::config_file;
+import tsvx::options::option_table;
+import tsvx::options::settings;
+import tsvx::text::bytes;
+import tsvx::text::characters;
+import tsvx::text::number;
+
+fn push_messages(out: &mut Vec<u8>, name: *const i8, messages: &Vec<Diagnostic>) -> void {
+  for i in 0..messages.len() {
+    let message = messages.get_ref(i);
+    push_all(out, &bytes_of(name));
+    push_decimal(out, message.message.code() as u64, 1);
+    for j in 0..message.arguments.len() {
+      push_all(out, &bytes_of(" | "));
+      push_all(out, message.arguments.get_ref(j));
+    }
+    out.push(LINE_FEED as u8);
+  }
+}
+
+fn push_flag(out: &mut Vec<u8>, is_on: bool, word: *const i8) -> void {
+  if is_on {
+    push_all(out, &bytes_of(word));
+  }
+}
+
+fn push_part(out: &mut Vec<u8>, part: &Vec<u8>) -> void {
+  out.push(SPACE as u8);
+  if part.len() > 0 {
+    push_all(out, part);
+  } else {
+    out.push(MINUS as u8);
+  }
+}
+
+fn mode_of(text: &Vec<u8>) -> ImportMode {
+  if is_text(text, "cjs") {
+    return ImportMode::CommonJs;
+  }
+  return if is_text(text, "esm") { ImportMode::EsModule } else { ImportMode::Unset };
+}
+
+fn settings_for(files: &Files, parts: &Vec<Vec<u8>>) -> Settings {
+  let mut arguments = Vec<Vec<u8>>::new();
+  for i in 2..parts.len() {
+    arguments.push(copy_bytes(parts.get_ref(i)));
+  }
+  let line = read_command_line(files, &arguments, copy_bytes(parts.get_ref(1)));
+  if !line.settings.has_text(OPTION_PROJECT) {
+    return line.settings;
+  }
+  let mut sources = Sources::new();
+  let mut errors = Vec<Diagnostic>::new();
+  return match read_config_file(files, &line.settings.text(OPTION_PROJECT), &line.settings, &mut sources, &mut errors) {
+    Option::Some(config) => {
+      config.settings
+    },
+    Option::None => {
+      line.settings
+    }
+  };
+}
+
+fn main(root: Root, args: Vec<String>) -> i32 {
+  if args.len() < 2 {
+    eprintln!("Use: modules <list>");
+    return 2;
+  }
+  let list = read_file(&root.files, args.get_ref(1)).expect("cannot read the list");
+  let lines = split_at_code(&list, LINE_FEED);
+  let mut output = root.stdout;
+  let mut resolver = Resolver::new(&Settings::new(), &bytes_of("/"));
+  for i in 0..lines.len() {
+    let parts = split_at_code(lines.get_ref(i), TAB);
+    if parts.len() < 2 {
+      continue;
+    }
+    let mut out = bytes_of("== ");
+    push_all(&mut out, lines.get_ref(i));
+    out.push(LINE_FEED as u8);
+    if is_text(parts.get_ref(0), "case") {
+      let mut settings = settings_for(&root.files, &parts);
+      settings.set_flag(OPTION_TRACE_RESOLUTION, true);
+      resolver = Resolver::new(&settings, parts.get_ref(1));
+    } else {
+      let from = parts.get_ref(1);
+      let mode = mode_of(parts.get_ref(2));
+      let folder = folder_of(from);
+      let name = parts.get_ref(3);
+      let is_automatic = is_text(&base_name(from), "__inferred type names__.ts");
+      let answer = if is_text(parts.get_ref(0), "types") {
+        resolver.resolve_types(&root.files, name, from, &folder, mode, is_automatic)
+      } else {
+        resolver.resolve_module(&root.files, name, from, &folder, mode)
+      };
+      push_messages(&mut out, "  ", &resolver.take_traces());
+      push_all(&mut out, &bytes_of("="));
+      push_part(&mut out, &answer.found.path);
+      push_part(&mut out, &answer.found.original_path);
+      push_part(&mut out, &answer.found.hidden_types);
+      if answer.found.version.name.len() > 0 {
+        push_part(&mut out, &answer.found.version.text());
+      }
+      if answer.found.has_file() {
+        if is_text(parts.get_ref(0), "module") {
+          push_part(&mut out, &answer.found.extension);
+          push_flag(&mut out, answer.found.uses_ts_extension, " ts");
+        }
+        push_flag(&mut out, answer.found.is_in_packages, " package");
+        push_flag(&mut out, answer.is_primary, " primary");
+      }
+      out.push(LINE_FEED as u8);
+      push_messages(&mut out, "error ", &answer.errors);
+    }
+    output.write_all(&out).expect("cannot write the output");
+  }
+  return 0;
+}

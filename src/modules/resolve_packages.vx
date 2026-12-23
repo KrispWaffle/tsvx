@@ -1,0 +1,458 @@
+// Finds modules in the packages of `node_modules`, with what each `package.json` says.
+import core::convert;
+import std::fs;
+import std::vec;
+import tsvx::diagnostics::messages;
+import tsvx::files::disk;
+import tsvx::files::path;
+import tsvx::modules::found;
+import tsvx::modules::package_exports;
+import tsvx::modules::package_file;
+import tsvx::modules::resolve_files;
+import tsvx::modules::resolve_paths;
+import tsvx::modules::resolver;
+import tsvx::modules::version_range;
+import tsvx::options::settings;
+import tsvx::syntax::json_file;
+import tsvx::syntax::source_file;
+import tsvx::text::bytes;
+import tsvx::text::characters;
+
+/// What `typesVersions` of a package says about this version of TypeScript.
+pub struct VersionPaths {
+  pub is_there: bool,
+  // The range that has this version, as in the file.
+  pub range: Vec<u8>,
+  pub paths: Vec<PathMapping>,
+}
+
+impl VersionPaths {
+  pub fn none() -> VersionPaths {
+    return VersionPaths {
+      is_there: false,
+      range: Vec<u8>::new(),
+      paths: Vec<PathMapping>::new()
+    };
+  }
+}
+
+/// The `package.json` in a folder, or none.
+pkg fn look_up_package(r: &mut Resolver, files: &Files, folder: &Vec<u8>) -> PackageNumber {
+  let was_known = r.packages.knows(folder);
+  let package = r.packages.look_up(files, folder);
+  let path = r.packages.get(package).path();
+  let has_file = r.packages.get(package).has_file;
+  if has_file {
+    r.trace(if was_known {
+      Message::File_0_exists_according_to_earlier_cached_lookups
+    } else {
+      Message::Found_package_json_at_0
+    }, &path);
+    return package;
+  }
+  if r.packages.get(package).has_folder {
+    r.trace(if was_known {
+      Message::File_0_does_not_exist_according_to_earlier_cached_lookups
+    } else {
+      Message::File_0_does_not_exist
+    }, &path);
+  }
+  return PackageNumber::none();
+}
+
+/// The nearest `package.json` above a file in `folder`, or none.
+pkg fn package_around(r: &mut Resolver, files: &Files, folder: &Vec<u8>) -> PackageNumber {
+  let mut at = copy_bytes(folder);
+  loop {
+    let package = look_up_package(r, files, &at);
+    if package.exists() {
+      return package;
+    }
+    let parent = folder_of(&at);
+    if parent == at {
+      return PackageNumber::none();
+    }
+    at = parent;
+  }
+}
+
+/// Which version of which package a file belongs to.
+pkg fn version_of(
+  r: &mut Resolver,
+  files: &Files,
+  path: &Vec<u8>,
+  package: PackageNumber
+) -> PackageVersion {
+  let mut version = PackageVersion::none();
+  if !package.exists() {
+    return version;
+  }
+  let file = r.packages.get(package);
+  if !file.has_text("name") || !file.has_text("version") {
+    return version;
+  }
+  version.name = file.text("name");
+  version.version = file.text("version");
+  if is_in_folder(path, &file.folder) {
+    version.file = relative_path(path, &file.folder);
+  }
+  version.peers = peer_versions(r, files, package);
+  return version;
+}
+
+/// The versions of the packages that a package needs next to it, such as `+react@19.0.0`.
+fn peer_versions(r: &mut Resolver, files: &Files, package: PackageNumber) -> Vec<u8> {
+  let mut out = Vec<u8>::new();
+  if !check_field(r, package, "peerDependencies", true) {
+    return out;
+  }
+  let file = r.packages.get(package);
+  let mut names = file.keys(file.value("peerDependencies"));
+  let folder = copy_bytes(&r.packages.get(package).folder);
+  if names.is_empty() {
+    return out;
+  }
+  sort_texts(&mut names);
+  r.trace_plain(Message::X_package_json_has_a_peerDependencies_field);
+  let real = real_path(files, &folder);
+  r.trace_two(Message::Resolving_real_path_for_0_result_1, &folder, &real);
+  let mut packages = real;
+  while !is_text(&base_name(&packages), "node_modules") {
+    let parent = folder_of(&packages);
+    if parent == packages {
+      return out;
+    }
+    packages = parent;
+  }
+  for i in 0..names.len() {
+    let name = names.get_ref(i);
+    let peer = look_up_package(r, files, &joined(&packages, name));
+    if !peer.exists() {
+      r.trace(Message::Failed_to_find_peerDependency_0, name);
+      continue;
+    }
+    let version = r.packages.get(peer).text("version");
+    out.push(PLUS as u8);
+    push_all(&mut out, name);
+    out.push(AT as u8);
+    push_all(&mut out, &version);
+    r.trace_two(Message::Found_peerDependency_0_with_1_version, name, &version);
+  }
+  return out;
+}
+
+/// The texts of an array. Other values count as empty texts, as in TypeScript.
+fn texts_or_empty(json: &SourceFile, array: Node) -> Vec<Vec<u8>> {
+  let mut texts = Vec<Vec<u8>>::new();
+  let list = json.tree.elements(array);
+  for i in 0..json.tree.count(list) {
+    let element = json.tree.item(list, i);
+    texts.push(if is_json_text(json, element) { json_text(json, element) } else { Vec<u8>::new() });
+  }
+  return texts;
+}
+
+/// Whether a property of `package.json` is there and has the right type.
+fn check_field(r: &mut Resolver, package: PackageNumber, name: *const i8, is_object: bool) -> bool {
+  let file = r.packages.get(package);
+  let value = file.value(name);
+  if value.exists() {
+    let is_right = if is_object {
+      is_json_object(&file.json, value)
+    } else {
+      is_json_text(&file.json, value)
+    };
+    if is_right {
+      return true;
+    }
+    let found = file.type_name(value);
+    let expected = if is_object { bytes_of("object") } else { bytes_of("string") };
+    r.trace_three(Message::Expected_type_of_0_field_in_package_json_to_be_1_got_2, &bytes_of(name), &expected, &found);
+  }
+  r.trace(Message::X_package_json_does_not_have_a_0_field, &bytes_of(name));
+  return false;
+}
+
+/// The file that a property of `package.json` names. Its path is empty when there is none.
+fn file_in_field(r: &mut Resolver, package: PackageNumber, name: *const i8) -> Place {
+  let nothing = Place::file(Vec<u8>::new());
+  if !check_field(r, package, name, false) {
+    return nothing;
+  }
+  let written = r.packages.get(package).text(name);
+  if written.len() == 0 {
+    r.trace(Message::X_package_json_had_a_falsy_0_field, &bytes_of(name));
+    return nothing;
+  }
+  let place = Place::from_name(&written, &r.packages.get(package).folder);
+  r.trace_three(Message::X_package_json_has_0_field_1_that_references_2, &bytes_of(name), &written, &place.text());
+  return place;
+}
+
+/// The main file of a package.
+pkg fn main_file(r: &mut Resolver, wanted: Wanted, package: PackageNumber) -> Place {
+  if r.search.is_for_config {
+    return file_in_field(r, package, "tsconfig");
+  }
+  if wanted.declarations {
+    let typings = file_in_field(r, package, "typings");
+    if typings.path.len() > 0 {
+      return typings;
+    }
+    let types = file_in_field(r, package, "types");
+    if types.path.len() > 0 {
+      return types;
+    }
+  }
+  if wanted.typescript || wanted.javascript || wanted.declarations {
+    return file_in_field(r, package, "main");
+  }
+  return Place::file(Vec<u8>::new());
+}
+
+/// Reads `typesVersions`.
+pkg fn version_paths(r: &mut Resolver, package: PackageNumber) -> VersionPaths {
+  let field = bytes_of("typesVersions");
+  let file = r.packages.get(package);
+  let value = file.value("typesVersions");
+  let is_there = value.exists();
+  let is_object = is_json_object(&file.json, value);
+  let found = if is_there { file.type_name(value) } else { Vec<u8>::new() };
+  let ranges = if is_object { file.keys(value) } else { Vec<Vec<u8>>::new() };
+  if !is_there {
+    r.trace(Message::X_package_json_does_not_have_a_0_field, &field);
+    return VersionPaths::none();
+  }
+  if !is_object {
+    r.trace_three(Message::Expected_type_of_0_field_in_package_json_to_be_1_got_2, &field, &bytes_of("object"), &found);
+    return VersionPaths::none();
+  }
+  r.trace(Message::X_package_json_has_a_typesVersions_field_with_version_specific_path_mappings, &field);
+  for i in 0..ranges.len() {
+    let range = ranges.get_ref(i);
+    match is_in_range(range) {
+      RangeAnswer::Wrong => {
+        r.trace(Message::X_package_json_has_a_typesVersions_entry_0_that_is_not_a_valid_semver_range, range);
+      },
+      RangeAnswer::Outside => {},
+      RangeAnswer::Inside => {
+        return paths_for_range(r, package, range);
+      }
+    }
+  }
+  r.trace(Message::X_package_json_does_not_have_a_typesVersions_entry_that_matches_version_0, &short_version_text());
+  return VersionPaths::none();
+}
+
+fn paths_for_range(r: &mut Resolver, package: PackageNumber, range: &Vec<u8>) -> VersionPaths {
+  let file = r.packages.get(package);
+  let value = json_property(&file.json, file.value("typesVersions"), range);
+  let is_object = is_json_object(&file.json, value);
+  let found = file.type_name(value);
+  let mut paths = Vec<PathMapping>::new();
+  let patterns = if is_object { file.keys(value) } else { Vec<Vec<u8>>::new() };
+  for i in 0..patterns.len() {
+    let targets = json_property(&file.json, value, patterns.get_ref(i));
+    if is_json_array(&file.json, targets) {
+      paths.push(PathMapping {
+        pattern: copy_bytes(patterns.get_ref(i)),
+        targets: texts_or_empty(&file.json, targets)
+      });
+    }
+  }
+  if !is_object {
+    let mut field = bytes_of("typesVersions['");
+    push_all(&mut field, range);
+    push_all(&mut field, &bytes_of("']"));
+    r.trace_three(Message::Expected_type_of_0_field_in_package_json_to_be_1_got_2, &field, &bytes_of("object"), &found);
+    return VersionPaths::none();
+  }
+  return VersionPaths {
+    is_there: true,
+    range: copy_bytes(range),
+    paths: paths
+  };
+}
+
+/// Looks through the `node_modules` of all folders above the file, first for files with types.
+pkg fn find_in_nearest_packages(r: &mut Resolver, files: &Files) -> Found {
+  let with_types = r.search.wanted.with_types();
+  if !with_types.is_nothing() {
+    r.trace(Message::Searching_all_ancestor_node_modules_directories_for_preferred_extensions_Colon_0, &with_types.text());
+    let found = find_above(r, files, with_types);
+    if found.is_final {
+      return found;
+    }
+  }
+  let others = r.search.wanted.without_types();
+  if others.is_nothing() {
+    return Found::not_yet();
+  }
+  r.trace(Message::Searching_all_ancestor_node_modules_directories_for_fallback_extensions_Colon_0, &others.text());
+  return find_above(r, files, others);
+}
+
+fn find_above(r: &mut Resolver, files: &Files, wanted: Wanted) -> Found {
+  let mut at = copy_bytes(&r.search.folder);
+  loop {
+    if !is_text(&base_name(&at), "node_modules") {
+      let found = find_in_packages_of(r, files, wanted, &at);
+      if found.is_final {
+        return found;
+      }
+    }
+    let parent = folder_of(&at);
+    if parent == at {
+      return Found::not_yet();
+    }
+    at = parent;
+  }
+}
+
+/// Looks in the `node_modules` of one folder, and in the `@types` there.
+fn find_in_packages_of(r: &mut Resolver, files: &Files, wanted: Wanted, folder: &Vec<u8>) -> Found {
+  let packages = joined(folder, &bytes_of("node_modules"));
+  if !has_folder(files, &packages) {
+    r.trace(Message::Directory_0_does_not_exist_skipping_all_lookups_in_it, &packages);
+    return Found::not_yet();
+  }
+  let name = copy_bytes(&r.search.name);
+  let found = find_in_packages(r, files, wanted, &name, &packages);
+  if found.is_final || !wanted.declarations {
+    return found;
+  }
+  let types = joined(&packages, &bytes_of("@types"));
+  if !has_folder(files, &types) {
+    r.trace(Message::Directory_0_does_not_exist_skipping_all_lookups_in_it, &types);
+    return Found::not_yet();
+  }
+  return find_in_packages(r, files, Wanted::only_declarations(), &name_in_types(r, &name), &types);
+}
+
+/// `@types` has `@a/b` as `a__b`.
+pkg fn name_in_types(r: &mut Resolver, name: &Vec<u8>) -> Vec<u8> {
+  let slash = find_code(name, 0, SLASH);
+  if slash < 0 || i32::from(name[0]) != AT {
+    return copy_bytes(name);
+  }
+  let mut changed = part_of(name, 1, slash);
+  push_all(&mut changed, &bytes_of("__"));
+  push_all(&mut changed, &part_of(name, slash + 1, name.len()));
+  r.trace(Message::Scoped_package_detected_looking_in_0, &changed);
+  return changed;
+}
+
+/// How many bytes of a module name are the name of its package.
+pub fn package_name_length(name: &Vec<u8>) -> i32 {
+  let mut slash = find_code(name, 0, SLASH);
+  if slash >= 0 && i32::from(name[0]) == AT {
+    slash = find_code(name, slash + 1, SLASH);
+  }
+  return if slash < 0 { name.len() } else { slash };
+}
+
+/// Finds a module in one folder of packages.
+fn find_in_packages(
+  r: &mut Resolver,
+  files: &Files,
+  wanted: Wanted,
+  name: &Vec<u8>,
+  packages: &Vec<u8>
+) -> Found {
+  let place = Place::from_name(name, packages);
+  let length = package_name_length(name);
+  let rest = part_of(name, if length < name.len() { length + 1 } else { length }, name.len());
+  let package_folder = if length == 0 {
+    copy_bytes(&place.path)
+  } else {
+    absolute(&part_of(name, 0, length), packages)
+  };
+  // First there can be a `package.json` in a folder of the package, as in `a/b/package.json`.
+  let mut package = look_up_package(r, files, &place.path);
+  if rest.len() > 0 {
+    let inner = package;
+    let mut whole = PackageNumber::none();
+    if inner.exists() {
+      if r.search.uses_exports {
+        whole = look_up_package(r, files, &package_folder);
+      }
+      if !whole.exists() || !r.packages.get(whole).value("exports").exists() {
+        let found = find_in_inner_package(r, files, wanted, &place, inner);
+        if found.is_final {
+          return found;
+        }
+      }
+    }
+    package = if whole.exists() { whole } else { look_up_package(r, files, &package_folder) };
+  }
+  if !package.exists() {
+    return load_part(r, files, wanted, &place, package, rest.len() > 0);
+  }
+  r.search.found_package = true;
+  let file = r.packages.get(package);
+  if r.search.uses_exports && !file.is_empty(file.value("exports")) {
+    // `exports` says all there is. The folders do not count any more.
+    let part = if rest.len() > 0 { joined(&bytes_of("."), &rest) } else { bytes_of(".") };
+    return find_in_exports(r, files, wanted, package, &part);
+  }
+  if rest.len() > 0 {
+    let versions = version_paths(r, package);
+    if versions.is_there {
+      r.trace_three(Message::X_package_json_has_a_typesVersions_entry_0_that_matches_compiler_version_1_looking_for_a_pattern_to_match_module_name_2, &versions.range, &version_text(), &rest);
+      let found = find_by_paths(r, files, wanted, &rest, &package_folder, &versions.paths, &Loader::for_part(package));
+      if found.is_final {
+        return found;
+      }
+    }
+  }
+  return load_part(r, files, wanted, &place, package, rest.len() > 0);
+}
+
+fn find_in_inner_package(
+  r: &mut Resolver,
+  files: &Files,
+  wanted: Wanted,
+  place: &Place,
+  package: PackageNumber
+) -> Found {
+  let file = load_file(r, files, wanted, place);
+  if file.is_final {
+    return file;
+  }
+  let mut found = load_folder_of(r, files, wanted, &place.path, package);
+  if found.is_final {
+    found.version = version_of(r, files, &found.path, package);
+  }
+  return found;
+}
+
+/// Finds a package, or one of its parts when the import has more than the name of the package.
+pkg fn load_part(
+  r: &mut Resolver,
+  files: &Files,
+  wanted: Wanted,
+  place: &Place,
+  package: PackageNumber,
+  is_part: bool
+) -> Found {
+  let mut found = Found::not_yet();
+  if is_part || !r.search.is_es_module {
+    found = load_file(r, files, wanted, place);
+  }
+  if !found.is_final {
+    found = load_folder_of(r, files, wanted, &place.path, package);
+  }
+  if !found.is_final && !is_part && package.exists() && r.search.is_es_module {
+    let file = r.packages.get(package);
+    let exports = file.value("exports");
+    if !exports.exists() || is_text(&file.type_name(exports), "null") {
+      // Only here Node finds `index.js` for an ES module.
+      let index = Place::file(joined(&place.path, &bytes_of("index.js")));
+      found = load_file(r, files, wanted, &index);
+    }
+  }
+  if found.is_final {
+    found.version = version_of(r, files, &found.path, package);
+  }
+  return found;
+}

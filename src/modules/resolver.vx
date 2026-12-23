@@ -1,0 +1,657 @@
+// Finds the file that an `import` means, like Node and the bundlers do, and that a
+// `/// <reference types>` means.
+import core::convert;
+import core::marker;
+import std::fs;
+import std::hash_map;
+import std::string;
+import std::vec;
+import tsvx::diagnostics::diagnostic;
+import tsvx::diagnostics::messages;
+import tsvx::files::disk;
+import tsvx::files::path;
+import tsvx::modules::found;
+import tsvx::modules::package_file;
+import tsvx::modules::resolve_files;
+import tsvx::modules::resolve_packages;
+import tsvx::modules::resolve_paths;
+import tsvx::options::compiler_options;
+import tsvx::options::option_table;
+import tsvx::options::settings;
+import tsvx::text::bytes;
+import tsvx::text::characters;
+
+/// How the output imports the module. A package can have another file for each.
+pub enum ImportMode {
+  Unset,
+  CommonJs,
+  EsModule,
+}
+
+impl Copy for ImportMode {}
+
+impl ImportMode {
+  fn digit(self: &ImportMode) -> i32 {
+    return match *self {
+      ImportMode::Unset => {
+        0
+      },
+      ImportMode::CommonJs => {
+        1
+      },
+      ImportMode::EsModule => {
+        2
+      }
+    };
+  }
+
+  pub fn is_es_module(self: &ImportMode) -> bool {
+    return self.digit() == 2;
+  }
+}
+
+/// The parts of the options that say where modules are.
+pkg struct SearchOptions {
+  // One of the `RESOLUTION_` numbers.
+  pkg kind: i32,
+  pkg is_kind_chosen: bool,
+  // Which properties of `package.json` count.
+  pkg has_exports: bool,
+  pkg has_imports: bool,
+  pkg has_imports_from_root: bool,
+  pkg conditions: Vec<Vec<u8>>,
+  pkg paths: Vec<PathMapping>,
+  pkg paths_folder: Vec<u8>,
+  pkg root_folders: Vec<Vec<u8>>,
+  pkg has_type_roots: bool,
+  pkg type_roots: Vec<Vec<u8>>,
+  // Endings before the extension, such as `.ios`.
+  pkg suffixes: Vec<Vec<u8>>,
+  // The folders of the declarations and of the output.
+  pkg output_folders: Vec<Vec<u8>>,
+  pkg root_folder: Vec<u8>,
+  pkg config_file: Vec<u8>,
+  pkg keeps_links: bool,
+  pkg allow_js: bool,
+  pkg wanted: Wanted,
+}
+
+/// One search.
+pub struct Search {
+  pkg name: Vec<u8>,
+  // Where the search starts.
+  pkg folder: Vec<u8>,
+  pkg is_folder_of_package: bool,
+  // The search is for the `extends` of a `tsconfig.json`.
+  pkg is_for_config: bool,
+  // Node looks for the exact file in an ES module.
+  pkg is_es_module: bool,
+  pkg conditions: Vec<Vec<u8>>,
+  pkg wanted: Wanted,
+  // The ending of the file is from an option or from `package.json`, not from the import.
+  pkg is_ending_given: bool,
+  pkg found_package: bool,
+  pkg uses_exports: bool,
+  // How many entries of `imports` led from one to the next.
+  pkg depth: i32,
+  pkg errors: Vec<Diagnostic>,
+}
+
+/// The answer to one import.
+pub struct Resolution {
+  pub found: Found,
+  pub errors: Vec<Diagnostic>,
+  // A `/// <reference types>` was found in one of the folders for types.
+  pub is_primary: bool,
+}
+
+impl Resolution {
+  fn new(found: Found, errors: Vec<Diagnostic>) -> Resolution {
+    return Resolution {
+      found: found,
+      errors: errors,
+      is_primary: false
+    };
+  }
+
+  pub fn copy(self: &Resolution) -> Resolution {
+    let mut errors = Vec<Diagnostic>::new();
+    for i in 0..self.errors.len() {
+      errors.push(self.errors.get_ref(i).copy());
+    }
+    return Resolution {
+      found: self.found.copy(),
+      errors: errors,
+      is_primary: self.is_primary
+    };
+  }
+}
+
+pub struct Resolver {
+  pkg options: SearchOptions,
+  pkg packages: Packages,
+  pkg search: Search,
+  // The option `traceResolution`, and the messages for it.
+  is_tracing: bool,
+  traces: Vec<Diagnostic>,
+  // The answers so far, by folder, name and mode.
+  answers: Vec<Resolution>,
+  numbers: HashMap<Vec<u8>, i32>,
+}
+
+/// Whether a name is a path, and not the name of a package.
+pub fn is_relative_name(name: &Vec<u8>) -> bool {
+  return is_dotted(name) || is_rooted(name);
+}
+
+fn type_roots_above(folder: &Vec<u8>) -> Vec<Vec<u8>> {
+  let mut roots = Vec<Vec<u8>>::new();
+  let mut at = copy_bytes(folder);
+  loop {
+    roots.push(joined(&at, &bytes_of("node_modules/@types")));
+    let parent = folder_of(&at);
+    if parent == at {
+      return roots;
+    }
+    at = parent;
+  }
+}
+
+/// The folders that have a folder for each library with types. `folder` is where the compiler runs.
+pub fn type_roots(settings: &Settings, folder: &Vec<u8>) -> Vec<Vec<u8>> {
+  if settings.has(OPTION_TYPE_ROOTS) {
+    return copy_texts(settings.texts(OPTION_TYPE_ROOTS));
+  }
+  let config = &settings.config_file;
+  return if config.len() > 0 {
+    type_roots_above(&folder_of(config))
+  } else {
+    type_roots_above(folder)
+  };
+}
+
+fn output_folders(settings: &Settings) -> Vec<Vec<u8>> {
+  let mut folders = Vec<Vec<u8>>::new();
+  if settings.has_text(OPTION_DECLARATION_DIR) {
+    folders.push(settings.text(OPTION_DECLARATION_DIR));
+  }
+  let output = settings.text(OPTION_OUT_DIR);
+  if output.len() > 0 && !has_text(&folders, &output) {
+    folders.push(output);
+  }
+  return folders;
+}
+
+fn search_options(settings: &Settings, folder: &Vec<u8>) -> SearchOptions {
+  let options = CompilerOptions::of(settings);
+  let kind = resolution_kind(settings, options.module_kind());
+  let is_bundler = kind == RESOLUTION_BUNDLER;
+  return SearchOptions {
+    kind: kind,
+    is_kind_chosen: settings.number(OPTION_MODULE_RESOLUTION) == kind,
+    has_exports: !is_bundler || !settings.is_off(OPTION_RESOLVE_PACKAGE_JSON_EXPORTS),
+    has_imports: !is_bundler || !settings.is_off(OPTION_RESOLVE_PACKAGE_JSON_IMPORTS),
+    has_imports_from_root: kind != RESOLUTION_NODE16,
+    conditions: copy_texts(settings.texts(OPTION_CUSTOM_CONDITIONS)),
+    paths: copy_paths(&settings.paths),
+    paths_folder: if settings.paths_folder.len() > 0 {
+      copy_bytes(&settings.paths_folder)
+    } else {
+      copy_bytes(folder)
+    },
+    root_folders: copy_texts(settings.texts(OPTION_ROOT_DIRS)),
+    has_type_roots: settings.has(OPTION_TYPE_ROOTS),
+    type_roots: type_roots(settings, folder),
+    suffixes: copy_texts(settings.texts(OPTION_MODULE_SUFFIXES)),
+    output_folders: output_folders(settings),
+    root_folder: settings.text(OPTION_ROOT_DIR),
+    config_file: copy_bytes(&settings.config_file),
+    keeps_links: settings.is_on(OPTION_PRESERVE_SYMLINKS),
+    allow_js: options.allow_js,
+    wanted: Wanted {
+      typescript: true,
+      javascript: true,
+      declarations: true,
+      json: options.resolve_json
+    }
+  };
+}
+
+fn empty_search() -> Search {
+  return Search {
+    name: Vec<u8>::new(),
+    folder: Vec<u8>::new(),
+    is_folder_of_package: false,
+    is_for_config: false,
+    is_es_module: false,
+    conditions: Vec<Vec<u8>>::new(),
+    wanted: Wanted::only_declarations(),
+    is_ending_given: false,
+    found_package: false,
+    uses_exports: false,
+    depth: 0,
+    errors: Vec<Diagnostic>::new()
+  };
+}
+
+impl Resolver {
+  /// `folder` is where the compiler runs.
+  pub fn new(settings: &Settings, folder: &Vec<u8>) -> Resolver {
+    return Resolver {
+      options: search_options(settings, folder),
+      packages: Packages::new(),
+      search: empty_search(),
+      is_tracing: settings.is_on(OPTION_TRACE_RESOLUTION),
+      traces: Vec<Diagnostic>::new(),
+      answers: Vec<Resolution>::new(),
+      numbers: HashMap<Vec<u8>, i32>::new()
+    };
+  }
+
+  /// The messages since the last call.
+  pub fn take_traces(self: &mut Resolver) -> Vec<Diagnostic> {
+    let mut traces = Vec<Diagnostic>::new();
+    for i in 0..self.traces.len() {
+      traces.push(self.traces.get_ref(i).copy());
+    }
+    self.traces.clear();
+    return traces;
+  }
+
+  pkg fn trace(self: &mut Resolver, message: Message, first: &Vec<u8>) -> void {
+    if self.is_tracing {
+      let mut arguments = Vec<Vec<u8>>::new();
+      arguments.push(copy_bytes(first));
+      self.traces.push(Diagnostic::general(message, arguments));
+    }
+  }
+
+  pkg fn trace_two(
+    self: &mut Resolver,
+    message: Message,
+    first: &Vec<u8>,
+    second: &Vec<u8>
+  ) -> void {
+    if self.is_tracing {
+      let mut arguments = Vec<Vec<u8>>::new();
+      arguments.push(copy_bytes(first));
+      arguments.push(copy_bytes(second));
+      self.traces.push(Diagnostic::general(message, arguments));
+    }
+  }
+
+  pkg fn trace_three(
+    self: &mut Resolver,
+    message: Message,
+    first: &Vec<u8>,
+    second: &Vec<u8>,
+    third: &Vec<u8>
+  ) -> void {
+    if self.is_tracing {
+      let mut arguments = Vec<Vec<u8>>::new();
+      arguments.push(copy_bytes(first));
+      arguments.push(copy_bytes(second));
+      arguments.push(copy_bytes(third));
+      self.traces.push(Diagnostic::general(message, arguments));
+    }
+  }
+
+  fn key(name: &Vec<u8>, folder: &Vec<u8>, mode: ImportMode, kind: i32) -> Vec<u8> {
+    let mut key = copy_bytes(folder);
+    key.push(0);
+    push_all(&mut key, name);
+    key.push(0);
+    key.push((DIGIT_0 + mode.digit() + 3 * kind) as u8);
+    return key;
+  }
+
+  fn known(self: &Resolver, key: &Vec<u8>) -> i32 {
+    return match self.numbers.get(key) {
+      Option::Some(number) => {
+        // With `traceResolution` each search has to say what it does.
+        if self.is_tracing {
+          -1
+        } else {
+          *number
+        }
+      },
+      Option::None => {
+        -1
+      }
+    };
+  }
+
+  fn keep(self: &mut Resolver, key: Vec<u8>, answer: &Resolution) -> void {
+    let _old = self.numbers.insert(key, self.answers.len());
+    self.answers.push(answer.copy());
+  }
+
+  fn start_search(self: &mut Resolver, name: &Vec<u8>, folder: &Vec<u8>, mode: ImportMode) -> void {
+    let is_bundler = self.options.kind == RESOLUTION_BUNDLER;
+    let mut search = empty_search();
+    search.name = copy_bytes(name);
+    search.folder = copy_bytes(folder);
+    search.is_es_module = !is_bundler && mode.is_es_module();
+    let is_import = mode.is_es_module() || is_bundler && mode.digit() == 0;
+    search.conditions.push(if is_import { bytes_of("import") } else { bytes_of("require") });
+    search.conditions.push(bytes_of("types"));
+    if !is_bundler {
+      search.conditions.push(bytes_of("node"));
+    }
+    for i in 0..self.options.conditions.len() {
+      search.conditions.push(copy_bytes(self.options.conditions.get_ref(i)));
+    }
+    let wanted = self.options.wanted;
+    search.wanted = wanted;
+    search.uses_exports = self.options.has_exports;
+    self.search = search;
+  }
+
+  fn take_errors(self: &mut Resolver) -> Vec<Diagnostic> {
+    let mut errors = Vec<Diagnostic>::new();
+    for i in 0..self.search.errors.len() {
+      errors.push(self.search.errors.get_ref(i).copy());
+    }
+    self.search.errors.clear();
+    return errors;
+  }
+
+  /// Finds the module `name` for the file `from`, which is in `folder`.
+  pub fn resolve_module(
+    self: &mut Resolver,
+    files: &Files,
+    name: &Vec<u8>,
+    from: &Vec<u8>,
+    folder: &Vec<u8>,
+    mode: ImportMode
+  ) -> Resolution {
+    let key = Resolver::key(name, folder, mode, 0);
+    let known = self.known(&key);
+    if known >= 0 {
+      return self.answers.get_ref(known).copy();
+    }
+    self.trace_two(Message::Resolving_module_0_from_1, name, from);
+    let kind = kind_name(self.options.kind);
+    let message = if self.options.is_kind_chosen {
+      Message::Explicitly_specified_module_resolution_kind_Colon_0
+    } else {
+      Message::Module_resolution_kind_is_not_specified_using_0
+    };
+    self.trace(message, &kind);
+    self.start_search(name, folder, mode);
+    let found = search_like_node(self, files);
+    if !found.has_file() {
+      self.trace(Message::Module_name_0_was_not_resolved, name);
+    } else if found.version.name.len() > 0 {
+      self.trace_three(Message::Module_name_0_was_successfully_resolved_to_1_with_Package_ID_2, name, &found.path, &found.version.text());
+    } else {
+      self.trace_two(Message::Module_name_0_was_successfully_resolved_to_1, name, &found.path);
+    }
+    let answer = Resolution::new(found, self.take_errors());
+    self.keep(key, &answer);
+    return answer;
+  }
+
+  /// Finds the file that `extends` of the `tsconfig.json` in `folder` means, when it names a package.
+  pub fn resolve_config(
+    self: &mut Resolver,
+    files: &Files,
+    name: &Vec<u8>,
+    folder: &Vec<u8>
+  ) -> Found {
+    self.start_search(name, folder, ImportMode::CommonJs);
+    self.search.is_for_config = true;
+    self.search.wanted = Wanted {
+      typescript: false,
+      javascript: false,
+      declarations: false,
+      json: true
+    };
+    return search_like_node(self, files);
+  }
+
+  /// Finds the library with types `name`. `is_automatic` says that no file asks for it: the option
+  /// `types` does.
+  pub fn resolve_types(
+    self: &mut Resolver,
+    files: &Files,
+    name: &Vec<u8>,
+    from: &Vec<u8>,
+    folder: &Vec<u8>,
+    mode: ImportMode,
+    is_automatic: bool
+  ) -> Resolution {
+    let key = Resolver::key(name, folder, mode, if is_automatic { 2 } else { 1 });
+    let known = self.known(&key);
+    if known >= 0 {
+      return self.answers.get_ref(known).copy();
+    }
+    let roots = copy_texts(&self.options.type_roots);
+    self.trace_three(Message::Resolving_type_reference_directive_0_containing_file_1_root_directory_2, name, from, &with_commas(&roots, false));
+    self.start_search(name, folder, mode);
+    self.search.wanted = Wanted::only_declarations();
+    let mut found = self.find_primary_types(files, &roots);
+    let is_primary = found.is_final;
+    if !is_primary {
+      found = self.find_secondary_types(files, is_automatic);
+    }
+    if found.has_file() {
+      found.is_in_packages = is_in_node_modules(&found.path);
+      if !self.options.keeps_links {
+        follow_link(self, files, &mut found);
+      }
+    }
+    self.trace_types(name, &found, is_primary);
+    let mut answer = Resolution::new(found, self.take_errors());
+    answer.is_primary = is_primary;
+    self.keep(key, &answer);
+    return answer;
+  }
+
+  fn trace_types(self: &mut Resolver, name: &Vec<u8>, found: &Found, is_primary: bool) -> void {
+    if !self.is_tracing {
+      return;
+    }
+    if !found.has_file() {
+      self.trace(Message::Type_reference_directive_0_was_not_resolved, name);
+      return;
+    }
+    let mut arguments = Vec<Vec<u8>>::new();
+    arguments.push(copy_bytes(name));
+    arguments.push(copy_bytes(&found.path));
+    let has_version = found.version.name.len() > 0;
+    if has_version {
+      arguments.push(found.version.text());
+    }
+    arguments.push(if is_primary { bytes_of("true") } else { bytes_of("false") });
+    let message = if has_version {
+      Message::Type_reference_directive_0_was_successfully_resolved_to_1_with_Package_ID_2_primary_Colon_3
+    } else {
+      Message::Type_reference_directive_0_was_successfully_resolved_to_1_primary_Colon_2
+    };
+    self.traces.push(Diagnostic::general(message, arguments));
+  }
+
+  fn find_primary_types(self: &mut Resolver, files: &Files, roots: &Vec<Vec<u8>>) -> Found {
+    if roots.is_empty() {
+      self.trace_plain(Message::Root_directory_cannot_be_determined_skipping_primary_search_paths);
+      return Found::not_yet();
+    }
+    self.trace(Message::Resolving_with_primary_search_path_0, &with_commas(roots, true));
+    for i in 0..roots.len() {
+      let found = find_in_type_root(self, files, roots.get_ref(i), self.options.has_type_roots);
+      if found.is_final {
+        return found;
+      }
+    }
+    return Found::not_yet();
+  }
+
+  fn find_secondary_types(self: &mut Resolver, files: &Files, is_automatic: bool) -> Found {
+    if self.options.has_type_roots && is_automatic {
+      self.trace_plain(Message::Resolving_type_reference_directive_for_program_that_specifies_custom_typeRoots_skipping_lookup_in_node_modules_folder);
+      return Found::not_yet();
+    }
+    let folder = copy_bytes(&self.search.folder);
+    self.trace(Message::Looking_up_in_node_modules_folder_initial_location_0, &folder);
+    if !is_relative_name(&self.search.name) {
+      return find_in_nearest_packages(self, files);
+    }
+    let place = place_for_commonjs(&self.search.name, &folder);
+    return load_relative(self, files, Wanted::only_declarations(), &place, true);
+  }
+
+  pkg fn trace_plain(self: &mut Resolver, message: Message) -> void {
+    if self.is_tracing {
+      self.traces.push(Diagnostic::new(message, 0, 0));
+    }
+  }
+
+  /// Notes an error that has no place in a file.
+  pkg fn report(self: &mut Resolver, message: Message, first: Vec<u8>, second: Vec<u8>) -> void {
+    let mut arguments = Vec<Vec<u8>>::new();
+    arguments.push(first);
+    arguments.push(second);
+    self.search.errors.push(Diagnostic::general(message, arguments));
+  }
+}
+
+fn kind_name(kind: i32) -> Vec<u8> {
+  if kind == RESOLUTION_NODE16 {
+    return bytes_of("Node16");
+  }
+  return if kind == RESOLUTION_NODE_NEXT { bytes_of("NodeNext") } else { bytes_of("Bundler") };
+}
+
+pkg fn with_commas(texts: &Vec<Vec<u8>>, has_spaces: bool) -> Vec<u8> {
+  let mut out = Vec<u8>::new();
+  for i in 0..texts.len() {
+    if i > 0 {
+      out.push(COMMA as u8);
+      if has_spaces {
+        out.push(SPACE as u8);
+      }
+    }
+    push_all(&mut out, texts.get_ref(i));
+  }
+  return out;
+}
+
+pub fn is_in_node_modules(path: &Vec<u8>) -> bool {
+  return find_text(path, &bytes_of("/node_modules/"), 0) >= 0;
+}
+
+/// Goes to the file that a link leads to.
+pkg fn follow_link(r: &mut Resolver, files: &Files, found: &mut Found) -> void {
+  let real = real_path(files, &found.path);
+  r.trace_two(Message::Resolving_real_path_for_0_result_1, &found.path, &real);
+  if real != found.path {
+    found.original_path = copy_bytes(&found.path);
+    found.path = real;
+  }
+}
+
+/// Marks a file of a package, and goes to where it really is.
+fn finish(r: &mut Resolver, files: &Files, found: Found) -> Found {
+  let mut found = found;
+  found.is_in_packages = is_in_node_modules(&found.path);
+  let has_link = found.is_in_packages && found.original_path.len() == 0;
+  if has_link && !r.options.keeps_links && !is_relative_name(&r.search.name) {
+    follow_link(r, files, &mut found);
+  }
+  return found;
+}
+
+/// Does the search that `r.search` describes.
+pkg fn search_like_node(r: &mut Resolver, files: &Files) -> Found {
+  let mut conditions = Vec<Vec<u8>>::new();
+  for i in 0..r.search.conditions.len() {
+    let mut quoted = bytes_of("'");
+    push_all(&mut quoted, r.search.conditions.get_ref(i));
+    quoted.push(SINGLE_QUOTE as u8);
+    conditions.push(quoted);
+  }
+  let mode = if r.search.is_es_module { bytes_of("ESM") } else { bytes_of("CJS") };
+  r.trace_two(Message::Resolving_in_0_mode_with_conditions_1, &mode, &with_commas(&conditions, true));
+  let mut found = search_once(r, files);
+  let with_types = r.search.wanted.with_types();
+  let is_package = r.search.found_package && !r.search.is_for_config && !is_relative_name(&r.search.name);
+  let has_no_types = found.has_file() && found.is_in_packages && !with_types.accepts(&found.extension);
+  let can_have_types = is_package && has_no_types && r.search.uses_exports && !with_types.is_nothing();
+  if can_have_types && has_text(&r.search.conditions, &bytes_of("import")) {
+    // Perhaps the package has types, and forgets them in `exports`. The message can say so then.
+    r.trace_plain(Message::Resolution_of_non_relative_name_failed_trying_with_modern_Node_resolution_features_disabled_to_see_if_npm_library_needs_configuration_update);
+    r.search.uses_exports = false;
+    r.search.wanted = with_types;
+    let count = r.search.errors.len();
+    let hidden = search_once(r, files);
+    if hidden.has_file() && hidden.is_in_packages {
+      found.hidden_types = copy_bytes(&hidden.path);
+    }
+    r.search.errors.truncate(count);
+  }
+  return found;
+}
+
+fn search_once(r: &mut Resolver, files: &Files) -> Found {
+  let name = copy_bytes(&r.search.name);
+  let by_options = find_by_options(r, files);
+  if by_options.is_final {
+    return finish(r, files, by_options);
+  }
+  if is_relative_name(&name) {
+    let place = place_for_commonjs(&name, &r.search.folder);
+    let mut found = load_relative(r, files, r.search.wanted, &place, true);
+    found.is_in_packages = is_in_node_modules(&found.path);
+    return found;
+  }
+  if r.options.has_imports && find_code(&name, 0, HASH) == 0 {
+    let found = find_in_imports(r, files);
+    if found.is_final {
+      return finish(r, files, found);
+    }
+  }
+  let own = find_in_own_package(r, files);
+  if own.is_final {
+    return finish(r, files, own);
+  }
+  let kinds = r.search.wanted.text();
+  if find_code(&name, 0, COLON) >= 0 {
+    r.trace_two(Message::Skipping_module_0_that_looks_like_an_absolute_URI_target_file_types_Colon_1, &name, &kinds);
+    return Found::not_yet();
+  }
+  r.trace_two(Message::Loading_module_0_from_node_modules_folder_target_file_types_Colon_1, &name, &kinds);
+  let nearest = find_in_nearest_packages(r, files);
+  if nearest.is_final {
+    return finish(r, files, nearest);
+  }
+  if r.search.wanted.declarations && r.options.has_type_roots {
+    let roots = copy_texts(&r.options.type_roots);
+    for i in 0..roots.len() {
+      let found = find_in_type_root(r, files, roots.get_ref(i), true);
+      if found.is_final {
+        return finish(r, files, found);
+      }
+    }
+  }
+  return Found::not_yet();
+}
+
+/// The place of a relative name. `.` and `..` at its end stand for a folder.
+pkg fn place_for_commonjs(name: &Vec<u8>, folder: &Vec<u8>) -> Place {
+  let mut end = name.len();
+  while end > 0 && (i32::from(name[end - 1]) == SLASH || i32::from(name[end - 1]) == BACKSLASH) {
+    end -= 1;
+  }
+  let mut start = end;
+  while start > 0 && i32::from(name[start - 1]) != SLASH && i32::from(name[start - 1]) != BACKSLASH {
+    start -= 1;
+  }
+  let last = part_of(name, start, end);
+  let path = absolute(name, folder);
+  let is_root = root_length(&path) == path.len();
+  return Place {
+    path: path,
+    is_folder: end < name.len() || is_text(&last, ".") || is_text(&last, "..") || is_root
+  };
+}

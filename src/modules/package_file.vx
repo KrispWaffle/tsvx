@@ -1,0 +1,228 @@
+// What `package.json` says about a package. A file that is not there, or that is not JSON, has no
+// properties.
+import core::convert;
+import std::fs;
+import std::hash_map;
+import std::vec;
+import tsvx::files::disk;
+import tsvx::files::path;
+import tsvx::files::read;
+import tsvx::syntax::json_file;
+import tsvx::syntax::kind;
+import tsvx::syntax::source_file;
+import tsvx::syntax::tree;
+import tsvx::text::bytes;
+import tsvx::text::characters;
+import tsvx::text::strict_json;
+
+pub struct PackageFile {
+  // The folder with the file.
+  pub get folder: Vec<u8>,
+  pub get has_folder: bool,
+  pub get has_file: bool,
+  // Inside are the values that `Node` stands for here.
+  pub get json: SourceFile,
+  root: Node,
+}
+
+/// Which package of those that were read. There can be none.
+pub struct PackageNumber {
+  pkg number: i32,
+}
+
+impl Copy for PackageNumber {}
+
+impl PackageNumber {
+  pub fn none() -> PackageNumber {
+    return PackageNumber { number: -1 };
+  }
+
+  pub fn exists(self: &PackageNumber) -> bool {
+    return self.number >= 0;
+  }
+}
+
+impl PackageFile {
+  /// Reads the file in `folder`, if there is one.
+  fn read(files: &Files, folder: Vec<u8>) -> PackageFile {
+    let has_folder = has_folder(files, &folder);
+    let path = joined(&folder, &bytes_of("package.json"));
+    let is_there = has_folder && has_file(files, &path);
+    let mut text = Vec<u8>::new();
+    if is_there {
+      match read_source(files, &path) {
+        Result::Ok(found) => {
+          text = found;
+        },
+        Result::Err(_) => {}
+      }
+    }
+    if !is_strict_json(&text) {
+      text = bytes_of("{}");
+    }
+    let json = parse_json_file(&text);
+    let root = json_root(&json);
+    return PackageFile {
+      folder: folder,
+      has_folder: has_folder,
+      has_file: is_there,
+      json: json,
+      root: root
+    };
+  }
+
+  pub fn path(self: &PackageFile) -> Vec<u8> {
+    return joined(&self.folder, &bytes_of("package.json"));
+  }
+
+  /// The value of a property, or none.
+  pub fn value(self: &PackageFile, name: *const i8) -> Node {
+    return json_field(&self.json, self.root, name);
+  }
+
+  /// The text of a property, or nothing when it is not a text.
+  pub fn text(self: &PackageFile, name: *const i8) -> Vec<u8> {
+    let value = self.value(name);
+    return if is_json_text(&self.json, value) {
+      json_text(&self.json, value)
+    } else {
+      Vec<u8>::new()
+    };
+  }
+
+  pub fn has_text(self: &PackageFile, name: *const i8) -> bool {
+    return is_json_text(&self.json, self.value(name));
+  }
+
+  /// Whether Node reads the `.js` files of the package as ES modules.
+  pub fn is_module(self: &PackageFile) -> bool {
+    return is_text(&self.text("type"), "module");
+  }
+
+  /// Whether a value is like `false`: missing, `null`, 0 or an empty text.
+  pub fn is_empty(self: &PackageFile, value: Node) -> bool {
+    if !value.exists() {
+      return true;
+    }
+    let kind = self.json.tree.kind(value);
+    if kind == SyntaxKind::StringLiteral {
+      return json_text(&self.json, value).len() == 0;
+    }
+    if kind == SyntaxKind::NumericLiteral {
+      return is_text(&json_text(&self.json, value), "0");
+    }
+    return kind == SyntaxKind::NullKeyword || kind == SyntaxKind::FalseKeyword;
+  }
+
+  /// The name of the type of a value.
+  pub fn type_name(self: &PackageFile, value: Node) -> Vec<u8> {
+    return match self.json.tree.kind(value) {
+      SyntaxKind::NullKeyword => {
+        bytes_of("null")
+      },
+      SyntaxKind::StringLiteral => {
+        bytes_of("string")
+      },
+      SyntaxKind::TrueKeyword => {
+        bytes_of("boolean")
+      },
+      SyntaxKind::FalseKeyword => {
+        bytes_of("boolean")
+      },
+      SyntaxKind::ArrayLiteralExpression => {
+        bytes_of("array")
+      },
+      SyntaxKind::ObjectLiteralExpression => {
+        bytes_of("object")
+      },
+      _ => {
+        bytes_of("number")
+      }
+    };
+  }
+
+  /// The names of the properties of an object. A name is there once, also when the file repeats it.
+  pub fn keys(self: &PackageFile, object: Node) -> Vec<Vec<u8>> {
+    let mut keys = Vec<Vec<u8>>::new();
+    let properties = self.json.tree.properties(object);
+    for i in 0..self.json.tree.count(properties) {
+      let property = self.json.tree.item(properties, i);
+      let key = json_key(&self.json, property);
+      if !has_text(&keys, &key) {
+        keys.push(key);
+      }
+    }
+    return keys;
+  }
+
+  /// Whether `exports` has the parts of the package, such as `./a`, and not only the conditions for
+  /// the whole.
+  pub fn has_parts(self: &PackageFile, exports: Node) -> bool {
+    let keys = self.keys(exports);
+    let mut has_dot = false;
+    let mut has_other = false;
+    for i in 0..keys.len() {
+      let key = keys.get_ref(i);
+      if key.len() > 0 {
+        let is_dot = i32::from(key[0]) == DOT;
+        has_dot = has_dot || is_dot;
+        has_other = has_other || !is_dot;
+      }
+    }
+    return has_dot && !has_other;
+  }
+
+  pub fn has_conditions(self: &PackageFile, exports: Node) -> bool {
+    let keys = self.keys(exports);
+    for i in 0..keys.len() {
+      let key = keys.get_ref(i);
+      if key.len() > 0 && (i32::from(key[0]) == DOT || i32::from(key[0]) == HASH) {
+        return false;
+      }
+    }
+    return true;
+  }
+}
+
+/// All `package.json` files that the compiler looked for, each read once.
+pub struct Packages {
+  list: Vec<PackageFile>,
+  numbers: HashMap<Vec<u8>, i32>,
+}
+
+impl Packages {
+  pub fn new() -> Packages {
+    return Packages {
+      list: Vec<PackageFile>::new(),
+      numbers: HashMap<Vec<u8>, i32>::new()
+    };
+  }
+
+  /// Whether the folder was looked at before.
+  pub fn knows(self: &Packages, folder: &Vec<u8>) -> bool {
+    return self.numbers.contains_key(folder);
+  }
+
+  /// The file of a folder. It is in the list also when there is no such file.
+  pub fn look_up(self: &mut Packages, files: &Files, folder: &Vec<u8>) -> PackageNumber {
+    let known = match self.numbers.get(folder) {
+      Option::Some(number) => {
+        *number
+      },
+      Option::None => {
+        -1
+      }
+    };
+    if known >= 0 {
+      return PackageNumber { number: known };
+    }
+    let number = self.list.len();
+    let _old = self.numbers.insert(copy_bytes(folder), number);
+    self.list.push(PackageFile::read(files, copy_bytes(folder)));
+    return PackageNumber { number: number };
+  }
+
+  pub fn get(self: &Packages, package: PackageNumber) -> &PackageFile {
+    return self.list.get_ref(package.number);
+  }
+}

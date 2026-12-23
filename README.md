@@ -10,7 +10,8 @@ TypeScript 7.1.2. Work in progress: it does not compile a program yet.
 | Binder | Done, with the same symbols, scopes, code flow and errors as TypeScript |
 | JavaScript output | The printer, the removal of types, the code for enums, namespaces and parameter properties, the CommonJS and ES module formats, and the removal of unused imports are done, with the same text and source maps as TypeScript. So is newer syntax for older versions of JavaScript, down to ES2015: `using`, `async`, `for await`, object rest and spread, `?.`, `??`, class fields, private names, static blocks, `accessor`, decorators and more. `experimentalDecorators`, `emitDecoratorMetadata`, JSX and the values of `const enum` members are done too, and all of it works for JavaScript files |
 | Options | The command line and `tsconfig.json` are done, with the same values, files and errors as TypeScript |
-| Finding modules, declaration files, checker | Not started |
+| Finding modules | Done. It finds the same files as TypeScript, with the same `--traceResolution` steps: `exports`, `imports`, `typesVersions`, `paths`, `rootDirs`, `typeRoots` and more |
+| Declaration files, checker | Not started |
 
 ## Where the output is not the same
 
@@ -47,6 +48,7 @@ supported.
 - `src/syntax/`: from text to a syntax tree
 - `src/binding/`: which declaration each name belongs to, and the ways through the code
 - `src/options/`: the options, from the command line and `tsconfig.json`
+- `src/modules/`: which file an `import` means, and reading `package.json`
 - `src/checking/`: what each name stands for, and the values of constants. The type checker will be here
 - `src/output/`: the changes that turn TypeScript into JavaScript, and the text of the result with its comments and source map
 - `src/files/`: reading files and folders, the parts of their paths, and patterns such as `src/**/*.ts`

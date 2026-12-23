@@ -1,0 +1,235 @@
+// What the search for a module works with, and what it finds.
+import core::marker;
+import std::vec;
+import tsvx::files::path;
+import tsvx::text::bytes;
+import tsvx::text::characters;
+
+/// The kinds of files that a search accepts.
+pub struct Wanted {
+  pub typescript: bool,
+  pub javascript: bool,
+  pub declarations: bool,
+  pub json: bool,
+}
+
+impl Copy for Wanted {}
+
+impl Wanted {
+  pub fn only_declarations() -> Wanted {
+    return Wanted {
+      typescript: false,
+      javascript: false,
+      declarations: true,
+      json: false
+    };
+  }
+
+  pub fn is_nothing(self: &Wanted) -> bool {
+    return !self.typescript && !self.javascript && !self.declarations && !self.json;
+  }
+
+  /// The files with types, which a search looks for first.
+  pub fn with_types(self: &Wanted) -> Wanted {
+    return Wanted {
+      typescript: self.typescript,
+      javascript: false,
+      declarations: self.declarations,
+      json: false
+    };
+  }
+
+  pub fn without_types(self: &Wanted) -> Wanted {
+    return Wanted {
+      typescript: false,
+      javascript: self.javascript,
+      declarations: false,
+      json: self.json
+    };
+  }
+
+  /// The words for messages.
+  pub fn text(self: &Wanted) -> Vec<u8> {
+    let mut out = Vec<u8>::new();
+    add_word(&mut out, self.typescript, "TypeScript");
+    add_word(&mut out, self.javascript, "JavaScript");
+    add_word(&mut out, self.declarations, "Declaration");
+    add_word(&mut out, self.json, "JSON");
+    return out;
+  }
+
+  /// Whether a file with this extension is one of the kinds.
+  pub fn accepts(self: &Wanted, extension: &Vec<u8>) -> bool {
+    if self.javascript && is_one_of(extension, ".js .jsx .mjs .cjs") {
+      return true;
+    }
+    if self.typescript && is_one_of(extension, ".ts .tsx .mts .cts") {
+      return true;
+    }
+    return self.declarations && is_one_of(extension, ".d.ts .d.mts .d.cts") || self.json && is_text(extension, ".json");
+  }
+}
+
+fn add_word(out: &mut Vec<u8>, is_there: bool, word: *const i8) -> void {
+  if !is_there {
+    return;
+  }
+  if out.len() > 0 {
+    push_all(out, &bytes_of(", "));
+  }
+  push_all(out, &bytes_of(word));
+}
+
+/// Whether the text is one of the words, which have spaces between them.
+pub fn is_one_of(text: &Vec<u8>, words: *const i8) -> bool {
+  return has_text(&split_at_code(&bytes_of(words), SPACE), text);
+}
+
+/// A place where a module can be. The path has no slash at its end.
+pub struct Place {
+  pub path: Vec<u8>,
+  // The name ended with a slash, so that it cannot be a file.
+  pub is_folder: bool,
+}
+
+impl Place {
+  pub fn file(path: Vec<u8>) -> Place {
+    return Place { path: path, is_folder: false };
+  }
+
+  /// The place that `name` leads to from `folder`.
+  pub fn from_name(name: &Vec<u8>, folder: &Vec<u8>) -> Place {
+    let last = if name.len() > 0 { i32::from(name[name.len() - 1]) } else { 0 };
+    return Place {
+      path: absolute(name, folder),
+      is_folder: last == SLASH || last == BACKSLASH
+    };
+  }
+
+  pub fn copy(self: &Place) -> Place {
+    return Place {
+      path: copy_bytes(&self.path),
+      is_folder: self.is_folder
+    };
+  }
+
+  pub fn text(self: &Place) -> Vec<u8> {
+    return if self.is_folder { with_slash(&self.path) } else { copy_bytes(&self.path) };
+  }
+}
+
+pub fn with_slash(path: &Vec<u8>) -> Vec<u8> {
+  let mut out = copy_bytes(path);
+  if out.len() == 0 || i32::from(out[out.len() - 1]) != SLASH {
+    out.push(SLASH as u8);
+  }
+  return out;
+}
+
+/// Which version of a package a file belongs to. Two files with the same one are the same module, also
+/// when the package is there twice.
+pub struct PackageVersion {
+  // Empty when the file is not in a package with a name and a version.
+  pub name: Vec<u8>,
+  pub version: Vec<u8>,
+  // The path of the file inside the package.
+  pub file: Vec<u8>,
+  // The versions of the packages that the user has to install next to it.
+  pub peers: Vec<u8>,
+}
+
+impl PackageVersion {
+  pub fn none() -> PackageVersion {
+    return PackageVersion {
+      name: Vec<u8>::new(),
+      version: Vec<u8>::new(),
+      file: Vec<u8>::new(),
+      peers: Vec<u8>::new()
+    };
+  }
+
+  pub fn copy(self: &PackageVersion) -> PackageVersion {
+    return PackageVersion {
+      name: copy_bytes(&self.name),
+      version: copy_bytes(&self.version),
+      file: copy_bytes(&self.file),
+      peers: copy_bytes(&self.peers)
+    };
+  }
+
+  pub fn text(self: &PackageVersion) -> Vec<u8> {
+    let mut out = copy_bytes(&self.name);
+    if self.file.len() > 0 {
+      out.push(SLASH as u8);
+      push_all(&mut out, &self.file);
+    }
+    out.push(AT as u8);
+    push_all(&mut out, &self.version);
+    push_all(&mut out, &self.peers);
+    return out;
+  }
+}
+
+/// What one step of a search gives.
+pub struct Found {
+  // The search is over. It can end without a file, when a package forbids the name.
+  pub is_final: bool,
+  pub path: Vec<u8>,
+  pub extension: Vec<u8>,
+  pub version: PackageVersion,
+  // The path before links were followed, or empty.
+  pub original_path: Vec<u8>,
+  // The import has the extension of a TypeScript file.
+  pub uses_ts_extension: bool,
+  // The file is in `node_modules`.
+  pub is_in_packages: bool,
+  // A file with types that the package has, but that its `exports` do not lead to, or empty.
+  pub hidden_types: Vec<u8>,
+}
+
+impl Found {
+  /// The search has to go on.
+  pub fn not_yet() -> Found {
+    return Found {
+      is_final: false,
+      path: Vec<u8>::new(),
+      extension: Vec<u8>::new(),
+      version: PackageVersion::none(),
+      original_path: Vec<u8>::new(),
+      uses_ts_extension: false,
+      is_in_packages: false,
+      hidden_types: Vec<u8>::new()
+    };
+  }
+
+  /// There is no file, and the search must not go on.
+  pub fn never() -> Found {
+    let mut found = Found::not_yet();
+    found.is_final = true;
+    return found;
+  }
+
+  pub fn file(path: Vec<u8>, extension: Vec<u8>) -> Found {
+    let mut found = Found::never();
+    found.path = path;
+    found.extension = extension;
+    return found;
+  }
+
+  pub fn copy(self: &Found) -> Found {
+    return Found {
+      is_final: self.is_final,
+      path: copy_bytes(&self.path),
+      extension: copy_bytes(&self.extension),
+      version: self.version.copy(),
+      original_path: copy_bytes(&self.original_path),
+      uses_ts_extension: self.uses_ts_extension,
+      is_in_packages: self.is_in_packages,
+      hidden_types: copy_bytes(&self.hidden_types)
+    };
+  }
+
+  pub fn has_file(self: &Found) -> bool {
+    return self.path.len() > 0;
+  }
+}
