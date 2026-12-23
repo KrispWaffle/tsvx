@@ -24,3 +24,8 @@ func (c *Checker) Relations(source *Type, target *Type, node *ast.Node) (string,
 	}
 	return answers, errors
 }
+
+// TypeOfExpression is the type of an expression, as an editor shows it.
+func (c *Checker) TypeOfExpression(node *ast.Node) *Type {
+	return c.getRegularTypeOfLiteralType(c.getTypeOfExpression(node))
+}

@@ -1,0 +1,403 @@
+// What the clauses of a `switch` statement say about a reference.
+import core::marker;
+import std::vec;
+import tsvx::binding::flow;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::constraints;
+import tsvx::checking::each_type;
+import tsvx::checking::expressions;
+import tsvx::checking::facts_of_types;
+import tsvx::checking::flow_references;
+import tsvx::checking::flow_types;
+import tsvx::checking::late_members;
+import tsvx::checking::literals;
+import tsvx::checking::matching_types;
+import tsvx::checking::narrowing;
+import tsvx::checking::relations;
+import tsvx::checking::unions;
+import tsvx::syntax::kind;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::numbered;
+import tsvx::syntax::tree;
+import tsvx::text::names;
+import tsvx::types::cache;
+import tsvx::types::numbers;
+import tsvx::types::type_facts;
+import tsvx::types::type_flags;
+
+/// The clauses that a step in the flow of control is about: those from `first` on and before `end`. With
+/// `first == end` it is the way past all of them.
+struct Clauses {
+  statement: Node,
+  first: i32,
+  end: i32,
+}
+
+impl Copy for Clauses {}
+
+/// The type of the reference in the clauses of the step, if it was `t` before the statement.
+pub fn type_in_switch_clause(c: &mut Checker, s: &mut FlowSearch, flow: Flow, t: Type) -> Type {
+  let clauses = Clauses {
+    statement: c.flows.node(flow),
+    first: c.flows.first_clause(flow),
+    end: c.flows.end_clause(flow),
+  };
+  let value = skip_parentheses(&c.tree, c.tree.expression(clauses.statement));
+  if is_same_place(c, s.reference, value) {
+    return narrow_by_clauses(c, t, clauses);
+  }
+  let is_typeof = c.tree.is(value, SyntaxKind::TypeOfExpression);
+  if is_typeof && is_same_place(c, s.reference, c.tree.expression(value)) {
+    return narrow_by_typeof_clauses(c, t, clauses);
+  }
+  if c.tree.is(value, SyntaxKind::TrueKeyword) {
+    return narrow_by_conditions(c, s, t, clauses);
+  }
+  let mut known = t;
+  if c.strict_null_checks {
+    let is_in_chain = is_in_chain_of(c, value, s.reference);
+    let is_typeof_chain = !is_in_chain && is_typeof && is_in_chain_of(c, c.tree.expression(value), s.reference);
+    if (is_in_chain || is_typeof_chain) && says_present(c, clauses, is_typeof_chain) {
+      known = type_with_facts(c, t, FACTS_NE_UNDEFINED_OR_NULL);
+    }
+  }
+  let access = telling_access(c, s, value, known);
+  return if access.exists() { narrow_by_member_clauses(c, known, access, clauses) } else { known };
+}
+
+fn clause_nodes(tree: &Tree, statement: Node) -> NodeList {
+  return tree.clauses(tree.case_block(statement));
+}
+
+// Whether one of the clauses is `default`.
+fn has_default(tree: &Tree, clauses: Clauses) -> bool {
+  if clauses.first == clauses.end {
+    return true;
+  }
+  let nodes = clause_nodes(tree, clauses.statement);
+  for i in clauses.first..clauses.end {
+    if tree.is(tree.item(nodes, i), SyntaxKind::DefaultClause) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// The types of the values after `case`, with `never` for `default`.
+fn clause_types(c: &mut Checker, statement: Node) -> Vec<Type> {
+  let key = key1(CACHED_CLAUSE_TYPES, statement.index());
+  if c.cache.has(key) {
+    return c.lists.elements(TypeList::of_number(c.cache.number(key)));
+  }
+  let mut types = Vec<Type>::new();
+  for clause in c.tree.nodes_of(clause_nodes(&c.tree, statement)) {
+    if !c.tree.is(clause, SyntaxKind::CaseClause) {
+      types.push(c.never_type);
+      continue;
+    }
+    let t = type_of_expression(c, c.tree.expression(clause));
+    types.push(regular_type(c, t));
+  }
+  let list = c.lists.list(&types);
+  c.cache.put_number(key, list.number());
+  return types;
+}
+
+// `switch (a?.b) { case 1: .. }` means that `a` is there in the clause.
+fn says_present(c: &mut Checker, clauses: Clauses, is_typeof: bool) -> bool {
+  if clauses.first == clauses.end {
+    return false;
+  }
+  let undefined = name_of(c, "undefined");
+  let types = clause_types(c, clauses.statement);
+  for i in clauses.first..clauses.end {
+    let t = types[i];
+    if c.types.is(t, TYPE_NEVER) || !is_typeof && c.types.is(t, TYPE_UNDEFINED) {
+      return false;
+    }
+    if is_typeof && c.types.is(t, TYPE_STRING_LITERAL) && property_name_of(c, t) == undefined {
+      return false;
+    }
+  }
+  return true;
+}
+
+// `switch (x) { case 1: .. }`
+fn narrow_by_clauses(c: &mut Checker, t: Type, clauses: Clauses) -> Type {
+  let all = clause_types(c, clauses.statement);
+  if all.is_empty() {
+    return t;
+  }
+  let mut types = Vec<Type>::new();
+  for i in clauses.first..clauses.end {
+    types.push(all[i]);
+  }
+  let is_default = clauses.first == clauses.end || index_of(&types, c.never_type) >= 0;
+  if c.types.is(t, TYPE_UNKNOWN) && !is_default {
+    return unknown_in_clauses(c, t, &types);
+  }
+  let value = union_type(c, &types);
+  let in_case = type_of_case(c, t, value);
+  if !is_default {
+    return in_case;
+  }
+  let statement = clauses.statement;
+  let in_default = filter_type(
+    c,
+    t,
+    |k: &mut Checker, part: Type| {
+      return !is_in_some_case(k, statement, part);
+    }
+  );
+  return if c.types.is(in_case, TYPE_NEVER) { in_default } else { union_of_two(c, in_case, in_default) };
+}
+
+fn unknown_in_clauses(c: &mut Checker, t: Type, types: &Vec<Type>) -> Type {
+  let mut known = Vec<Type>::new();
+  for part in types.iter() {
+    if c.types.is(*part, TYPE_PRIMITIVE | TYPE_NON_PRIMITIVE) {
+      known.push(*part);
+    } else if c.types.is(*part, TYPE_OBJECT) {
+      known.push(c.non_primitive_type);
+    } else {
+      return t;
+    }
+  }
+  return union_type(c, &known);
+}
+
+fn type_of_case(c: &mut Checker, t: Type, value: Type) -> Type {
+  if c.types.is(value, TYPE_NEVER) {
+    return c.never_type;
+  }
+  if c.types.is(value, TYPE_PRIMITIVE) && is_uniform_union(c, t) {
+    let regular = regular_type(c, value);
+    if union_covers(c, t, regular) {
+      return regular;
+    }
+  }
+  let similar = filter_type(
+    c,
+    t,
+    |k: &mut Checker, part: Type| {
+      return are_types_comparable(k, value, part);
+    }
+  );
+  return with_literals_of(c, similar, value);
+}
+
+// Whether a value of the type always gets into a clause other than `default`.
+fn is_in_some_case(c: &mut Checker, statement: Node, t: Type) -> bool {
+  if !is_unit_like_type(c, t) {
+    return false;
+  }
+  let unit = if c.types.is(t, TYPE_UNDEFINED) {
+    c.undefined_type
+  } else {
+    let own = unit_type_in(c, t);
+    regular_type(c, own)
+  };
+  for value in clause_types(c, statement).iter() {
+    if is_unit_type(c, *value) && are_types_comparable(c, *value, unit) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// `switch (x.kind) { case "a": .. }`
+fn narrow_by_member_clauses(c: &mut Checker, t: Type, access: Node, clauses: Clauses) -> Type {
+  if clauses.first < clauses.end && c.types.is(t, TYPE_UNION) {
+    let name = name_of_member(c, access);
+    let key = key_property_name(c, t);
+    if name.is_known && key != Name::empty() && key == name.name {
+      let candidate = types_with_keys(c, t, clauses);
+      if candidate != c.unknown_type {
+        return candidate;
+      }
+    }
+  }
+  return narrow_by_member(
+    c,
+    t,
+    access,
+    |k: &mut Checker, member: Type| {
+      return narrow_by_clauses(k, member, clauses);
+    }
+  );
+}
+
+fn types_with_keys(c: &mut Checker, t: Type, clauses: Clauses) -> Type {
+  let types = clause_types(c, clauses.statement);
+  let mut found = Vec<Type>::new();
+  for i in clauses.first..clauses.end {
+    let part = type_with_key(c, t, types[i]);
+    found.push(if part.exists() { part } else { c.unknown_type });
+  }
+  return union_type(c, &found);
+}
+
+// `switch (true) { case typeof x === "string": .. }`
+fn narrow_by_conditions(c: &mut Checker, s: &mut FlowSearch, original: Type, clauses: Clauses) -> Type {
+  let nodes = clause_nodes(&c.tree, clauses.statement);
+  let is_default = has_default(&c.tree, clauses);
+  // The conditions before the clause are false, and for `default` all others too.
+  let mut t = original;
+  for i in 0..c.tree.count(nodes) {
+    let clause = c.tree.item(nodes, i);
+    let is_past = i < clauses.first || is_default && i >= clauses.end;
+    if is_past && c.tree.is(clause, SyntaxKind::CaseClause) {
+      t = narrow(c, s, t, c.tree.expression(clause), false);
+    }
+  }
+  if is_default {
+    return t;
+  }
+  let mut types = Vec<Type>::new();
+  for i in clauses.first..clauses.end {
+    let clause = c.tree.item(nodes, i);
+    types.push(narrow(c, s, t, c.tree.expression(clause), true));
+  }
+  return union_type(c, &types);
+}
+
+// `typeof`
+
+/// Whether all cases are texts such as `"string"`.
+fn are_words(tree: &Tree, statement: Node) -> bool {
+  for clause in tree.items(clause_nodes(tree, statement)) {
+    if tree.is(clause, SyntaxKind::CaseClause) && !is_string_literal(tree.kind(tree.expression(clause))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// The text of each case. It is empty for `default` and for a text that was there before.
+fn clause_words(tree: &Tree, statement: Node) -> Vec<Name> {
+  let mut words = Vec<Name>::new();
+  for clause in tree.items(clause_nodes(tree, statement)) {
+    let is_case = tree.is(clause, SyntaxKind::CaseClause);
+    let word = if is_case { tree.text(tree.expression(clause)) } else { Name::empty() };
+    let is_new = !has_word(&words, word);
+    words.push(if is_new { word } else { Name::empty() });
+  }
+  return words;
+}
+
+fn has_word(words: &Vec<Name>, word: Name) -> bool {
+  for known in words.iter() {
+    if *known == word {
+      return true;
+    }
+  }
+  return false;
+}
+
+// What is known about a value that gets into none of the clauses outside of `first..end`.
+fn facts_without_words(c: &Checker, words: &Vec<Name>, first: i32, end: i32) -> i32 {
+  let mut facts = FACTS_NONE;
+  for i in 0..words.len() {
+    if (i < first || i >= end) && words[i] != Name::empty() {
+      facts |= facts_without_word(c, words[i]);
+    }
+  }
+  return facts;
+}
+
+// `switch (typeof x) { case "string": .. }`
+fn narrow_by_typeof_clauses(c: &mut Checker, t: Type, clauses: Clauses) -> Type {
+  if !are_words(&c.tree, clauses.statement) {
+    return t;
+  }
+  let words = clause_words(&c.tree, clauses.statement);
+  if has_default(&c.tree, clauses) {
+    let facts = facts_without_words(c, &words, clauses.first, clauses.end);
+    return filter_type(
+      c,
+      t,
+      |k: &mut Checker, part: Type| {
+        return facts_of_type(k, part, facts) == facts;
+      }
+    );
+  }
+  let mut types = Vec<Type>::new();
+  for i in clauses.first..clauses.end {
+    types.push(if words[i] == Name::empty() { c.never_type } else { type_with_word(c, t, words[i]) });
+  }
+  return union_type(c, &types);
+}
+
+// Statements that have a clause for every value.
+
+const IS_OPEN : i32 = 1;
+const IS_EXHAUSTIVE : i32 = 2;
+const IS_NOT_EXHAUSTIVE : i32 = 3;
+
+/// Whether there is a clause for every value that the `switch` statement can get.
+pub fn is_exhaustive_switch(c: &mut Checker, statement: Node) -> bool {
+  let key = key1(CACHED_EXHAUSTIVE, statement.index());
+  let known = if c.cache.has(key) { c.cache.number(key) } else { 0 };
+  if known == IS_OPEN {
+    c.cache.put_number(key, IS_NOT_EXHAUSTIVE);
+    return false;
+  }
+  if known != 0 {
+    return known == IS_EXHAUSTIVE;
+  }
+  c.cache.put_number(key, IS_OPEN);
+  let is_exhaustive = has_clause_for_all(c, statement);
+  // The question may have come up again while it was being answered.
+  if c.cache.number(key) == IS_OPEN {
+    c.cache.put_number(key, if is_exhaustive { IS_EXHAUSTIVE } else { IS_NOT_EXHAUSTIVE });
+  }
+  return c.cache.number(key) == IS_EXHAUSTIVE;
+}
+
+fn has_clause_for_all(c: &mut Checker, statement: Node) -> bool {
+  let value = c.tree.expression(statement);
+  if c.tree.is(value, SyntaxKind::TypeOfExpression) {
+    return has_word_for_all(c, statement, c.tree.expression(value));
+  }
+  let own = check_expression_cached(c, value);
+  let t = base_constraint_or_type(c, own);
+  if !is_literal_type(c, t) {
+    return false;
+  }
+  let types = clause_types(c, statement);
+  if types.is_empty() {
+    return false;
+  }
+  for part in types.iter() {
+    if !c.types.is(*part, TYPE_UNIT | TYPE_NEVER) {
+      return false;
+    }
+  }
+  for part in parts_of(c, t).iter() {
+    let regular = regular_type(c, *part);
+    if index_of(&types, regular) < 0 {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn has_word_for_all(c: &mut Checker, statement: Node, operand: Node) -> bool {
+  if !are_words(&c.tree, statement) {
+    return false;
+  }
+  let own = check_expression_cached(c, operand);
+  let t = base_constraint_or_type(c, own);
+  let words = clause_words(&c.tree, statement);
+  let facts = facts_without_words(c, &words, 0, 0);
+  if c.types.is(t, TYPE_ANY_OR_UNKNOWN) {
+    return facts & FACTS_ALL_TYPEOF_NE == FACTS_ALL_TYPEOF_NE;
+  }
+  for part in parts_of(c, t).iter() {
+    if facts_of_type(c, *part, facts) == facts {
+      return false;
+    }
+  }
+  return true;
+}

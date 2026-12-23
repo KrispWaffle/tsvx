@@ -1,0 +1,232 @@
+// The types of the values that variables, members and parts of patterns get.
+import tsvx::checking::array_literals;
+import tsvx::checking::arrays;
+import tsvx::checking::checker;
+import tsvx::checking::each_type;
+import tsvx::checking::expressions;
+import tsvx::checking::facts_of_types;
+import tsvx::checking::index_infos;
+import tsvx::checking::iterations;
+import tsvx::checking::keys;
+import tsvx::checking::late_members;
+import tsvx::checking::literals;
+import tsvx::checking::pattern_types;
+import tsvx::checking::properties;
+import tsvx::checking::relations;
+import tsvx::checking::tuples;
+import tsvx::checking::unions;
+import tsvx::syntax::kind;
+import tsvx::syntax::numbered;
+import tsvx::syntax::tree;
+import tsvx::types::cache;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+
+/// The type of the value that a variable, or a part of a pattern, starts with.
+pub fn first_type_of(c: &mut Checker, node: Node) -> Type {
+  if c.tree.is(node, SyntaxKind::BindingElement) {
+    return first_type_of_part(c, node);
+  }
+  let value = c.tree.initializer(node);
+  if value.exists() {
+    return type_of_initializer(c, value);
+  }
+  let statement = c.tree.parent(c.tree.parent(node));
+  if c.tree.is(statement, SyntaxKind::ForInStatement) {
+    return c.string_type;
+  }
+  return if c.tree.is(statement, SyntaxKind::ForOfStatement) { check_values_of_for_of(c, statement) } else { c.error_type };
+}
+
+/// The type of the value of a variable. If it was checked already that type is taken.
+pub fn type_of_initializer(c: &mut Checker, node: Node) -> Type {
+  let known = c.node_links.get(node).resolved;
+  return if known.exists() { known } else { type_of_expression(c, node) };
+}
+
+fn first_type_of_part(c: &mut Checker, node: Node) -> Type {
+  let pattern = c.tree.parent(node);
+  let whole = first_type_of(c, c.tree.parent(pattern));
+  let t = if c.tree.is(pattern, SyntaxKind::ObjectBindingPattern) {
+    type_of_part_named(c, whole, property_name_or_name(&c.tree, node))
+  } else if c.tree.dot_dot_dot_token(node).exists() {
+    type_of_other_elements(c, whole)
+  } else {
+    type_of_part_at(c, whole, c.tree.place(c.tree.elements(pattern), node))
+  };
+  return type_with_fallback(c, t, c.tree.initializer(node));
+}
+
+/// The type of the value that an assignment gives to `node`, which can be in a pattern:
+/// `[a, { b: node }] = c`.
+pub fn assigned_type_of(c: &mut Checker, node: Node) -> Type {
+  let parent = c.tree.parent(node);
+  return match c.tree.kind(parent) {
+    SyntaxKind::ForInStatement => {
+      c.string_type
+    },
+    SyntaxKind::ForOfStatement => {
+      check_values_of_for_of(c, parent)
+    },
+    SyntaxKind::BinaryExpression => {
+      type_given_by_operator(c, parent)
+    },
+    SyntaxKind::DeleteExpression => {
+      c.undefined_type
+    },
+    SyntaxKind::ArrayLiteralExpression => {
+      let whole = assigned_type_of(c, parent);
+      type_of_part_at(c, whole, c.tree.place(c.tree.elements(parent), node))
+    },
+    SyntaxKind::SpreadElement => {
+      let whole = assigned_type_of(c, c.tree.parent(parent));
+      type_of_other_elements(c, whole)
+    },
+    SyntaxKind::PropertyAssignment => {
+      let whole = assigned_type_of(c, c.tree.parent(parent));
+      type_of_part_named(c, whole, c.tree.name(parent))
+    },
+    SyntaxKind::ShorthandPropertyAssignment => {
+      let whole = assigned_type_of(c, c.tree.parent(parent));
+      let t = type_of_part_named(c, whole, c.tree.name(parent));
+      type_with_fallback(c, t, c.tree.object_assignment_initializer(parent))
+    },
+    _ => {
+      c.error_type
+    }
+  };
+}
+
+fn type_given_by_operator(c: &mut Checker, node: Node) -> Type {
+  let parent = c.tree.parent(node);
+  let kind = c.tree.kind(parent);
+  let is_in_array = kind == SyntaxKind::ArrayLiteralExpression && is_assigned_pattern(&c.tree, parent);
+  let is_in_object = kind == SyntaxKind::PropertyAssignment && is_assigned_pattern(&c.tree, c.tree.parent(parent));
+  let value = c.tree.right(node);
+  if is_in_array || is_in_object {
+    // `[a = 1] = b`
+    let t = assigned_type_of(c, node);
+    return type_with_fallback(c, t, value);
+  }
+  return type_of_expression(c, value);
+}
+
+fn is_assigned_pattern(tree: &Tree, node: Node) -> bool {
+  let parent = tree.parent(node);
+  if tree.is(parent, SyntaxKind::BinaryExpression) {
+    return tree.left(parent) == node;
+  }
+  return tree.is(parent, SyntaxKind::ForOfStatement) && tree.initializer(parent) == node;
+}
+
+fn type_with_fallback(c: &mut Checker, t: Type, value: Node) -> Type {
+  if !value.exists() {
+    return t;
+  }
+  let present = non_undefined_type(c, t);
+  let other = type_of_expression(c, value);
+  return union_of_two(c, present, other);
+}
+
+fn type_of_part_named(c: &mut Checker, whole: Type, name: Node) -> Type {
+  let key = key_of_name(c, name);
+  if !can_name_property(c, key) {
+    return c.error_type;
+  }
+  let word = property_name_of(c, key);
+  let own = type_of_property(c, whole, word);
+  if own.exists() {
+    return own;
+  }
+  let info = info_for_name(c, whole, word);
+  if !info.exists() {
+    return c.error_type;
+  }
+  let value = c.types.info(info).value;
+  return with_unchecked_undefined(c, value);
+}
+
+fn type_of_part_at(c: &mut Checker, whole: Type, place: i32) -> Type {
+  let is_tuple = every_type(
+    c,
+    whole,
+    |k: &mut Checker, part: Type| {
+      return is_tuple_like(k, part);
+    }
+  );
+  if is_tuple {
+    let element = type_of_element(c, whole, place);
+    if element.exists() {
+      return element;
+    }
+  }
+  let element = check_iterated_type(c, ITERATION_DESTRUCTURING, whole, c.undefined_type, Node::none());
+  return with_unchecked_undefined(c, element);
+}
+
+// `...rest`
+fn type_of_other_elements(c: &mut Checker, whole: Type) -> Type {
+  let element = check_iterated_type(c, ITERATION_DESTRUCTURING, whole, c.undefined_type, Node::none());
+  return array_type(c, element);
+}
+
+/// The type of the values that a `for (.. of ..)` statement goes over.
+pub fn check_values_of_for_of(c: &mut Checker, statement: Node) -> Type {
+  let how = if c.tree.await_modifier(statement).exists() { ITERATION_FOR_AWAIT_OF } else { ITERATION_FOR_OF };
+  let value = c.tree.expression(statement);
+  let t = check_non_null_expression(c, value);
+  return check_iterated_type(c, how, t, c.undefined_type, value);
+}
+
+/// The type of a variable of the union type `declared` after it got a value of the type `assigned`: only
+/// the types that the value can have.
+pub fn type_after_giving(c: &mut Checker, declared: Type, assigned: Type) -> Type {
+  if declared == assigned {
+    return declared;
+  }
+  if c.types.is(assigned, TYPE_NEVER) {
+    return assigned;
+  }
+  let key = key2(CACHED_ASSIGNED, declared.number(), assigned.number());
+  let known = c.cache.get(key);
+  if known.exists() {
+    return known;
+  }
+  let found = find_type_after_giving(c, declared, assigned);
+  c.cache.put(key, found);
+  return found;
+}
+
+fn find_type_after_giving(c: &mut Checker, declared: Type, assigned: Type) -> Type {
+  let mut reduced = filter_type(
+    c,
+    declared,
+    |k: &mut Checker, part: Type| {
+      return may_be_given_to(k, assigned, part);
+    }
+  );
+  if c.types.is(assigned, TYPE_BOOLEAN_LITERAL) && is_fresh(c, assigned) {
+    reduced = map_type(
+      c,
+      reduced,
+      |k: &mut Checker, part: Type| {
+        return fresh_type(k, part);
+      }
+    );
+  }
+  return if is_type_assignable_to(c, assigned, reduced) { reduced } else { declared };
+}
+
+fn may_be_given_to(c: &mut Checker, source: Type, target: Type) -> bool {
+  let parts = parts_of(c, source);
+  if parts.len() > 1 && index_of(&parts, target) >= 0 {
+    return true;
+  }
+  for part in parts.iter() {
+    if is_type_assignable_to(c, *part, target) {
+      return true;
+    }
+  }
+  return false;
+}

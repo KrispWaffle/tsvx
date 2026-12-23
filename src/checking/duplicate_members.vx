@@ -1,0 +1,140 @@
+// Members of a class, an interface or an object type that have the same name.
+import std::vec;
+
+// What the members with a name are.
+const ARE_PROPERTIES : i32 = 1;
+const ARE_ACCESSORS : i32 = 2;
+const ARE_REPORTED : i32 = 3;
+
+/// Reports members with the same name. Two accessors, and the signatures of a method, are only one.
+/// Private names of classes cannot be used for a static member and another one either.
+pub fn check_duplicate_members(c: &mut Checker, node: Node, checks_private: bool) -> void {
+  let is_ambient = c.tree.has_flag(node, NODE_AMBIENT);
+  let mut instance_names = HashMap<Name, i32>::new();
+  let mut static_names = HashMap<Name, i32>::new();
+  let mut private_names = HashMap<Name, i32>::new();
+  for member in c.tree.nodes_of(c.tree.members(node)) {
+    if c.tree.is(member, SyntaxKind::Constructor) {
+      for parameter in c.tree.nodes_of(c.tree.parameters(member)) {
+        if is_named_parameter_property(&c.tree, parameter) {
+          let symbol = symbol_of(c, parameter);
+          note_member(c, node, symbol, ARE_PROPERTIES, false, &mut instance_names);
+        }
+      }
+      continue;
+    }
+    let symbol = symbol_of(c, member);
+    let is_of_class = has_modifier(&c.tree, member, MODIFIER_STATIC);
+    let kind = c.tree.kind(member);
+    let name = c.tree.name(member);
+    if !symbol.exists() {
+      continue;
+    }
+    let word = c.symbols.name(symbol);
+    if !is_ambient && is_of_class && is_text(&c.names.bytes(word), "prototype") {
+      let class_text = symbol_text(c, symbol_of(c, node));
+      let text = text_of(c, word);
+      error2(c, name, Message::Static_property_0_conflicts_with_built_in_property_Function_0_of_constructor_function_1, text, class_text);
+    }
+    let is_field = kind == SyntaxKind::PropertyDeclaration;
+    let is_auto = is_field && has_modifier(&c.tree, member, MODIFIER_ACCESSOR);
+    let state = if is_auto || is_accessor(kind) {
+      ARE_ACCESSORS
+    } else if is_field || kind == SyntaxKind::PropertySignature {
+      ARE_PROPERTIES
+    } else {
+      0
+    };
+    if state != 0 {
+      note_member(c, node, symbol, state, is_of_class, if is_of_class { &mut static_names } else { &mut instance_names });
+    }
+    if checks_private && c.tree.is(name, SyntaxKind::PrivateIdentifier) {
+      note_private_member(c, node, word, is_static(&c.tree, member), &mut private_names);
+    }
+  }
+}
+
+fn is_named_parameter_property(tree: &Tree, node: Node) -> bool {
+  return is_parameter_property(tree, node) && !is_binding_pattern(tree.kind(tree.name(node)));
+}
+
+fn state_of(names: &HashMap<Name, i32>, name: Name) -> i32 {
+  return match names.get(&name) {
+    Option::Some(state) => {
+      *state
+    },
+    Option::None => {
+      0
+    }
+  };
+}
+
+fn note_member(
+  c: &mut Checker,
+  node: Node,
+  symbol: Symbol,
+  kind: i32,
+  is_of_class: bool,
+  names: &mut HashMap<Name, i32>
+) -> void {
+  if !c.symbols.has_many_declarations(symbol) {
+    return;
+  }
+  let name = c.symbols.name(symbol);
+  let state = state_of(names, name);
+  if state == 0 {
+    names.insert(name, kind);
+  } else if state == ARE_PROPERTIES || state == ARE_ACCESSORS && kind != ARE_ACCESSORS {
+    report_members(c, node, name, true, is_of_class, Message::Duplicate_identifier_0);
+    names.insert(name, ARE_REPORTED);
+  }
+}
+
+// The numbers are 1 for a member of the instances, 2 for a static one and 3 for both.
+fn note_private_member(
+  c: &mut Checker,
+  node: Node,
+  name: Name,
+  is_of_class: bool,
+  names: &mut HashMap<Name, i32>
+) -> void {
+  let state = state_of(names, name);
+  if state == ARE_REPORTED {
+    return;
+  }
+  let both = state | if is_of_class { 2 } else { 1 };
+  names.insert(name, both);
+  if both == ARE_REPORTED {
+    report_members(c, node, name, false, false, Message::Duplicate_identifier_0_Static_and_instance_elements_cannot_share_the_same_private_name);
+  }
+}
+
+// Reports all members with the name. With `checks_static` only those that are static, or not, as well.
+fn report_members(
+  c: &mut Checker,
+  node: Node,
+  name: Name,
+  checks_static: bool,
+  is_of_class: bool,
+  message: Message
+) -> void {
+  for member in c.tree.nodes_of(c.tree.members(node)) {
+    if c.tree.is(member, SyntaxKind::Constructor) {
+      for parameter in c.tree.nodes_of(c.tree.parameters(member)) {
+        if is_named_parameter_property(&c.tree, parameter) {
+          report_if_named(c, parameter, name, message);
+        }
+      }
+    } else if !checks_static || is_of_class == is_static(&c.tree, member) {
+      report_if_named(c, member, name, message);
+    }
+  }
+}
+
+fn report_if_named(c: &mut Checker, member: Node, name: Name, message: Message) -> void {
+  let symbol = symbol_of(c, member);
+  if symbol.exists() && c.symbols.name(symbol) == name {
+    let text = symbol_text(c, symbol);
+    error1(c, c.tree.name(member), message, text);
+  }
+}

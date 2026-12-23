@@ -1,0 +1,252 @@
+// The flow of control for references that are not written in the code: fields that get their type in the
+// constructor, parts of patterns, and the parameters that the result of a function tells something about.
+import std::vec;
+import tsvx::binding::flow;
+import tsvx::binding::symbols;
+import tsvx::checking::assigned_variables;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::contextual_types;
+import tsvx::checking::each_type;
+import tsvx::checking::expressions;
+import tsvx::checking::facts_of_types;
+import tsvx::checking::flow_references;
+import tsvx::checking::flow_types;
+import tsvx::checking::function_results;
+import tsvx::checking::made_nodes;
+import tsvx::checking::property_access;
+import tsvx::checking::reduced_types;
+import tsvx::checking::symbol_types;
+import tsvx::checking::type_text;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::fields;
+import tsvx::syntax::function_contents;
+import tsvx::syntax::kind;
+import tsvx::syntax::kind_groups;
+import tsvx::syntax::known_names;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::text::bytes;
+import tsvx::text::characters;
+import tsvx::types::numbers;
+import tsvx::types::type_facts;
+import tsvx::types::type_flags;
+import tsvx::types::types;
+
+/// The type that the code before the place says about the reference `node` of type `t`.
+pub fn flow_type_of_reference(c: &mut Checker, node: Node, t: Type) -> Type {
+  return narrowed_type_from(c, node, t, t, Node::none(), Flow::none());
+}
+
+/// The type that a field has at the end of a constructor or of one of the `static` blocks `places`, or
+/// none if they do not say more than that it can be missing.
+pub fn flow_type_in_places(c: &mut Checker, property: Symbol, places: &Vec<Node>) -> Type {
+  for place in places.iter() {
+    let reference = field_at_end(c, property, *place);
+    let t = flow_type_of_property(c, reference, property);
+    if c.no_implicit_any && (t == c.auto_type || t == c.auto_array_type) {
+      let name = symbol_text(c, property);
+      let text = type_text(c, t);
+      error2(c, c.symbols.value_declaration(property), Message::Member_0_implicitly_has_an_1_type, name, text);
+    }
+    let is_missing = every_type(
+      c,
+      t,
+      |k: &mut Checker, part: Type| {
+        return has_facts(k, part, FACTS_IS_UNDEFINED_OR_NULL);
+      }
+    );
+    if !is_missing {
+      return without_automatic(c, t);
+    }
+  }
+  return Type::none();
+}
+
+// `this.a` at the end of a constructor.
+fn field_at_end(c: &mut Checker, property: Symbol, place: Node) -> Node {
+  let full = c.names.bytes(c.symbols.name(property));
+  let is_private = full.len() >= 2 && full[0] as i32 == MADE_UP_NAME_MARK && full[1] as i32 == HASH;
+  let mut start = 0;
+  if is_private {
+    while start < full.len() && full[start] as i32 != AT {
+      start += 1;
+    }
+    start += 1;
+  }
+  let word = c.names.intern_all(&part_of(&full, start, full.len()));
+  let name = add_node(c, if is_private { SyntaxKind::PrivateIdentifier } else { SyntaxKind::Identifier });
+  c.tree.set_text(name, word);
+  let this = add_node(c, SyntaxKind::ThisKeyword);
+  let access = add_node(c, SyntaxKind::PropertyAccessExpression);
+  add_part(c, access, Field::Expression, this);
+  add_part(c, access, Field::Name, name);
+  c.tree.set_parent(access, place);
+  let end = c.nodes.return_flow(place);
+  c.nodes.set_flow(access, end);
+  return access;
+}
+
+/// Whether the field with the name `name` and the type `t` always has a value at the end of the constructor
+/// `place`.
+pub fn is_set_at_end(c: &mut Checker, name: Node, t: Type, place: Node) -> bool {
+  let this = add_node(c, SyntaxKind::ThisKeyword);
+  let is_computed = c.tree.is(name, SyntaxKind::ComputedPropertyName);
+  let access = add_node(c, if is_computed { SyntaxKind::ElementAccessExpression } else { SyntaxKind::PropertyAccessExpression });
+  add_part(c, access, Field::Expression, this);
+  if is_computed {
+    c.tree.attach(access, Field::ArgumentExpression, c.tree.expression(name));
+  } else {
+    c.tree.attach(access, Field::Name, name);
+  }
+  c.tree.set_parent(access, place);
+  let end = c.nodes.return_flow(place);
+  c.nodes.set_flow(access, end);
+  let first = optional_type(c, t, false);
+  let found = narrowed_type_from(c, access, t, first, Node::none(), Flow::none());
+  return !starts_with_undefined(c, found);
+}
+
+fn add_part(c: &mut Checker, node: Node, field: Field, part: Node) -> void {
+  c.tree.attach(node, field, part);
+  c.tree.set_parent(part, node);
+}
+
+// Parts of patterns.
+
+/// The type of one part of a pattern after what the code says about the whole value: `a.kind` for
+/// `const { kind } = a`.
+pub fn flow_type_of_part(c: &mut Checker, node: Node, t: Type) -> Type {
+  let reference = access_of_part(c, node);
+  return if reference.exists() { flow_type_of_reference(c, reference, t) } else { t };
+}
+
+// `a["b"]` for `b` in `const { b } = a`, or none.
+fn access_of_part(c: &mut Checker, node: Node) -> Node {
+  let whole = access_of_whole(c, node);
+  if !whole.exists() || !c.nodes.flow(whole).exists() {
+    return Node::none();
+  }
+  let name = name_in_pattern(c, node);
+  if !name.is_known {
+    return Node::none();
+  }
+  let start = c.tree.start(node);
+  let end = c.tree.end(node);
+  let index = add_node(c, SyntaxKind::StringLiteral);
+  c.tree.set_text(index, name.name);
+  c.tree.set_range(index, start, end);
+  let access = add_node(c, SyntaxKind::ElementAccessExpression);
+  c.tree.set_range(access, start, end);
+  c.tree.set_parent(access, node);
+  add_part(c, access, Field::ArgumentExpression, index);
+  if is_left_hand_side(c.tree.kind(whole)) {
+    c.tree.attach(access, Field::Expression, whole);
+  } else {
+    let object = add_node(c, SyntaxKind::ParenthesizedExpression);
+    c.tree.set_range(object, start, end);
+    c.tree.attach(object, Field::Expression, whole);
+    add_part(c, access, Field::Expression, object);
+  }
+  let flow = c.nodes.flow(whole);
+  c.nodes.set_flow(access, flow);
+  return access;
+}
+
+// The value that the pattern around a part takes apart, or none.
+fn access_of_whole(c: &mut Checker, node: Node) -> Node {
+  let pattern = c.tree.parent(node);
+  let owner = c.tree.parent(pattern);
+  return match c.tree.kind(owner) {
+    SyntaxKind::BindingElement => {
+      access_of_part(c, owner)
+    },
+    SyntaxKind::PropertyAssignment => {
+      access_of_part(c, owner)
+    },
+    SyntaxKind::ArrayLiteralExpression => {
+      access_of_part(c, pattern)
+    },
+    SyntaxKind::VariableDeclaration => {
+      c.tree.initializer(owner)
+    },
+    SyntaxKind::BinaryExpression => {
+      c.tree.right(owner)
+    },
+    _ => {
+      Node::none()
+    }
+  };
+}
+
+// Functions whose result tells something about a parameter.
+
+/// The predicate that a function without one has because of what it returns: `x is string` for
+/// `(x: unknown) => typeof x === "string"`. None for most functions.
+pub fn predicate_of_body(c: &mut Checker, function: Node) -> TypePredicate {
+  let kind = c.tree.kind(function);
+  let is_special = kind == SyntaxKind::Constructor || kind == SyntaxKind::GetAccessor || kind == SyntaxKind::SetAccessor;
+  if is_special || has_async_word(&c.tree, function) || is_generator(&c.tree, function) {
+    return TypePredicate::none();
+  }
+  let value = only_result(c, function);
+  if !value.exists() {
+    return TypePredicate::none();
+  }
+  let condition = skip_parentheses(&c.tree, value);
+  let result = check_expression_cached(c, condition);
+  if !c.types.is(result, TYPE_BOOLEAN) {
+    return TypePredicate::none();
+  }
+  let mut place = 0;
+  for parameter in c.tree.nodes_of(c.tree.parameters(function)) {
+    let name = c.tree.name(parameter);
+    let symbol = c.nodes.symbol(parameter);
+    if c.tree.is(name, SyntaxKind::Identifier) && !c.tree.dot_dot_dot_token(parameter).exists() {
+      let first = type_of_symbol(c, symbol);
+      if !c.types.is(first, TYPE_BOOLEAN) && !is_assigned(c, symbol) {
+        let t = type_if_true(c, function, condition, name, first);
+        if t.exists() {
+          return c.types.add_predicate(PredicateKind::Identifier, c.tree.text(name), place, t);
+        }
+      }
+    }
+    place += 1;
+  }
+  return TypePredicate::none();
+}
+
+// The value that the function returns, if there is only one `return` and it always gets there.
+fn only_result(c: &mut Checker, function: Node) -> Node {
+  let body = c.tree.body(function);
+  if body.exists() && !c.tree.is(body, SyntaxKind::Block) {
+    return body;
+  }
+  if !body.exists() {
+    return body;
+  }
+  let statements = return_statements(&c.tree, body);
+  if statements.len() != 1 || !c.tree.expression(statements[0]).exists() || can_reach_end(c, function) {
+    return Node::none();
+  }
+  return c.tree.expression(statements[0]);
+}
+
+// The type of the parameter when the condition is true, if it can have no value of that type when the
+// condition is false. Otherwise none.
+fn type_if_true(c: &mut Checker, function: Node, condition: Node, name: Node, first: Type) -> Type {
+  let own = c.nodes.flow(condition);
+  let parent = c.tree.parent(condition);
+  let is_returned = !own.exists() && c.tree.is(parent, SyntaxKind::ReturnStatement);
+  let known = if is_returned { c.nodes.flow(parent) } else { own };
+  let before = if known.exists() { known } else { c.flows.add(FLOW_START, Node::none(), Flow::none()) };
+  let if_true = c.flows.add(FLOW_TRUE_CONDITION, condition, before);
+  let t = narrowed_type_from(c, name, first, first, function, if_true);
+  if t == first {
+    return Type::none();
+  }
+  let if_false = c.flows.add(FLOW_FALSE_CONDITION, condition, before);
+  let other = narrowed_type_from(c, name, first, t, function, if_false);
+  let rest = reduced_type(c, other);
+  return if c.types.is(rest, TYPE_NEVER) { t } else { Type::none() };
+}

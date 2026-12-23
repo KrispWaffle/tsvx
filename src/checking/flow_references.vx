@@ -1,0 +1,395 @@
+// References are what the flow of control can tell something about: names, `this` and members of these,
+// such as `a.b[0]`. This finds out whether two of them stand for the same value.
+import core::marker;
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::assigned_variables;
+import tsvx::checking::checker;
+import tsvx::checking::declared_before_use;
+import tsvx::checking::entity_names;
+import tsvx::checking::expressions;
+import tsvx::checking::find_name;
+import tsvx::checking::identifiers;
+import tsvx::checking::keys;
+import tsvx::checking::late_members;
+import tsvx::checking::pattern_types;
+import tsvx::checking::properties;
+import tsvx::checking::resolve_alias;
+import tsvx::checking::tuples;
+import tsvx::checking::type_nodes;
+import tsvx::syntax::kind;
+import tsvx::syntax::kind_groups;
+import tsvx::syntax::known_names;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::optional_chains;
+import tsvx::syntax::tree;
+import tsvx::text::characters;
+import tsvx::text::names;
+import tsvx::text::number;
+import tsvx::types::type_flags;
+
+/// A name that is only known for some nodes.
+pub struct KnownName {
+  pub is_known: bool,
+  pub name: Name,
+}
+
+impl Copy for KnownName {}
+
+impl KnownName {
+  pub fn none() -> KnownName {
+    return KnownName { is_known: false, name: Name::empty() };
+  }
+
+  pub fn of(name: Name) -> KnownName {
+    return KnownName { is_known: true, name: name };
+  }
+
+  fn is_same(self: KnownName, other: KnownName) -> bool {
+    return self.is_known && other.is_known && self.name == other.name;
+  }
+}
+
+/// Whether the node `target` gives or has the value of the reference `source`.
+pub fn is_same_place(c: &mut Checker, source: Node, target: Node) -> bool {
+  let target_kind = c.tree.kind(target);
+  if target_kind == SyntaxKind::ParenthesizedExpression || target_kind == SyntaxKind::NonNullExpression {
+    return is_same_place(c, source, c.tree.expression(target));
+  }
+  if target_kind == SyntaxKind::BinaryExpression {
+    let operator = binary_operator(&c.tree, target);
+    if is_assignment_operator(operator) && is_same_place(c, source, c.tree.left(target)) {
+      return true;
+    }
+    return operator == SyntaxKind::CommaToken && is_same_place(c, source, c.tree.right(target));
+  }
+  let kind = c.tree.kind(source);
+  return match kind {
+    SyntaxKind::Identifier => {
+      is_same_name(c, source, target)
+    },
+    SyntaxKind::PrivateIdentifier => {
+      is_same_name(c, source, target)
+    },
+    SyntaxKind::ThisKeyword => {
+      target_kind == SyntaxKind::ThisKeyword
+    },
+    SyntaxKind::SuperKeyword => {
+      target_kind == SyntaxKind::SuperKeyword
+    },
+    SyntaxKind::MetaProperty => {
+      target_kind == SyntaxKind::MetaProperty && c.tree.token(source) == c.tree.token(target) && c.tree.text(c.tree.name(source)) == c.tree.text(c.tree.name(target))
+    },
+    SyntaxKind::NonNullExpression => {
+      is_same_place(c, c.tree.expression(source), target)
+    },
+    SyntaxKind::ParenthesizedExpression => {
+      is_same_place(c, c.tree.expression(source), target)
+    },
+    SyntaxKind::SatisfiesExpression => {
+      is_same_place(c, c.tree.expression(source), target)
+    },
+    SyntaxKind::PropertyAccessExpression => {
+      is_same_member(c, source, target)
+    },
+    SyntaxKind::ElementAccessExpression => {
+      is_same_member(c, source, target)
+    },
+    SyntaxKind::QualifiedName => {
+      is_same_qualified_name(c, source, target)
+    },
+    SyntaxKind::BinaryExpression => {
+      binary_operator(&c.tree, source) == SyntaxKind::CommaToken && is_same_place(c, c.tree.right(source), target)
+    },
+    _ => {
+      false
+    }
+  };
+}
+
+fn is_same_name(c: &mut Checker, source: Node, target: Node) -> bool {
+  let kind = c.tree.kind(target);
+  // `typeof this.a`
+  if is_queried_this(&c.tree, source) {
+    return kind == SyntaxKind::ThisKeyword;
+  }
+  if kind == SyntaxKind::Identifier {
+    return symbol_of_identifier(c, source) == symbol_of_identifier(c, target);
+  }
+  if kind != SyntaxKind::VariableDeclaration && kind != SyntaxKind::BindingElement {
+    return false;
+  }
+  let name = c.tree.name(target);
+  if c.tree.is(name, SyntaxKind::Identifier) && c.tree.text(name) != c.tree.text(source) {
+    return false;
+  }
+  let used = symbol_of_identifier(c, source);
+  return exported_value(c, used) == symbol_of(c, target);
+}
+
+/// `this` in `typeof this.a`
+pub fn is_queried_this(tree: &Tree, node: Node) -> bool {
+  return tree.text(node).is(NAME_THIS) && is_in_type_query(tree, node);
+}
+
+fn is_same_member(c: &mut Checker, source: Node, target: Node) -> bool {
+  if !is_access(c.tree.kind(target)) {
+    return false;
+  }
+  let own = name_of_member(c, source);
+  let other = if own.is_known { name_of_member(c, target) } else { own };
+  if own.is_known && other.is_known {
+    return own.name == other.name && is_same_place(c, c.tree.expression(source), c.tree.expression(target));
+  }
+  if !c.tree.is(source, SyntaxKind::ElementAccessExpression) || !c.tree.is(target, SyntaxKind::ElementAccessExpression) {
+    return false;
+  }
+  let index = c.tree.argument_expression(source);
+  let other_index = c.tree.argument_expression(target);
+  if !c.tree.is(index, SyntaxKind::Identifier) || !c.tree.is(other_index, SyntaxKind::Identifier) {
+    return false;
+  }
+  let symbol = symbol_of_identifier(c, index);
+  if symbol != symbol_of_identifier(c, other_index) || !is_never_changed(c, symbol) {
+    return false;
+  }
+  return is_same_place(c, c.tree.expression(source), c.tree.expression(target));
+}
+
+fn is_same_qualified_name(c: &mut Checker, source: Node, target: Node) -> bool {
+  if !is_access(c.tree.kind(target)) {
+    return false;
+  }
+  let name = name_of_member(c, target);
+  return name.is_known && name.name == c.tree.text(c.tree.right(source)) && is_same_place(c, c.tree.left(source), c.tree.expression(target));
+}
+
+/// Whether the variable always has the value that it got first.
+pub fn is_never_changed(c: &mut Checker, symbol: Symbol) -> bool {
+  return is_constant_variable(c, symbol) || is_parameter_or_let(c, symbol) && !is_assigned(c, symbol);
+}
+
+/// Whether `target` is an object in which the reference `source` is: `a` for `a.b.c`.
+pub fn is_part_of_place(c: &mut Checker, source: Node, target: Node) -> bool {
+  let mut at = source;
+  while is_access(c.tree.kind(at)) {
+    at = c.tree.expression(at);
+    if is_same_place(c, at, target) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// Whether the chain `source` can only have a value if `target` has one: `a?.b.c` and `a`.
+pub fn is_in_chain_of(c: &mut Checker, source: Node, target: Node) -> bool {
+  let mut at = source;
+  while is_optional_chain(&c.tree, at) {
+    at = c.tree.expression(at);
+    if is_same_place(c, at, target) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// The reference that has the same value as an expression, such as `a` for `(a = b)`.
+pub fn place_of_value(tree: &Tree, node: Node) -> Node {
+  let mut at = node;
+  loop {
+    let operator = binary_operator(tree, at);
+    if tree.is(at, SyntaxKind::ParenthesizedExpression) {
+      at = tree.expression(at);
+    } else if operator == SyntaxKind::EqualsToken || is_logical_assignment(operator) {
+      at = tree.left(at);
+    } else if operator == SyntaxKind::CommaToken {
+      at = tree.right(at);
+    } else {
+      return at;
+    }
+  }
+}
+
+/// Whether the reference, or an object that it is in, is an argument of the call.
+pub fn is_argument_of(c: &mut Checker, call: Node, reference: Node) -> bool {
+  for argument in c.tree.nodes_of(c.tree.arguments(call)) {
+    if is_same_place(c, reference, argument) || is_part_of_place(c, reference, argument) || is_in_chain_of(c, argument, reference) {
+      return true;
+    }
+  }
+  let called = c.tree.expression(call);
+  if !c.tree.is(called, SyntaxKind::PropertyAccessExpression) {
+    return false;
+  }
+  let object = c.tree.expression(called);
+  return is_same_place(c, reference, object) || is_part_of_place(c, reference, object);
+}
+
+// Names of members.
+
+/// The name of the member that an access, a part of a pattern or a parameter stands for.
+pub fn name_of_member(c: &mut Checker, node: Node) -> KnownName {
+  return match c.tree.kind(node) {
+    SyntaxKind::PropertyAccessExpression => {
+      KnownName::of(c.tree.text(c.tree.name(node)))
+    },
+    SyntaxKind::ElementAccessExpression => {
+      name_of_index_expression(c, c.tree.argument_expression(node))
+    },
+    SyntaxKind::BindingElement => {
+      name_in_pattern(c, node)
+    },
+    SyntaxKind::Parameter => {
+      let place = c.tree.place(c.tree.parameters(c.tree.parent(node)), node);
+      KnownName::of(name_of_index(c, place))
+    },
+    _ => {
+      KnownName::none()
+    }
+  };
+}
+
+fn name_of_index_expression(c: &mut Checker, index: Node) -> KnownName {
+  if is_string_or_number(c.tree.kind(index)) {
+    return KnownName::of(c.tree.text(index));
+  }
+  return if is_entity_name(&c.tree, index) { value_of_name(c, index) } else { KnownName::none() };
+}
+
+// The text that the constant `a`, or the enum member `A.b`, stands for.
+fn value_of_name(c: &mut Checker, node: Node) -> KnownName {
+  let none = KnownName::none();
+  let symbol = look_up_entity(c, node, SYMBOL_VALUE, false, Node::none());
+  if !symbol.exists() || !is_constant_variable(c, symbol) && !c.symbols.has_flag(symbol, SYMBOL_ENUM_MEMBER) {
+    return none;
+  }
+  let declaration = c.symbols.value_declaration(symbol);
+  let written = c.tree.type_node(declaration);
+  if written.exists() {
+    let own = type_from_node(c, written);
+    if can_name_property(c, own) {
+      return KnownName::of(property_name_of(c, own));
+    }
+  }
+  let kind = c.tree.kind(declaration);
+  let can_have_value = kind == SyntaxKind::VariableDeclaration || kind == SyntaxKind::Parameter || kind == SyntaxKind::PropertyDeclaration || kind == SyntaxKind::PropertyAssignment || kind == SyntaxKind::EnumMember;
+  if !can_have_value || !is_declared_before_use(&c.tree, &c.options, declaration, node) {
+    return none;
+  }
+  let value = c.tree.initializer(declaration);
+  if value.exists() {
+    let t = type_of_expression(c, value);
+    return if can_name_property(c, t) { KnownName::of(property_name_of(c, t)) } else { none };
+  }
+  return if kind == SyntaxKind::EnumMember { written_property_name(&c.tree, c.tree.name(declaration)) } else { none };
+}
+
+fn written_property_name(tree: &Tree, name: Node) -> KnownName {
+  let inner = if tree.is(name, SyntaxKind::ComputedPropertyName) { tree.expression(name) } else { name };
+  let kind = tree.kind(inner);
+  let is_literal = inner == name || is_string_or_number(kind);
+  return if is_literal { KnownName::of(tree.text(inner)) } else { KnownName::none() };
+}
+
+/// The name of the property or element that a part of a pattern takes.
+pub fn name_in_pattern(c: &mut Checker, node: Node) -> KnownName {
+  let parent = c.tree.parent(node);
+  let kind = c.tree.kind(node);
+  if kind == SyntaxKind::BindingElement && c.tree.is(parent, SyntaxKind::ObjectBindingPattern) {
+    return literal_property_name(c, property_name_or_name(&c.tree, node));
+  }
+  if kind == SyntaxKind::PropertyAssignment || kind == SyntaxKind::ShorthandPropertyAssignment {
+    return literal_property_name(c, c.tree.name(node));
+  }
+  if c.tree.is(parent, SyntaxKind::ArrayLiteralExpression) || c.tree.is(parent, SyntaxKind::ArrayBindingPattern) {
+    let place = c.tree.place(c.tree.elements(parent), node);
+    return KnownName::of(name_of_index(c, place));
+  }
+  return KnownName::none();
+}
+
+fn literal_property_name(c: &mut Checker, name: Node) -> KnownName {
+  let key = key_of_name(c, name);
+  let is_literal = c.types.is(key, TYPE_STRING_LITERAL | TYPE_NUMBER_LITERAL);
+  return if is_literal { KnownName::of(property_name_of(c, key)) } else { KnownName::none() };
+}
+
+// Keys.
+
+/// Adds what tells a reference apart from others to `key`. Says whether that is possible.
+pub fn push_reference_key(c: &mut Checker, key: &mut Vec<u8>, node: Node) -> bool {
+  return match c.tree.kind(node) {
+    SyntaxKind::Identifier => {
+      push_name_key(c, key, node)
+    },
+    SyntaxKind::ThisKeyword => {
+      true
+    },
+    SyntaxKind::NonNullExpression => {
+      push_reference_key(c, key, c.tree.expression(node))
+    },
+    SyntaxKind::ParenthesizedExpression => {
+      push_reference_key(c, key, c.tree.expression(node))
+    },
+    SyntaxKind::QualifiedName => {
+      if !push_reference_key(c, key, c.tree.left(node)) {
+        return false;
+      }
+      key.push(DOT as u8);
+      push_decimal(key, c.tree.text(c.tree.right(node)).index() as u64, 1);
+      true
+    },
+    SyntaxKind::PropertyAccessExpression => {
+      push_member_key(c, key, node)
+    },
+    SyntaxKind::ElementAccessExpression => {
+      push_member_key(c, key, node)
+    },
+    _ => {
+      let kind = c.tree.kind(node);
+      let is_whole = is_binding_pattern(kind) || is_function_value(kind) || kind == SyntaxKind::FunctionDeclaration || kind == SyntaxKind::MethodDeclaration;
+      if is_whole {
+        key.push(HASH as u8);
+        push_decimal(key, node.index() as u64, 1);
+      }
+      is_whole
+    }
+  };
+}
+
+fn push_name_key(c: &mut Checker, key: &mut Vec<u8>, node: Node) -> bool {
+  if is_queried_this(&c.tree, node) {
+    return true;
+  }
+  let symbol = symbol_of_identifier(c, node);
+  if symbol == c.unknown_symbol {
+    return false;
+  }
+  push_decimal(key, symbol.index() as u64, 1);
+  return true;
+}
+
+fn push_member_key(c: &mut Checker, key: &mut Vec<u8>, node: Node) -> bool {
+  let name = name_of_member(c, node);
+  if name.is_known {
+    if !push_reference_key(c, key, c.tree.expression(node)) {
+      return false;
+    }
+    key.push(DOT as u8);
+    push_decimal(key, name.name.index() as u64, 1);
+    return true;
+  }
+  let index = c.tree.argument_expression(node);
+  if !c.tree.is(index, SyntaxKind::Identifier) {
+    return false;
+  }
+  let symbol = symbol_of_identifier(c, index);
+  if !is_never_changed(c, symbol) || !push_reference_key(c, key, c.tree.expression(node)) {
+    return false;
+  }
+  key.push(DOT as u8);
+  key.push(AT as u8);
+  push_decimal(key, symbol.index() as u64, 1);
+  return true;
+}

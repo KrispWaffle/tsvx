@@ -72,6 +72,14 @@ func visit(c *checker.Checker, node *ast.Node) bool {
 	return node.ForEachChild(func(child *ast.Node) bool { return visit(c, child) })
 }
 
+// showExpressions writes the types of all expressions.
+func showExpressions(c *checker.Checker, node *ast.Node) bool {
+	if ast.IsExpressionNode(node) {
+		fmt.Fprintf(out, "%d %d %s\n", node.Pos(), node.End(), c.TypeToString(c.TypeOfExpression(node)))
+	}
+	return node.ForEachChild(func(child *ast.Node) bool { return showExpressions(c, child) })
+}
+
 const mostCompared = 14
 
 // The types that are declared or written in a file, without those that are there already.
@@ -152,6 +160,8 @@ func show(folder tspath.RootedDirectoryPath, arguments []string, library string)
 			fmt.Fprintln(out, "file", file.FileName())
 			if mode == "relations" {
 				showRelations(c, file.AsNode())
+			} else if mode == "expressions" {
+				showExpressions(c, file.AsNode())
 			} else {
 				visit(c, file.AsNode())
 			}
