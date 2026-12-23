@@ -1,0 +1,229 @@
+// What the writer of types says about a declaration file besides the types: which statements the file must
+// have for the names in them, and what is wrong with them.
+//
+// A copy of a type that is written in the code is only an attempt. What it says counts when it works out.
+import core::marker;
+import core::option;
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::checker;
+import tsvx::checking::type_writer;
+import tsvx::checking::visibility;
+import tsvx::syntax::tree;
+import tsvx::text::names;
+
+/// The name of a symbol in a type, at a place in the code.
+pub struct UsedName {
+  pub symbol: Symbol,
+  pub place: Node,
+  pub meaning: i32,
+}
+
+impl Copy for UsedName {}
+
+/// A module that can only be named by its place in `node_modules`.
+pub struct UnsafeImport {
+  pub specifier: Name,
+  // What is imported from it, or the empty name.
+  pub symbol: Name,
+}
+
+impl Copy for UnsafeImport {}
+
+pub enum WriterNote {
+  // A statement that the declaration file must have.
+  Needs(Node),
+  // A name that the file cannot have.
+  Hidden(HiddenName),
+  // `this`, inside of a type literal.
+  HiddenThis,
+  HiddenUniqueSymbol,
+  // A type that has no end.
+  Circle,
+  TooLong,
+  ImportsUnsafely(UnsafeImport),
+  // A property whose name no code can write.
+  Unwritable(Name),
+  // A private member of a class that is written as a type literal.
+  Private(Name),
+  // The type of this node is not clear from the code of the file alone.
+  Guessed(Node),
+}
+
+impl Copy for WriterNote {}
+
+/// Which name cannot be used, and why.
+pub struct HiddenName {
+  pub name: Name,
+  // The module that has it, or the empty name.
+  pub module: Name,
+  pub is_out_of_reach: bool,
+  // Where the error is, or none for the usual place.
+  pub node: Node,
+}
+
+impl Copy for HiddenName {}
+
+/// An attempt to copy a type.
+pub struct Attempt {
+  pub has_failed: bool,
+  // What counts only when it works out, and what counts anyway.
+  pub names: Vec<UsedName>,
+  pub notes: Vec<WriterNote>,
+  old_has_failed: bool,
+  old_length: i32,
+}
+
+/// Says that the type has the name of the symbol where the writer is.
+pub fn note_name(c: &mut Checker, w: &mut TypeWriter, symbol: Symbol, meaning: i32) -> void {
+  note_name_at(c, w, symbol, w.place, meaning);
+}
+
+pub fn note_name_at(
+  c: &mut Checker,
+  w: &mut TypeWriter,
+  symbol: Symbol,
+  place: Node,
+  meaning: i32
+) -> void {
+  if !w.has_flag(WRITE_DECLARATION) || !symbol.exists() {
+    return;
+  }
+  let used = UsedName { symbol: symbol, place: place, meaning: meaning };
+  let count = w.attempts.len();
+  if count > 0 {
+    w.attempts[count - 1].names.push(used);
+  } else {
+    use_name(c, w, used);
+  }
+}
+
+/// Finds out what the name needs, and makes that visible.
+fn use_name(c: &mut Checker, w: &mut TypeWriter, used: UsedName) -> void {
+  if c.symbols.has_flag(used.symbol, SYMBOL_TYPE_PARAMETER) {
+    return;
+  }
+  if w.watched_class.exists() && used.symbol == w.watched_class {
+    w.is_watched_class_used = true;
+    return;
+  }
+  let naming = naming_of_symbol(c, used.symbol, used.place, used.meaning, true);
+  note_naming(c, w, &naming);
+}
+
+/// Notes what the answer about a name means for the file.
+pub fn note_naming(c: &mut Checker, w: &mut TypeWriter, naming: &Naming) -> void {
+  for i in 0..naming.statements.len() {
+    w.notes.push(WriterNote::Needs(naming.statements[i]));
+  }
+  // The checker reports names that stand for nothing.
+  if !naming.is_possible && !naming.is_unknown {
+    let name = c.names.intern_all(&naming.name);
+    let module = c.names.intern_all(&naming.module);
+    w.notes.push(WriterNote::Hidden(HiddenName {
+      name: name,
+      module: module,
+      is_out_of_reach: naming.is_out_of_reach,
+      node: naming.node
+    }));
+  }
+}
+
+/// Notes a problem. An attempt to copy a type fails with it.
+pub fn note_problem(w: &mut TypeWriter, note: WriterNote) -> void {
+  let count = w.attempts.len();
+  if count > 0 {
+    w.attempts[count - 1].has_failed = true;
+    w.attempts[count - 1].notes.push(note);
+  } else if w.has_flag(WRITE_DECLARATION) {
+    w.notes.push(note);
+  }
+}
+
+/// Notes a problem that leaves no way to write the type.
+pub fn note_failure(w: &mut TypeWriter, note: WriterNote) -> void {
+  w.has_failed = w.has_failed || w.has_flag(WRITE_DECLARATION);
+  note_problem(w, note);
+}
+
+/// Notes that the type of a node had to be guessed. This does not stop an attempt.
+pub fn note_guess(w: &mut TypeWriter, node: Node) -> void {
+  if w.has_flag(WRITE_DECLARATION) {
+    w.notes.push(WriterNote::Guessed(node));
+  }
+}
+
+pub fn start_attempt(w: &mut TypeWriter) -> void {
+  w.attempts.push(Attempt {
+    has_failed: false,
+    names: Vec<UsedName>::new(),
+    notes: Vec<WriterNote>::new(),
+    old_has_failed: w.has_failed,
+    old_length: w.length
+  });
+}
+
+/// Whether the attempt has failed so far, so that what it makes will not be used.
+pub fn has_attempt_failed(w: &TypeWriter) -> bool {
+  let count = w.attempts.len();
+  return count > 0 && w.attempts.get_ref(count - 1).has_failed;
+}
+
+/// Makes the attempt fail without a problem to report.
+pub fn fail_attempt(w: &mut TypeWriter) -> void {
+  let count = w.attempts.len();
+  if count > 0 {
+    w.attempts[count - 1].has_failed = true;
+  }
+}
+
+/// How much an attempt has said, to go back to that.
+pub struct AttemptMark {
+  has_failed: bool,
+  names: i32,
+  notes: i32,
+}
+
+impl Copy for AttemptMark {}
+
+pub fn mark_attempt(w: &TypeWriter) -> AttemptMark {
+  let attempt = w.attempts.get_ref(w.attempts.len() - 1);
+  return AttemptMark {
+    has_failed: attempt.has_failed,
+    names: attempt.names.len(),
+    notes: attempt.notes.len()
+  };
+}
+
+/// Forgets what the attempt has said since the mark.
+pub fn return_to_mark(w: &mut TypeWriter, mark: AttemptMark) -> void {
+  let last = w.attempts.len() - 1;
+  w.attempts[last].has_failed = mark.has_failed;
+  w.attempts[last].names.truncate(mark.names);
+  w.attempts[last].notes.truncate(mark.notes);
+}
+
+/// Ends the last attempt, and says whether it has worked out.
+pub fn end_attempt(c: &mut Checker, w: &mut TypeWriter) -> bool {
+  match w.attempts.pop() {
+    Option::Some(attempt) => {
+      w.has_failed = attempt.old_has_failed;
+      w.length = attempt.old_length;
+      for i in 0..attempt.notes.len() {
+        note_problem(w, attempt.notes[i]);
+      }
+      if attempt.has_failed {
+        return false;
+      }
+      for i in 0..attempt.names.len() {
+        let used = attempt.names[i];
+        note_name_at(c, w, used.symbol, used.place, used.meaning);
+      }
+      return true;
+    },
+    Option::None => {
+      return true;
+    }
+  }
+}

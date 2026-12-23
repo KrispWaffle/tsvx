@@ -1,0 +1,264 @@
+// The names of modules in types that the compiler writes: `import("./a").B`.
+import std::vec;
+import tsvx::binding::symbols;
+import tsvx::checking::check_modules;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::empty_types;
+import tsvx::checking::import_attributes;
+import tsvx::checking::module_formats;
+import tsvx::checking::module_names;
+import tsvx::checking::properties;
+import tsvx::checking::symbol_to_node;
+import tsvx::checking::symbol_types;
+import tsvx::checking::type_writer;
+import tsvx::checking::writer_notes;
+import tsvx::diagnostics::order;
+import tsvx::modules::resolver;
+import tsvx::options::compiler_options;
+import tsvx::output::make_types;
+import tsvx::output::module_names;
+import tsvx::program::import_path;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::tree;
+import tsvx::text::bytes;
+import tsvx::text::characters;
+import tsvx::text::names;
+import tsvx::types::cache;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+
+/// How a type can import a module.
+pub struct ModuleSpecifier {
+  pub text: Vec<u8>,
+  // The type of the attributes that the module asks for, or none.
+  pub attributes: Type,
+  // What `resolution-mode` must be, or `Unset`.
+  pub mode: ImportMode,
+}
+
+/// The name of a module for the file of the writer. `mode` says how the import works, if that is not the
+/// usual way.
+pub fn specifier_of_module(
+  c: &mut Checker,
+  w: &TypeWriter,
+  module: Symbol,
+  mode: ImportMode
+) -> ModuleSpecifier {
+  let declared = declared_module(c, module);
+  if declared.exists() {
+    let attributes = type_of_module_attributes(c, module);
+    return ModuleSpecifier {
+      text: c.names.bytes(c.tree.text(c.tree.name(declared))),
+      attributes: attributes,
+      mode: ImportMode::Unset
+    };
+  }
+  let text = path_of_module(c, w, module, mode);
+  let attributes = attributes_around(c, w, module, &text);
+  return ModuleSpecifier { text: text, attributes: attributes, mode: ImportMode::Unset };
+}
+
+/// The `declare module "a"` that gives the module a name, or none. A module that is a file can have one
+/// too, but `declare module "./a"` only adds to the file.
+fn declared_module(c: &Checker, module: Symbol) -> Node {
+  for node in c.symbols.declarations(module) {
+    if !c.tree.is(node, SyntaxKind::ModuleDeclaration) || !c.tree.is(c.tree.name(node), SyntaxKind::StringLiteral) {
+      continue;
+    }
+    let adds_to_file = is_module_augmentation(c, node) && is_relative_name(&c.names.bytes(c.tree.text(c.tree.name(node))));
+    if !adds_to_file {
+      return node;
+    }
+  }
+  return Node::none();
+}
+
+fn path_of_module(c: &mut Checker, w: &TypeWriter, module: Symbol, mode: ImportMode) -> Vec<u8> {
+  let target = file_of_module(c, module);
+  if w.file < 0 || !target.exists() {
+    return module_specifier_of(c, module);
+  }
+  let digit = if mode.is_unset() {
+    0
+  } else if mode.is_es_module() {
+    1
+  } else {
+    2
+  };
+  let key = key3(CACHED_SPECIFIER, target, w.file * 3 + digit);
+  let known = c.cache.number(key);
+  if known != 0 {
+    return c.names.bytes(Name::at(known));
+  }
+  let text = import_path(&c.program, ImportPathRequest {
+    from: w.file,
+    to: file_of(c, target),
+    mode: mode,
+    is_unusual_mode: !mode.is_unset()
+  });
+  let name = c.names.intern_all(&text);
+  c.cache.put_number(key, name.index());
+  return text;
+}
+
+/// The attributes of the import that the writer is in, when it leads to the same module.
+fn attributes_around(c: &mut Checker, w: &TypeWriter, module: Symbol, text: &Vec<u8>) -> Type {
+  let mut at = w.place;
+  while at.exists() && !c.tree.is(at, SyntaxKind::SourceFile) {
+    let specifier = c.tree.child(at, Field::ModuleSpecifier);
+    if specifier.exists() {
+      let attributes = attributes_of_specifier(c, specifier);
+      if !attributes.exists() || &c.names.bytes(c.tree.text(specifier)) != text {
+        return Type::none();
+      }
+      let found = module_named(c, specifier, specifier, true, attributes);
+      return if found == module { attributes } else { Type::none() };
+    }
+    at = c.tree.parent(at);
+  }
+  return Type::none();
+}
+
+/// The name of the module, and `resolution-mode` when the usual way to import would not find it.
+pub fn specifier_for_import(
+  c: &mut Checker,
+  w: &mut TypeWriter,
+  module: Symbol,
+  symbol: Symbol
+) -> ModuleSpecifier {
+  let target = file_of_module(c, module);
+  let chooses_mode = w.file >= 0 && has_modes(c);
+  if chooses_mode && target.exists() {
+    let is_module = is_output_es_module(c, file_of(c, target));
+    if is_module && !is_output_es_module(c, w.file) {
+      let mut found = specifier_of_module(c, w, module, ImportMode::EsModule);
+      if !found.text.is_empty() {
+        found.mode = ImportMode::EsModule;
+        return reported_specifier(c, w, found, symbol);
+      }
+    }
+  }
+  let usual = specifier_of_module(c, w, module, ImportMode::Unset);
+  if !chooses_mode || !is_in_node_modules(&usual.text) {
+    return reported_specifier(c, w, usual, symbol);
+  }
+  let other = if is_output_es_module(c, w.file) { ImportMode::CommonJs } else { ImportMode::EsModule };
+  let mut swapped = specifier_of_module(c, w, module, other);
+  if is_in_node_modules(&swapped.text) {
+    return reported_specifier(c, w, usual, symbol);
+  }
+  swapped.mode = other;
+  return swapped;
+}
+
+fn has_modes(c: &Checker) -> bool {
+  let kind = resolution_kind(&c.program.settings, c.options.module_kind());
+  return kind == RESOLUTION_NODE16 || kind == RESOLUTION_NODE_NEXT;
+}
+
+fn is_output_es_module(c: &Checker, file: i32) -> bool {
+  return c.program.files.get_ref(file).format.module == MODULE_ESNEXT;
+}
+
+/// The specifier, after noting that it is a way into `node_modules` that works for nobody else.
+fn reported_specifier(
+  c: &mut Checker,
+  w: &mut TypeWriter,
+  specifier: ModuleSpecifier,
+  symbol: Symbol
+) -> ModuleSpecifier {
+  if w.has_flag(WRITE_DECLARATION) && specifier.mode.is_unset() && is_in_node_modules(&specifier.text) {
+    let text = c.names.intern_all(&specifier.text);
+    let name = c.symbols.name(symbol);
+    note_failure(w, WriterNote::ImportsUnsafely(UnsafeImport { specifier: text, symbol: name }));
+  }
+  return specifier;
+}
+
+/// Makes `import("a", { with: { .. } }).name<arguments>`. The name and the arguments can be none.
+pub fn import_of_specifier(
+  c: &mut Checker,
+  w: &mut TypeWriter,
+  specifier: &ModuleSpecifier,
+  is_value: bool,
+  name: Node,
+  arguments: NodeList
+) -> Node {
+  let node = new_import_type(&mut w.draft, is_value, &specifier.text, name, arguments);
+  rewrite_import(c, w, node);
+  let attributes = attributes_to_node(c, w, specifier);
+  if attributes.exists() {
+    w.draft.tree.attach(node, Field::Attributes, attributes);
+  }
+  return node;
+}
+
+/// Gives the name of the module in an import the ending that the output has, if the options ask for that.
+pub fn rewrite_import(c: &Checker, w: &mut TypeWriter, node: Node) -> void {
+  if !w.has_flag(WRITE_DECLARATION) {
+    return;
+  }
+  let argument = w.draft.tree.argument(node);
+  let literal = w.draft.tree.literal(argument);
+  let updated = rewrite_module_name(&mut w.draft, c.options, literal);
+  if updated != literal {
+    w.draft.tree.attach(argument, Field::Literal, updated);
+  }
+}
+
+fn attributes_to_node(c: &mut Checker, w: &mut TypeWriter, specifier: &ModuleSpecifier) -> Node {
+  let mut nodes = Vec<Node>::new();
+  if !specifier.mode.is_unset() {
+    let value = bytes_of(if specifier.mode.is_es_module() { "import" } else { "require" });
+    nodes.push(attribute_to_node(w, &bytes_of("resolution-mode"), &value));
+  }
+  if specifier.attributes.exists() && !is_empty_object_type(c, specifier.attributes) {
+    let list = properties_of_type(c, specifier.attributes);
+    let mut properties = c.symbol_lists.elements(list);
+    sort_by_name(c, &mut properties);
+    for i in 0..properties.len() {
+      let t = type_of_symbol(c, properties[i]);
+      if c.types.is(t, TYPE_STRING_LITERAL) {
+        let name = c.names.bytes(c.symbols.name(properties[i]));
+        nodes.push(attribute_to_node(w, &name, &text_of_literal_type(c, t)));
+      }
+    }
+  }
+  if nodes.is_empty() {
+    return Node::none();
+  }
+  w.length += 16 + 2 * (nodes.len() - 1);
+  let list = w.draft.add_list(&nodes);
+  let node = w.draft.add(SyntaxKind::ImportAttributes);
+  w.draft.tree.set_token(node, SyntaxKind::WithKeyword);
+  w.draft.tree.attach_list(node, Field::AttributeList, list);
+  return node;
+}
+
+fn sort_by_name(c: &Checker, symbols: &mut Vec<Symbol>) -> void {
+  for i in 1..symbols.len() {
+    let mut at = i;
+    while at > 0 && compare_bytes(&c.names.bytes(c.symbols.name(symbols[at])), &c.names.bytes(c.symbols.name(symbols[at - 1]))) < 0 {
+      symbols.swap(at - 1, at);
+      at -= 1;
+    }
+  }
+}
+
+/// `name: "value"`
+fn attribute_to_node(w: &mut TypeWriter, name: &Vec<u8>, value: &Vec<u8>) -> Node {
+  let is_word = is_identifier_text(name);
+  let name_node = new_text_literal(&mut w.draft, if is_word {
+    SyntaxKind::Identifier
+  } else {
+    SyntaxKind::StringLiteral
+  }, name);
+  let value_node = new_text_literal(&mut w.draft, SyntaxKind::StringLiteral, value);
+  w.length += name.len() + value.len() + 4;
+  let node = w.draft.add(SyntaxKind::ImportAttribute);
+  w.draft.tree.attach(node, Field::Name, name_node);
+  w.draft.tree.attach(node, Field::Value, value_node);
+  return node;
+}
