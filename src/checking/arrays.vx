@@ -1,0 +1,148 @@
+// Array and tuple types. `T[]` is a reference to the interface `Array`, and a tuple is a reference to
+// a target that has a type parameter for each element.
+import std::vec;
+import tsvx::checking::checker;
+import tsvx::checking::each_type;
+import tsvx::checking::relations;
+import tsvx::checking::type_references;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+import tsvx::types::types;
+
+/// The generic type of a reference such as `Array<string>`, or none.
+pub fn reference_target(c: &Checker, t: Type) -> Type {
+  return if c.types.is_object(t, OBJECT_REFERENCE) { c.types.target(t) } else { Type::none() };
+}
+
+pub fn is_array_type(c: &Checker, t: Type) -> bool {
+  let target = reference_target(c, t);
+  return target.exists() && (target == c.global_array_type || target == c.global_readonly_array_type);
+}
+
+pub fn is_readonly_array_type(c: &Checker, t: Type) -> bool {
+  let target = reference_target(c, t);
+  return target.exists() && target == c.global_readonly_array_type;
+}
+
+pub fn is_tuple_type(c: &Checker, t: Type) -> bool {
+  return c.types.is_object(reference_target(c, t), OBJECT_TUPLE);
+}
+
+pub fn is_array_or_tuple_type(c: &Checker, t: Type) -> bool {
+  return is_array_type(c, t) || is_tuple_type(c, t);
+}
+
+/// Whether elements of an array or a tuple can be changed.
+pub fn is_mutable_array_or_tuple(c: &Checker, t: Type) -> bool {
+  if is_tuple_type(c, t) {
+    return !tuple_of(c, t).is_readonly;
+  }
+  return is_array_type(c, t) && !is_readonly_array_type(c, t);
+}
+
+/// Whether a type is an intersection of arrays and tuples.
+pub fn is_array_or_tuple_intersection(c: &Checker, t: Type) -> bool {
+  if !c.types.is(t, TYPE_INTERSECTION) {
+    return false;
+  }
+  for part in members_of(c, t).iter() {
+    if !is_array_or_tuple_type(c, *part) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/// Whether a value of the type can be used as a readonly array.
+pub fn is_array_like_type(c: &mut Checker, t: Type) -> bool {
+  if is_array_type(c, t) {
+    return true;
+  }
+  let array = c.any_readonly_array_type;
+  return !c.types.is(t, TYPE_NULLABLE) && is_type_assignable_to(c, t, array);
+}
+
+/// Whether a value of the type can be used as an array that changes.
+pub fn is_mutable_array_like_type(c: &mut Checker, t: Type) -> bool {
+  if is_mutable_array_or_tuple(c, t) {
+    return true;
+  }
+  let array = c.any_array_type;
+  return !c.types.is(t, TYPE_ANY | TYPE_NULLABLE | TYPE_NEVER) && is_type_assignable_to(c, t, array);
+}
+
+/// `element[]`
+pub fn array_type(c: &mut Checker, element: Type) -> Type {
+  let target = c.global_array_type;
+  return global_reference(c, target, element);
+}
+
+/// `readonly element[]`
+pub fn readonly_array_type(c: &mut Checker, element: Type) -> Type {
+  let target = c.global_readonly_array_type;
+  return global_reference(c, target, element);
+}
+
+/// The type of the elements of an array, or none for all other types.
+pub fn element_type_of_array(c: &mut Checker, t: Type) -> Type {
+  if !is_array_type(c, t) {
+    return Type::none();
+  }
+  let arguments = type_arguments_of(c, t);
+  return c.lists.at(arguments, 0);
+}
+
+// Tuples.
+
+/// What is special about a tuple type.
+pub fn tuple_of(c: &Checker, t: Type) -> TupleType {
+  return c.types.tuple(c.types.target(t));
+}
+
+/// The kinds and the names of the elements of a tuple type.
+pub fn tuple_elements_of(c: &Checker, t: Type) -> Vec<TupleElement> {
+  let tuple = tuple_of(c, t);
+  let mut elements = Vec<TupleElement>::with_capacity(tuple.count);
+  for i in 0..tuple.count {
+    elements.push(c.types.tuple_element(tuple, i));
+  }
+  return elements;
+}
+
+/// The types of the elements of a tuple, or the type arguments of another reference without `this`.
+pub fn element_types(c: &mut Checker, t: Type) -> Vec<Type> {
+  let argument_list = type_arguments_of(c, t);
+  let mut types = c.lists.elements(argument_list);
+  types.truncate(arity_of(c, t));
+  return types;
+}
+
+/// How many type arguments a reference has without the one for `this`.
+pub fn arity_of(c: &Checker, t: Type) -> i32 {
+  let count = c.lists.count(c.types.interface(c.types.target(t)).all_parameters);
+  return if count == 0 { 0 } else { count - 1 };
+}
+
+/// How many elements at the start of a tuple have one of the flags.
+pub fn start_count(c: &Checker, tuple: TupleType, flags: i32) -> i32 {
+  let mut count = 0;
+  while count < tuple.count && c.types.tuple_element(tuple, count).flags & flags != 0 {
+    count += 1;
+  }
+  return count;
+}
+
+/// How many elements at the end of a tuple have one of the flags.
+pub fn end_count(c: &Checker, tuple: TupleType, flags: i32) -> i32 {
+  let mut count = 0;
+  while count < tuple.count && c.types.tuple_element(tuple, tuple.count - 1 - count).flags & flags != 0 {
+    count += 1;
+  }
+  return count;
+}
+
+/// How many elements of a tuple have a fixed place, from the start or from the end.
+pub fn fixed_count(c: &Checker, tuple: TupleType) -> i32 {
+  return tuple.fixed_length + end_count(c, tuple, ELEMENT_FIXED);
+}

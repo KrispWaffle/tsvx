@@ -1,0 +1,304 @@
+// The types of objects with spread parts, such as `{ ...a, b: 1 }`.
+import core::marker;
+import std::hash_set;
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::checker;
+import tsvx::checking::constraints;
+import tsvx::checking::each_type;
+import tsvx::checking::empty_types;
+import tsvx::checking::facts_of_types;
+import tsvx::checking::generic_types;
+import tsvx::checking::index_infos;
+import tsvx::checking::intersections;
+import tsvx::checking::mapped_members;
+import tsvx::checking::members;
+import tsvx::checking::merge_symbols;
+import tsvx::checking::optional_types;
+import tsvx::checking::properties;
+import tsvx::checking::symbol_types;
+import tsvx::checking::unions;
+import tsvx::syntax::kind;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_groups;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+import tsvx::types::type_facts;
+import tsvx::types::type_flags;
+
+// Whether the type is that of values without properties of their own.
+fn has_no_properties(c: &Checker, t: Type) -> bool {
+  return c.types.is(
+    t,
+    TYPE_BOOLEAN_LIKE
+    | TYPE_NUMBER_LIKE
+    | TYPE_BIGINT_LIKE
+    | TYPE_STRING_LIKE
+    | TYPE_ENUM_LIKE
+    | TYPE_NON_PRIMITIVE
+    | TYPE_INDEX
+  );
+}
+
+/// What a spread object literal is like.
+pub struct SpreadObject {
+  // The symbol of the object literal.
+  pub symbol: Symbol,
+  // More `OBJECT_..` flags for it.
+  pub flags: i32,
+  pub is_readonly: bool,
+}
+
+impl Copy for SpreadObject {}
+
+/// The type of an object with the properties of `left` and then those of `right`.
+pub fn spread_type(c: &mut Checker, left: Type, right: Type, object: SpreadObject) -> Type {
+  if c.types.is(left, TYPE_ANY) || c.types.is(right, TYPE_ANY) {
+    return c.any_type;
+  }
+  if c.types.is(left, TYPE_UNKNOWN) || c.types.is(right, TYPE_UNKNOWN) {
+    return c.unknown_type;
+  }
+  if c.types.is(left, TYPE_NEVER) {
+    return right;
+  }
+  if c.types.is(right, TYPE_NEVER) {
+    return left;
+  }
+  let a = join_with_empty(c, left, object.is_readonly);
+  if c.types.is(a, TYPE_UNION) {
+    if !can_multiply(c, &both_types(a, right)) {
+      return c.error_type;
+    }
+    return map_type(c, a, |k: &mut Checker, part: Type| spread_type(k, part, right, object));
+  }
+  let b = join_with_empty(c, right, object.is_readonly);
+  if c.types.is(b, TYPE_UNION) {
+    if !can_multiply(c, &both_types(a, b)) {
+      return c.error_type;
+    }
+    return map_type(c, b, |k: &mut Checker, part: Type| spread_type(k, a, part, object));
+  }
+  if has_no_properties(c, b) {
+    return a;
+  }
+  if is_generic_object_type(c, a) || is_generic_object_type(c, b) {
+    return spread_generic(c, a, b, object);
+  }
+  return spread_objects(c, a, b, object);
+}
+
+// With type parameters the properties are not known, and an intersection comes near to it.
+fn spread_generic(c: &mut Checker, left: Type, right: Type, object: SpreadObject) -> Type {
+  if is_empty_object_type(c, left) {
+    return right;
+  }
+  if c.types.is(left, TYPE_INTERSECTION) {
+    let mut parts = c.lists.elements(c.types.types_of(left));
+    let last = parts.len() - 1;
+    if is_plain_object(c, parts[last]) && is_plain_object(c, right) {
+      parts[last] = spread_type(c, parts[last], right, object);
+      return intersection_type(c, &parts);
+    }
+  }
+  return intersection_type(c, &both_types(left, right));
+}
+
+fn is_plain_object(c: &mut Checker, t: Type) -> bool {
+  return c.types.is(t, TYPE_OBJECT) && !is_generic_mapped_type(c, t);
+}
+
+fn spread_objects(c: &mut Checker, left: Type, right: Type, object: SpreadObject) -> Type {
+  let scope = c.symbols.add_scope();
+  let mut hidden = HashSet<i32>::new();
+  let right_properties = properties_of_type(c, right);
+  for property in c.symbol_lists.elements(right_properties) {
+    let name = c.symbols.name(property);
+    if modifiers_of_symbol(c, property) & (MODIFIER_PRIVATE | MODIFIER_PROTECTED) != 0 {
+      hidden.insert(name.index());
+    } else if can_be_spread(c, property) {
+      let copied = spread_symbol(c, property, object.is_readonly);
+      c.symbols.put(scope, name, copied);
+    }
+  }
+  let left_properties = properties_of_type(c, left);
+  for property in c.symbol_lists.elements(left_properties) {
+    let name = c.symbols.name(property);
+    if hidden.contains(&name.index()) || !can_be_spread(c, property) {
+      continue;
+    }
+    let later = c.symbols.find(scope, name);
+    if !later.exists() {
+      let copied = spread_symbol(c, property, object.is_readonly);
+      c.symbols.put(scope, name, copied);
+    } else if c.symbols.has_flag(later, SYMBOL_OPTIONAL) {
+      let joined = joined_property(c, property, later);
+      c.symbols.put(scope, name, joined);
+    }
+  }
+  let old = if left == c.empty_object_type {
+    infos_of_type(c, right)
+  } else {
+    let both = c.lists.list(&both_types(left, right));
+    infos_of_union(c, both)
+  };
+  let mut infos = Vec<IndexInfo>::new();
+  for info in c.info_lists.elements(old) {
+    infos.push(info_with_readonly(c, info, object.is_readonly));
+  }
+  let mut members = only_properties(scope);
+  members.infos = info_list(c, &infos);
+  let made = anonymous_type(c, object.symbol, members);
+  c.types.add_object_flags(made, OBJECT_OBJECT_LITERAL | OBJECT_CONTAINS_OBJECT_OR_ARRAY_LITERAL | OBJECT_CONTAINS_SPREAD | object.flags);
+  return made;
+}
+
+fn info_with_readonly(c: &mut Checker, info: IndexInfo, is_readonly: bool) -> IndexInfo {
+  let record = c.types.info(info);
+  if record.is_readonly == is_readonly {
+    return info;
+  }
+  let made = c.types.add_info(record.key, record.value, is_readonly, record.declaration);
+  c.types.edit_info(made).components = record.components;
+  return made;
+}
+
+// The property may be there on the right, and otherwise it is the one on the left.
+fn joined_property(c: &mut Checker, left: Symbol, right: Symbol) -> Symbol {
+  let name = c.symbols.name(left);
+  let made = new_symbol(c, SYMBOL_PROPERTY | c.symbols.flags(left) & SYMBOL_OPTIONAL, name);
+  let left_type = type_of_symbol(c, left);
+  let right_type = type_of_symbol(c, right);
+  let left_value = remove_missing_or_undefined(c, left_type);
+  let right_value = remove_missing_or_undefined(c, right_type);
+  let t = if left_value == right_value {
+    left_type
+  } else {
+    union_with(c, &both_types(left_type, right_value), REDUCE_SUBTYPES, TypeAlias::none(), Type::none())
+  };
+  for node in c.symbols.all_declarations(left) {
+    c.symbols.add_declaration(made, node);
+  }
+  for node in c.symbols.all_declarations(right) {
+    c.symbols.add_declaration(made, node);
+  }
+  let name_type = c.values.get(left).name;
+  let links = c.values.edit(made);
+  links.resolved = t;
+  links.name = name_type;
+  return made;
+}
+
+/// Whether a spread copies the property. It does not copy what classes have in their prototypes.
+pub fn can_be_spread(c: &Checker, property: Symbol) -> bool {
+  let mut is_private = false;
+  let mut is_in_class = false;
+  for node in c.symbols.declarations(property) {
+    is_private = is_private || is_class_member(c.tree.kind(node)) && c.tree.is(c.tree.name(node), SyntaxKind::PrivateIdentifier);
+    is_in_class = is_in_class || is_class(c.tree.kind(c.tree.parent(node)));
+  }
+  let is_function = c.symbols.has_flag(property, SYMBOL_METHOD | SYMBOL_ACCESSOR);
+  return !is_private && !is_function || !is_in_class;
+}
+
+fn is_only_setter(c: &Checker, property: Symbol) -> bool {
+  let flags = c.symbols.flags(property);
+  return flags & SYMBOL_SET_ACCESSOR != 0 && flags & SYMBOL_GET_ACCESSOR == 0;
+}
+
+/// The property as a spread copies it: it is a plain one, whatever it was before.
+pub fn spread_symbol(c: &mut Checker, property: Symbol, is_readonly: bool) -> Symbol {
+  if !is_only_setter(c, property) && is_readonly == is_readonly_symbol(c, property) {
+    return property;
+  }
+  let t = if is_only_setter(c, property) { c.undefined_type } else { type_of_symbol(c, property) };
+  return copied_property(c, property, c.symbols.flags(property) & SYMBOL_OPTIONAL, is_readonly, t);
+}
+
+fn copied_property(
+  c: &mut Checker,
+  property: Symbol,
+  flags: i32,
+  is_readonly: bool,
+  t: Type
+) -> Symbol {
+  let readonly = if is_readonly { MADE_READONLY } else { 0 };
+  let kept = made_flags(c, property) & MADE_LATE;
+  let name = c.symbols.name(property);
+  let made = new_symbol_with(c, SYMBOL_PROPERTY | flags, name, kept | readonly);
+  take_declarations(c, made, property);
+  let name_type = c.values.get(property).name;
+  let links = c.values.edit(made);
+  links.resolved = t;
+  links.name = name_type;
+  c.origins.edit(made).origin = property;
+  return made;
+}
+
+fn is_nothing_to_spread(c: &mut Checker, t: Type) -> bool {
+  return is_empty_object_type(c, t) || has_no_properties(c, t) || c.types.is(t, TYPE_NULLABLE);
+}
+
+// `...(a && { b })` is an object that may have `b`, and not one of two objects.
+fn join_with_empty(c: &mut Checker, t: Type, is_readonly: bool) -> Type {
+  if !c.types.is(t, TYPE_UNION) {
+    return t;
+  }
+  let parts = parts_of(c, t);
+  let mut object = Type::none();
+  let mut empty = Type::none();
+  for i in 0..parts.len() {
+    if !is_nothing_to_spread(c, parts[i]) {
+      if object.exists() {
+        return t;
+      }
+      object = parts[i];
+    } else if !empty.exists() && is_empty_object_type(c, parts[i]) {
+      empty = parts[i];
+    }
+  }
+  if !object.exists() {
+    return if empty.exists() { empty } else { c.empty_object_type };
+  }
+  let scope = c.symbols.add_scope();
+  let properties = properties_of_type(c, object);
+  for property in c.symbol_lists.elements(properties) {
+    let is_hidden = modifiers_of_symbol(c, property) & (MODIFIER_PRIVATE | MODIFIER_PROTECTED) != 0;
+    if is_hidden || !can_be_spread(c, property) {
+      continue;
+    }
+    let value = if is_only_setter(c, property) {
+      c.undefined_type
+    } else {
+      let own = type_of_symbol(c, property);
+      add_optionality(c, own, true, true)
+    };
+    let name = c.symbols.name(property);
+    let copied = copied_property(c, property, SYMBOL_OPTIONAL, is_readonly, value);
+    c.symbols.put(scope, name, copied);
+  }
+  let mut members = only_properties(scope);
+  members.infos = infos_of_type(c, object);
+  let made = anonymous_type(c, c.types.symbol(object), members);
+  c.types.add_object_flags(made, OBJECT_OBJECT_LITERAL | OBJECT_CONTAINS_OBJECT_OR_ARRAY_LITERAL);
+  return made;
+}
+
+/// Whether `...` in an object literal can be used with a value of this type.
+pub fn is_valid_spread_type(c: &mut Checker, t: Type) -> bool {
+  let bases = map_type(c, t, |k: &mut Checker, part: Type| base_constraint_or_type(k, part));
+  let value = type_with_facts(c, bases, FACTS_TRUTHY);
+  if c.types.is(value, TYPE_ANY | TYPE_NON_PRIMITIVE | TYPE_OBJECT | TYPE_INSTANTIABLE_NON_PRIMITIVE) {
+    return true;
+  }
+  if !c.types.is(value, TYPE_UNION_OR_INTERSECTION) {
+    return false;
+  }
+  for part in c.lists.elements(c.types.types_of(value)) {
+    if !is_valid_spread_type(c, part) {
+      return false;
+    }
+  }
+  return true;
+}

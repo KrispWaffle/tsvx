@@ -1,0 +1,465 @@
+// The order of the types in a union.
+//
+// A union lists its types in an order that does not depend on which of them the checker met first:
+// first by the kind of the type, then by names, then by where things are declared, and only then by the
+// number of the type. The messages show this order, so it is the same as that of TypeScript.
+import std::vec;
+import tsvx::binding::symbols;
+import tsvx::checking::checker;
+import tsvx::checking::whole_program;
+import tsvx::syntax::numbered;
+import tsvx::syntax::tree;
+import tsvx::text::names;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+import tsvx::types::types;
+
+/// Below 0 when `a` comes before `b`. Only the same type gives 0.
+pub fn compare_types(c: &Checker, a: Type, b: Type) -> i32 {
+  if a == b {
+    return 0;
+  }
+  if !a.exists() || !b.exists() {
+    return if a.exists() { 1 } else { -1 };
+  }
+  let kinds = sort_flags(c, a) - sort_flags(c, b);
+  if kinds != 0 {
+    return kinds;
+  }
+  let by_name = compare_type_names(c, a, b);
+  if by_name != 0 {
+    return by_name;
+  }
+  let by_content = compare_contents(c, a, b);
+  return if by_content != 0 { by_content } else { a.number() - b.number() };
+}
+
+/// Sorts the types and leaves out those that are there twice.
+pub fn sort_types(c: &Checker, types: &mut Vec<Type>) -> void {
+  // Nearly all lists are short and nearly sorted.
+  for i in 1..types.len() {
+    let moved = types[i];
+    if compare_types(c, types[i - 1], moved) < 0 {
+      continue;
+    }
+    let place = place_of(c, types, moved, i);
+    let mut at = i;
+    while at > place {
+      types[at] = types[at - 1];
+      at -= 1;
+    }
+    types[place] = moved;
+  }
+  let mut kept = 0;
+  for i in 0..types.len() {
+    if i == 0 || types[i] != types[kept - 1] {
+      types[kept] = types[i];
+      kept += 1;
+    }
+  }
+  types.truncate(kept);
+}
+
+/// Where the type is among the first `count` types of a sorted list, or where it would go.
+fn place_of(c: &Checker, types: &Vec<Type>, t: Type, count: i32) -> i32 {
+  let mut low = 0;
+  let mut high = count;
+  while low < high {
+    let middle = (low + high) / 2;
+    if compare_types(c, types[middle], t) < 0 {
+      low = middle + 1;
+    } else {
+      high = middle;
+    }
+  }
+  return low;
+}
+
+/// Whether the type is in a sorted list.
+pub fn has_type(c: &Checker, types: &Vec<Type>, t: Type) -> bool {
+  let place = place_of(c, types, t, types.len());
+  return place < types.len() && types[place] == t;
+}
+
+/// Puts the type into a sorted list. It gives false when it is there already.
+pub fn insert_type(c: &Checker, types: &mut Vec<Type>, t: Type) -> bool {
+  let place = place_of(c, types, t, types.len());
+  if place < types.len() && types[place] == t {
+    return false;
+  }
+  types.push(t);
+  let mut at = types.len() - 1;
+  while at > place {
+    types[at] = types[at - 1];
+    at -= 1;
+  }
+  types[place] = t;
+  return true;
+}
+
+fn sort_flags(c: &Checker, t: Type) -> i32 {
+  let flags = c.types.flags(t);
+  let is_enum = flags & TYPE_ENUM_LIKE != 0 && flags & TYPE_UNION == 0;
+  return if is_enum { TYPE_ENUM } else { flags };
+}
+
+// Something that exists comes before something that does not. 0 when that decides nothing.
+fn compare_presence(has_a: bool, has_b: bool) -> i32 {
+  if has_a == has_b {
+    return 0;
+  }
+  return if has_a { -1 } else { 1 };
+}
+
+fn compare_type_names(c: &Checker, a: Type, b: Type) -> i32 {
+  let first = name_symbol(c, a);
+  let second = name_symbol(c, b);
+  if first == second {
+    return compare_type_lists(
+      c,
+      c.types.alias_arguments(c.types.alias(a)),
+      c.types.alias_arguments(c.types.alias(b))
+    );
+  }
+  if !first.exists() || !second.exists() {
+    return compare_presence(first.exists(), second.exists());
+  }
+  let by_text = c.names.compare(c.symbols.name(first), c.symbols.name(second));
+  return if by_text != 0 { by_text } else { compare_symbols(c, first, second) };
+}
+
+/// The symbol that gives a type its name in messages, if it has one.
+fn name_symbol(c: &Checker, t: Type) -> Symbol {
+  let alias = c.types.alias(t);
+  if alias.exists() {
+    return c.types.alias_symbol(alias);
+  }
+  let has_name = c.types.is(t, TYPE_TYPE_PARAMETER | TYPE_STRING_MAPPING) || c.types.is_object(t, OBJECT_CLASS_OR_INTERFACE | OBJECT_REFERENCE);
+  return if has_name { c.types.symbol(t) } else { Symbol::none() };
+}
+
+/// The order of symbols: by their first declarations, then by name.
+pub fn compare_symbols(c: &Checker, a: Symbol, b: Symbol) -> i32 {
+  if a == b {
+    return 0;
+  }
+  if !a.exists() || !b.exists() {
+    return compare_presence(a.exists(), b.exists());
+  }
+  let first = c.symbols.first_declaration(a);
+  let second = c.symbols.first_declaration(b);
+  let by_place = compare_nodes(c, first, second);
+  if by_place != 0 {
+    return by_place;
+  }
+  let by_text = c.names.compare(c.symbols.name(a), c.symbols.name(b));
+  return if by_text != 0 { by_text } else { a.index() - b.index() };
+}
+
+/// The order of nodes: by their files, then by where they start.
+fn compare_nodes(c: &Checker, a: Node, b: Node) -> i32 {
+  if a == b {
+    return 0;
+  }
+  if !a.exists() || !b.exists() {
+    return compare_presence(a.exists(), b.exists());
+  }
+  if c.tree.parent(a) != c.tree.parent(b) {
+    let files = file_of_node(&c.files, a) - file_of_node(&c.files, b);
+    if files != 0 {
+      return files;
+    }
+  }
+  return c.tree.start(a) - c.tree.start(b);
+}
+
+/// The order of lists: shorter ones first, then by the first type that differs.
+fn compare_type_lists(c: &Checker, a: TypeList, b: TypeList) -> i32 {
+  if a == b {
+    return 0;
+  }
+  let count = c.lists.count(a);
+  if count != c.lists.count(b) {
+    return count - c.lists.count(b);
+  }
+  for i in 0..count {
+    let order = compare_types(c, c.lists.at(a, i), c.lists.at(b, i));
+    if order != 0 {
+      return order;
+    }
+  }
+  return 0;
+}
+
+// The order of two types of the same kind with the same name.
+fn compare_contents(c: &Checker, a: Type, b: Type) -> i32 {
+  let flags = c.types.flags(a);
+  if flags & (TYPE_INTRINSIC | TYPE_BOOLEAN) != 0 {
+    return 0;
+  }
+  if flags & TYPE_OBJECT != 0 {
+    return compare_objects(c, a, b);
+  }
+  if flags & TYPE_UNION != 0 {
+    let first = c.types.union_of(a).origin;
+    let second = c.types.union_of(b).origin;
+    if !first.exists() && !second.exists() {
+      return compare_type_lists(c, c.types.types_of(a), c.types.types_of(b));
+    }
+    let presence = compare_presence(first.exists(), second.exists());
+    return if presence != 0 { presence } else { compare_types(c, first, second) };
+  }
+  if flags & TYPE_INTERSECTION != 0 {
+    return compare_type_lists(c, c.types.types_of(a), c.types.types_of(b));
+  }
+  if flags & (TYPE_ENUM_LIKE | TYPE_UNIQUE_SYMBOL | TYPE_TYPE_PARAMETER) != 0 {
+    return compare_symbols(c, c.types.symbol(a), c.types.symbol(b));
+  }
+  if flags & TYPE_LITERAL != 0 {
+    return compare_literals(c, flags, c.types.literal(a).value, c.types.literal(b).value);
+  }
+  return compare_operators(c, flags, a, b);
+}
+
+fn compare_literals(c: &Checker, flags: i32, a: LiteralValue, b: LiteralValue) -> i32 {
+  if flags & TYPE_STRING_LITERAL != 0 {
+    return c.names.compare(a.name(), b.name());
+  }
+  if flags & TYPE_NUMBER_LITERAL != 0 {
+    let is_number = a.number() == a.number();
+    let is_other_number = b.number() == b.number();
+    if !is_number || !is_other_number {
+      return compare_presence(!is_number, !is_other_number);
+    }
+    if a.number() < b.number() {
+      return -1;
+    }
+    return if a.number() > b.number() { 1 } else { 0 };
+  }
+  if flags & TYPE_BIGINT_LITERAL != 0 {
+    return compare_bigints(c, a.name(), b.name());
+  }
+  return compare_presence(b.is_true(), a.is_true());
+}
+
+// The order of whole numbers without leading zeros, with a `-` before negative ones.
+fn compare_bigints(c: &Checker, a: Name, b: Name) -> i32 {
+  let first = c.names.text(a);
+  let second = c.names.text(b);
+  let is_negative = first.len() > 0 && first[0] == 45u8;
+  let is_other_negative = second.len() > 0 && second[0] == 45u8;
+  if is_negative != is_other_negative {
+    return if is_negative { -1 } else { 1 };
+  }
+  let lengths = first.len() - second.len();
+  let order = if lengths != 0 { lengths } else { c.names.compare(a, b) };
+  return if is_negative { -order } else { order };
+}
+
+// Types such as `keyof T` and `T[K]`, by their parts.
+fn compare_operators(c: &Checker, flags: i32, a: Type, b: Type) -> i32 {
+  if flags & (TYPE_INDEX | TYPE_STRING_MAPPING) != 0 {
+    let first = c.types.index(a);
+    let second = c.types.index(b);
+    let order = compare_types(c, first.target, second.target);
+    return if order != 0 { order } else { first.flags - second.flags };
+  }
+  if flags & TYPE_INDEXED_ACCESS != 0 {
+    let first = c.types.access(a);
+    let second = c.types.access(b);
+    let order = compare_types(c, first.object, second.object);
+    return if order != 0 { order } else { compare_types(c, first.index, second.index) };
+  }
+  if flags & TYPE_CONDITIONAL != 0 {
+    let first = c.types.conditional(a);
+    let second = c.types.conditional(b);
+    let order = compare_nodes(c, c.types.root(first.root).node, c.types.root(second.root).node);
+    return if order != 0 { order } else { compare_mappers(c, first.mapper, second.mapper) };
+  }
+  if flags & TYPE_SUBSTITUTION != 0 {
+    let first = c.types.substitution(a);
+    let second = c.types.substitution(b);
+    let order = compare_types(c, first.base, second.base);
+    return if order != 0 { order } else { compare_types(c, first.constraint, second.constraint) };
+  }
+  if flags & TYPE_TEMPLATE_LITERAL != 0 {
+    let first = c.types.template(a);
+    let second = c.types.template(b);
+    let order = compare_texts(c, first.texts, second.texts);
+    return if order != 0 { order } else { compare_type_lists(c, first.types, second.types) };
+  }
+  return 0;
+}
+
+fn compare_texts(c: &Checker, a: TextList, b: TextList) -> i32 {
+  let count = c.text_lists.count(a);
+  let other_count = c.text_lists.count(b);
+  let mut at = 0;
+  while at < count && at < other_count {
+    let order = c.names.compare(c.text_lists.at(a, at), c.text_lists.at(b, at));
+    if order != 0 {
+      return order;
+    }
+    at += 1;
+  }
+  return count - other_count;
+}
+
+fn compare_objects(c: &Checker, a: Type, b: Type) -> i32 {
+  let first = c.types.shape(a);
+  let second = c.types.shape(b);
+  let symbols = compare_symbols(c, c.types.symbol(a), c.types.symbol(b));
+  if symbols != 0 {
+    return symbols;
+  }
+  if c.types.is_object(a, OBJECT_INSTANTIATION_EXPRESSION_TYPE) && c.types.is_object(b, OBJECT_INSTANTIATION_EXPRESSION_TYPE) {
+    let nodes = compare_nodes(c, first.node, second.node);
+    if nodes != 0 {
+      return nodes;
+    }
+  }
+  let is_reference = c.types.is_object(a, OBJECT_REFERENCE);
+  let is_other_reference = c.types.is_object(b, OBJECT_REFERENCE);
+  if is_reference && is_other_reference {
+    return compare_references(c, first, second);
+  }
+  if is_reference || is_other_reference {
+    return compare_presence(is_reference, is_other_reference);
+  }
+  let mask = OBJECT_OBJECT_TYPE_KIND_MASK;
+  let kinds = (c.types.object_flags(a) & mask) - (c.types.object_flags(b) & mask);
+  if kinds != 0 {
+    return kinds;
+  }
+  if c.types.is_object(a, OBJECT_REVERSE_MAPPED) {
+    let reversed = c.types.reverse_mapped(a);
+    let other = c.types.reverse_mapped(b);
+    let mut order = compare_types(c, reversed.source, other.source);
+    if order == 0 {
+      order = compare_types(c, reversed.mapped_type, other.mapped_type);
+    }
+    if order == 0 {
+      order = compare_types(c, reversed.constraint_type, other.constraint_type);
+    }
+    if order != 0 {
+      return order;
+    }
+  }
+  if c.types.is_object(a, OBJECT_MAPPED) {
+    // The first part of the mapper of a mapped type only gives it a type parameter of its own.
+    let own = c.types.mapper_record(first.mapper).second;
+    return compare_mappers(c, own, c.types.mapper_record(second.mapper).second);
+  }
+  return compare_mappers(c, first.mapper, second.mapper);
+}
+
+fn compare_references(c: &Checker, a: Shape, b: Shape) -> i32 {
+  if c.types.is_object(a.target, OBJECT_TUPLE) && c.types.is_object(b.target, OBJECT_TUPLE) {
+    let tuples = compare_tuples(c, a.target, b.target);
+    if tuples != 0 {
+      return tuples;
+    }
+  }
+  if !a.node.exists() && !b.node.exists() {
+    return compare_type_lists(c, a.arguments, b.arguments);
+  }
+  let nodes = compare_nodes(c, a.node, b.node);
+  return if nodes != 0 { nodes } else { compare_mappers(c, a.mapper, b.mapper) };
+}
+
+fn compare_tuples(c: &Checker, a: Type, b: Type) -> i32 {
+  if a == b {
+    return 0;
+  }
+  let first = c.types.tuple(a);
+  let second = c.types.tuple(b);
+  if first.is_readonly != second.is_readonly {
+    return if first.is_readonly { 1 } else { -1 };
+  }
+  if first.count != second.count {
+    return first.count - second.count;
+  }
+  for i in 0..first.count {
+    let order = c.types.tuple_element(first, i).flags - c.types.tuple_element(second, i).flags;
+    if order != 0 {
+      return order;
+    }
+  }
+  for i in 0..first.count {
+    let label = c.types.tuple_element(first, i).label;
+    let other = c.types.tuple_element(second, i).label;
+    if label.exists() != other.exists() {
+      return if label.exists() { 1 } else { -1 };
+    }
+    let order = c.names.compare(label_text(c, label), label_text(c, other));
+    if order != 0 {
+      return order;
+    }
+  }
+  return 0;
+}
+
+fn label_text(c: &Checker, label: Node) -> Name {
+  return c.tree.text(c.tree.name(label));
+}
+
+fn compare_mappers(c: &Checker, a: Mapper, b: Mapper) -> i32 {
+  if a == b {
+    return 0;
+  }
+  if !a.exists() || !b.exists() {
+    return compare_presence(a.exists(), b.exists());
+  }
+  let first = c.types.mapper_record(a);
+  let second = c.types.mapper_record(b);
+  let kinds = order_of_kind(first.kind) - order_of_kind(second.kind);
+  if kinds != 0 {
+    return kinds;
+  }
+  return match first.kind {
+    MapperKind::One => {
+      let order = compare_types(c, first.source, second.source);
+      if order != 0 {
+        order
+      } else {
+        compare_types(c, first.target, second.target)
+      }
+    },
+    MapperKind::Many => {
+      let order = compare_type_lists(c, first.sources, second.sources);
+      if order != 0 {
+        order
+      } else {
+        compare_type_lists(c, first.targets, second.targets)
+      }
+    },
+    MapperKind::Merged => {
+      let order = compare_mappers(c, first.first, second.first);
+      if order != 0 {
+        order
+      } else {
+        compare_mappers(c, first.second, second.second)
+      }
+    },
+    _ => {
+      0
+    }
+  };
+}
+
+fn order_of_kind(kind: MapperKind) -> i32 {
+  return match kind {
+    MapperKind::One => {
+      1
+    },
+    MapperKind::Many => {
+      2
+    },
+    MapperKind::Merged => {
+      6
+    },
+    _ => {
+      0
+    }
+  };
+}

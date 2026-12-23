@@ -1,0 +1,323 @@
+// The types that declarations declare: classes, interfaces, type aliases, enums and type parameters.
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::class_bases;
+import tsvx::checking::constants;
+import tsvx::checking::entity_names;
+import tsvx::checking::instantiate;
+import tsvx::checking::late_members;
+import tsvx::checking::literals;
+import tsvx::checking::mappers;
+import tsvx::checking::outer_parameters;
+import tsvx::checking::resolutions;
+import tsvx::checking::resolve_alias;
+import tsvx::checking::substitutions;
+import tsvx::checking::template_types;
+import tsvx::checking::type_names;
+import tsvx::checking::type_nodes;
+import tsvx::checking::type_references;
+import tsvx::checking::type_text;
+import tsvx::checking::unions;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::declarations;
+import tsvx::syntax::kind;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::text::names;
+import tsvx::types::cache;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+import tsvx::types::types;
+
+/// The type that a name stands for where a type is expected. It is an error type if the symbol declares
+/// no type.
+pub fn declared_type_of_symbol(c: &mut Checker, symbol: Symbol) -> Type {
+  let found = declared_type_or_none(c, symbol);
+  return if found.exists() { found } else { c.error_type };
+}
+
+/// The type that a symbol declares, or none.
+pub fn declared_type_or_none(c: &mut Checker, symbol: Symbol) -> Type {
+  let flags = c.symbols.flags(symbol);
+  if flags & (SYMBOL_CLASS | SYMBOL_INTERFACE) != 0 {
+    return declared_class_or_interface(c, symbol);
+  }
+  if flags & SYMBOL_TYPE_PARAMETER != 0 {
+    return declared_type_of_parameter(c, symbol);
+  }
+  if flags & SYMBOL_TYPE_ALIAS != 0 {
+    return declared_type_of_alias(c, symbol);
+  }
+  if flags & SYMBOL_ENUM != 0 {
+    return declared_type_of_enum(c, symbol);
+  }
+  if flags & SYMBOL_ENUM_MEMBER != 0 {
+    return declared_type_of_enum_member(c, symbol);
+  }
+  if flags & SYMBOL_ALIAS == 0 {
+    return Type::none();
+  }
+  let known = c.declared.get(symbol).declared;
+  if known.exists() {
+    return known;
+  }
+  let target = resolve_alias(c, symbol);
+  let t = declared_type_of_symbol(c, target);
+  c.declared.edit(symbol).set_declared(t);
+  return t;
+}
+
+/// The type of a type parameter.
+pub fn declared_type_of_parameter(c: &mut Checker, symbol: Symbol) -> Type {
+  let known = c.declared.get(symbol).declared;
+  if known.exists() {
+    return known;
+  }
+  let made = c.types.add_type_parameter(symbol);
+  c.declared.edit(symbol).set_declared(made);
+  return made;
+}
+
+/// The type of the instances of a class, or of an interface. If it is generic, this is the type with its
+/// own type parameters as type arguments.
+pub fn declared_class_or_interface(c: &mut Checker, symbol: Symbol) -> Type {
+  let known = c.declared.get(symbol).declared;
+  if known.exists() {
+    return known;
+  }
+  let is_class = c.symbols.has_flag(symbol, SYMBOL_CLASS);
+  let t = c.types.add_object(if is_class { OBJECT_CLASS } else { OBJECT_INTERFACE }, symbol);
+  c.declared.edit(symbol).set_declared(t);
+  let outer = outer_parameters_of_class(c, symbol);
+  let own = own_type_parameters(c, symbol);
+  let mut parameters = Vec<Type>::new();
+  push_all_types(&mut parameters, &outer);
+  push_all_types(&mut parameters, &own);
+  if parameters.is_empty() && !is_class && is_interface_without_this(c, symbol) {
+    return t;
+  }
+  c.types.add_object_flags(t, OBJECT_REFERENCE);
+  let this_type = c.types.add_type_parameter(symbol);
+  let record = c.types.edit_parameter(this_type);
+  record.is_this = true;
+  record.constraint = t;
+  note_own_reference(c, t, &parameters);
+  parameters.push(this_type);
+  let all = c.lists.list(&parameters);
+  let interface = c.types.edit_interface(t);
+  interface.this_type = this_type;
+  interface.all_parameters = all;
+  interface.outer_count = outer.len();
+  return t;
+}
+
+// Whether nothing in an interface uses `this`. Such interfaces need no type parameter for it.
+fn is_interface_without_this(c: &mut Checker, symbol: Symbol) -> bool {
+  for node in c.symbols.all_declarations(symbol) {
+    if !c.tree.is(node, SyntaxKind::InterfaceDeclaration) {
+      continue;
+    }
+    if c.tree.has_flag(node, NODE_CONTAINS_THIS) {
+      return false;
+    }
+    for written in extended_nodes(&c.tree, node) {
+      let name = name_of_reference(&c.tree, written);
+      if !name.exists() {
+        continue;
+      }
+      let base = find_entity_name(c, name, SYMBOL_TYPE, true, false, Node::none());
+      if !c.symbols.has_flag(base, SYMBOL_INTERFACE) {
+        return false;
+      }
+      let declared = declared_class_or_interface(c, base);
+      if c.types.interface(declared).this_type.exists() {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+/// The type parameter for `this` in a class or interface, or none if it does not need one.
+pub fn this_type_of(c: &Checker, t: Type) -> Type {
+  return c.types.interface(t).this_type;
+}
+
+fn declared_type_of_alias(c: &mut Checker, symbol: Symbol) -> Type {
+  let known = c.declared.get(symbol).declared;
+  if known.exists() {
+    return known;
+  }
+  if !start_resolving(c, symbol.index(), Question::DeclaredType) {
+    return c.error_type;
+  }
+  let node = type_alias_declaration(c, symbol);
+  let mut t = type_from_node(c, c.tree.type_node(node));
+  if end_resolving(c) {
+    let parameters = own_type_parameters(c, symbol);
+    if !parameters.is_empty() {
+      let list = c.lists.list(&parameters);
+      c.declared.edit(symbol).set_parameters(list);
+      c.cache.put(key3(CACHED_ALIAS_INSTANCE, symbol, list, TypeAlias::none()), t);
+    }
+    if t == c.intrinsic_marker_type && c.symbols.name(symbol) == name_of(c, "BuiltinIteratorReturn") {
+      t = if c.strict_builtin_iterator_return { c.undefined_type } else { c.any_type };
+    }
+  } else {
+    let name = c.tree.name(node);
+    let text = symbol_text(c, symbol);
+    let place = if name.exists() { name } else { node };
+    error1(c, place, Message::Type_alias_0_circularly_references_itself, text);
+    t = c.error_type;
+  }
+  let found = c.declared.get(symbol).declared;
+  if found.exists() {
+    return found;
+  }
+  c.declared.edit(symbol).set_declared(t);
+  return t;
+}
+
+/// The type of a generic alias with these type arguments. `name` is what messages call it.
+pub fn alias_instance(
+  c: &mut Checker,
+  symbol: Symbol,
+  arguments: &Vec<Type>,
+  name: TypeAlias
+) -> Type {
+  let declared = declared_type_of_symbol(c, symbol);
+  if declared == c.intrinsic_marker_type && arguments.len() == 1 {
+    let word = c.symbols.name(symbol);
+    if word == name_of(c, "NoInfer") {
+      return no_infer_type(c, arguments[0]);
+    }
+    if is_text_alias(c, word) {
+      return string_mapping_type(c, symbol, arguments[0]);
+    }
+  }
+  let list = c.lists.list(arguments);
+  let key = key3(CACHED_ALIAS_INSTANCE, symbol, list, name);
+  let known = c.cache.get(key);
+  if known.exists() {
+    return known;
+  }
+  let parameters = c.declared.get(symbol).parameters;
+  let is_javascript = c.tree.has_flag(c.symbols.value_declaration(symbol), NODE_JAVASCRIPT_FILE);
+  let all = fill_type_arguments(c, arguments, &c.lists.elements(parameters), is_javascript);
+  let targets = c.lists.list(&all);
+  let mapper = type_mapper(c, parameters, targets);
+  let made = instantiate_type_as(c, declared, mapper, name);
+  c.cache.put(key, made);
+  return made;
+}
+
+fn is_text_alias(c: &mut Checker, word: Name) -> bool {
+  return word == name_of(c, "Uppercase") || word == name_of(c, "Lowercase") || word == name_of(c, "Capitalize") || word == name_of(c, "Uncapitalize");
+}
+
+// Enums.
+
+/// The type of an enum: the union of its members.
+fn declared_type_of_enum(c: &mut Checker, symbol: Symbol) -> Type {
+  let known = c.declared.get(symbol).declared;
+  if known.exists() {
+    return known;
+  }
+  let mut types = Vec<Type>::new();
+  for node in c.symbols.all_declarations(symbol) {
+    if !c.tree.is(node, SyntaxKind::EnumDeclaration) {
+      continue;
+    }
+    let members = c.tree.members(node);
+    for i in 0..c.tree.count(members) {
+      let member = c.tree.item(members, i);
+      if has_computed_name(&c.tree, member) {
+        continue;
+      }
+      let member_symbol = symbol_of(c, member);
+      let t = match value_of_member(c, member).value {
+        ConstantValue::Number(number) => {
+          enum_literal_type(c, LiteralValue::Number(number), symbol, member_symbol)
+        },
+        ConstantValue::Text(text) => {
+          enum_literal_type(c, LiteralValue::Text(text), symbol, member_symbol)
+        },
+        ConstantValue::Unknown => {
+          computed_enum_type(c, member_symbol)
+        }
+      };
+      let fresh = fresh_type(c, t);
+      c.declared.edit(member_symbol).set_declared(fresh);
+      types.push(t);
+    }
+  }
+  let made = if types.is_empty() {
+    computed_enum_type(c, symbol)
+  } else {
+    let name = alias_of(c, symbol, TypeList::none());
+    union_with(c, &types, REDUCE_LITERALS, name, Type::none())
+  };
+  if c.types.is(made, TYPE_UNION) {
+    c.types.add_flags(made, TYPE_ENUM_LITERAL);
+    c.types.set_symbol(made, symbol);
+  }
+  c.declared.edit(symbol).set_declared(made);
+  return made;
+}
+
+// The type of a member whose value is only known when the program runs.
+fn computed_enum_type(c: &mut Checker, symbol: Symbol) -> Type {
+  let regular = c.types.add_literal(TYPE_ENUM, symbol, LiteralValue::Computed, Type::none());
+  let fresh = c.types.add_literal(TYPE_ENUM, symbol, LiteralValue::Computed, regular);
+  let regular_literal = c.types.edit_literal(regular);
+  regular_literal.fresh = fresh;
+  c.types.edit_literal(fresh).fresh = fresh;
+  return regular;
+}
+
+/// The type of a member of an enum.
+pub fn declared_type_of_enum_member(c: &mut Checker, symbol: Symbol) -> Type {
+  let known = c.declared.get(symbol).declared;
+  if known.exists() {
+    return known;
+  }
+  let parent = parent_symbol(c, symbol);
+  let whole = declared_type_of_enum(c, parent);
+  let found = c.declared.get(symbol).declared;
+  if found.exists() {
+    return found;
+  }
+  c.declared.edit(symbol).set_declared(whole);
+  return whole;
+}
+
+extern impl Evaluation for Checker {
+  fn names(self: &mut Checker) -> &mut Names {
+    return &mut self.names;
+  }
+
+  fn enum_values(self: &mut Checker) -> &mut EnumValues {
+    return &mut self.enum_values;
+  }
+
+  fn value_symbol(self: &mut Checker, expression: Node) -> Symbol {
+    if !is_entity_name(&self.tree, expression) {
+      return Symbol::none();
+    }
+    let found = find_entity_name(self, expression, SYMBOL_VALUE, true, false, Node::none());
+    return if found == self.unknown_symbol { Symbol::none() } else { found };
+  }
+
+  fn is_from_library(self: &mut Checker, symbol: Symbol, name: Name) -> bool {
+    let globals = self.globals;
+    return symbol == symbol_in(self, globals, name, SYMBOL_VALUE);
+  }
+
+  fn is_same_file(self: &Checker, a: Node, b: Node) -> bool {
+    return file_of(self, a) == file_of(self, b);
+  }
+}

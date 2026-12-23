@@ -1,0 +1,326 @@
+// References to generic types, such as `Array<string>`: a target with type arguments.
+//
+// Two references with the same target and the same type arguments are the same type. The type arguments
+// of a deferred reference are only looked up when they are asked for, because a type alias can use
+// itself in them: `type Json = string | Json[]`.
+import std::vec;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::instantiate;
+import tsvx::checking::mappers;
+import tsvx::checking::relations;
+import tsvx::checking::resolutions;
+import tsvx::checking::type_nodes;
+import tsvx::checking::type_text;
+import tsvx::checking::unions;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::kind;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::numbered;
+import tsvx::syntax::tree;
+import tsvx::types::cache;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+
+/// The reference to `target` with the type arguments.
+pub fn type_reference(c: &mut Checker, target: Type, arguments: &Vec<Type>) -> Type {
+  return type_reference_with(c, target, arguments, OBJECT_NONE);
+}
+
+/// A reference that has more `OBJECT_..` flags, if it is a new one.
+pub fn type_reference_with(
+  c: &mut Checker,
+  target: Type,
+  arguments: &Vec<Type>,
+  object_flags: i32
+) -> Type {
+  let list = c.lists.list(arguments);
+  let key = key2(CACHED_REFERENCE, target, list);
+  let known = c.cache.get(key);
+  if known.exists() {
+    return known;
+  }
+  let flags = OBJECT_REFERENCE | object_flags | propagating_flags(c, arguments, TYPE_NONE);
+  let made = c.types.add_object(flags, c.types.symbol(target));
+  let shape = c.types.edit_shape(made);
+  shape.target = target;
+  shape.arguments = list;
+  c.cache.put(key, made);
+  return made;
+}
+
+/// Remembers a generic type as the reference to itself with its own type parameters.
+pub fn note_own_reference(c: &mut Checker, target: Type, parameters: &Vec<Type>) -> void {
+  let list = c.lists.list(parameters);
+  let shape = c.types.edit_shape(target);
+  shape.target = target;
+  shape.arguments = list;
+  c.cache.put(key2(CACHED_REFERENCE, target, list), target);
+}
+
+/// The reference to a type of the library, or `{}` when the library does not have it.
+pub fn global_reference(c: &mut Checker, target: Type, argument: Type) -> Type {
+  let mut arguments = Vec<Type>::new();
+  arguments.push(argument);
+  return global_reference_with(c, target, &arguments);
+}
+
+pub fn global_reference_with(c: &mut Checker, target: Type, arguments: &Vec<Type>) -> Type {
+  if target == c.empty_generic_type {
+    return c.empty_object_type;
+  }
+  return type_reference(c, target, arguments);
+}
+
+/// A reference whose type arguments are those of `node`, changed by `mapper`.
+pub fn deferred_reference(
+  c: &mut Checker,
+  target: Type,
+  node: Node,
+  mapper: Mapper,
+  alias: TypeAlias
+) -> Type {
+  let mut name = alias;
+  if !alias.exists() {
+    name = alias_of_node(c, node);
+    if name.exists() && mapper.exists() {
+      let arguments = instantiate_types(c, c.types.alias_arguments(name), mapper);
+      name = alias_of(c, c.types.alias_symbol(name), arguments);
+    }
+  }
+  let made = c.types.add_object(OBJECT_REFERENCE, c.types.symbol(target));
+  c.types.set_alias(made, name);
+  let shape = c.types.edit_shape(made);
+  shape.target = target;
+  shape.mapper = mapper;
+  shape.node = node;
+  return made;
+}
+
+/// A new type that is the same reference.
+pub fn clone_reference(c: &mut Checker, source: Type) -> Type {
+  let old = c.types.shape(source);
+  let flags = c.types.object_flags(source) & !OBJECT_MEMBERS_RESOLVED;
+  let made = c.types.add_object(OBJECT_REFERENCE, c.types.symbol(source));
+  c.types.set_object_flags(made, flags);
+  let shape = c.types.edit_shape(made);
+  shape.target = old.target;
+  shape.arguments = old.arguments;
+  return made;
+}
+
+/// The type arguments of a reference, maybe with one more for `this`.
+pub fn type_arguments_of(c: &mut Checker, t: Type) -> TypeList {
+  let shape = c.types.shape(t);
+  if shape.arguments.exists() {
+    return shape.arguments;
+  }
+  if !start_resolving(c, t.number(), Question::TypeArguments) {
+    return error_arguments(c, t);
+  }
+  let found = arguments_of_node(c, shape.target, shape.node);
+  if end_resolving(c) {
+    if !c.types.shape(t).arguments.exists() {
+      let list = instantiate_types(c, found, shape.mapper);
+      c.types.edit_shape(t).arguments = list;
+    }
+    return c.types.shape(t).arguments;
+  }
+  if !c.types.shape(t).arguments.exists() {
+    let list = error_arguments(c, t);
+    c.types.edit_shape(t).arguments = list;
+  }
+  let node = if shape.node.exists() { shape.node } else { c.current_node };
+  let symbol = c.types.symbol(shape.target);
+  if symbol.exists() {
+    let text = symbol_text(c, symbol);
+    error1(c, node, Message::Type_arguments_for_0_circularly_reference_themselves, text);
+  } else {
+    error(c, node, Message::Tuple_type_arguments_circularly_reference_themselves);
+  }
+  return c.types.shape(t).arguments;
+}
+
+fn error_arguments(c: &mut Checker, t: Type) -> TypeList {
+  let mut errors = Vec<Type>::new();
+  for _i in 0..arity_of(c, t) {
+    errors.push(c.error_type);
+  }
+  return c.lists.list(&errors);
+}
+
+fn arguments_of_node(c: &mut Checker, target: Type, node: Node) -> TypeList {
+  let mut arguments = Vec<Type>::new();
+  match c.tree.kind(node) {
+    SyntaxKind::TypeReference => {
+      let parameters = local_parameters(c, target);
+      arguments = outer_parameters(c, target);
+      let own = filled_type_arguments(c, node, &parameters);
+      for t in own.iter() {
+        arguments.push(*t);
+      }
+    },
+    SyntaxKind::ArrayType => {
+      arguments.push(type_from_node(c, c.tree.element_type(node)));
+    },
+    SyntaxKind::TupleType => {
+      arguments = types_of_nodes(c, c.tree.elements(node));
+    },
+    _ => {
+    }
+  }
+  return c.lists.list(&arguments);
+}
+
+// Type parameters of a class or an interface.
+
+/// The type parameters of the code around a class or an interface.
+pub fn outer_parameters(c: &Checker, t: Type) -> Vec<Type> {
+  let interface = c.types.interface(t);
+  let mut parameters = c.lists.elements(interface.all_parameters);
+  parameters.truncate(interface.outer_count);
+  return parameters;
+}
+
+/// The type parameters that a class or an interface itself has.
+pub fn local_parameters(c: &Checker, t: Type) -> Vec<Type> {
+  let interface = c.types.interface(t);
+  let mut parameters = Vec<Type>::new();
+  for i in interface.outer_count..c.lists.count(interface.all_parameters) - 1 {
+    parameters.push(c.lists.at(interface.all_parameters, i));
+  }
+  return parameters;
+}
+
+/// All type parameters of a class or an interface but `this`.
+pub fn parameters_of(c: &Checker, t: Type) -> Vec<Type> {
+  let mut parameters = c.lists.elements(c.types.interface(t).all_parameters);
+  parameters.pop();
+  return parameters;
+}
+
+// Type arguments.
+
+/// The types of the type arguments of a node.
+pub fn written_type_arguments(c: &mut Checker, node: Node) -> Vec<Type> {
+  return types_of_nodes(c, c.tree.type_arguments(node));
+}
+
+/// The types of a list of type nodes.
+pub fn types_of_nodes(c: &mut Checker, list: NodeList) -> Vec<Type> {
+  let mut types = Vec<Type>::new();
+  for i in 0..c.tree.count(list) {
+    let node = c.tree.item(list, i);
+    types.push(type_from_node(c, node));
+  }
+  return types;
+}
+
+/// The type arguments of a node, with the defaults of those that are not there.
+pub fn filled_type_arguments(c: &mut Checker, node: Node, parameters: &Vec<Type>) -> Vec<Type> {
+  let arguments = written_type_arguments(c, node);
+  let is_javascript = c.tree.has_flag(node, NODE_JAVASCRIPT_FILE);
+  return fill_type_arguments(c, &arguments, parameters, is_javascript);
+}
+
+/// How many type arguments must be there, because the parameters have no default.
+pub fn least_argument_count(c: &Checker, parameters: &Vec<Type>) -> i32 {
+  let mut count = 0;
+  for i in 0..parameters.len() {
+    if !default_node(c, parameters[i]).exists() {
+      count = i + 1;
+    }
+  }
+  return count;
+}
+
+/// The type arguments with the defaults of those that are not there. In JavaScript nobody can write
+/// type arguments, so `any` stands for what has no default.
+pub fn fill_type_arguments(
+  c: &mut Checker,
+  arguments: &Vec<Type>,
+  parameters: &Vec<Type>,
+  is_javascript: bool
+) -> Vec<Type> {
+  let mut filled = Vec<Type>::with_capacity(parameters.len());
+  for i in 0..arguments.len() {
+    filled.push(arguments[i]);
+  }
+  for _i in arguments.len()..parameters.len() {
+    filled.push(c.error_type);
+  }
+  if parameters.is_empty() {
+    filled.clear();
+  }
+  let fallback = if is_javascript { c.any_type } else { c.unknown_type };
+  for i in arguments.len()..parameters.len() {
+    let mut default = default_of_type_parameter(c, parameters[i]);
+    if is_javascript && default.exists() && says_nothing(c, default) {
+      default = c.any_type;
+    }
+    if default.exists() {
+      let sources = c.lists.list(parameters);
+      let targets = c.lists.list(&filled);
+      let mapper = type_mapper(c, sources, targets);
+      filled[i] = instantiate_type(c, default, mapper);
+    } else {
+      filled[i] = fallback;
+    }
+  }
+  return filled;
+}
+
+fn says_nothing(c: &mut Checker, t: Type) -> bool {
+  let unknown = c.unknown_type;
+  let empty = c.empty_object_type;
+  return is_type_identical_to(c, t, unknown) || is_type_identical_to(c, t, empty);
+}
+
+/// The node of the default of a type parameter, or none.
+pub fn default_node(c: &Checker, t: Type) -> Node {
+  for node in c.symbols.declarations(c.types.symbol(t)) {
+    if c.tree.is(node, SyntaxKind::TypeParameter) && c.tree.default_type(node).exists() {
+      return c.tree.default_type(node);
+    }
+  }
+  return Node::none();
+}
+
+/// The default of a type parameter, or none.
+pub fn default_of_type_parameter(c: &mut Checker, t: Type) -> Type {
+  if !c.types.is(t, TYPE_TYPE_PARAMETER) {
+    return Type::none();
+  }
+  let default = resolved_default(c, t);
+  let is_known = default != c.no_constraint_type && default != c.circular_constraint_type;
+  return if is_known { default } else { Type::none() };
+}
+
+/// Whether the default of a type parameter does not depend on itself.
+pub fn has_fine_default(c: &mut Checker, t: Type) -> bool {
+  return resolved_default(c, t) != c.circular_constraint_type;
+}
+
+fn resolved_default(c: &mut Checker, t: Type) -> Type {
+  let parameter = c.types.parameter(t);
+  if parameter.default_type.exists() {
+    if parameter.default_type == c.resolving_default_type {
+      c.types.edit_parameter(t).default_type = c.circular_constraint_type;
+    }
+    return c.types.parameter(t).default_type;
+  }
+  if parameter.target.exists() {
+    let of_target = resolved_default(c, parameter.target);
+    let default = instantiate_type(c, of_target, parameter.mapper);
+    c.types.edit_parameter(t).default_type = default;
+    return default;
+  }
+  let parameter = c.types.edit_parameter(t);
+  parameter.default_type = c.resolving_default_type;
+  let node = default_node(c, t);
+  let default = if node.exists() { type_from_node(c, node) } else { c.no_constraint_type };
+  if c.types.parameter(t).default_type == c.resolving_default_type {
+    c.types.edit_parameter(t).default_type = default;
+  }
+  return c.types.parameter(t).default_type;
+}

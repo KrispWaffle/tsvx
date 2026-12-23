@@ -1,0 +1,317 @@
+// Literal types, such as `"a"`, `1` and `true`.
+//
+// The type of the expression `"a"` is fresh: a variable that gets it as its first value has the type
+// `string`. The type `"a"` that someone writes is the regular one, and it stays.
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::checker;
+import tsvx::checking::constraints;
+import tsvx::checking::declared_types;
+import tsvx::checking::each_type;
+import tsvx::checking::late_members;
+import tsvx::syntax::numbered;
+import tsvx::text::names;
+import tsvx::text::number;
+import tsvx::types::cache;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+import tsvx::types::types;
+
+/// The type `"text"`.
+pub fn string_literal_type(c: &mut Checker, text: Name) -> Type {
+  return literal_of(
+    c,
+    TYPE_STRING_LITERAL,
+    key1(CACHED_STRING, text),
+    LiteralValue::Text(text),
+    Symbol::none()
+  );
+}
+
+/// The text of a number as JavaScript shows it.
+pub fn number_name(c: &mut Checker, value: f64) -> Name {
+  let mut text = Vec<u8>::new();
+  push_number(&mut text, value);
+  return c.names.intern_all(&text);
+}
+
+pub fn number_literal_type(c: &mut Checker, value: f64) -> Type {
+  let text = number_name(c, value);
+  return literal_of(
+    c,
+    TYPE_NUMBER_LITERAL,
+    key1(CACHED_NUMBER, text),
+    LiteralValue::Number(value),
+    Symbol::none()
+  );
+}
+
+/// The type of a bigint with these digits, which have a `-` before them for a negative number.
+pub fn bigint_literal_type(c: &mut Checker, digits: Name) -> Type {
+  return literal_of(
+    c,
+    TYPE_BIGINT_LITERAL,
+    key1(CACHED_BIGINT, digits),
+    LiteralValue::Bigint(digits),
+    Symbol::none()
+  );
+}
+
+/// The type of an enum member. Members of one enum with the same value have the same type.
+pub fn enum_literal_type(
+  c: &mut Checker,
+  value: LiteralValue,
+  enum_symbol: Symbol,
+  member: Symbol
+) -> Type {
+  return match value {
+    LiteralValue::Text(text) => {
+      let key = key2(CACHED_STRING, text, enum_symbol);
+      literal_of(c, TYPE_ENUM_LITERAL | TYPE_STRING_LITERAL, key, value, member)
+    },
+    LiteralValue::Number(number) => {
+      let text = number_name(c, number);
+      let key = key2(CACHED_NUMBER, text, enum_symbol);
+      literal_of(c, TYPE_ENUM_LITERAL | TYPE_NUMBER_LITERAL, key, value, member)
+    },
+    _ => {
+      c.error_type
+    }
+  };
+}
+
+fn literal_of(c: &mut Checker, flags: i32, key: Key, value: LiteralValue, symbol: Symbol) -> Type {
+  let known = c.cache.get(key);
+  if known.exists() {
+    return known;
+  }
+  let made = c.types.add_literal(flags, symbol, value, Type::none());
+  c.cache.put(key, made);
+  return made;
+}
+
+/// The type of the plain literal with the value of an enum member, if it was used anywhere.
+pub fn literal_of_enum_literal(c: &mut Checker, t: Type) -> Type {
+  if !c.types.is(t, TYPE_ENUM_LITERAL) {
+    return Type::none();
+  }
+  if c.types.is(t, TYPE_STRING_LITERAL) {
+    return c.cache.get(key1(CACHED_STRING, c.types.literal(t).value.name()));
+  }
+  if c.types.is(t, TYPE_NUMBER_LITERAL) {
+    let text = number_name(c, c.types.literal(t).value.number());
+    return c.cache.get(key1(CACHED_NUMBER, text));
+  }
+  return Type::none();
+}
+
+/// The type that stays the same when a variable gets it, for a literal type or a union of them.
+pub fn regular_type(c: &mut Checker, t: Type) -> Type {
+  if c.types.is(t, TYPE_FRESHABLE) {
+    return c.types.literal(t).regular;
+  }
+  if c.types.is(t, TYPE_UNION) {
+    let known = c.types.union_of(t).regular;
+    if known.exists() {
+      return known;
+    }
+    let made = map_type(c, t, |k: &mut Checker, part: Type| regular_type(k, part));
+    c.types.edit_union(t).regular = made;
+    return made;
+  }
+  return t;
+}
+
+/// The type of a literal expression with this type.
+pub fn fresh_type(c: &mut Checker, t: Type) -> Type {
+  if !c.types.is(t, TYPE_FRESHABLE) {
+    return t;
+  }
+  let known = c.types.literal(t);
+  if known.fresh.exists() {
+    return known.fresh;
+  }
+  let made = c.types.add_literal(c.types.flags(t), c.types.symbol(t), known.value, t);
+  let literal = c.types.edit_literal(made);
+  literal.fresh = made;
+  c.types.edit_literal(t).fresh = made;
+  return made;
+}
+
+pub fn is_fresh(c: &Checker, t: Type) -> bool {
+  return c.types.is(t, TYPE_FRESHABLE) && c.types.literal(t).fresh == t;
+}
+
+/// Whether a type has only one value.
+pub fn is_unit_type(c: &Checker, t: Type) -> bool {
+  return c.types.is(t, TYPE_UNIT);
+}
+
+/// Whether a type is made of literal types only.
+pub fn is_literal_type(c: &Checker, t: Type) -> bool {
+  if c.types.is(t, TYPE_BOOLEAN) {
+    return true;
+  }
+  if !c.types.is(t, TYPE_UNION) {
+    return is_unit_type(c, t);
+  }
+  if c.types.is(t, TYPE_ENUM_LITERAL) {
+    return true;
+  }
+  for part in parts_of(c, t).iter() {
+    if !is_unit_type(c, *part) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/// Whether a type has only one value, or is that together with something else.
+pub fn is_unit_like_type(c: &mut Checker, t: Type) -> bool {
+  let known = base_constraint_or_type(c, t);
+  return is_unit_type(c, unit_type_in(c, known));
+}
+
+/// The part of an intersection that has only one value, or the type itself.
+pub fn unit_type_in(c: &Checker, t: Type) -> Type {
+  if c.types.is(t, TYPE_INTERSECTION) {
+    for part in c.lists.elements(c.types.types_of(t)).iter() {
+      if is_unit_type(c, *part) {
+        return *part;
+      }
+    }
+  }
+  return t;
+}
+
+/// The type `string` for `"a"`, and likewise for the other literal types.
+pub fn base_type_of_literal(c: &mut Checker, t: Type) -> Type {
+  let flags = c.types.flags(t);
+  if flags & TYPE_ENUM_LIKE != 0 {
+    return enum_of_member(c, t);
+  }
+  if flags & TYPE_NUMBER_LITERAL != 0 {
+    return c.number_type;
+  }
+  if flags & TYPE_UNION == 0 {
+    return base_of_plain_literal(c, t);
+  }
+  let key = key1(CACHED_LITERAL_BASE, t);
+  if c.cache.has(key) {
+    return c.cache.get(key);
+  }
+  let made = map_type(c, t, |k: &mut Checker, part: Type| base_type_of_literal(k, part));
+  c.cache.put(key, made);
+  return made;
+}
+
+/// Like `base_type_of_literal`, but the members of an enum are numbers and strings.
+pub fn compared_base_type(c: &mut Checker, t: Type) -> Type {
+  let flags = c.types.flags(t);
+  if flags & (TYPE_NUMBER_LITERAL | TYPE_ENUM) != 0 {
+    return c.number_type;
+  }
+  if flags & TYPE_UNION != 0 {
+    return map_type(c, t, |k: &mut Checker, part: Type| compared_base_type(k, part));
+  }
+  return base_of_plain_literal(c, t);
+}
+
+fn base_of_plain_literal(c: &Checker, t: Type) -> Type {
+  let flags = c.types.flags(t);
+  if flags & (TYPE_STRING_LITERAL | TYPE_TEMPLATE_LITERAL | TYPE_STRING_MAPPING) != 0 {
+    return c.string_type;
+  }
+  if flags & TYPE_BIGINT_LITERAL != 0 {
+    return c.bigint_type;
+  }
+  return if flags & TYPE_BOOLEAN_LITERAL != 0 { c.boolean_type } else { t };
+}
+
+/// The enum that the type of an enum member belongs to.
+pub fn enum_of_member(c: &mut Checker, t: Type) -> Type {
+  let symbol = c.types.symbol(t);
+  if c.types.is(t, TYPE_ENUM_LIKE) && c.symbols.has_flag(symbol, SYMBOL_ENUM_MEMBER) {
+    let parent = parent_symbol(c, symbol);
+    return declared_type_of_symbol(c, parent);
+  }
+  return t;
+}
+
+/// The type of a variable that starts with a value of a fresh literal type.
+pub fn widened_literal_type(c: &mut Checker, t: Type) -> Type {
+  if is_fresh(c, t) {
+    return base_type_of_literal(c, t);
+  }
+  if c.types.is(t, TYPE_UNION) {
+    return map_type(c, t, |k: &mut Checker, part: Type| widened_literal_type(k, part));
+  }
+  return t;
+}
+
+/// `symbol` for a `unique symbol`.
+pub fn widened_unique_symbol(c: &mut Checker, t: Type) -> Type {
+  if c.types.is(t, TYPE_UNIQUE_SYMBOL) {
+    return c.symbol_type;
+  }
+  if c.types.is(t, TYPE_UNION) {
+    return map_type(c, t, |k: &mut Checker, part: Type| widened_unique_symbol(k, part));
+  }
+  return t;
+}
+
+/// The type of a value where `context` is expected. It keeps literal types only if that has some.
+pub fn widened_for_context(c: &mut Checker, t: Type, context: Type) -> Type {
+  if is_literal_of_context(c, t, context) {
+    return regular_type(c, t);
+  }
+  let literal = widened_literal_type(c, t);
+  let widened = widened_unique_symbol(c, literal);
+  return regular_type(c, widened);
+}
+
+/// Whether a value of the literal type `t` should keep that type where `context` is expected.
+pub fn is_literal_of_context(c: &mut Checker, t: Type, context: Type) -> bool {
+  let flags = c.types.flags(context);
+  if flags & TYPE_UNION_OR_INTERSECTION != 0 {
+    for part in c.lists.elements(c.types.types_of(context)).iter() {
+      if is_literal_of_context(c, t, *part) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if flags & TYPE_INSTANTIABLE_NON_PRIMITIVE != 0 {
+    let known = base_constraint_of(c, context);
+    let constraint = if known.exists() { known } else { c.unknown_type };
+    return may_both_be(c, constraint, TYPE_STRING, t, TYPE_STRING_LITERAL) || may_both_be(c, constraint, TYPE_NUMBER, t, TYPE_NUMBER_LITERAL) || may_both_be(c, constraint, TYPE_BIGINT, t, TYPE_BIGINT_LITERAL) || may_both_be(c, constraint, TYPE_SYMBOL, t, TYPE_UNIQUE_SYMBOL) || is_literal_of_context(c, t, constraint);
+  }
+  let string_like = TYPE_STRING_LITERAL | TYPE_INDEX | TYPE_TEMPLATE_LITERAL | TYPE_STRING_MAPPING;
+  let mut wanted = 0;
+  if flags & string_like != 0 {
+    wanted |= TYPE_STRING_LITERAL;
+  }
+  wanted |= flags & (TYPE_NUMBER_LITERAL | TYPE_BIGINT_LITERAL | TYPE_BOOLEAN_LITERAL | TYPE_UNIQUE_SYMBOL);
+  return may_be(c, t, wanted);
+}
+
+fn may_both_be(c: &Checker, a: Type, a_flags: i32, b: Type, b_flags: i32) -> bool {
+  return may_be(c, a, a_flags) && may_be(c, b, b_flags);
+}
+
+/// Whether the type or one of its parts has one of the flags.
+pub fn may_be(c: &Checker, t: Type, flags: i32) -> bool {
+  if c.types.is(t, flags) {
+    return true;
+  }
+  if c.types.is(t, TYPE_UNION_OR_INTERSECTION) {
+    let list = c.types.types_of(t);
+    for i in 0..c.lists.count(list) {
+      if may_be(c, c.lists.at(list, i), flags) {
+        return true;
+      }
+    }
+  }
+  return false;
+}

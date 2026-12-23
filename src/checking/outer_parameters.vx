@@ -1,0 +1,217 @@
+// The type parameters that a piece of code can use because it is inside of what declares them.
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::checker;
+import tsvx::checking::compare_types;
+import tsvx::checking::declared_types;
+import tsvx::checking::instantiate;
+import tsvx::checking::late_members;
+import tsvx::checking::later;
+import tsvx::checking::signatures;
+import tsvx::checking::symbol_types;
+import tsvx::checking::type_names;
+import tsvx::checking::unions;
+import tsvx::syntax::kind;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::types::numbers;
+
+/// The type parameters of all code around `node`, from the outside to the inside. With `with_this` the
+/// type of `this` of a class is one of them.
+pub fn outer_type_parameters(c: &mut Checker, node: Node, with_this: bool) -> Vec<Type> {
+  let mut around = c.tree.parent(node);
+  while around.exists() && !can_have_type_parameters(c.tree.kind(around)) {
+    around = c.tree.parent(around);
+  }
+  if !around.exists() {
+    return Vec<Type>::new();
+  }
+  let mut parameters = outer_type_parameters(c, around, with_this);
+  let kind = c.tree.kind(around);
+  if is_function_value(kind) || is_object_method(&c.tree, around) {
+    let inferred = parameters_from_context(c, around);
+    if !c.lists.is_empty(inferred) {
+      for i in 0..c.lists.count(inferred) {
+        parameters.push(c.lists.at(inferred, i));
+      }
+      return parameters;
+    }
+  }
+  if kind == SyntaxKind::MappedType {
+    let own = declared_type_parameter(c, c.tree.type_parameter(around));
+    parameters.push(own);
+    return parameters;
+  }
+  if kind == SyntaxKind::ConditionalType {
+    let inferred = infer_type_parameters(c, around);
+    push_all_types(&mut parameters, &inferred);
+    return parameters;
+  }
+  add_type_parameters(c, &mut parameters, c.tree.type_parameters(around));
+  if with_this && (is_class(kind) || kind == SyntaxKind::InterfaceDeclaration) {
+    let symbol = symbol_of(c, around);
+    let class = declared_class_or_interface(c, symbol);
+    let this_type = this_type_of(c, class);
+    if this_type.exists() {
+      parameters.push(this_type);
+    }
+  }
+  return parameters;
+}
+
+fn can_have_type_parameters(kind: SyntaxKind) -> bool {
+  return match kind {
+    SyntaxKind::InterfaceDeclaration => {
+      true
+    },
+    SyntaxKind::CallSignature => {
+      true
+    },
+    SyntaxKind::ConstructSignature => {
+      true
+    },
+    SyntaxKind::MethodSignature => {
+      true
+    },
+    SyntaxKind::FunctionType => {
+      true
+    },
+    SyntaxKind::ConstructorType => {
+      true
+    },
+    SyntaxKind::FunctionDeclaration => {
+      true
+    },
+    SyntaxKind::MethodDeclaration => {
+      true
+    },
+    SyntaxKind::MappedType => {
+      true
+    },
+    SyntaxKind::ConditionalType => {
+      true
+    },
+    _ => {
+      is_class(kind) || is_function_value(kind) || is_type_alias(kind)
+    }
+  };
+}
+
+/// Whether the node is a method in an object literal.
+pub fn is_object_method(tree: &Tree, node: Node) -> bool {
+  return tree.is(node, SyntaxKind::MethodDeclaration) && tree.is(tree.parent(node), SyntaxKind::ObjectLiteralExpression);
+}
+
+// A function without types for its parameters gets them, and type parameters, from the place where it
+// is used.
+fn parameters_from_context(c: &mut Checker, node: Node) -> TypeList {
+  if !is_context_sensitive(c, node) {
+    return TypeList::none();
+  }
+  let symbol = symbol_of(c, node);
+  let t = type_of_symbol(c, symbol);
+  let calls = signatures_of_type(c, t, false);
+  if c.signature_lists.is_empty(calls) {
+    return TypeList::none();
+  }
+  return c.types.signature(c.signature_lists.at(calls, 0)).type_parameters;
+}
+
+/// The types of what comes after `infer` in a conditional type.
+pub fn infer_type_parameters(c: &mut Checker, node: Node) -> Vec<Type> {
+  let mut parameters = Vec<Type>::new();
+  let locals = c.symbols.bindings(c.nodes.locals(node));
+  for i in 0..locals.len() {
+    let symbol = locals[i].symbol;
+    if c.symbols.has_flag(symbol, SYMBOL_TYPE_PARAMETER) {
+      parameters.push(declared_type_of_symbol(c, symbol));
+    }
+  }
+  sort_types(c, &mut parameters);
+  return parameters;
+}
+
+/// The type of a declared type parameter.
+pub fn declared_type_parameter(c: &mut Checker, node: Node) -> Type {
+  let symbol = symbol_of(c, node);
+  return declared_type_of_parameter(c, symbol);
+}
+
+/// Adds the declared type parameters that are not in the list yet.
+pub fn add_type_parameters(c: &mut Checker, parameters: &mut Vec<Type>, list: NodeList) -> void {
+  for i in 0..c.tree.count(list) {
+    let node = c.tree.item(list, i);
+    let t = declared_type_parameter(c, node);
+    if index_of(parameters, t) < 0 {
+      parameters.push(t);
+    }
+  }
+}
+
+pub fn push_all_types(types: &mut Vec<Type>, more: &Vec<Type>) -> void {
+  for t in more.iter() {
+    types.push(*t);
+  }
+}
+
+/// The type parameters of the code around a class or an interface.
+pub fn outer_parameters_of_class(c: &mut Checker, symbol: Symbol) -> Vec<Type> {
+  let node = class_or_interface_declaration(c, symbol);
+  return outer_type_parameters(c, node, false);
+}
+
+fn class_or_interface_declaration(c: &Checker, symbol: Symbol) -> Node {
+  if c.symbols.has_flag(symbol, SYMBOL_CLASS | SYMBOL_FUNCTION) {
+    return c.symbols.value_declaration(symbol);
+  }
+  for node in c.symbols.declarations(symbol) {
+    if c.tree.is(node, SyntaxKind::InterfaceDeclaration) {
+      return node;
+    }
+    let is_variable = c.tree.is(node, SyntaxKind::VariableDeclaration);
+    if is_variable && is_function_value(c.tree.kind(c.tree.initializer(node))) {
+      return node;
+    }
+  }
+  return Node::none();
+}
+
+/// The type parameters that all declarations of a class, an interface or a type alias have.
+pub fn own_type_parameters(c: &mut Checker, symbol: Symbol) -> Vec<Type> {
+  let mut parameters = Vec<Type>::new();
+  let nodes = c.symbols.all_declarations(symbol);
+  for i in 0..nodes.len() {
+    let kind = c.tree.kind(nodes[i]);
+    if kind == SyntaxKind::InterfaceDeclaration || is_class(kind) || is_type_alias(kind) {
+      add_type_parameters(c, &mut parameters, c.tree.type_parameters(nodes[i]));
+    }
+  }
+  return parameters;
+}
+
+/// Whether the code is in a conditional type that is done for each type of a union. With a symbol, only
+/// one that checks this type parameter counts.
+pub fn is_in_distributive_context(c: &mut Checker, node: Node, symbol: Symbol) -> bool {
+  let mut current = node;
+  while current.exists() && !is_statement(c.tree.kind(current)) {
+    if c.tree.is(current, SyntaxKind::ConditionalType) {
+      let checked = c.tree.check_type(current);
+      if is_plain_type_name(&c.tree, checked) {
+        let found = symbol_of_type_reference(c, checked);
+        let is_parameter = c.symbols.has_flag(found, SYMBOL_TYPE_PARAMETER);
+        if is_parameter && (!symbol.exists() || found == symbol) {
+          return true;
+        }
+      }
+    }
+    current = c.tree.parent(current);
+  }
+  return false;
+}
+
+/// Whether the node is a type that is only one word, such as `T`.
+pub fn is_plain_type_name(tree: &Tree, node: Node) -> bool {
+  let is_word = tree.is(tree.type_name(node), SyntaxKind::Identifier);
+  return tree.is(node, SyntaxKind::TypeReference) && is_word && !tree.type_arguments(node).exists();
+}

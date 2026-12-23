@@ -1,0 +1,173 @@
+// Does something with each type of a union.
+//
+// The functions that say what to do are closures. They get the checker as an argument, because it can
+// only be borrowed by one of them at a time.
+import std::vec;
+import tsvx::checking::checker;
+import tsvx::checking::compare_types;
+import tsvx::checking::unions;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+
+/// The types of a union, or only the type itself.
+pub fn parts_of(c: &Checker, t: Type) -> Vec<Type> {
+  if c.types.is(t, TYPE_UNION) {
+    return c.lists.elements(c.types.types_of(t));
+  }
+  let mut parts = Vec<Type>::new();
+  parts.push(t);
+  return parts;
+}
+
+/// The types of a union or an intersection, or only the type itself.
+pub fn members_of(c: &Checker, t: Type) -> Vec<Type> {
+  if c.types.is(t, TYPE_INTERSECTION) {
+    return c.lists.elements(c.types.types_of(t));
+  }
+  return parts_of(c, t);
+}
+
+/// Whether `f` holds for all types of a union.
+pub fn every_type(c: &mut Checker, t: Type, f: Closure2<&mut Checker, Type, bool>) -> bool {
+  let call = f.func;
+  for part in parts_of(c, t).iter() {
+    if !call(f.env, c, *part) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/// Whether `f` holds for one of the types of a union.
+pub fn some_type(c: &mut Checker, t: Type, f: Closure2<&mut Checker, Type, bool>) -> bool {
+  let call = f.func;
+  for part in parts_of(c, t).iter() {
+    if call(f.env, c, *part) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// The union of what `f` gives for each type of a union. It leaves out a none, and is none itself when
+/// nothing is left.
+pub fn map_type(c: &mut Checker, t: Type, f: Closure2<&mut Checker, Type, Type>) -> Type {
+  return map_type_with(c, t, f, REDUCE_LITERALS);
+}
+
+/// Like `map_type`, with one of the `REDUCE_..` numbers for the new union.
+pub fn map_type_with(
+  c: &mut Checker,
+  t: Type,
+  f: Closure2<&mut Checker, Type, Type>,
+  reduction: i32
+) -> Type {
+  if c.types.is(t, TYPE_NEVER) {
+    return t;
+  }
+  let call = f.func;
+  if !c.types.is(t, TYPE_UNION) {
+    return call(f.env, c, t);
+  }
+  let union = c.types.union_of(t);
+  let is_of_unions = union.origin.exists() && c.types.is(union.origin, TYPE_UNION);
+  let list = if is_of_unions { c.types.types_of(union.origin) } else { union.types };
+  let mut mapped = Vec<Type>::new();
+  let mut is_changed = false;
+  for i in 0..c.lists.count(list) {
+    let part = c.lists.at(list, i);
+    let new_part = if c.types.is(part, TYPE_UNION) {
+      map_type_with(c, part, f, reduction)
+    } else {
+      call(f.env, c, part)
+    };
+    is_changed = is_changed || new_part != part;
+    if new_part.exists() {
+      mapped.push(new_part);
+    }
+  }
+  if !is_changed {
+    return t;
+  }
+  if mapped.is_empty() {
+    return Type::none();
+  }
+  return union_with(c, &mapped, reduction, TypeAlias::none(), Type::none());
+}
+
+/// The union of what `f` gives for each type of a union, under the name of an alias.
+pub fn map_type_as(
+  c: &mut Checker,
+  t: Type,
+  f: Closure2<&mut Checker, Type, Type>,
+  alias: TypeAlias
+) -> Type {
+  if !c.types.is(t, TYPE_UNION) || !alias.exists() {
+    return map_type(c, t, f);
+  }
+  let call = f.func;
+  let mut mapped = Vec<Type>::new();
+  for part in parts_of(c, t).iter() {
+    mapped.push(call(f.env, c, *part));
+  }
+  return union_with(c, &mapped, REDUCE_LITERALS, alias, Type::none());
+}
+
+/// The types of a union for which `f` holds.
+pub fn filter_type(c: &mut Checker, t: Type, f: Closure2<&mut Checker, Type, bool>) -> Type {
+  let call = f.func;
+  if !c.types.is(t, TYPE_UNION) {
+    let stays = c.types.is(t, TYPE_NEVER) || call(f.env, c, t);
+    return if stays { t } else { c.never_type };
+  }
+  let parts = parts_of(c, t);
+  let mut kept = Vec<Type>::new();
+  for part in parts.iter() {
+    if call(f.env, c, *part) {
+      kept.push(*part);
+    }
+  }
+  if kept.len() == parts.len() {
+    return t;
+  }
+  let origin = c.types.union_of(t).origin;
+  let mut new_origin = Type::none();
+  if origin.exists() && c.types.is(origin, TYPE_UNION) {
+    let origin_parts = c.lists.elements(c.types.types_of(origin));
+    let mut kept_origins = Vec<Type>::new();
+    for part in origin_parts.iter() {
+      if c.types.is(*part, TYPE_UNION) || call(f.env, c, *part) {
+        kept_origins.push(*part);
+      }
+    }
+    // Only if nothing was taken out of a named union is the rest still made of them.
+    if origin_parts.len() - kept_origins.len() == parts.len() - kept.len() {
+      if kept_origins.len() == 1 {
+        return kept_origins[0];
+      }
+      let list = c.lists.list(&kept_origins);
+      new_origin = c.types.add_union(TYPE_UNION, OBJECT_NONE, list);
+    }
+  }
+  let flags = c.types.object_flags(t) & (OBJECT_PRIMITIVE_UNION | OBJECT_CONTAINS_INTERSECTIONS);
+  return union_of_sorted(c, &kept, flags, TypeAlias::none(), new_origin);
+}
+
+/// The union without one of its types.
+pub fn remove_type(c: &mut Checker, t: Type, removed: Type) -> Type {
+  if !c.types.is(t, TYPE_UNION) {
+    return if t == removed { c.never_type } else { t };
+  }
+  if !has_type(c, &parts_of(c, t), removed) {
+    return t;
+  }
+  return filter_type(c, t, |_k: &mut Checker, part: Type| part != removed);
+}
+
+/// How many types a union has. `never` has none.
+pub fn count_types(c: &Checker, t: Type) -> i32 {
+  if c.types.is(t, TYPE_UNION) {
+    return c.lists.count(c.types.types_of(t));
+  }
+  return if c.types.is(t, TYPE_NEVER) { 0 } else { 1 };
+}

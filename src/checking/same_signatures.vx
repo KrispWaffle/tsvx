@@ -1,0 +1,393 @@
+// Finds signatures that say the same, and puts signatures that do not say the same together.
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::arrays;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::combined_properties;
+import tsvx::checking::constraints;
+import tsvx::checking::instantiate;
+import tsvx::checking::intersections;
+import tsvx::checking::mappers;
+import tsvx::checking::merge_symbols;
+import tsvx::checking::parameters;
+import tsvx::checking::relations;
+import tsvx::checking::signature_instances;
+import tsvx::checking::signatures;
+import tsvx::checking::symbol_instances;
+import tsvx::checking::symbol_types;
+import tsvx::checking::type_references;
+import tsvx::checking::unions;
+import tsvx::text::bytes;
+import tsvx::text::names;
+import tsvx::text::number;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+import tsvx::types::relation;
+import tsvx::types::types;
+
+/// The parameters, `this` and the result must be the same.
+pub const MATCH_ALL : i32 = 0;
+/// The results can be different.
+pub const MATCH_WITHOUT_RESULT : i32 = 1;
+/// The types of `this` can be different.
+pub const MATCH_WITHOUT_THIS : i32 = 2;
+/// It is enough that the first can be called wherever the second can be called.
+pub const MATCH_PARTIAL : i32 = 4;
+
+/// Whether two signatures say the same.
+pub fn are_same_signatures(
+  c: &mut Checker,
+  source: Signature,
+  target: Signature,
+  how: i32
+) -> bool {
+  if source == target {
+    return true;
+  }
+  if !has_same_counts(c, source, target, how & MATCH_PARTIAL != 0) {
+    return false;
+  }
+  let sources = type_parameters_of(c, source);
+  let targets = type_parameters_of(c, target);
+  if sources.len() != targets.len() {
+    return false;
+  }
+  let mut own = source;
+  if !targets.is_empty() {
+    let from = c.lists.list(&sources);
+    let to = c.lists.list(&targets);
+    let mapper = type_mapper(c, from, to);
+    for i in 0..targets.len() {
+      if sources[i] != targets[i] && !are_same_parameters(c, sources[i], targets[i], mapper, how) {
+        return false;
+      }
+    }
+    own = instantiate_signature_with(c, source, mapper, true);
+  }
+  if how & MATCH_WITHOUT_THIS == 0 {
+    let source_this = this_type_of_signature(c, own);
+    let target_this = this_type_of_signature(c, target);
+    if source_this.exists() && target_this.exists() && !fits(c, source_this, target_this, how) {
+      return false;
+    }
+  }
+  for i in 0..parameter_count(c, target) {
+    let source_type = type_at(c, own, i);
+    let target_type = type_at(c, target, i);
+    if !fits(c, target_type, source_type, how) {
+      return false;
+    }
+  }
+  return how & MATCH_WITHOUT_RESULT != 0 || have_same_results(c, own, target, how);
+}
+
+fn fits(c: &mut Checker, source: Type, target: Type, how: i32) -> bool {
+  let relation = if how & MATCH_PARTIAL != 0 { Relation::Subtype } else { Relation::Identity };
+  return is_related_to(c, source, target, relation);
+}
+
+fn have_same_results(c: &mut Checker, source: Signature, target: Signature, how: i32) -> bool {
+  let first = predicate_of(c, source);
+  let second = predicate_of(c, target);
+  if !first.exists() && !second.exists() {
+    let source_result = return_type_of(c, source);
+    let target_result = return_type_of(c, target);
+    return fits(c, source_result, target_result, how);
+  }
+  if !first.exists() || !second.exists() || !are_same_kind(c, first, second) {
+    return false;
+  }
+  let source_type = c.types.predicate(first).is_type;
+  let target_type = c.types.predicate(second).is_type;
+  return source_type == target_type || source_type.exists() && target_type.exists() && fits(c, source_type, target_type, how);
+}
+
+fn are_same_parameters(
+  c: &mut Checker,
+  source: Type,
+  target: Type,
+  mapper: Mapper,
+  how: i32
+) -> bool {
+  let source_constraint = constraint_or_unknown(c, source);
+  let target_constraint = constraint_or_unknown(c, target);
+  let instance = instantiate_type(c, source_constraint, mapper);
+  if !fits(c, instance, target_constraint, how) {
+    return false;
+  }
+  let source_default = default_or_unknown(c, source);
+  let target_default = default_or_unknown(c, target);
+  let default_instance = instantiate_type(c, source_default, mapper);
+  return fits(c, default_instance, target_default, how);
+}
+
+fn default_or_unknown(c: &mut Checker, t: Type) -> Type {
+  let found = default_of_type_parameter(c, t);
+  return if found.exists() { found } else { c.unknown_type };
+}
+
+fn has_same_counts(
+  c: &mut Checker,
+  source: Signature,
+  target: Signature,
+  is_partial: bool
+) -> bool {
+  let source_least = least_arguments(c, source);
+  let target_least = least_arguments(c, target);
+  if is_partial && source_least <= target_least {
+    return true;
+  }
+  return source_least == target_least && parameter_count(c, source) == parameter_count(c, target) && takes_any_count(c, source) == takes_any_count(c, target);
+}
+
+/// Whether the type parameters of two signatures have the same constraints.
+pub fn have_same_type_parameters(c: &mut Checker, source: Signature, target: Signature) -> bool {
+  let sources = type_parameters_of(c, source);
+  let targets = type_parameters_of(c, target);
+  if sources.len() != targets.len() {
+    return false;
+  }
+  let from = c.lists.list(&targets);
+  let to = c.lists.list(&sources);
+  let mapper = type_mapper(c, from, to);
+  for i in 0..sources.len() {
+    if sources[i] == targets[i] {
+      continue;
+    }
+    let source_constraint = constraint_or_unknown(c, sources[i]);
+    let target_constraint = constraint_or_unknown(c, targets[i]);
+    let instance = instantiate_type(c, target_constraint, mapper);
+    if !is_type_identical_to(c, source_constraint, instance) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/// The first signature of the list that says the same as this one, or none.
+pub fn matching_signature(
+  c: &mut Checker,
+  signatures: &Vec<Signature>,
+  signature: Signature,
+  how: i32
+) -> Signature {
+  for i in 0..signatures.len() {
+    if are_same_signatures(c, signatures[i], signature, how) {
+      return signatures[i];
+    }
+  }
+  return Signature::none();
+}
+
+/// For each type of a union, the signature that says the same as this one, which comes from the type at
+/// `index`. Nothing if one of the types has none.
+pub fn matching_signatures(
+  c: &mut Checker,
+  lists: &Vec<SignatureList>,
+  signature: Signature,
+  index: i32
+) -> Vec<Signature> {
+  let mut found = Vec<Signature>::new();
+  if is_generic_signature(c, signature) {
+    if index > 0 {
+      return found;
+    }
+    for i in 1..lists.len() {
+      let others = c.signature_lists.elements(lists[i]);
+      if !matching_signature(c, &others, signature, MATCH_ALL).exists() {
+        return found;
+      }
+    }
+    found.push(signature);
+    return found;
+  }
+  for i in 0..lists.len() {
+    let mut same = signature;
+    if i != index {
+      let others = c.signature_lists.elements(lists[i]);
+      same = matching_signature(c, &others, signature, MATCH_WITHOUT_RESULT);
+      if !same.exists() {
+        same = matching_signature(c, &others, signature, MATCH_WITHOUT_RESULT | MATCH_PARTIAL);
+      }
+    }
+    if !same.exists() {
+      return Vec<Signature>::new();
+    }
+    let mut is_new = true;
+    for j in 0..found.len() {
+      is_new = is_new && found[j] != same;
+    }
+    if is_new {
+      found.push(same);
+    }
+  }
+  return found;
+}
+
+/// One signature for a call of a union, or an intersection, of two types that have these signatures. The
+/// arguments of the call must fit to both.
+pub fn joined_signature(
+  c: &mut Checker,
+  left: Signature,
+  right: Signature,
+  is_union: bool
+) -> Signature {
+  let first = c.types.signature(left);
+  let second = c.types.signature(right);
+  let mut mapper = Mapper::none();
+  if !c.lists.is_empty(first.type_parameters) && !c.lists.is_empty(second.type_parameters) {
+    mapper = type_mapper(c, second.type_parameters, first.type_parameters);
+  }
+  let mut made = no_signature();
+  let parameters = joined_parameters(c, left, right, mapper, is_union);
+  made.flags = (first.flags | second.flags) & SIGNATURE_PROPAGATING_FLAGS & !SIGNATURE_HAS_REST_PARAMETER;
+  if !parameters.is_empty() && made_flags(c, parameters[parameters.len() - 1]) & MADE_REST_PARAMETER != 0 {
+    made.flags |= SIGNATURE_HAS_REST_PARAMETER;
+  }
+  made.declaration = first.declaration;
+  made.type_parameters = if c.lists.is_empty(first.type_parameters) {
+    second.type_parameters
+  } else {
+    first.type_parameters
+  };
+  made.this_parameter = joined_this(c, first.this_parameter, second.this_parameter, mapper, is_union);
+  made.parameters = c.symbol_lists.list(&parameters);
+  made.min_count = if first.min_count > second.min_count {
+    first.min_count
+  } else {
+    second.min_count
+  };
+  let mut parts = Vec<Signature>::new();
+  if first.composite.exists() && first.is_of_union {
+    parts = c.signature_lists.elements(first.composite);
+  } else {
+    parts.push(left);
+  }
+  parts.push(right);
+  made.composite = c.signature_lists.list(&parts);
+  made.is_of_union = is_union;
+  let is_same_kind = first.composite.exists() && first.is_of_union == is_union && first.mapper.exists();
+  if is_same_kind {
+    made.mapper = if mapper.exists() {
+      combined_mapper(c, first.mapper, mapper)
+    } else {
+      first.mapper
+    };
+  } else {
+    made.mapper = mapper;
+  }
+  return c.types.add_signature(made);
+}
+
+fn joined_this(
+  c: &mut Checker,
+  left: Symbol,
+  right: Symbol,
+  mapper: Mapper,
+  is_union: bool
+) -> Symbol {
+  if !left.exists() {
+    return right;
+  }
+  if !right.exists() {
+    return left;
+  }
+  let first = type_of_symbol(c, left);
+  let second = type_of_symbol(c, right);
+  let instance = instantiate_type(c, second, mapper);
+  let t = combined_type(c, &both_types(first, instance), !is_union);
+  return symbol_with_type(c, left, t);
+}
+
+fn joined_parameters(
+  c: &mut Checker,
+  left: Signature,
+  right: Signature,
+  mapper: Mapper,
+  is_union: bool
+) -> Vec<Symbol> {
+  let left_count = parameter_count(c, left);
+  let right_count = parameter_count(c, right);
+  let is_left_longest = left_count >= right_count;
+  let longest = if is_left_longest { left } else { right };
+  let shorter = if is_left_longest { right } else { left };
+  let count = if is_left_longest { left_count } else { right_count };
+  let has_rest = takes_any_count(c, left) || takes_any_count(c, right);
+  let needs_rest = has_rest && !takes_any_count(c, longest);
+  let mut parameters = Vec<Symbol>::new();
+  for i in 0..count {
+    let mut first = type_at(c, longest, i);
+    let mut second = type_at_or_none(c, shorter, i);
+    if !second.exists() {
+      second = c.unknown_type;
+    }
+    if is_left_longest {
+      second = instantiate_type(c, second, mapper);
+    } else {
+      first = instantiate_type(c, first, mapper);
+    }
+    let t = combined_type(c, &both_types(first, second), !is_union);
+    let is_rest = has_rest && !needs_rest && i == count - 1;
+    let is_optional = i >= least_arguments(c, longest) && i >= least_arguments(c, shorter);
+    let left_name = if i < left_count { name_at(c, left, i) } else { Name::empty() };
+    let right_name = if i < right_count { name_at(c, right, i) } else { Name::empty() };
+    let name = joined_name(c, left_name, right_name, i);
+    if is_rest {
+      let array = array_type(c, t);
+      parameters.push(made_parameter(c, name, array, false, true));
+    } else {
+      parameters.push(made_parameter(c, name, t, is_optional, false));
+    }
+  }
+  if needs_rest {
+    let element = type_at(c, shorter, count);
+    let mut t = array_type(c, element);
+    if is_left_longest {
+      t = instantiate_type(c, t, mapper);
+    }
+    let name = name_of(c, "args");
+    parameters.push(made_parameter(c, name, t, false, true));
+  }
+  return parameters;
+}
+
+// The name of a parameter that stands for two others. If they have different names, it is `arg0` or so.
+fn joined_name(c: &mut Checker, left: Name, right: Name, index: i32) -> Name {
+  let empty = Name::empty();
+  if left != empty && (right == empty || left == right) {
+    return left;
+  }
+  if left == empty && right != empty {
+    return right;
+  }
+  let mut text = bytes_of("arg");
+  push_decimal(&mut text, index as u64, 1);
+  return c.names.intern_all(&text);
+}
+
+/// A new symbol for a parameter that is not written anywhere.
+pub fn made_parameter(
+  c: &mut Checker,
+  name: Name,
+  t: Type,
+  is_optional: bool,
+  is_rest: bool
+) -> Symbol {
+  let flags = SYMBOL_FUNCTION_SCOPED_VARIABLE | if is_optional {
+    SYMBOL_OPTIONAL
+  } else {
+    0
+  };
+  let made = if is_rest {
+    MADE_REST_PARAMETER
+  } else if is_optional {
+    MADE_OPTIONAL_PARAMETER
+  } else {
+    0
+  };
+  let symbol = new_symbol_with(c, flags, name, made);
+  c.values.edit(symbol).set_resolved(t);
+  return symbol;
+}

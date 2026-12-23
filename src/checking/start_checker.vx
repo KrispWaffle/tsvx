@@ -1,0 +1,419 @@
+// Makes the checker ready: its options, the types that every program has, and the names that all files
+// can see.
+import std::vec;
+import tsvx::binding::bound_file;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::arrays;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::global_types;
+import tsvx::checking::instantiate;
+import tsvx::checking::literals;
+import tsvx::checking::members;
+import tsvx::checking::merge_symbols;
+import tsvx::checking::module_names;
+import tsvx::checking::relations;
+import tsvx::checking::template_types;
+import tsvx::checking::unions;
+import tsvx::diagnostics::messages;
+import tsvx::options::compiler_options;
+import tsvx::options::option_table;
+import tsvx::program::program;
+import tsvx::syntax::declarations;
+import tsvx::syntax::kind;
+import tsvx::syntax::known_names;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::text::characters;
+import tsvx::text::names;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+import tsvx::types::types;
+
+/// A checker for a program.
+pub fn start_checker(program: Program) -> Checker {
+  let mut c = empty_checker(program);
+  read_options(&mut c);
+  make_symbols(&mut c);
+  make_word_types(&mut c);
+  make_unions_of_words(&mut c);
+  make_mappers(&mut c);
+  make_empty_types(&mut c);
+  make_signatures(&mut c);
+  put_globals_together(&mut c);
+  return c;
+}
+
+fn read_options(c: &mut Checker) -> void {
+  let options = c.options;
+  c.module_kind = options.module_kind();
+  c.resolution_kind = resolution_kind(&c.program.settings, c.module_kind);
+  c.target = options.target;
+  c.legacy_decorators = options.experimental_decorators;
+  c.emit_standard_class_fields = options.has_class_fields();
+  c.strict_null_checks = options.has_strict_null_checks();
+  c.strict_function_types = is_strict(c, OPTION_STRICT_FUNCTION_TYPES);
+  c.strict_bind_call_apply = is_strict(c, OPTION_STRICT_BIND_CALL_APPLY);
+  c.strict_property_initialization = is_strict(c, OPTION_STRICT_PROPERTY_INITIALIZATION);
+  c.strict_builtin_iterator_return = is_strict(c, OPTION_STRICT_BUILTIN_ITERATOR_RETURN);
+  c.no_implicit_any = is_strict(c, OPTION_NO_IMPLICIT_ANY);
+  c.no_implicit_this = is_strict(c, OPTION_NO_IMPLICIT_THIS);
+  c.use_unknown_in_catch_variables = is_strict(c, OPTION_USE_UNKNOWN_IN_CATCH_VARIABLES);
+  c.exact_optional_property_types = c.program.settings.is_on(OPTION_EXACT_OPTIONAL_PROPERTY_TYPES);
+  c.isolated_modules = options.has_isolated_modules();
+  c.no_unchecked_indexed_access = c.program.settings.is_on(OPTION_NO_UNCHECKED_INDEXED_ACCESS);
+}
+
+fn is_strict(c: &Checker, option: i32) -> bool {
+  return c.options.is_strict(c.program.settings.choice(option));
+}
+
+fn make_symbols(c: &mut Checker) -> void {
+  c.globals = c.symbols.add_scope();
+  c.pattern_additions = c.symbols.add_scope();
+  c.pattern_targets = c.symbols.add_scope();
+  c.undefined_symbol = named_symbol(c, SYMBOL_PROPERTY, "undefined");
+  c.arguments_symbol = named_symbol(c, SYMBOL_PROPERTY, "arguments");
+  c.require_symbol = named_symbol(c, SYMBOL_PROPERTY, "require");
+  c.unknown_symbol = named_symbol(c, SYMBOL_PROPERTY, "unknown");
+  c.global_this_symbol = named_symbol(c, SYMBOL_MODULE, "globalThis");
+  set_made_flags(c, c.global_this_symbol, MADE_READONLY);
+  c.symbols.set_exports(c.global_this_symbol, c.globals);
+  c.symbols.put(c.globals, c.symbols.name(c.global_this_symbol), c.global_this_symbol);
+}
+
+fn named_symbol(c: &mut Checker, flags: i32, word: *const i8) -> Symbol {
+  let name = name_of(c, word);
+  return new_symbol(c, flags, name);
+}
+
+// Types that a single word stands for.
+
+fn word_type(c: &mut Checker, flags: i32, word: *const i8) -> Type {
+  return word_type_with(c, flags, word, OBJECT_NONE);
+}
+
+fn word_type_with(c: &mut Checker, flags: i32, word: *const i8, object_flags: i32) -> Type {
+  let name = name_of(c, word);
+  return c.types.add_named(flags, object_flags, Symbol::none(), name);
+}
+
+fn make_word_types(c: &mut Checker) -> void {
+  c.any_type = word_type(c, TYPE_ANY, "any");
+  c.auto_type = word_type_with(c, TYPE_ANY, "any", OBJECT_NON_INFERRABLE_TYPE);
+  c.wildcard_type = word_type(c, TYPE_ANY, "any");
+  c.blocked_string_type = word_type(c, TYPE_ANY, "any");
+  c.error_type = word_type(c, TYPE_ANY, "error");
+  c.unresolved_type = word_type(c, TYPE_ANY, "unresolved");
+  c.non_inferrable_any_type = word_type_with(c, TYPE_ANY, "any", OBJECT_CONTAINS_WIDENING_TYPE);
+  c.intrinsic_marker_type = word_type(c, TYPE_ANY, "intrinsic");
+  c.unknown_type = word_type(c, TYPE_UNKNOWN, "unknown");
+  c.undefined_type = word_type(c, TYPE_UNDEFINED, "undefined");
+  c.undefined_widening_type = if c.strict_null_checks {
+    c.undefined_type
+  } else {
+    word_type_with(c, TYPE_UNDEFINED, "undefined", OBJECT_CONTAINS_WIDENING_TYPE)
+  };
+  c.missing_type = word_type(c, TYPE_UNDEFINED, "undefined");
+  c.undefined_or_missing_type = if c.exact_optional_property_types {
+    c.missing_type
+  } else {
+    c.undefined_type
+  };
+  c.optional_type = word_type(c, TYPE_UNDEFINED, "undefined");
+  c.null_type = word_type(c, TYPE_NULL, "null");
+  c.null_widening_type = if c.strict_null_checks {
+    c.null_type
+  } else {
+    word_type_with(c, TYPE_NULL, "null", OBJECT_CONTAINS_WIDENING_TYPE)
+  };
+  c.string_type = word_type(c, TYPE_STRING, "string");
+  c.number_type = word_type(c, TYPE_NUMBER, "number");
+  c.bigint_type = word_type(c, TYPE_BIGINT, "bigint");
+  c.regular_false_type = flag_type(c, false, Type::none());
+  c.false_type = flag_type(c, false, c.regular_false_type);
+  let regular_false = c.types.edit_literal(c.regular_false_type);
+  regular_false.fresh = c.false_type;
+  let fresh_false = c.types.edit_literal(c.false_type);
+  fresh_false.fresh = c.false_type;
+  c.regular_true_type = flag_type(c, true, Type::none());
+  c.true_type = flag_type(c, true, c.regular_true_type);
+  let regular_true = c.types.edit_literal(c.regular_true_type);
+  regular_true.fresh = c.true_type;
+  let fresh_true = c.types.edit_literal(c.true_type);
+  fresh_true.fresh = c.true_type;
+  c.boolean_type = union_of_two(c, c.regular_false_type, c.regular_true_type);
+  c.symbol_type = word_type(c, TYPE_SYMBOL, "symbol");
+  c.void_type = word_type(c, TYPE_VOID, "void");
+  c.never_type = word_type(c, TYPE_NEVER, "never");
+  c.silent_never_type = word_type_with(c, TYPE_NEVER, "never", OBJECT_NON_INFERRABLE_TYPE);
+  c.implicit_never_type = word_type(c, TYPE_NEVER, "never");
+  c.unreachable_never_type = word_type(c, TYPE_NEVER, "never");
+  c.non_primitive_type = word_type(c, TYPE_NON_PRIMITIVE, "object");
+}
+
+fn flag_type(c: &mut Checker, value: bool, regular: Type) -> Type {
+  return c.types.add_literal(TYPE_BOOLEAN_LITERAL, Symbol::none(), LiteralValue::Flag(value), regular);
+}
+
+fn make_unions_of_words(c: &mut Checker) -> void {
+  c.string_or_number_type = union_of_two(c, c.string_type, c.number_type);
+  c.string_number_symbol_type = union_of_two(c, c.string_or_number_type, c.symbol_type);
+  c.number_or_bigint_type = union_of_two(c, c.number_type, c.bigint_type);
+  let mut texts = Vec<Name>::new();
+  texts.push(Name::empty());
+  texts.push(Name::empty());
+  let mut numbers = Vec<Type>::new();
+  numbers.push(c.number_type);
+  c.numeric_string_type = template_type(c, &texts, &numbers);
+  let mut parts = Vec<Type>::new();
+  parts.push(c.string_type);
+  parts.push(c.number_type);
+  parts.push(c.boolean_type);
+  parts.push(c.bigint_type);
+  parts.push(c.null_type);
+  parts.push(c.undefined_type);
+  c.template_constraint_type = union_type(c, &parts);
+  // A union keeps this `never`, because it stands for a literal.
+  c.unique_literal_type = word_type(c, TYPE_NEVER, "never");
+}
+
+fn make_mappers(c: &mut Checker) -> void {
+  c.unique_literal_mapper = c.types.map_with(MapperKind::UniqueLiteral);
+  c.report_unreliable_mapper = c.types.map_with(MapperKind::Unreliable);
+  c.report_unmeasurable_mapper = c.types.map_with(MapperKind::Unmeasurable);
+  c.restrictive_mapper = c.types.map_with(MapperKind::Restrictive);
+  c.permissive_mapper = c.types.map_with(MapperKind::Permissive);
+}
+
+fn empty_type(c: &mut Checker, symbol: Symbol) -> Type {
+  return plain_object_type(c, symbol, Scope::none());
+}
+
+fn make_empty_types(c: &mut Checker) -> void {
+  let nothing = Symbol::none();
+  c.empty_object_type = empty_type(c, nothing);
+  c.empty_jsx_object_type = empty_type(c, nothing);
+  c.empty_fresh_jsx_object_type = empty_type(c, nothing);
+  let literal = new_symbol(c, SYMBOL_TYPE_LITERAL, Name::at(NAME_FOR_TYPE));
+  c.empty_type_literal_type = empty_type(c, literal);
+  c.unknown_empty_object_type = empty_type(c, nothing);
+  c.unknown_union_type = if c.strict_null_checks {
+    let nullable = union_of_two(c, c.undefined_type, c.null_type);
+    union_of_two(c, nullable, c.unknown_empty_object_type)
+  } else {
+    c.unknown_type
+  };
+  c.empty_generic_type = empty_type(c, nothing);
+  c.any_function_type = empty_type(c, nothing);
+  c.types.add_object_flags(c.any_function_type, OBJECT_NON_INFERRABLE_TYPE);
+  c.no_constraint_type = empty_type(c, nothing);
+  c.circular_constraint_type = empty_type(c, nothing);
+  c.resolving_default_type = empty_type(c, nothing);
+  c.marker_super_type = c.types.add_type_parameter(nothing);
+  c.marker_sub_type = c.types.add_type_parameter(nothing);
+  let sub = c.types.edit_parameter(c.marker_sub_type);
+  sub.constraint = c.marker_super_type;
+  c.marker_other_type = c.types.add_type_parameter(nothing);
+  c.marker_super_type_for_check = c.types.add_type_parameter(nothing);
+  c.marker_sub_type_for_check = c.types.add_type_parameter(nothing);
+  let checked_sub = c.types.edit_parameter(c.marker_sub_type_for_check);
+  checked_sub.constraint = c.marker_super_type_for_check;
+}
+
+fn signature_with_result(c: &mut Checker, result: Type) -> Signature {
+  let mut record = no_signature();
+  record.return_type = result;
+  return c.types.add_signature(record);
+}
+
+fn make_signatures(c: &mut Checker) -> void {
+  c.no_predicate = c.types.add_predicate(PredicateKind::Identifier, Name::empty(), 0, c.any_type);
+  c.any_signature = signature_with_result(c, c.any_type);
+  c.unknown_signature = signature_with_result(c, c.error_type);
+  c.resolving_signature = signature_with_result(c, c.any_type);
+  c.silent_never_signature = signature_with_result(c, c.silent_never_type);
+  c.enum_number_info = c.types.add_info(c.number_type, c.string_type, true, Node::none());
+  c.any_base_type_info = c.types.add_info(c.string_type, c.any_type, false, Node::none());
+  c.empty_string_type = string_literal_type(c, Name::empty());
+  c.zero_type = number_literal_type(c, 0.0);
+  let zero = name_of(c, "0");
+  c.zero_bigint_type = bigint_literal_type(c, zero);
+  let mut names = Vec<Type>::new();
+  names.push(text_type(c, "bigint"));
+  names.push(text_type(c, "boolean"));
+  names.push(text_type(c, "function"));
+  names.push(text_type(c, "number"));
+  names.push(text_type(c, "object"));
+  names.push(text_type(c, "string"));
+  names.push(text_type(c, "symbol"));
+  names.push(text_type(c, "undefined"));
+  c.typeof_type = union_type(c, &names);
+}
+
+fn text_type(c: &mut Checker, word: *const i8) -> Type {
+  let name = name_of(c, word);
+  return string_literal_type(c, name);
+}
+
+// The names that all files see.
+
+fn put_globals_together(c: &mut Checker) -> void {
+  let mut modules = Vec<Symbol>::new();
+  let mut additions = Vec<Node>::new();
+  let global_this = c.symbols.name(c.global_this_symbol);
+  for i in 0..c.files.len() {
+    if !c.files.get_ref(i).is_module() {
+      add_names_of_script(c, i, &mut modules, global_this);
+    }
+    for pattern in &c.files.get_ref(i).pattern_modules {
+      c.pattern_modules.push(*pattern);
+    }
+    for name in &c.files.get_ref(i).additions {
+      additions.push(*name);
+    }
+    let exports = c.symbols.bindings(c.files.get_ref(i).global_exports);
+    for j in 0..exports.len() {
+      if !c.symbols.find(c.globals, exports[j].name).exists() {
+        c.symbols.put(c.globals, exports[j].name, exports[j].symbol);
+      }
+    }
+  }
+  for i in 0..additions.len() {
+    if is_global_augmentation(&c.tree, c.tree.parent(additions[i])) {
+      merge_addition(c, additions[i]);
+    }
+  }
+  add_undefined(c);
+  find_library_types(c);
+  for i in 0..modules.len() {
+    merge_global_symbol(c, modules[i]);
+  }
+  merge_pattern_modules(c);
+  for i in 0..additions.len() {
+    if !is_global_augmentation(&c.tree, c.tree.parent(additions[i])) {
+      merge_addition(c, additions[i]);
+    }
+  }
+}
+
+// What a script declares can be seen everywhere. Modules in quotes come later, because the types of their
+// attributes need the library.
+fn add_names_of_script(
+  c: &mut Checker,
+  file: i32,
+  modules: &mut Vec<Symbol>,
+  global_this: Name
+) -> void {
+  let locals = c.nodes.locals(c.files.get_ref(file).root);
+  let taken = c.symbols.find(locals, global_this);
+  for node in c.symbols.all_declarations(taken) {
+    report_built_in_name(c, node, global_this);
+  }
+  let all = c.symbols.bindings(locals);
+  for i in 0..all.len() {
+    let symbol = all[i].symbol;
+    let text = c.names.bytes(all[i].name);
+    let is_quoted = text.len() > 1 && text[0] as i32 == DOUBLE_QUOTE;
+    if is_quoted && c.symbols.has_flag(symbol, SYMBOL_MODULE) {
+      modules.push(symbol);
+    } else {
+      merge_global_symbol(c, symbol);
+    }
+  }
+}
+
+fn report_built_in_name(c: &mut Checker, node: Node, name: Name) -> void {
+  let text = text_of(c, name);
+  error1(c, node, Message::Declaration_name_conflicts_with_built_in_global_identifier_0, text);
+}
+
+fn add_undefined(c: &mut Checker) -> void {
+  let name = c.symbols.name(c.undefined_symbol);
+  let taken = c.symbols.find(c.globals, name);
+  if !taken.exists() {
+    c.symbols.put(c.globals, name, c.undefined_symbol);
+    return;
+  }
+  for node in c.symbols.all_declarations(taken) {
+    if !is_type_declaration(c.tree.kind(node)) {
+      report_built_in_name(c, node, name);
+    }
+  }
+}
+
+fn is_type_declaration(kind: SyntaxKind) -> bool {
+  return is_class(kind) || is_type_alias(kind) || kind == SyntaxKind::TypeParameter || kind == SyntaxKind::InterfaceDeclaration || kind == SyntaxKind::EnumDeclaration;
+}
+
+fn find_library_types(c: &mut Checker) -> void {
+  c.values.edit(c.undefined_symbol).set_resolved(c.undefined_widening_type);
+  let arguments = needed_type(c, "IArguments", 0);
+  c.values.edit(c.arguments_symbol).set_resolved(arguments);
+  c.values.edit(c.unknown_symbol).set_resolved(c.error_type);
+  let global_this = c.types.add_object(OBJECT_ANONYMOUS, c.global_this_symbol);
+  c.values.edit(c.global_this_symbol).set_resolved(global_this);
+  c.global_array_type = needed_type(c, "Array", 1);
+  c.global_object_type = needed_type(c, "Object", 0);
+  c.global_function_type = needed_type(c, "Function", 0);
+  c.global_callable_function_type = c.global_function_type;
+  c.global_newable_function_type = c.global_function_type;
+  if c.strict_bind_call_apply {
+    c.global_callable_function_type = needed_type(c, "CallableFunction", 0);
+    c.global_newable_function_type = needed_type(c, "NewableFunction", 0);
+  }
+  c.global_string_type = needed_type(c, "String", 0);
+  c.global_number_type = needed_type(c, "Number", 0);
+  c.global_boolean_type = needed_type(c, "Boolean", 0);
+  c.global_regexp_type = needed_type(c, "RegExp", 0);
+  c.any_array_type = array_type(c, c.any_type);
+  c.auto_array_type = array_type(c, c.auto_type);
+  if c.auto_array_type == c.empty_object_type {
+    c.auto_array_type = empty_type(c, Symbol::none());
+  }
+  c.global_readonly_array_type = library_generic(c, "ReadonlyArray", 1);
+  if c.global_readonly_array_type == c.empty_generic_type {
+    c.global_readonly_array_type = c.global_array_type;
+  }
+  c.any_readonly_array_type = readonly_array_type(c, c.any_type);
+  c.global_this_type = library_generic(c, "ThisType", 1);
+}
+
+fn needed_type(c: &mut Checker, word: *const i8, arity: i32) -> Type {
+  let name = name_of(c, word);
+  return global_type(c, name, arity, true);
+}
+
+// `declare module "*.css"` in several files is one module, unless the attributes are different.
+fn merge_pattern_modules(c: &mut Checker) -> void {
+  let mut groups = Vec<PatternModule>::new();
+  let mut types = Vec<Type>::new();
+  for i in 0..c.pattern_modules.len() {
+    let module = c.pattern_modules[i];
+    let attributes = type_of_module_attributes(c, module.symbol);
+    let text = c.tree.text(module.node);
+    let mut group = -1;
+    for j in 0..groups.len() {
+      if group < 0 && c.tree.text(groups[j].node) == text && is_type_identical_to(c, attributes, types[j]) {
+        group = j;
+      }
+    }
+    if group < 0 {
+      groups.push(module);
+      types.push(attributes);
+    } else {
+      groups[group].symbol = merge_symbol(c, groups[group].symbol, module.symbol, false);
+    }
+  }
+  for i in 0..c.pattern_modules.len() {
+    let symbol = c.pattern_modules[i].symbol;
+    let name = c.symbols.name(symbol);
+    if c.symbols.find(c.globals, name).exists() {
+      let merged = merged_symbol(c, symbol);
+      c.symbols.put(c.globals, name, merged);
+    }
+  }
+  c.pattern_modules = groups;
+}

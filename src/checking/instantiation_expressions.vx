@@ -1,0 +1,190 @@
+// `f<string>` without a call: the type of a generic function or class with type arguments.
+import core::option;
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::constraints;
+import tsvx::checking::identifiers;
+import tsvx::checking::instantiate;
+import tsvx::checking::intersections;
+import tsvx::checking::later;
+import tsvx::checking::mapped_members;
+import tsvx::checking::mappers;
+import tsvx::checking::members;
+import tsvx::checking::merge_symbols;
+import tsvx::checking::reduced_types;
+import tsvx::checking::signature_instances;
+import tsvx::checking::type_references;
+import tsvx::checking::type_text;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::known_names;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::tree;
+import tsvx::text::names;
+import tsvx::types::cache;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+
+struct Applying {
+  node: Node,
+  // A type whose signatures cannot have the type arguments.
+  wrong: Type,
+  has_any: bool,
+  has_signatures: bool,
+  has_fitting: bool,
+}
+
+/// The type `t` with the type arguments that are written at `node`. Without any it is `t`.
+pub fn type_with_arguments(c: &mut Checker, t: Type, node: Node) -> Type {
+  let list = c.tree.type_arguments(node);
+  if t == c.silent_never_type || is_error_type(c, t) || !list.exists() {
+    return t;
+  }
+  let key = key2(CACHED_INSTANTIATION_EXPRESSION, node, t);
+  let known = c.cache.get(key);
+  if known.exists() {
+    return known;
+  }
+  let mut applying = Applying {
+    node: node,
+    wrong: Type::none(),
+    has_any: false,
+    has_signatures: false,
+    has_fitting: false
+  };
+  let made = apply_to_type(c, &mut applying, t);
+  c.cache.put(key, made);
+  let wrong = if applying.has_any { applying.wrong } else { t };
+  if wrong.exists() {
+    let text = type_text(c, wrong);
+    let message = Message::Type_0_has_no_signatures_for_which_the_type_argument_list_is_applicable;
+    error_at_list(c, node, list, message, texts1(text));
+  }
+  return made;
+}
+
+fn apply_to_type(c: &mut Checker, applying: &mut Applying, t: Type) -> Type {
+  let had_signatures = applying.has_signatures;
+  let had_fitting = applying.has_fitting;
+  applying.has_signatures = false;
+  applying.has_fitting = false;
+  let made = apply_to_part(c, applying, t);
+  applying.has_any = applying.has_any || applying.has_fitting;
+  if applying.has_signatures && !applying.has_fitting && !applying.wrong.exists() {
+    applying.wrong = t;
+  }
+  applying.has_signatures = had_signatures;
+  applying.has_fitting = had_fitting;
+  return made;
+}
+
+fn apply_to_part(c: &mut Checker, applying: &mut Applying, t: Type) -> Type {
+  if c.types.is(t, TYPE_OBJECT) {
+    return apply_to_object(c, applying, t);
+  }
+  if c.types.is(t, TYPE_INSTANTIABLE_NON_PRIMITIVE) {
+    let constraint = base_constraint_of(c, t);
+    if constraint.exists() {
+      let made = apply_to_part(c, applying, constraint);
+      if made != constraint {
+        return made;
+      }
+    }
+    return t;
+  }
+  if !c.types.is(t, TYPE_UNION_OR_INTERSECTION) {
+    return t;
+  }
+  let is_union = c.types.is(t, TYPE_UNION);
+  let mut parts = c.lists.elements(c.types.types_of(t));
+  for i in 0..parts.len() {
+    parts[i] = if is_union {
+      apply_to_type(c, applying, parts[i])
+    } else {
+      apply_to_part(c, applying, parts[i])
+    };
+  }
+  return combined_type(c, &parts, is_union);
+}
+
+fn apply_to_object(c: &mut Checker, applying: &mut Applying, t: Type) -> Type {
+  resolve_members(c, t);
+  let shape = c.types.shape(t);
+  let calls = signatures_with_arguments(c, shape.calls, applying.node);
+  let constructs = signatures_with_arguments(c, shape.constructs, applying.node);
+  let has_calls = !c.signature_lists.is_empty(shape.calls) || !c.signature_lists.is_empty(shape.constructs);
+  applying.has_signatures = applying.has_signatures || has_calls;
+  let is_fitting = !c.signature_lists.is_empty(calls) || !c.signature_lists.is_empty(constructs);
+  applying.has_fitting = applying.has_fitting || is_fitting;
+  if calls == shape.calls && constructs == shape.constructs {
+    return t;
+  }
+  let symbol = new_symbol(c, SYMBOL_NONE, Name::at(NAME_FOR_INSTANTIATION));
+  take_declarations(c, symbol, c.types.symbol(t));
+  let made = c.types.add_object(OBJECT_ANONYMOUS | OBJECT_INSTANTIATION_EXPRESSION_TYPE, symbol);
+  set_members(c, made, Members {
+    scope: shape.members,
+    calls: calls,
+    constructs: constructs,
+    infos: shape.infos
+  });
+  c.types.edit_shape(made).node = applying.node;
+  return made;
+}
+
+fn signatures_with_arguments(c: &mut Checker, list: SignatureList, node: Node) -> SignatureList {
+  let arguments = c.tree.type_arguments(node);
+  let mut found = Vec<Signature>::new();
+  for signature in c.signature_lists.elements(list) {
+    if !is_generic_signature(c, signature) || !takes_argument_count(c, signature, arguments) {
+      continue;
+    }
+    let types = checked_type_arguments(c, signature, arguments, true, Option<Message>::None);
+    if types.is_empty() {
+      found.push(signature);
+    } else {
+      let is_javascript = c.tree.has_flag(c.types.signature(signature).declaration, NODE_JAVASCRIPT_FILE);
+      found.push(signature_with_arguments(c, signature, &types, is_javascript));
+    }
+  }
+  return signature_list(c, &found);
+}
+
+/// Whether a signature can have that many type arguments.
+pub fn takes_argument_count(c: &mut Checker, signature: Signature, arguments: NodeList) -> bool {
+  let parameters = type_parameters_of(c, signature);
+  let count = c.tree.count(arguments);
+  return count == 0 || count >= least_argument_count(c, &parameters) && count <= parameters.len();
+}
+
+/// The type arguments of a call, with the defaults for those that are missing. Nothing if one of them does
+/// not fit to its constraint.
+pub fn checked_type_arguments(
+  c: &mut Checker,
+  signature: Signature,
+  nodes: NodeList,
+  reports_errors: bool,
+  head: Option<Message>
+) -> Vec<Type> {
+  let is_javascript = c.tree.has_flag(c.types.signature(signature).declaration, NODE_JAVASCRIPT_FILE);
+  let parameters = type_parameters_of(c, signature);
+  let written = types_of_nodes(c, nodes);
+  let arguments = fill_type_arguments(c, &written, &parameters, is_javascript);
+  let sources = c.lists.list(&parameters);
+  let targets = c.lists.list(&arguments);
+  let mapper = type_mapper(c, sources, targets);
+  for i in 0..written.len() {
+    let constraint = constraint_of_type_parameter(c, parameters[i]);
+    if !constraint.exists() {
+      continue;
+    }
+    let instance = instantiate_type(c, constraint, mapper);
+    let wanted = with_this_type(c, instance, arguments[i], false);
+    let place = if reports_errors { c.tree.item(nodes, i) } else { Node::none() };
+    if !check_type_argument(c, arguments[i], wanted, place, head) {
+      return Vec<Type>::new();
+    }
+  }
+  return arguments;
+}

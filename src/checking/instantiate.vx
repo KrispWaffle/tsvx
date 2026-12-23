@@ -1,0 +1,451 @@
+// Instances of generic types: the type `T[]` is `string[]` when `T` stands for `string`.
+//
+// Nearly every type that has type parameters in it is instantiated many times, so the results are kept.
+// They cannot be kept for ever, because what a mapper gives can change while types are inferred. So they
+// are kept only as long as the instance they are a part of is not ready.
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::generic_types;
+import tsvx::checking::indexed_access;
+import tsvx::checking::inference;
+import tsvx::checking::instances;
+import tsvx::checking::intersections;
+import tsvx::checking::keys;
+import tsvx::checking::mappers;
+import tsvx::checking::relations;
+import tsvx::checking::substitutions;
+import tsvx::checking::template_types;
+import tsvx::checking::tuples;
+import tsvx::checking::type_references;
+import tsvx::checking::type_text;
+import tsvx::checking::unions;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::kind;
+import tsvx::syntax::known_names;
+import tsvx::syntax::tree;
+import tsvx::text::bytes;
+import tsvx::text::names;
+import tsvx::types::cache;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+
+const DEEPEST_INSTANCE: i32 = 100;
+const MOST_INSTANCES: i32 = 5000000;
+const QUOTE: u8 = 39;
+
+/// The type with what its type parameters stand for.
+pub fn instantiate_type(c: &mut Checker, t: Type, mapper: Mapper) -> Type {
+  return instantiate_type_as(c, t, mapper, TypeAlias::none());
+}
+
+/// The same, with the name of the type alias that the instance is written with.
+pub fn instantiate_type_as(c: &mut Checker, t: Type, mapper: Mapper, alias: TypeAlias) -> Type {
+  if !t.exists() || !mapper.exists() || !has_variables_or_alias(c, t) {
+    return t;
+  }
+  if c.instantiating.len() >= DEEPEST_INSTANCE || c.instantiation_count >= MOST_INSTANCES {
+    report_endless_instance(c);
+    return c.error_type;
+  }
+  let place = active_place(c, mapper);
+  if place < 0 {
+    start_mapper(c, mapper);
+  } else {
+    let known = c.active_mappers[place].known(t, alias);
+    if known.exists() {
+      return known;
+    }
+  }
+  c.instantiation_count += 1;
+  c.instantiating.push(t);
+  let instance = make_instance(c, t, mapper, alias);
+  if place < 0 {
+    c.active_mapper_count -= 1;
+    let last = c.active_mapper_count;
+    c.active_mappers[last].clear();
+  } else {
+    c.active_mappers[place].note(t, alias, instance);
+  }
+  c.instantiating.pop();
+  return instance;
+}
+
+fn has_variables_or_alias(c: &mut Checker, t: Type) -> bool {
+  if has_type_variables(c, t) {
+    return true;
+  }
+  let arguments = c.types.alias_arguments(c.types.alias(t));
+  return any_has_type_variables(c, arguments);
+}
+
+/// The instances of all types of a list.
+pub fn instantiate_types(c: &mut Checker, list: TypeList, mapper: Mapper) -> TypeList {
+  if c.lists.is_empty(list) || !mapper.exists() {
+    return list;
+  }
+  let mut instances = Vec<Type>::with_capacity(c.lists.count(list));
+  for i in 0..c.lists.count(list) {
+    let t = c.lists.at(list, i);
+    instances.push(instantiate_type(c, t, mapper));
+  }
+  return c.lists.list(&instances);
+}
+
+/// The alias with the instances of its type arguments.
+pub fn instantiate_alias(c: &mut Checker, alias: TypeAlias, mapper: Mapper) -> TypeAlias {
+  if !alias.exists() {
+    return alias;
+  }
+  let arguments = instantiate_types(c, c.types.alias_arguments(alias), mapper);
+  return alias_of(c, c.types.alias_symbol(alias), arguments);
+}
+
+// The mappers of the instances that are being made.
+
+fn active_place(c: &Checker, mapper: Mapper) -> i32 {
+  let mut i = c.active_mapper_count - 1;
+  while i >= 0 {
+    if c.active_mappers[i].mapper == mapper {
+      return i;
+    }
+    i -= 1;
+  }
+  return -1;
+}
+
+fn start_mapper(c: &mut Checker, mapper: Mapper) -> void {
+  let place = c.active_mapper_count;
+  if place == c.active_mappers.len() {
+    c.active_mappers.push(ActiveMapper::new());
+  }
+  c.active_mappers[place].mapper = mapper;
+  c.active_mapper_count += 1;
+}
+
+/// Forgets the instances that are kept, because an inference has found something else.
+pub fn forget_instances(c: &mut Checker) -> void {
+  for i in 0..c.active_mapper_count {
+    c.active_mappers[i].clear();
+  }
+}
+
+fn report_endless_instance(c: &mut Checker) -> void {
+  let names = endless_names(c);
+  let node = c.current_node;
+  if names.is_empty() {
+    error(c, node, Message::Type_instantiation_is_excessively_deep_and_possibly_infinite);
+  } else if names.len() == 1 {
+    let text = copy_bytes(names.get_ref(0));
+    error1(c, node, Message::Instantiations_of_type_0_appear_infinitely_circular, text);
+  } else {
+    let mut text = Vec<u8>::new();
+    for i in 0..names.len() {
+      if i > 0 {
+        push_all(&mut text, &bytes_of(", "));
+      }
+      text.push(QUOTE);
+      push_all(&mut text, &names[i]);
+      text.push(QUOTE);
+    }
+    let message = Message::Instantiations_of_the_following_types_appear_infinitely_circular_Colon_0;
+    error1(c, node, message, text);
+  }
+}
+
+// The names of the types that come up three times among those that are being instantiated.
+fn endless_names(c: &mut Checker) -> Vec<Vec<u8>> {
+  let mut names = Vec<Vec<u8>>::new();
+  for i in 0..c.instantiating.len() {
+    let t = c.instantiating[i];
+    let mut before = 0;
+    for j in 0..i {
+      if c.instantiating[j] == t {
+        before += 1;
+      }
+    }
+    let alias = c.types.alias(t);
+    let symbol = if alias.exists() { c.types.alias_symbol(alias) } else { c.types.symbol(t) };
+    if before != 2 || !symbol.exists() || is_made_up(c, c.symbols.name(symbol)) {
+      continue;
+    }
+    let text = symbol_text(c, symbol);
+    let mut is_new = true;
+    for name in names.iter() {
+      is_new = is_new && *name != text;
+    }
+    if is_new {
+      names.push(text);
+    }
+  }
+  return names;
+}
+
+/// Whether the compiler made the name up for something that has none in the source.
+pub fn is_made_up(c: &Checker, name: Name) -> bool {
+  let text = c.names.bytes(name);
+  return text.is_empty() || text[0] as i32 == MADE_UP_NAME_MARK;
+}
+
+// Which types can change.
+
+/// Whether an instance of the type can be another type.
+pub fn has_type_variables(c: &mut Checker, t: Type) -> bool {
+  if !c.types.is(t, TYPE_STRUCTURED_OR_INSTANTIABLE) {
+    return false;
+  }
+  if c.types.has(t, OBJECT_COULD_CONTAIN_TYPE_VARIABLES_COMPUTED) {
+    return c.types.has(t, OBJECT_COULD_CONTAIN_TYPE_VARIABLES);
+  }
+  let answer = compute_has_type_variables(c, t);
+  note_type_variables(c, t, answer);
+  return answer;
+}
+
+/// Remembers whether an instance of the type can be another type.
+pub fn note_type_variables(c: &mut Checker, t: Type, answer: bool) -> void {
+  let known = if answer { OBJECT_COULD_CONTAIN_TYPE_VARIABLES } else { OBJECT_NONE };
+  c.types.add_object_flags(t, OBJECT_COULD_CONTAIN_TYPE_VARIABLES_COMPUTED | known);
+}
+
+/// The same for a list of types.
+pub fn any_has_type_variables(c: &mut Checker, list: TypeList) -> bool {
+  for i in 0..c.lists.count(list) {
+    let t = c.lists.at(list, i);
+    if has_type_variables(c, t) {
+      return true;
+    }
+  }
+  return false;
+}
+
+fn compute_has_type_variables(c: &mut Checker, t: Type) -> bool {
+  if c.types.is(t, TYPE_INSTANTIABLE) {
+    return true;
+  }
+  if is_top_level_alias(c, t) {
+    return false;
+  }
+  if c.types.is(t, TYPE_UNION_OR_INTERSECTION) {
+    return !c.types.is(t, TYPE_ENUM_LITERAL) && any_has_type_variables(c, c.types.types_of(t));
+  }
+  if c.types.has(t, OBJECT_REFERENCE) {
+    if c.types.shape(t).node.exists() {
+      return true;
+    }
+    let arguments = type_arguments_of(c, t);
+    if any_has_type_variables(c, arguments) {
+      return true;
+    }
+  }
+  let kinds_with_variables = OBJECT_MAPPED | OBJECT_REVERSE_MAPPED | OBJECT_OBJECT_REST_TYPE
+  | OBJECT_INSTANTIATION_EXPRESSION_TYPE;
+  if c.types.has(t, kinds_with_variables) {
+    return true;
+  }
+  let declared = SYMBOL_FUNCTION | SYMBOL_METHOD | SYMBOL_CLASS | SYMBOL_TYPE_LITERAL
+  | SYMBOL_OBJECT_LITERAL;
+  let symbol = c.types.symbol(t);
+  if !c.types.has(t, OBJECT_ANONYMOUS) || !c.symbols.has_flag(symbol, declared) {
+    return false;
+  }
+  let node = c.symbols.first_declaration(symbol);
+  return node.exists() && !is_file_or_namespace(c.tree.kind(node));
+}
+
+fn is_file_or_namespace(kind: SyntaxKind) -> bool {
+  return kind == SyntaxKind::SourceFile || kind == SyntaxKind::ModuleDeclaration;
+}
+
+// A type alias without type parameters outside of functions cannot have type parameters in it.
+fn is_top_level_alias(c: &Checker, t: Type) -> bool {
+  let alias = c.types.alias(t);
+  if !alias.exists() || !c.lists.is_empty(c.types.alias_arguments(alias)) {
+    return false;
+  }
+  let node = type_alias_declaration(c, c.types.alias_symbol(alias));
+  if !node.exists() {
+    return false;
+  }
+  let mut parent = c.tree.parent(node);
+  while c.tree.is(parent, SyntaxKind::ModuleBlock) {
+    parent = c.tree.parent(parent);
+  }
+  return is_file_or_namespace(c.tree.kind(parent));
+}
+
+/// The declaration of a type alias, or none.
+pub fn type_alias_declaration(c: &Checker, symbol: Symbol) -> Node {
+  for node in c.symbols.declarations(symbol) {
+    if is_type_alias(c.tree.kind(node)) {
+      return node;
+    }
+  }
+  return Node::none();
+}
+
+/// `type A = ..`, also in a comment of a JavaScript file.
+pub fn is_type_alias(kind: SyntaxKind) -> bool {
+  return kind == SyntaxKind::TypeAliasDeclaration || kind == SyntaxKind::JSTypeAliasDeclaration;
+}
+
+// The instances of each kind of type.
+
+fn make_instance(c: &mut Checker, t: Type, mapper: Mapper, alias: TypeAlias) -> Type {
+  let flags = c.types.flags(t);
+  if flags & TYPE_TYPE_PARAMETER != 0 {
+    return mapped_type(c, t, mapper);
+  }
+  if flags & TYPE_OBJECT != 0 {
+    return instance_of_object(c, t, mapper, alias);
+  }
+  if flags & TYPE_UNION_OR_INTERSECTION != 0 {
+    return instance_of_combined(c, t, mapper, alias);
+  }
+  if flags & TYPE_INDEX != 0 {
+    let target = instantiate_type(c, c.types.index(t).target, mapper);
+    return index_type(c, target);
+  }
+  if flags & TYPE_INDEXED_ACCESS != 0 {
+    let access = c.types.access(t);
+    let name = alias_or_instance(c, alias, t, mapper);
+    let object = instantiate_type(c, access.object, mapper);
+    let index = instantiate_type(c, access.index, mapper);
+    return indexed_access_with(c, object, index, access.flags, Node::none(), name);
+  }
+  if flags & TYPE_TEMPLATE_LITERAL != 0 {
+    let template = c.types.template(t);
+    let texts = c.text_lists.elements(template.texts);
+    let list = instantiate_types(c, template.types, mapper);
+    let parts = c.lists.elements(list);
+    return template_type(c, &texts, &parts);
+  }
+  if flags & TYPE_STRING_MAPPING != 0 {
+    let target = instantiate_type(c, c.types.target(t), mapper);
+    return string_mapping_type(c, c.types.symbol(t), target);
+  }
+  if flags & TYPE_CONDITIONAL != 0 {
+    let combined = c.types.map_composite(c.types.conditional(t).mapper, mapper);
+    return instance_of_conditional(c, t, combined, false, alias);
+  }
+  return if flags & TYPE_SUBSTITUTION != 0 { instance_of_substitution(c, t, mapper) } else { t };
+}
+
+/// The given alias, or the instance of the one that the type has.
+pub fn alias_or_instance(c: &mut Checker, alias: TypeAlias, t: Type, mapper: Mapper) -> TypeAlias {
+  return if alias.exists() { alias } else { instantiate_alias(c, c.types.alias(t), mapper) };
+}
+
+fn instance_of_object(c: &mut Checker, t: Type, mapper: Mapper, alias: TypeAlias) -> Type {
+  if !c.types.has(t, OBJECT_REFERENCE | OBJECT_ANONYMOUS | OBJECT_MAPPED) {
+    return t;
+  }
+  let shape = c.types.shape(t);
+  if c.types.has(t, OBJECT_REFERENCE) && !shape.node.exists() {
+    let arguments = instantiate_types(c, shape.arguments, mapper);
+    if arguments == shape.arguments {
+      return t;
+    }
+    let list = c.lists.elements(arguments);
+    return normalized_reference(c, shape.target, &list);
+  }
+  if c.types.has(t, OBJECT_REVERSE_MAPPED) {
+    return instance_of_reverse_mapped(c, t, mapper);
+  }
+  return instance_of_declared(c, t, mapper, alias);
+}
+
+fn instance_of_combined(c: &mut Checker, t: Type, mapper: Mapper, alias: TypeAlias) -> Type {
+  let mut source = t;
+  if c.types.is(t, TYPE_UNION) {
+    let origin = c.types.union_of(t).origin;
+    if origin.exists() && c.types.is(origin, TYPE_UNION_OR_INTERSECTION) {
+      source = origin;
+    }
+  }
+  let list = c.types.types_of(source);
+  let changed = instantiate_types(c, list, mapper);
+  let old_alias = c.types.alias(t);
+  if changed == list && c.types.alias_symbol(alias) == c.types.alias_symbol(old_alias) {
+    return t;
+  }
+  let name = alias_or_instance(c, alias, t, mapper);
+  let types = c.lists.elements(changed);
+  if c.types.is(source, TYPE_INTERSECTION) {
+    return intersection_with(c, &types, INTERSECT_NORMALLY, name);
+  }
+  return union_with(c, &types, REDUCE_LITERALS, name, Type::none());
+}
+
+fn instance_of_substitution(c: &mut Checker, t: Type, mapper: Mapper) -> Type {
+  let substitution = c.types.substitution(t);
+  let base = instantiate_type(c, substitution.base, mapper);
+  if is_no_infer_type(c, t) {
+    return no_infer_type(c, base);
+  }
+  let constraint = instantiate_type(c, substitution.constraint, mapper);
+  let is_variable = c.types.is(base, TYPE_TYPE_VARIABLE);
+  if is_variable && is_generic_type(c, constraint) {
+    return substitution_type(c, base, constraint);
+  }
+  if c.types.is(constraint, TYPE_ANY_OR_UNKNOWN) {
+    return base;
+  }
+  let strict_base = restrictive_instance(c, base);
+  let strict_constraint = restrictive_instance(c, constraint);
+  if is_type_assignable_to(c, strict_base, strict_constraint) {
+    return base;
+  }
+  if is_variable {
+    return substitution_type(c, base, constraint);
+  }
+  return intersection_of_two(c, constraint, base);
+}
+
+fn instance_of_reverse_mapped(c: &mut Checker, t: Type, mapper: Mapper) -> Type {
+  let reverse = c.types.reverse_mapped(t);
+  let mapped = instantiate_type(c, reverse.mapped_type, mapper);
+  if !c.types.is_object(mapped, OBJECT_MAPPED) {
+    return t;
+  }
+  let constraint = instantiate_type(c, reverse.constraint_type, mapper);
+  if !c.types.is(constraint, TYPE_INDEX) {
+    return t;
+  }
+  let source = instantiate_type(c, reverse.source, mapper);
+  let instance = infer_reverse_mapped(c, source, mapped, constraint);
+  return if instance.exists() { instance } else { t };
+}
+
+/// The type with `any` for each type parameter, so that everything fits that could.
+pub fn permissive_instance(c: &mut Checker, t: Type) -> Type {
+  if c.types.is(t, TYPE_PRIMITIVE | TYPE_ANY_OR_UNKNOWN | TYPE_NEVER) {
+    return t;
+  }
+  let key = key1(CACHED_PERMISSIVE, t);
+  let known = c.cache.get(key);
+  if known.exists() {
+    return known;
+  }
+  let instance = instantiate_type(c, t, c.permissive_mapper);
+  c.cache.put(key, instance);
+  return instance;
+}
+
+/// The type whose type parameters have no constraints, so that only fits what always does.
+pub fn restrictive_instance(c: &mut Checker, t: Type) -> Type {
+  if c.types.is(t, TYPE_PRIMITIVE | TYPE_ANY_OR_UNKNOWN | TYPE_NEVER) {
+    return t;
+  }
+  let key = key1(CACHED_RESTRICTIVE_INSTANCE, t);
+  let known = c.cache.get(key);
+  if known.exists() {
+    return known;
+  }
+  let instance = instantiate_type(c, t, c.restrictive_mapper);
+  c.cache.put(key, instance);
+  c.cache.put(key1(CACHED_RESTRICTIVE_INSTANCE, instance), instance);
+  return instance;
+}

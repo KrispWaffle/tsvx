@@ -1,0 +1,258 @@
+// The members of mapped types, `{ [K in keyof T]: ... }`, and of the types that an inference finds for the
+// `T` of such a type.
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::checker;
+import tsvx::checking::each_type;
+import tsvx::checking::index_infos;
+import tsvx::checking::inference;
+import tsvx::checking::instantiate;
+import tsvx::checking::intersections;
+import tsvx::checking::keys;
+import tsvx::checking::late_members;
+import tsvx::checking::literals;
+import tsvx::checking::mapped_types;
+import tsvx::checking::mappers;
+import tsvx::checking::members;
+import tsvx::checking::merge_symbols;
+import tsvx::checking::properties;
+import tsvx::checking::reduced_types;
+import tsvx::checking::relations;
+import tsvx::checking::symbol_types;
+import tsvx::checking::tuples;
+import tsvx::checking::unions;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::tree;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+import tsvx::types::types;
+
+/// The members of a mapped type: a property for each literal key, an index signature for each other one.
+pub fn resolve_mapped_members(c: &mut Checker, t: Type) -> void {
+  set_members(c, t, only_properties(Scope::none()));
+  let source = parameter_of_mapped_type(c, t);
+  let keys = keys_of_mapped_type(c, t);
+  let target = mapped_target(c, t);
+  let from = modifiers_type_of(c, t);
+  let mut making = MappedMembers {
+    t: t,
+    parameter: source,
+    name: name_of_mapped_type(c, target),
+    template: template_of_mapped_type(c, target),
+    from: apparent_type(c, from),
+    modifiers: mapped_modifiers(c, t),
+    is_renaming: renaming_of(c, target) == Renaming::Rename,
+    scope: c.symbols.add_scope(),
+    infos: Vec<IndexInfo>::new()
+  };
+  let found = if is_over_keys(c, t) {
+    written_keys(c, making.from, false)
+  } else {
+    let bound = lower_bound_of_keys(c, keys);
+    parts_of(c, bound)
+  };
+  for i in 0..found.len() {
+    add_key(c, &mut making, found[i]);
+  }
+  let infos = info_list(c, &making.infos);
+  let mut members = only_properties(making.scope);
+  members.infos = infos;
+  set_members(c, t, members);
+}
+
+struct MappedMembers {
+  t: Type,
+  parameter: Type,
+  // The type after `as`, or none.
+  name: Type,
+  template: Type,
+  // The type whose properties say which of the new ones are optional or `readonly`.
+  from: Type,
+  modifiers: i32,
+  is_renaming: bool,
+  scope: Scope,
+  infos: Vec<IndexInfo>,
+}
+
+fn add_key(c: &mut Checker, making: &mut MappedMembers, key: Type) -> void {
+  if !making.name.exists() {
+    for part in parts_of(c, key) {
+      add_member(c, making, key, part);
+    }
+    return;
+  }
+  let mapper = mapper_before(c, c.types.mapper(making.t), making.parameter, key);
+  let name = instantiate_type(c, making.name, mapper);
+  for part in parts_of(c, name) {
+    add_member(c, making, key, part);
+  }
+}
+
+fn add_member(c: &mut Checker, making: &mut MappedMembers, key: Type, name: Type) -> void {
+  if can_name_property(c, name) {
+    add_property(c, making, key, name);
+  } else if is_valid_index_key(c, name) || c.types.is(name, TYPE_ANY | TYPE_ENUM) {
+    add_info(c, making, key, name);
+  }
+}
+
+fn add_property(c: &mut Checker, making: &mut MappedMembers, key: Type, name_type: Type) -> void {
+  let name = property_name_of(c, name_type);
+  let known = c.symbols.find(making.scope, name);
+  if known.exists() {
+    // Two keys can get the same name with `as`.
+    let names = union_of_two(c, c.values.get(known).name, name_type);
+    c.values.edit(known).set_name(names);
+    let keys = union_of_two(c, c.origins.get(known).key, key);
+    c.origins.edit(known).key = keys;
+    return;
+  }
+  let mut origin = Symbol::none();
+  if can_name_property(c, key) {
+    let old_name = property_name_of(c, key);
+    origin = property_of_type(c, making.from, old_name);
+  }
+  let was_optional = origin.exists() && c.symbols.has_flag(origin, SYMBOL_OPTIONAL);
+  let is_optional = making.modifiers & MAPPED_INCLUDE_OPTIONAL != 0 || making.modifiers & MAPPED_EXCLUDE_OPTIONAL == 0 && was_optional;
+  let keeps_readonly = making.modifiers & MAPPED_EXCLUDE_READONLY == 0 && origin.exists();
+  let is_readonly = making.modifiers & MAPPED_INCLUDE_READONLY != 0 || keeps_readonly && is_readonly_symbol(c, origin);
+  let mut made = MADE_MAPPED;
+  if origin.exists() {
+    made |= made_flags(c, origin) & MADE_LATE;
+  }
+  if is_readonly {
+    made |= MADE_READONLY;
+  }
+  if c.strict_null_checks && !is_optional && was_optional {
+    made |= MADE_STRIP_OPTIONAL;
+  }
+  let flags = if is_optional { SYMBOL_PROPERTY | SYMBOL_OPTIONAL } else { SYMBOL_PROPERTY };
+  let property = new_symbol_with(c, flags, name, made);
+  c.values.edit(property).set_containing(making.t);
+  c.values.edit(property).set_name(name_type);
+  let origins = c.origins.edit(property);
+  origins.key = key;
+  origins.origin = origin;
+  if origin.exists() && !making.is_renaming {
+    take_declarations(c, property, origin);
+  }
+  c.symbols.put(making.scope, name, property);
+}
+
+/// Gives a symbol the declarations of another one.
+pub fn take_declarations(c: &mut Checker, symbol: Symbol, from: Symbol) -> void {
+  for node in c.symbols.all_declarations(from) {
+    c.symbols.add_declaration(symbol, node);
+  }
+}
+
+fn add_info(c: &mut Checker, making: &mut MappedMembers, key: Type, name: Type) -> void {
+  let mut index = name;
+  if c.types.is(name, TYPE_ANY | TYPE_STRING) {
+    index = c.string_type;
+  } else if c.types.is(name, TYPE_NUMBER | TYPE_ENUM) {
+    index = c.number_type;
+  }
+  let mapper = mapper_before(c, c.types.mapper(making.t), making.parameter, key);
+  let value = instantiate_type(c, making.template, mapper);
+  let origin = info_for_key(c, making.from, name);
+  let keeps_readonly = making.modifiers & MAPPED_EXCLUDE_READONLY == 0 && origin.exists();
+  let is_readonly = making.modifiers & MAPPED_INCLUDE_READONLY != 0 || keeps_readonly && c.types.info(origin).is_readonly;
+  let info = c.types.add_info(index, value, is_readonly, Node::none());
+  add_index_info(c, &mut making.infos, info, true);
+}
+
+// Types that an inference finds.
+
+/// The members of the type `T` for which `{ [K in keyof T]: ... }` is the given type.
+pub fn resolve_reverse_mapped_members(c: &mut Checker, t: Type) -> void {
+  let record = c.types.reverse_mapped(t);
+  let modifiers = mapped_modifiers(c, record.mapped_type);
+  let keeps_readonly = modifiers & MAPPED_INCLUDE_READONLY == 0;
+  let keeps_optional = modifiers & MAPPED_INCLUDE_OPTIONAL == 0;
+  let string_type = c.string_type;
+  let info = info_of_type(c, record.source, string_type);
+  let mut infos = Vec<IndexInfo>::new();
+  if info.exists() {
+    let old = c.types.info(info);
+    let found = infer_reverse_mapped(c, old.value, record.mapped_type, record.constraint_type);
+    let value = if found.exists() { found } else { c.unknown_type };
+    infos.push(c.types.add_info(string_type, value, keeps_readonly && old.is_readonly, Node::none()));
+  }
+  let limit = limit_of_keys(c, record);
+  let about = replaced_access(c, record);
+  let scope = c.symbols.add_scope();
+  let properties = properties_of_type(c, record.source);
+  for i in 0..c.symbol_lists.count(properties) {
+    let property = c.symbol_lists.at(properties, i);
+    if modifiers_of_symbol(c, property) & (MODIFIER_PRIVATE | MODIFIER_PROTECTED) != 0 {
+      continue;
+    }
+    if limit.exists() {
+      let key = key_of_property(c, property, TYPE_STRING_OR_NUMBER_LITERAL_OR_UNIQUE, false);
+      if !is_type_assignable_to(c, key, limit) {
+        continue;
+      }
+    }
+    let is_readonly = keeps_readonly && is_readonly_symbol(c, property);
+    let made = if is_readonly { MADE_REVERSE_MAPPED | MADE_READONLY } else { MADE_REVERSE_MAPPED };
+    let optional = if keeps_optional { c.symbols.flags(property) & SYMBOL_OPTIONAL } else { 0 };
+    let name = c.symbols.name(property);
+    let inferred = new_symbol_with(c, SYMBOL_PROPERTY | optional, name, made);
+    take_declarations(c, inferred, property);
+    let key_type = c.values.get(property).name;
+    c.values.edit(inferred).set_name(key_type);
+    let property_type = type_of_symbol(c, property);
+    let origin = c.origins.edit(inferred);
+    origin.property_type = property_type;
+    origin.mapped_type = about.mapped_type;
+    origin.constraint_type = about.constraint_type;
+    c.symbols.put(scope, name, inferred);
+  }
+  let mut members = only_properties(scope);
+  members.infos = info_list(c, &infos);
+  set_members(c, t, members);
+}
+
+// If the keys are an intersection, `keyof T & Limit`, only the properties in the limit count.
+fn limit_of_keys(c: &mut Checker, record: ReverseMappedType) -> Type {
+  let keys = keys_of_mapped_type(c, record.mapped_type);
+  let origin = if c.types.is(keys, TYPE_UNION) { c.types.union_of(keys).origin } else { keys };
+  if !c.types.is(origin, TYPE_INTERSECTION) {
+    return Type::none();
+  }
+  let mut rest = Vec<Type>::new();
+  for part in c.lists.elements(c.types.types_of(origin)) {
+    if part != record.constraint_type {
+      rest.push(part);
+    }
+  }
+  let limit = intersection_type(c, &rest);
+  return if limit == c.never_type { Type::none() } else { limit };
+}
+
+// For `keyof T[P]`, where both are type parameters, it is enough to find a type for `T[P]`.
+fn replaced_access(c: &mut Checker, record: ReverseMappedType) -> ReverseMappedType {
+  let access = c.types.index(record.constraint_type).target;
+  if !c.types.is(access, TYPE_INDEXED_ACCESS) {
+    return record;
+  }
+  let parts = c.types.access(access);
+  if !c.types.is(parts.object, TYPE_TYPE_PARAMETER) || !c.types.is(parts.index, TYPE_TYPE_PARAMETER) {
+    return record;
+  }
+  let zero = number_literal_type(c, 0.0);
+  let mut one = Vec<Type>::new();
+  one.push(parts.object);
+  let tuple = tuple_type(c, &one);
+  let sources = c.lists.two(parts.index, parts.object);
+  let targets = c.lists.two(zero, tuple);
+  let mapper = type_mapper(c, sources, targets);
+  return ReverseMappedType {
+    source: record.source,
+    mapped_type: instantiate_type(c, record.mapped_type, mapper),
+    constraint_type: index_type(c, parts.object)
+  };
+}

@@ -1,0 +1,476 @@
+// Signatures: the parameters and the result of functions.
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::declared_types;
+import tsvx::checking::find_name;
+import tsvx::checking::identifiers;
+import tsvx::checking::instantiate;
+import tsvx::checking::intersections;
+import tsvx::checking::late_members;
+import tsvx::checking::later;
+import tsvx::checking::members;
+import tsvx::checking::merge_symbols;
+import tsvx::checking::optional_types;
+import tsvx::checking::outer_parameters;
+import tsvx::checking::parameters;
+import tsvx::checking::properties;
+import tsvx::checking::reduced_types;
+import tsvx::checking::resolutions;
+import tsvx::checking::type_nodes;
+import tsvx::checking::type_references;
+import tsvx::checking::unions;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::declarations;
+import tsvx::syntax::kind;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::numbered;
+import tsvx::syntax::tree;
+import tsvx::text::names;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+import tsvx::types::types;
+
+/// The signatures to call a type, or those to use it with `new`.
+pub fn signatures_of_type(c: &mut Checker, t: Type, is_construct: bool) -> SignatureList {
+  let object = reduced_apparent_type(c, t);
+  return signatures_of_structured(c, object, is_construct);
+}
+
+/// The same for a type that has its members itself.
+pub fn signatures_of_structured(c: &mut Checker, t: Type, is_construct: bool) -> SignatureList {
+  let is_mapped = c.types.is_object(t, OBJECT_MAPPED | OBJECT_REVERSE_MAPPED);
+  if !c.types.is(t, TYPE_STRUCTURED_TYPE) || is_mapped {
+    return SignatureList::none();
+  }
+  resolve_members(c, t);
+  let shape = c.types.shape(t);
+  return if is_construct { shape.constructs } else { shape.calls };
+}
+
+/// The only signature of a type that has nothing else, or none.
+pub fn single_call_signature(c: &mut Checker, t: Type) -> Signature {
+  return single_signature(c, t, false, false);
+}
+
+/// The only signature of a type that is only a function or a constructor, or none.
+pub fn single_call_or_construct_signature(c: &mut Checker, t: Type) -> Signature {
+  let call = single_signature(c, t, false, false);
+  return if call.exists() { call } else { single_signature(c, t, true, false) };
+}
+
+/// The only signature of a type, or none. With `allows_members` the type can have properties too.
+pub fn single_signature(
+  c: &mut Checker,
+  t: Type,
+  is_construct: bool,
+  allows_members: bool
+) -> Signature {
+  if !c.types.is(t, TYPE_OBJECT) {
+    return Signature::none();
+  }
+  resolve_members(c, t);
+  let shape = c.types.shape(t);
+  let has_members = !c.symbol_lists.is_empty(shape.properties) || !c.info_lists.is_empty(shape.infos);
+  let wanted = if is_construct { shape.constructs } else { shape.calls };
+  let other = if is_construct { shape.calls } else { shape.constructs };
+  let is_single = c.signature_lists.count(wanted) == 1 && c.signature_lists.is_empty(other);
+  return if is_single && (allows_members || !has_members) {
+    c.signature_lists.at(wanted, 0)
+  } else {
+    Signature::none()
+  };
+}
+
+/// The signatures of all declarations of a function. The body of an overloaded function is not one.
+pub fn signatures_of_symbol(c: &mut Checker, symbol: Symbol) -> SignatureList {
+  let nodes = c.symbols.all_declarations(symbol);
+  let mut found = Vec<Signature>::new();
+  for i in 0..nodes.len() {
+    if !is_function_like(c.tree.kind(nodes[i])) {
+      continue;
+    }
+    if i > 0 && c.tree.body(nodes[i]).exists() && is_implementation_of(&c.tree, nodes[i], nodes[i - 1]) {
+      continue;
+    }
+    let written = signature_in_comment(c, nodes[i]);
+    found.push(if written.exists() { written } else { signature_of_declaration(c, nodes[i]) });
+  }
+  return if found.is_empty() { SignatureList::none() } else { c.signature_lists.list(&found) };
+}
+
+fn is_implementation_of(tree: &Tree, node: Node, overload: Node) -> bool {
+  let is_same = tree.parent(node) == tree.parent(overload) && tree.kind(node) == tree.kind(overload);
+  let is_next = tree.start(node) == tree.end(overload) || tree.has_flag(overload, NODE_REPARSED);
+  return is_same && is_next;
+}
+
+/// The signature that `@type` in a comment gives a function of a JavaScript file, or none.
+pub fn signature_in_comment(c: &mut Checker, node: Node) -> Signature {
+  let written = c.tree.full_signature(node);
+  if !written.exists() || !c.tree.has_flag(node, NODE_JAVASCRIPT_FILE) {
+    return Signature::none();
+  }
+  let t = type_from_node(c, written);
+  return single_call_signature(c, t);
+}
+
+/// The signature of a declaration.
+pub fn signature_of_declaration(c: &mut Checker, node: Node) -> Signature {
+  let known = c.signature_links.get(node).resolved;
+  if known.exists() {
+    return known;
+  }
+  let mut record = no_signature();
+  record.declaration = node;
+  let call = immediate_call(&c.tree, node);
+  let list = c.tree.parameters(node);
+  let kind = c.tree.kind(node);
+  let mut flags = SIGNATURE_NONE;
+  if !call.exists() && is_untyped_javascript(c, node) {
+    flags |= SIGNATURE_IS_UNTYPED_SIGNATURE_IN_JS_FILE;
+  }
+  let mut parameters = Vec<Symbol>::new();
+  let mut has_this = false;
+  for i in 0..c.tree.count(list) {
+    let parameter = c.tree.item(list, i);
+    let written = c.tree.type_node(parameter);
+    let symbol = symbol_of_parameter(c, parameter);
+    if i == 0 && is_this_parameter(&c.tree, parameter) {
+      has_this = true;
+      record.this_parameter = c.nodes.symbol(parameter);
+    } else {
+      parameters.push(symbol);
+    }
+    if c.tree.is(written, SyntaxKind::LiteralType) {
+      flags |= SIGNATURE_HAS_LITERAL_TYPES;
+    }
+    let is_rest = c.tree.dot_dot_dot_token(parameter).exists();
+    let is_optional = c.tree.question_token(parameter).exists() || c.tree.initializer(parameter).exists() || is_rest;
+    let is_left_out = call.exists() && !written.exists() && parameters.len() > c.tree.count(c.tree.arguments(call));
+    if !is_optional && !is_left_out {
+      record.min_count = parameters.len();
+    }
+    if is_rest && i == c.tree.count(list) - 1 {
+      flags |= SIGNATURE_HAS_REST_PARAMETER;
+    }
+  }
+  if is_accessor(kind) && !has_this && has_bindable_name(c, node) {
+    record.this_parameter = this_parameter_of_other(c, node);
+  }
+  let is_constructor = kind == SyntaxKind::Constructor;
+  let is_constructor_type = kind == SyntaxKind::ConstructorType;
+  if is_constructor {
+    let symbol = merged_symbol(c, c.nodes.symbol(c.tree.parent(node)));
+    let class = declared_class_or_interface(c, symbol);
+    let own = local_parameters(c, class);
+    record.type_parameters = parameter_list(c, &own);
+  } else {
+    record.type_parameters = type_parameters_of_declaration(c, node);
+  }
+  if is_constructor || is_constructor_type || kind == SyntaxKind::ConstructSignature {
+    flags |= SIGNATURE_CONSTRUCT;
+  }
+  let modified = if is_constructor { c.tree.parent(node) } else { node };
+  if (is_constructor || is_constructor_type) && has_modifier(&c.tree, modified, MODIFIER_ABSTRACT) {
+    flags |= SIGNATURE_ABSTRACT;
+  }
+  record.flags = flags;
+  record.parameters = c.symbol_lists.list(&parameters);
+  let made = c.types.add_signature(record);
+  c.signature_links.edit(node).resolved = made;
+  return made;
+}
+
+/// The list of type parameters of a signature. A signature without any has none.
+pub fn parameter_list(c: &mut Checker, parameters: &Vec<Type>) -> TypeList {
+  return if parameters.is_empty() { TypeList::none() } else { c.lists.list(parameters) };
+}
+
+// A parameter with `public` or the like is a property too, but here it is the variable that counts.
+fn symbol_of_parameter(c: &mut Checker, parameter: Node) -> Symbol {
+  let symbol = c.nodes.symbol(parameter);
+  let is_pattern = is_binding_pattern(c.tree.kind(c.tree.name(parameter)));
+  if c.symbols.has_flag(symbol, SYMBOL_PROPERTY) && !is_pattern {
+    let name = c.symbols.name(symbol);
+    return find_name(c, parameter, name, SYMBOL_VALUE);
+  }
+  return symbol;
+}
+
+// Whether a function in a JavaScript file has no types at all, so that it can be called with fewer
+// arguments than it has parameters.
+fn is_untyped_javascript(c: &mut Checker, node: Node) -> bool {
+  let kind = c.tree.kind(node);
+  let is_function = is_function_value(kind) || is_method_or_accessor(kind) || kind == SyntaxKind::FunctionDeclaration || kind == SyntaxKind::Constructor;
+  if !is_function || !c.tree.has_flag(node, NODE_JAVASCRIPT_FILE) {
+    return false;
+  }
+  for parameter in c.tree.items(c.tree.parameters(node)) {
+    if c.tree.type_node(parameter).exists() {
+      return false;
+    }
+  }
+  return !contextual_type(c, node, CONTEXT_SIGNATURE).exists();
+}
+
+fn this_parameter_of_other(c: &mut Checker, node: Node) -> Symbol {
+  let is_getter = c.tree.is(node, SyntaxKind::GetAccessor);
+  let symbol = symbol_of(c, node);
+  let wanted = if is_getter { SyntaxKind::SetAccessor } else { SyntaxKind::GetAccessor };
+  let other = declaration_of_kind(c, symbol, wanted);
+  let list = c.tree.parameters(other);
+  if c.tree.count(list) != if is_getter {
+    2
+  } else {
+    1
+  } {
+    return Symbol::none();
+  }
+  let first = c.tree.first(list);
+  return if is_this_parameter(&c.tree, first) { c.nodes.symbol(first) } else { Symbol::none() };
+}
+
+/// The type parameters of a function.
+pub fn type_parameters_of_declaration(c: &mut Checker, node: Node) -> TypeList {
+  let written = signature_in_comment(c, node);
+  if written.exists() {
+    return c.types.signature(written).type_parameters;
+  }
+  let mut parameters = Vec<Type>::new();
+  add_type_parameters(c, &mut parameters, c.tree.type_parameters(node));
+  return parameter_list(c, &parameters);
+}
+
+// The result.
+
+/// The type that a function gives.
+pub fn return_type_of(c: &mut Checker, signature: Signature) -> Type {
+  let record = c.types.signature(signature);
+  if record.return_type.exists() {
+    return record.return_type;
+  }
+  if !start_resolving(c, signature.number(), Question::ReturnType) {
+    return c.error_type;
+  }
+  let mut t = compute_return_type(c, record);
+  if record.flags & SIGNATURE_IS_INNER_CALL_CHAIN != 0 {
+    t = add_chain_mark(c, t);
+  } else if record.flags & SIGNATURE_IS_OUTER_CALL_CHAIN != 0 {
+    t = optional_type(c, t, false);
+  }
+  if !end_resolving(c) {
+    report_circular_return(c, record.declaration);
+    t = c.any_type;
+  }
+  if !c.types.signature(signature).return_type.exists() {
+    c.types.edit_signature(signature).return_type = t;
+  }
+  return c.types.signature(signature).return_type;
+}
+
+fn compute_return_type(c: &mut Checker, record: SignatureRecord) -> Type {
+  if record.target.exists() {
+    let of_target = return_type_of(c, record.target);
+    return instantiate_type(c, of_target, record.mapper);
+  }
+  if record.composite.exists() {
+    let mut types = Vec<Type>::new();
+    for i in 0..c.signature_lists.count(record.composite) {
+      types.push(return_type_of(c, c.signature_lists.at(record.composite, i)));
+    }
+    let none = TypeAlias::none();
+    let combined = if record.is_of_union {
+      union_with(c, &types, REDUCE_SUBTYPES, none, Type::none())
+    } else {
+      intersection_type(c, &types)
+    };
+    return instantiate_type(c, combined, record.mapper);
+  }
+  let written = written_return_type(c, record.declaration);
+  if written.exists() {
+    return written;
+  }
+  let body = c.tree.body(record.declaration);
+  let has_body = body.exists() && !c.tree.is_missing(body);
+  return if has_body { return_type_of_body(c, record.declaration) } else { c.any_type };
+}
+
+/// The type of the result that a declaration says, or none.
+pub fn written_return_type(c: &mut Checker, node: Node) -> Type {
+  if c.tree.is(node, SyntaxKind::Constructor) {
+    let symbol = merged_symbol(c, c.nodes.symbol(c.tree.parent(node)));
+    return declared_class_or_interface(c, symbol);
+  }
+  let written = c.tree.type_node(node);
+  if written.exists() {
+    return type_from_node(c, written);
+  }
+  if c.tree.is(node, SyntaxKind::GetAccessor) && has_bindable_name(c, node) {
+    let symbol = symbol_of(c, node);
+    let setter = declaration_of_kind(c, symbol, SyntaxKind::SetAccessor);
+    return written_accessor_type(c, setter);
+  }
+  let in_comment = signature_in_comment(c, node);
+  return if in_comment.exists() { return_type_of(c, in_comment) } else { Type::none() };
+}
+
+/// The type that a getter, a setter or an `accessor` property says, or none.
+pub fn written_accessor_type(c: &mut Checker, node: Node) -> Type {
+  let written = accessor_type_node(&c.tree, node);
+  return if written.exists() { type_from_node(c, written) } else { Type::none() };
+}
+
+/// The node of that type, or none.
+pub fn accessor_type_node(tree: &Tree, node: Node) -> Node {
+  if !tree.is(node, SyntaxKind::SetAccessor) {
+    return tree.type_node(node);
+  }
+  let list = tree.parameters(node);
+  let count = tree.count(list);
+  if count == 0 {
+    return Node::none();
+  }
+  let has_this = count == 2 && is_this_parameter(tree, tree.first(list));
+  return tree.type_node(tree.item(list, if has_this { 1 } else { 0 }));
+}
+
+fn report_circular_return(c: &mut Checker, node: Node) -> void {
+  if !node.exists() {
+    return;
+  }
+  let written = c.tree.type_node(node);
+  if written.exists() {
+    error(c, written, Message::Return_type_annotation_circularly_references_itself);
+    return;
+  }
+  if !c.no_implicit_any {
+    return;
+  }
+  let name = name_of_declaration(&c.tree, node);
+  if name.exists() {
+    let message = Message::X_0_implicitly_has_return_type_any_because_it_does_not_have_a_return_type_annotation_and_is_referenced_directly_or_indirectly_in_one_of_its_return_expressions;
+    error1(c, name, message, written_name(c, name));
+  } else {
+    let message = Message::Function_implicitly_has_return_type_any_because_it_does_not_have_a_return_type_annotation_and_is_referenced_directly_or_indirectly_in_one_of_its_return_expressions;
+    error(c, node, message);
+  }
+}
+
+// Type predicates: `x is string` and `asserts x`.
+
+/// What a function says about its argument or about `this`, or none.
+pub fn predicate_of(c: &mut Checker, signature: Signature) -> TypePredicate {
+  let known = c.types.signature(signature).predicate;
+  if known.exists() {
+    return if known == c.no_predicate { TypePredicate::none() } else { known };
+  }
+  let mut found = compute_predicate(c, signature);
+  if !found.exists() {
+    found = c.no_predicate;
+  }
+  c.types.edit_signature(signature).predicate = found;
+  return if found == c.no_predicate { TypePredicate::none() } else { found };
+}
+
+fn compute_predicate(c: &mut Checker, signature: Signature) -> TypePredicate {
+  let record = c.types.signature(signature);
+  if record.target.exists() {
+    let of_target = predicate_of(c, record.target);
+    if !of_target.exists() {
+      return of_target;
+    }
+    let old = c.types.predicate(of_target);
+    let t = instantiate_type(c, old.is_type, record.mapper);
+    return if t == old.is_type {
+      of_target
+    } else {
+      c.types.add_predicate(old.kind, old.name, old.parameter, t)
+    };
+  }
+  if record.composite.exists() {
+    return combined_predicate(c, record.composite, record.is_of_union);
+  }
+  let node = record.declaration;
+  let written = c.tree.type_node(node);
+  if written.exists() {
+    return if c.tree.is(written, SyntaxKind::TypePredicate) {
+      written_predicate(c, written, record.parameters)
+    } else {
+      TypePredicate::none()
+    };
+  }
+  let has_result = record.return_type.exists() && !c.types.is(record.return_type, TYPE_BOOLEAN);
+  if !is_function_declaration(c.tree.kind(node)) || has_result || parameter_count(c, signature) == 0 {
+    return TypePredicate::none();
+  }
+  // Looking at the body can ask for the predicate again.
+  let none = c.no_predicate;
+  let record_of_signature = c.types.edit_signature(signature);
+  record_of_signature.predicate = none;
+  return predicate_of_body(c, node);
+}
+
+fn combined_predicate(c: &mut Checker, signatures: SignatureList, is_union: bool) -> TypePredicate {
+  let mut last = TypePredicate::none();
+  let mut types = Vec<Type>::new();
+  for i in 0..c.signature_lists.count(signatures) {
+    let signature = c.signature_lists.at(signatures, i);
+    let predicate = predicate_of(c, signature);
+    if !predicate.exists() {
+      let result = if is_union { return_type_of(c, signature) } else { Type::none() };
+      if result != c.false_type && result != c.regular_false_type {
+        return predicate;
+      }
+      continue;
+    }
+    let record = c.types.predicate(predicate);
+    if record.kind.is_assertion() || last.exists() && !are_same_kind(c, last, predicate) {
+      return TypePredicate::none();
+    }
+    last = predicate;
+    types.push(record.is_type);
+  }
+  if !last.exists() {
+    return last;
+  }
+  let t = combined_type(c, &types, is_union);
+  let record = c.types.predicate(last);
+  return c.types.add_predicate(record.kind, record.name, record.parameter, t);
+}
+
+/// Whether both predicates are of the same kind and about the same parameter.
+pub fn are_same_kind(c: &Checker, a: TypePredicate, b: TypePredicate) -> bool {
+  let first = c.types.predicate(a);
+  let second = c.types.predicate(b);
+  return first.kind == second.kind && first.parameter == second.parameter;
+}
+
+fn written_predicate(c: &mut Checker, node: Node, parameters: SymbolList) -> TypePredicate {
+  let written = c.tree.type_node(node);
+  let t = if written.exists() { type_from_node(c, written) } else { Type::none() };
+  let is_assertion = c.tree.asserts_modifier(node).exists();
+  let name = c.tree.parameter_name(node);
+  if c.tree.is(name, SyntaxKind::ThisType) {
+    let about_this = if is_assertion { PredicateKind::AssertsThis } else { PredicateKind::This };
+    return c.types.add_predicate(about_this, Name::empty(), 0, t);
+  }
+  let text = c.tree.text(name);
+  let mut index = -1;
+  for i in 0..c.symbol_lists.count(parameters) {
+    if index < 0 && c.symbols.name(c.symbol_lists.at(parameters, i)) == text {
+      index = i;
+    }
+  }
+  let kind = if is_assertion {
+    PredicateKind::AssertsIdentifier
+  } else {
+    PredicateKind::Identifier
+  };
+  return c.types.add_predicate(kind, text, index, t);
+}

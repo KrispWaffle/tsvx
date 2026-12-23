@@ -1,0 +1,294 @@
+// The signatures and index signatures of unions and intersections.
+//
+// A union can be called in the ways that all its types can be called, an intersection in each of the ways
+// that one of its types can be called.
+import std::vec;
+import tsvx::binding::symbols;
+import tsvx::checking::arrays;
+import tsvx::checking::checker;
+import tsvx::checking::combined_properties;
+import tsvx::checking::index_infos;
+import tsvx::checking::intersections;
+import tsvx::checking::mappers;
+import tsvx::checking::members;
+import tsvx::checking::parameters;
+import tsvx::checking::properties;
+import tsvx::checking::resolve_alias;
+import tsvx::checking::same_signatures;
+import tsvx::checking::signature_instances;
+import tsvx::checking::signatures;
+import tsvx::checking::symbol_types;
+import tsvx::checking::type_references;
+import tsvx::checking::unions;
+import tsvx::text::names;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+
+/// Finds the signatures of a union. Its properties are only looked up by name.
+pub fn resolve_union_members(c: &mut Checker, t: Type) -> void {
+  let types = c.lists.elements(c.types.types_of(t));
+  let mut calls = Vec<SignatureList>::new();
+  let mut constructs = Vec<SignatureList>::new();
+  for i in 0..types.len() {
+    calls.push(if types[i] == c.global_function_type {
+      c.signature_lists.one(c.unknown_signature)
+    } else {
+      signatures_of_type(c, types[i], false)
+    });
+    constructs.push(signatures_of_type(c, types[i], true));
+  }
+  let mut members = only_properties(Scope::none());
+  members.calls = signatures_of_union(c, &calls);
+  if c.signature_lists.is_empty(members.calls) {
+    members.calls = signatures_of_array_methods(c, t);
+  }
+  members.constructs = signatures_of_union(c, &constructs);
+  members.infos = infos_of_union(c, c.types.types_of(t));
+  set_members(c, t, members);
+}
+
+/// The signatures that all types of a union have, given the signatures of each of them.
+pub fn signatures_of_union(c: &mut Checker, lists: &Vec<SignatureList>) -> SignatureList {
+  let mut result = Vec<Signature>::new();
+  let mut overloaded = 0;
+  let mut overloaded_count = 0;
+  for i in 0..lists.len() {
+    let count = c.signature_lists.count(lists[i]);
+    if count == 0 {
+      return SignatureList::none();
+    }
+    if count > 1 {
+      overloaded = i;
+      overloaded_count += 1;
+    }
+    for signature in c.signature_lists.elements(lists[i]) {
+      let known = matching_signature(c, &result, signature, MATCH_WITHOUT_RESULT);
+      if known.exists() {
+        continue;
+      }
+      let same = matching_signatures(c, lists, signature, i);
+      if !same.is_empty() {
+        result.push(if same.len() > 1 {
+          union_signature_with_this(c, signature, &same)
+        } else {
+          signature
+        });
+      }
+    }
+  }
+  if result.is_empty() && overloaded_count <= 1 {
+    result = joined_with_all(c, lists, lists[overloaded]);
+  }
+  return signature_list(c, &result);
+}
+
+// If only one of the types is overloaded, each of its signatures is put together with those of the others.
+fn joined_with_all(
+  c: &mut Checker,
+  lists: &Vec<SignatureList>,
+  first: SignatureList
+) -> Vec<Signature> {
+  let mut results = c.signature_lists.elements(first);
+  for i in 0..lists.len() {
+    if lists[i] == first {
+      continue;
+    }
+    let signature = c.signature_lists.at(lists[i], 0);
+    for j in 0..results.len() {
+      if is_generic_signature(c, signature) && is_generic_signature(c, results[j]) && !have_same_type_parameters(c, signature, results[j]) {
+        return Vec<Signature>::new();
+      }
+    }
+    for j in 0..results.len() {
+      results[j] = joined_signature(c, results[j], signature, true);
+    }
+  }
+  return results;
+}
+
+fn union_signature_with_this(
+  c: &mut Checker,
+  signature: Signature,
+  same: &Vec<Signature>
+) -> Signature {
+  let mut first = Symbol::none();
+  let mut types = Vec<Type>::new();
+  for i in 0..same.len() {
+    let parameter = c.types.signature(same[i]).this_parameter;
+    if parameter.exists() {
+      types.push(type_of_symbol(c, parameter));
+      if !first.exists() {
+        first = parameter;
+      }
+    }
+  }
+  let made = union_signature(c, signature, same);
+  if first.exists() {
+    let t = intersection_type(c, &types);
+    let parameter = symbol_with_type(c, first, t);
+    c.types.edit_signature(made).this_parameter = parameter;
+  }
+  return made;
+}
+
+/// The signature for a call of a union whose types all have it. The result is the union of their results.
+pub fn union_signature(c: &mut Checker, signature: Signature, same: &Vec<Signature>) -> Signature {
+  let made = clone_signature(c, signature);
+  let list = c.signature_lists.list(same);
+  let record = c.types.edit_signature(made);
+  record.composite = list;
+  record.is_of_union = true;
+  record.target = Signature::none();
+  record.mapper = Mapper::none();
+  return made;
+}
+
+// The methods of a union of arrays, such as `filter` of `string[] | number[]`, are those of an array of
+// the union.
+fn signatures_of_array_methods(c: &mut Checker, t: Type) -> SignatureList {
+  let types = c.lists.elements(c.types.types_of(t));
+  let mut name = Name::empty();
+  let mut elements = Vec<Type>::new();
+  let mut is_readonly = false;
+  for i in 0..types.len() {
+    let symbol = c.types.symbol(types[i]);
+    if !c.types.has(types[i], OBJECT_INSTANTIATED) || !symbol.exists() {
+      return SignatureList::none();
+    }
+    let parent = c.symbols.parent(symbol);
+    let is_of_readonly = is_symbol_of(c, parent, c.global_readonly_array_type);
+    if !is_of_readonly && !is_symbol_of(c, parent, c.global_array_type) {
+      return SignatureList::none();
+    }
+    if i == 0 {
+      name = c.symbols.name(symbol);
+    } else if name != c.symbols.name(symbol) {
+      return SignatureList::none();
+    }
+    let array = if is_of_readonly { c.global_readonly_array_type } else { c.global_array_type };
+    let parameter = parameters_of(c, array)[0];
+    elements.push(mapped_type(c, parameter, c.types.mapper(types[i])));
+    is_readonly = is_readonly || is_of_readonly;
+  }
+  let element = union_type(c, &elements);
+  let array = if is_readonly { readonly_array_type(c, element) } else { array_type(c, element) };
+  let method = type_of_property(c, array, name);
+  return if method.exists() { signatures_of_type(c, method, false) } else { SignatureList::none() };
+}
+
+fn is_symbol_of(c: &mut Checker, symbol: Symbol, t: Type) -> bool {
+  let other = c.types.symbol(t);
+  return symbol.exists() && other.exists() && is_same_reference(c, symbol, other);
+}
+
+/// Finds the signatures of an intersection. Its properties are only looked up by name.
+pub fn resolve_intersection_members(c: &mut Checker, t: Type) -> void {
+  let types = c.lists.elements(c.types.types_of(t));
+  let mixins = mixins_among(c, &types);
+  let mut calls = Vec<Signature>::new();
+  let mut constructs = Vec<Signature>::new();
+  let mut infos = Vec<IndexInfo>::new();
+  let mut has_mixins = false;
+  for i in 0..mixins.len() {
+    has_mixins = has_mixins || mixins[i];
+  }
+  for i in 0..types.len() {
+    if !mixins[i] {
+      let part_constructors = signatures_of_type(c, types[i], true);
+      for signature in c.signature_lists.elements(part_constructors) {
+        let own = if has_mixins {
+          with_mixins(c, signature, &types, &mixins, i)
+        } else {
+          signature
+        };
+        add_signature(c, &mut constructs, own);
+      }
+    }
+    let part_calls = signatures_of_type(c, types[i], false);
+    for signature in c.signature_lists.elements(part_calls) {
+      add_signature(c, &mut calls, signature);
+    }
+    let part_infos = infos_of_type(c, types[i]);
+    for info in c.info_lists.elements(part_infos) {
+      add_index_info(c, &mut infos, info, false);
+    }
+  }
+  let mut members = only_properties(Scope::none());
+  members.calls = signature_list(c, &calls);
+  members.constructs = signature_list(c, &constructs);
+  members.infos = info_list(c, &infos);
+  set_members(c, t, members);
+}
+
+fn add_signature(c: &mut Checker, signatures: &mut Vec<Signature>, signature: Signature) -> void {
+  for i in 0..signatures.len() {
+    if are_same_signatures(c, signatures[i], signature, MATCH_ALL) {
+      return;
+    }
+  }
+  signatures.push(signature);
+}
+
+// Which types of an intersection are constructors of mixins: `new (...args: any[]) => T`. What they make is
+// added to what the other constructors make.
+fn mixins_among(c: &mut Checker, types: &Vec<Type>) -> Vec<bool> {
+  let mut mixins = Vec<bool>::new();
+  let mut constructor_count = 0;
+  let mut mixin_count = 0;
+  let mut first = -1;
+  for i in 0..types.len() {
+    let is_mixin = is_mixin_constructor(c, types[i]);
+    mixins.push(is_mixin);
+    let constructors = signatures_of_type(c, types[i], true);
+    if !c.signature_lists.is_empty(constructors) {
+      constructor_count += 1;
+    }
+    if is_mixin {
+      mixin_count += 1;
+      if first < 0 {
+        first = i;
+      }
+    }
+  }
+  if mixin_count > 0 && constructor_count == mixin_count {
+    mixins[first] = false;
+  }
+  return mixins;
+}
+
+/// Whether the type is `new (...args: any[]) => T`.
+pub fn is_mixin_constructor(c: &mut Checker, t: Type) -> bool {
+  let signatures = signatures_of_type(c, t, true);
+  if c.signature_lists.count(signatures) != 1 {
+    return false;
+  }
+  let signature = c.signature_lists.at(signatures, 0);
+  let parameters = c.types.signature(signature).parameters;
+  if is_generic_signature(c, signature) || c.symbol_lists.count(parameters) != 1 || !has_rest_parameter(c, signature) {
+    return false;
+  }
+  let rest = type_of_parameter_symbol(c, c.symbol_lists.at(parameters, 0));
+  return c.types.is(rest, TYPE_ANY) || element_type_of_array(c, rest) == c.any_type;
+}
+
+fn with_mixins(
+  c: &mut Checker,
+  signature: Signature,
+  types: &Vec<Type>,
+  mixins: &Vec<bool>,
+  index: i32
+) -> Signature {
+  let mut results = Vec<Type>::new();
+  for i in 0..types.len() {
+    if i == index {
+      results.push(return_type_of(c, signature));
+    } else if mixins[i] {
+      let constructs = signatures_of_type(c, types[i], true);
+      results.push(return_type_of(c, c.signature_lists.at(constructs, 0)));
+    }
+  }
+  let made = clone_signature(c, signature);
+  let result = intersection_type(c, &results);
+  c.types.edit_signature(made).return_type = result;
+  return made;
+}

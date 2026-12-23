@@ -1,0 +1,485 @@
+// The types of symbols: variables, properties, functions, classes and so on.
+import core::marker;
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::alias_targets;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::class_bases;
+import tsvx::checking::combined_properties;
+import tsvx::checking::declared_types;
+import tsvx::checking::identifiers;
+import tsvx::checking::inference;
+import tsvx::checking::instantiate;
+import tsvx::checking::intersections;
+import tsvx::checking::late_members;
+import tsvx::checking::later;
+import tsvx::checking::literals;
+import tsvx::checking::mapped_types;
+import tsvx::checking::mappers;
+import tsvx::checking::members;
+import tsvx::checking::merge_symbols;
+import tsvx::checking::module_values;
+import tsvx::checking::optional_types;
+import tsvx::checking::outer_parameters;
+import tsvx::checking::properties;
+import tsvx::checking::resolutions;
+import tsvx::checking::resolve_alias;
+import tsvx::checking::signatures;
+import tsvx::checking::type_nodes;
+import tsvx::checking::type_references;
+import tsvx::checking::type_text;
+import tsvx::checking::widening;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::declarations;
+import tsvx::syntax::kind;
+import tsvx::syntax::known_names;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::text::bytes;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+
+/// The type of the value that a symbol stands for.
+pub fn type_of_symbol(c: &mut Checker, symbol: Symbol) -> Type {
+  let made = made_flags(c, symbol);
+  let known = c.values.get(symbol).resolved;
+  if known.exists() {
+    return known;
+  }
+  if made & MADE_DEFERRED_TYPE != 0 {
+    return deferred_type_of(c, symbol);
+  }
+  if made & MADE_INSTANTIATED != 0 {
+    let links = c.values.get(symbol);
+    let of_target = type_of_symbol(c, links.target);
+    let t = instantiate_type(c, of_target, links.mapper);
+    return note_type(c, symbol, t);
+  }
+  if made & MADE_MAPPED != 0 {
+    return type_of_mapped_symbol(c, symbol);
+  }
+  if made & MADE_REVERSE_MAPPED != 0 {
+    let origin = c.origins.get(symbol);
+    let found = infer_reverse_mapped(c, origin.property_type, origin.mapped_type, origin.constraint_type);
+    return note_type(c, symbol, if found.exists() { found } else { c.unknown_type });
+  }
+  let flags = c.symbols.flags(symbol);
+  if flags & SYMBOL_ACCESSOR != 0 {
+    return type_of_accessors(c, symbol);
+  }
+  if flags & (SYMBOL_VARIABLE | SYMBOL_PROPERTY) != 0 {
+    let t = type_of_variable(c, symbol);
+    if c.values.get(symbol).resolved.exists() || is_contextual_parameter(c, symbol) {
+      return t;
+    }
+    return note_type(c, symbol, t);
+  }
+  let has_own_object = SYMBOL_FUNCTION | SYMBOL_METHOD | SYMBOL_CLASS | SYMBOL_ENUM | SYMBOL_VALUE_MODULE;
+  if flags & has_own_object != 0 {
+    let t = object_of_symbol(c, symbol);
+    return note_type(c, symbol, t);
+  }
+  if flags & SYMBOL_ENUM_MEMBER != 0 {
+    let t = declared_type_of_enum_member(c, symbol);
+    return note_type(c, symbol, t);
+  }
+  return if flags & SYMBOL_ALIAS != 0 { type_of_alias(c, symbol) } else { c.error_type };
+}
+
+// Writes the type down, unless something else found one in the meantime.
+fn note_type(c: &mut Checker, symbol: Symbol, t: Type) -> Type {
+  let known = c.values.get(symbol).resolved;
+  if known.exists() {
+    return known;
+  }
+  c.values.edit(symbol).set_resolved(t);
+  return t;
+}
+
+/// The type that can be assigned to a property or variable, which can be another one for a setter.
+pub fn write_type_of_symbol(c: &mut Checker, symbol: Symbol) -> Type {
+  let made = made_flags(c, symbol);
+  if made & MADE_SYNTHETIC_PROPERTY != 0 {
+    if made & MADE_DEFERRED_TYPE != 0 {
+      return deferred_write_type_of(c, symbol);
+    }
+    let links = c.values.get(symbol);
+    return if links.write.exists() { links.write } else { links.resolved };
+  }
+  if c.symbols.has_flag(symbol, SYMBOL_PROPERTY) {
+    return present_type_of_symbol(c, symbol);
+  }
+  if !c.symbols.has_flag(symbol, SYMBOL_ACCESSOR) {
+    return type_of_symbol(c, symbol);
+  }
+  let links = c.values.get(symbol);
+  if links.write.exists() {
+    return links.write;
+  }
+  if made & MADE_INSTANTIATED != 0 {
+    let of_target = write_type_of_symbol(c, links.target);
+    let t = instantiate_type(c, of_target, links.mapper);
+    c.values.edit(symbol).set_write(t);
+    return t;
+  }
+  return write_type_of_accessors(c, symbol);
+}
+
+fn type_of_mapped_symbol(c: &mut Checker, symbol: Symbol) -> Type {
+  let mapped = c.values.get(symbol).containing;
+  if !start_resolving(c, symbol.index(), Question::TypeOfSymbol) {
+    c.types.edit_mapped(mapped).contains_error = true;
+    return c.error_type;
+  }
+  let target = mapped_target(c, mapped);
+  let template = template_of_mapped_type(c, target);
+  let parameter = parameter_of_mapped_type(c, mapped);
+  let mapper = mapper_before(c, c.types.mapper(mapped), parameter, c.origins.get(symbol).key);
+  let mut t = instantiate_type(c, template, mapper);
+  let is_optional = c.symbols.has_flag(symbol, SYMBOL_OPTIONAL);
+  if c.strict_null_checks && is_optional && !may_be(c, t, TYPE_UNDEFINED | TYPE_VOID) {
+    t = optional_type(c, t, true);
+  } else if made_flags(c, symbol) & MADE_STRIP_OPTIONAL != 0 {
+    t = remove_missing_or_undefined(c, t);
+  }
+  if end_resolving(c) {
+    return note_type(c, symbol, t);
+  }
+  let message = Message::Type_of_property_0_circularly_references_itself_in_mapped_type_1;
+  let place = c.current_node;
+  let property = symbol_text(c, symbol);
+  let text = type_text(c, mapped);
+  error2(c, place, message, property, text);
+  let error_type = c.error_type;
+  return note_type(c, symbol, error_type);
+}
+
+// Getters and setters.
+
+struct Accessors {
+  getter: Node,
+  setter: Node,
+  field: Node,
+}
+
+impl Copy for Accessors {}
+
+fn accessors_of(c: &Checker, symbol: Symbol) -> Accessors {
+  let mut field = Node::none();
+  for node in c.symbols.declarations(symbol) {
+    if !field.exists() && is_accessor_field(&c.tree, node) {
+      field = node;
+    }
+  }
+  return Accessors {
+    getter: declaration_of_kind(c, symbol, SyntaxKind::GetAccessor),
+    setter: declaration_of_kind(c, symbol, SyntaxKind::SetAccessor),
+    field: field
+  };
+}
+
+/// Whether the node is a property with `accessor`.
+pub fn is_accessor_field(tree: &Tree, node: Node) -> bool {
+  return tree.is(node, SyntaxKind::PropertyDeclaration) && has_modifier(tree, node, MODIFIER_ACCESSOR);
+}
+
+fn type_of_accessors(c: &mut Checker, symbol: Symbol) -> Type {
+  if !start_resolving(c, symbol.index(), Question::TypeOfSymbol) {
+    return c.error_type;
+  }
+  let nodes = accessors_of(c, symbol);
+  let mut t = written_accessor_type(c, nodes.getter);
+  if !t.exists() {
+    t = written_accessor_type(c, nodes.setter);
+  }
+  if !t.exists() {
+    t = written_accessor_type(c, nodes.field);
+  }
+  if !t.exists() && c.tree.body(nodes.getter).exists() {
+    t = return_type_of_body(c, nodes.getter);
+  }
+  if !t.exists() && nodes.field.exists() {
+    t = widened_type_of_declaration(c, nodes.field, true);
+  }
+  if !t.exists() {
+    report_untyped_accessor(c, symbol, nodes);
+    t = c.any_type;
+  }
+  if !end_resolving(c) {
+    report_circular_accessor(c, symbol, nodes);
+    t = c.any_type;
+  }
+  return note_type(c, symbol, t);
+}
+
+fn report_untyped_accessor(c: &mut Checker, symbol: Symbol, nodes: Accessors) -> void {
+  if !c.no_implicit_any {
+    return;
+  }
+  let name = symbol_text(c, symbol);
+  if nodes.setter.exists() && !is_private_in_ambient(&c.tree, nodes.setter) {
+    let message = Message::Property_0_implicitly_has_type_any_because_its_set_accessor_lacks_a_parameter_type_annotation;
+    error1(c, nodes.setter, message, name);
+  } else if nodes.getter.exists() && !is_private_in_ambient(&c.tree, nodes.getter) {
+    let message = Message::Property_0_implicitly_has_type_any_because_its_get_accessor_lacks_a_return_type_annotation;
+    error1(c, nodes.getter, message, name);
+  } else if nodes.field.exists() && !is_private_in_ambient(&c.tree, nodes.field) {
+    error2(c, nodes.field, Message::Member_0_implicitly_has_an_1_type, name, bytes_of("any"));
+  }
+}
+
+fn report_circular_accessor(c: &mut Checker, symbol: Symbol, nodes: Accessors) -> void {
+  let name = symbol_text(c, symbol);
+  let message = Message::X_0_is_referenced_directly_or_indirectly_in_its_own_type_annotation;
+  if accessor_type_node(&c.tree, nodes.getter).exists() {
+    error1(c, nodes.getter, message, name);
+  } else if accessor_type_node(&c.tree, nodes.setter).exists() {
+    error1(c, nodes.setter, message, name);
+  } else if accessor_type_node(&c.tree, nodes.field).exists() {
+    error1(c, nodes.field, message, name);
+  } else if nodes.getter.exists() && c.no_implicit_any {
+    let implicit = Message::X_0_implicitly_has_return_type_any_because_it_does_not_have_a_return_type_annotation_and_is_referenced_directly_or_indirectly_in_one_of_its_return_expressions;
+    error1(c, nodes.getter, implicit, name);
+  }
+}
+
+/// Whether the node is a private member of something that is only declared.
+pub fn is_private_in_ambient(tree: &Tree, node: Node) -> bool {
+  let is_private = has_modifier(tree, node, MODIFIER_PRIVATE) || tree.is(tree.name(node), SyntaxKind::PrivateIdentifier);
+  return is_private && tree.has_flag(node, NODE_AMBIENT);
+}
+
+fn write_type_of_accessors(c: &mut Checker, symbol: Symbol) -> Type {
+  if !start_resolving(c, symbol.index(), Question::WriteTypeOfSymbol) {
+    return c.error_type;
+  }
+  let nodes = accessors_of(c, symbol);
+  let setter = if nodes.setter.exists() { nodes.setter } else { nodes.field };
+  let mut t = written_accessor_type(c, setter);
+  if !end_resolving(c) {
+    if accessor_type_node(&c.tree, setter).exists() {
+      let name = symbol_text(c, symbol);
+      error1(
+        c,
+        setter,
+        Message::X_0_is_referenced_directly_or_indirectly_in_its_own_type_annotation,
+        name
+      );
+    }
+    t = c.any_type;
+  }
+  if !t.exists() {
+    t = type_of_accessors(c, symbol);
+  }
+  let known = c.values.get(symbol).write;
+  if known.exists() {
+    return known;
+  }
+  c.values.edit(symbol).set_write(t);
+  return t;
+}
+
+// Functions, classes, enums and namespaces are objects of their own.
+fn object_of_symbol(c: &mut Checker, symbol: Symbol) -> Type {
+  let flags = c.symbols.flags(symbol);
+  if flags & SYMBOL_MODULE != 0 && is_shorthand_module(c, symbol) {
+    return c.any_type;
+  }
+  let node = c.symbols.value_declaration(symbol);
+  if flags & SYMBOL_VALUE_MODULE != 0 && c.tree.is(node, SyntaxKind::SourceFile) && is_commonjs_module(c, node) {
+    let value = module_value(c, symbol, false);
+    if value != symbol {
+      return type_of_symbol(c, value);
+    }
+  }
+  let t = c.types.add_object(OBJECT_ANONYMOUS, symbol);
+  if flags & SYMBOL_CLASS != 0 {
+    let variable = variable_base_of_class(c, symbol);
+    return if variable.exists() { intersection_of_two(c, t, variable) } else { t };
+  }
+  return if c.strict_null_checks && flags & SYMBOL_OPTIONAL != 0 {
+    optional_type(c, t, true)
+  } else {
+    t
+  };
+}
+
+// The type variable that a class extends, as `Base` in a function that makes classes, or none.
+fn variable_base_of_class(c: &mut Checker, symbol: Symbol) -> Type {
+  let class = declared_class_or_interface(c, symbol);
+  let base = base_constructor_of(c, class);
+  if c.types.is(base, TYPE_TYPE_VARIABLE) {
+    return base;
+  }
+  if c.types.is(base, TYPE_INTERSECTION) {
+    for part in c.lists.elements(c.types.types_of(base)) {
+      if c.types.is(part, TYPE_TYPE_VARIABLE) {
+        return part;
+      }
+    }
+  }
+  return Type::none();
+}
+
+fn type_of_alias(c: &mut Checker, symbol: Symbol) -> Type {
+  if !start_resolving(c, symbol.index(), Question::TypeOfSymbol) {
+    return c.error_type;
+  }
+  let target = resolve_alias(c, symbol);
+  let node = declaration_of_alias(c, symbol);
+  let exported = target_of_alias_declaration(c, node, true);
+  let mut t = c.error_type;
+  if symbol_flags(c, target) & SYMBOL_VALUE != 0 {
+    t = type_of_symbol(c, target);
+  }
+  if !end_resolving(c) {
+    report_circular_type(c, if exported.exists() { exported } else { symbol });
+    let error_type = c.error_type;
+    return note_type(c, symbol, error_type);
+  }
+  return note_type(c, symbol, t);
+}
+
+// Variables, parameters and properties.
+
+fn type_of_variable(c: &mut Checker, symbol: Symbol) -> Type {
+  if c.symbols.has_flag(symbol, SYMBOL_PROTOTYPE) {
+    return type_of_prototype(c, symbol);
+  }
+  if symbol == c.require_symbol {
+    return c.any_type;
+  }
+  let node = c.symbols.value_declaration(symbol);
+  if c.tree.is(node, SyntaxKind::SourceFile) && !c.symbols.has_flag(symbol, SYMBOL_MODULE_EXPORTS) {
+    return type_of_json_file(c, node);
+  }
+  if !start_resolving(c, symbol.index(), Question::TypeOfSymbol) {
+    return report_circular_type(c, symbol);
+  }
+  if c.symbols.has_flag(symbol, SYMBOL_MODULE_EXPORTS) {
+    let t = type_of_module_exports(c, symbol);
+    end_resolving(c);
+    return t;
+  }
+  let t = type_of_declaration(c, symbol, node);
+  return if end_resolving(c) { t } else { report_circular_type(c, symbol) };
+}
+
+fn type_of_module_exports(c: &mut Checker, symbol: Symbol) -> Type {
+  if c.symbols.name(symbol).is(NAME_EXPORTS) {
+    let module = c.nodes.symbol(c.symbols.value_declaration(symbol));
+    let value = module_value(c, module, false);
+    return type_of_symbol(c, value);
+  }
+  let members = c.symbols.members(symbol);
+  return plain_object_type(c, symbol, members);
+}
+
+fn type_of_json_file(c: &mut Checker, file: Node) -> Type {
+  let statements = c.tree.statements(file);
+  if c.tree.count(statements) == 0 {
+    return c.empty_object_type;
+  }
+  let t = check_expression(c, c.tree.expression(c.tree.first(statements)));
+  let widened = widened_literal_type(c, t);
+  return widened_type(c, widened);
+}
+
+fn type_of_declaration(c: &mut Checker, symbol: Symbol, node: Node) -> Type {
+  return match c.tree.kind(node) {
+    SyntaxKind::PropertyAssignment => {
+      check_property_assignment(c, node, MODE_NORMAL)
+    },
+    SyntaxKind::ShorthandPropertyAssignment => {
+      check_shorthand_property(c, node, true, MODE_NORMAL)
+    },
+    SyntaxKind::MethodDeclaration => {
+      check_object_method(c, node, MODE_NORMAL)
+    },
+    SyntaxKind::ExportAssignment => {
+      type_of_export_assignment(c, node)
+    },
+    SyntaxKind::BinaryExpression => {
+      type_of_assigned_property(c, symbol)
+    },
+    SyntaxKind::CallExpression => {
+      type_of_assigned_property(c, symbol)
+    },
+    SyntaxKind::JsxAttribute => {
+      check_jsx_attribute(c, node, MODE_NORMAL)
+    },
+    SyntaxKind::EnumMember => {
+      declared_type_of_enum_member(c, symbol)
+    },
+    _ => {
+      // The errors of a parameter that gets its type from the context come when that type is known.
+      widened_type_of_declaration(c, node, !is_contextual_parameter(c, symbol))
+    }
+  };
+}
+
+fn type_of_export_assignment(c: &mut Checker, node: Node) -> Type {
+  let written = c.tree.type_node(node);
+  if written.exists() {
+    return type_from_node(c, written);
+  }
+  let t = check_expression_cached(c, c.tree.expression(node));
+  return widened_for_declaration(c, t, node, false);
+}
+
+fn type_of_prototype(c: &mut Checker, symbol: Symbol) -> Type {
+  let parent = parent_symbol(c, symbol);
+  let class = declared_type_of_symbol(c, parent);
+  let parameters = parameters_of(c, class);
+  if parameters.is_empty() {
+    return class;
+  }
+  let mut arguments = Vec<Type>::new();
+  for _ in 0..parameters.len() {
+    arguments.push(c.any_type);
+  }
+  return type_reference(c, class, &arguments);
+}
+
+/// Whether the symbol is a parameter of a function whose parameters get their types from the place where
+/// the function is used.
+pub fn is_contextual_parameter(c: &mut Checker, symbol: Symbol) -> bool {
+  let node = c.symbols.value_declaration(symbol);
+  if !node.exists() {
+    return false;
+  }
+  let root = root_declaration(&c.tree, node);
+  let function = c.tree.parent(root);
+  let is_open = c.tree.is(root, SyntaxKind::Parameter) && (is_function_value(c.tree.kind(function)) || is_object_method(&c.tree, function));
+  return is_open && is_context_sensitive(c, function);
+}
+
+/// Reports that the type of a symbol depends on itself, and gives the type to go on with.
+pub fn report_circular_type(c: &mut Checker, symbol: Symbol) -> Type {
+  let node = c.symbols.value_declaration(symbol);
+  if node.exists() {
+    let name = symbol_text(c, symbol);
+    if c.tree.type_node(node).exists() {
+      let message = Message::X_0_is_referenced_directly_or_indirectly_in_its_own_type_annotation;
+      error1(c, node, message, name);
+      return c.error_type;
+    }
+    let has_value = !c.tree.is(node, SyntaxKind::Parameter) || c.tree.initializer(node).exists();
+    if c.no_implicit_any && has_value {
+      let message = Message::X_0_implicitly_has_type_any_because_it_does_not_have_a_type_annotation_and_is_referenced_directly_or_indirectly_in_its_own_initializer;
+      error1(c, node, message, name);
+    }
+  } else if c.symbols.has_flag(symbol, SYMBOL_ALIAS) {
+    let alias = declaration_of_alias(c, symbol);
+    if alias.exists() {
+      let name = symbol_text(c, symbol);
+      error1(c, alias, Message::Circular_definition_of_import_alias_0, name);
+    }
+  }
+  return c.any_type;
+}

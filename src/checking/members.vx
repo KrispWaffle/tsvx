@@ -1,0 +1,492 @@
+// The members of types: properties, signatures and index signatures.
+//
+// Members are only looked up when something asks for them. A type can come up again while its own members
+// are being looked up, so each function here writes down what it has as early as possible.
+import core::marker;
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::arrays;
+import tsvx::checking::checker;
+import tsvx::checking::class_bases;
+import tsvx::checking::combined_members;
+import tsvx::checking::compare_types;
+import tsvx::checking::declared_infos;
+import tsvx::checking::declared_types;
+import tsvx::checking::index_infos;
+import tsvx::checking::instantiate;
+import tsvx::checking::late_members;
+import tsvx::checking::mapped_members;
+import tsvx::checking::mappers;
+import tsvx::checking::merge_symbols;
+import tsvx::checking::properties;
+import tsvx::checking::reduced_types;
+import tsvx::checking::signature_instances;
+import tsvx::checking::signatures;
+import tsvx::checking::symbol_instances;
+import tsvx::checking::symbol_types;
+import tsvx::checking::type_references;
+import tsvx::syntax::declarations;
+import tsvx::syntax::kind;
+import tsvx::syntax::known_names;
+import tsvx::text::characters;
+import tsvx::text::names;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+
+/// Finds the members of an object type, union or intersection. They are in the shape of the type.
+pub fn resolve_members(c: &mut Checker, t: Type) -> void {
+  if c.types.has(t, OBJECT_MEMBERS_RESOLVED) {
+    return;
+  }
+  if c.types.is(t, TYPE_UNION) {
+    resolve_union_members(c, t);
+  } else if c.types.is(t, TYPE_INTERSECTION) {
+    resolve_intersection_members(c, t);
+  } else if c.types.has(t, OBJECT_CLASS_OR_INTERFACE | OBJECT_REFERENCE) {
+    resolve_object_members(c, t);
+  } else if c.types.has(t, OBJECT_REVERSE_MAPPED) {
+    resolve_reverse_mapped_members(c, t);
+  } else if c.types.has(t, OBJECT_ANONYMOUS) {
+    resolve_anonymous_members(c, t);
+  } else if c.types.has(t, OBJECT_MAPPED) {
+    resolve_mapped_members(c, t);
+  }
+}
+
+/// The members of a type, before they are written down.
+pub struct Members {
+  pub scope: Scope,
+  pub calls: SignatureList,
+  pub constructs: SignatureList,
+  pub infos: IndexInfoList,
+}
+
+impl Copy for Members {}
+
+/// Members with only properties.
+pub fn only_properties(scope: Scope) -> Members {
+  return Members {
+    scope: scope,
+    calls: SignatureList::none(),
+    constructs: SignatureList::none(),
+    infos: IndexInfoList::none()
+  };
+}
+
+/// Writes the members of a type down.
+pub fn set_members(c: &mut Checker, t: Type, members: Members) -> void {
+  c.types.add_object_flags(t, OBJECT_MEMBERS_RESOLVED);
+  let mut properties = named_members(c, members.scope);
+  sort_symbols(c, &mut properties);
+  set_all(c, t, members, &properties);
+}
+
+fn set_all(c: &mut Checker, t: Type, members: Members, properties: &Vec<Symbol>) -> void {
+  let list = if properties.is_empty() {
+    SymbolList::none()
+  } else {
+    c.symbol_lists.list(properties)
+  };
+  let shape = c.types.edit_shape(t);
+  shape.members = members.scope;
+  shape.properties = list;
+  shape.calls = members.calls;
+  shape.constructs = members.constructs;
+  shape.infos = members.infos;
+}
+
+/// A new object type with these members.
+pub fn anonymous_type(c: &mut Checker, symbol: Symbol, members: Members) -> Type {
+  let t = c.types.add_object(OBJECT_ANONYMOUS, symbol);
+  set_members(c, t, members);
+  return t;
+}
+
+/// A new object type that only has properties.
+pub fn plain_object_type(c: &mut Checker, symbol: Symbol, scope: Scope) -> Type {
+  return anonymous_type(c, symbol, only_properties(scope));
+}
+
+fn named_members(c: &mut Checker, scope: Scope) -> Vec<Symbol> {
+  let mut found = Vec<Symbol>::new();
+  let all = c.symbols.bindings(scope);
+  for i in 0..all.len() {
+    if is_named_member(c, all[i].name, all[i].symbol) {
+      found.push(all[i].symbol);
+    }
+  }
+  return found;
+}
+
+/// Whether a member is a property, and not a signature or a type.
+fn is_named_member(c: &mut Checker, name: Name, symbol: Symbol) -> bool {
+  return !is_reserved_name(c, name) && stands_for_value(c, symbol, false);
+}
+
+/// Whether the binder made the name up for something that has none. The names of unique symbols and private
+/// names are made up too, but they are names of properties.
+pub fn is_reserved_name(c: &Checker, name: Name) -> bool {
+  let text = c.names.bytes(name);
+  return text.len() >= 2 && text[0] as i32 == MADE_UP_NAME_MARK && text[1] as i32 != AT_SIGN && text[1] as i32 != HASH;
+}
+
+/// Sorts symbols by the places of their declarations.
+pub fn sort_symbols(c: &Checker, symbols: &mut Vec<Symbol>) -> void {
+  // The members of nearly all types are already in order.
+  let mut is_sorted = true;
+  for i in 1..symbols.len() {
+    is_sorted = is_sorted && compare_symbols(c, symbols[i - 1], symbols[i]) <= 0;
+  }
+  if is_sorted {
+    return;
+  }
+  let mut from = Vec<Symbol>::new();
+  for symbol in symbols {
+    from.push(*symbol);
+  }
+  sort_part(c, &mut from, symbols, 0, symbols.len());
+}
+
+// Sorts one part of `into`. Both lists have the same symbols in that part when it starts.
+fn sort_part(
+  c: &Checker,
+  from: &mut Vec<Symbol>,
+  into: &mut Vec<Symbol>,
+  start: i32,
+  end: i32
+) -> void {
+  if end - start < 2 {
+    return;
+  }
+  let middle = start + (end - start) / 2;
+  sort_part(c, into, from, start, middle);
+  sort_part(c, into, from, middle, end);
+  let mut first = start;
+  let mut second = middle;
+  for i in start..end {
+    let takes_first = second >= end || first < middle && compare_symbols(c, from[first], from[second]) <= 0;
+    if takes_first {
+      into[i] = from[first];
+      first += 1;
+    } else {
+      into[i] = from[second];
+      second += 1;
+    }
+  }
+}
+
+// Classes, interfaces and references to them.
+
+/// What is written in a class or interface itself, without what it inherits.
+fn resolve_declared_members(c: &mut Checker, t: Type) -> void {
+  if c.types.interface(t).has_declared_members {
+    return;
+  }
+  let symbol = c.types.symbol(t);
+  let scope = members_of_symbol(c, symbol);
+  let started = c.types.edit_interface(t);
+  started.has_declared_members = true;
+  started.declared_members = scope;
+  let calls = signatures_of_symbol(c, c.symbols.find(scope, Name::at(NAME_FOR_CALL)));
+  let constructs = signatures_of_symbol(c, c.symbols.find(scope, Name::at(NAME_FOR_NEW)));
+  let infos = infos_of_scope(c, scope);
+  let declared = c.types.edit_interface(t);
+  declared.declared_calls = calls;
+  declared.declared_constructs = constructs;
+  declared.declared_infos = infos;
+}
+
+fn resolve_object_members(c: &mut Checker, t: Type) -> void {
+  let target = reference_target(c, t);
+  let mut parameters = TypeList::none();
+  let mut arguments = TypeList::none();
+  if c.types.has(t, OBJECT_REFERENCE) {
+    parameters = c.types.interface(target).all_parameters;
+    arguments = type_arguments_of(c, t);
+    if c.lists.count(arguments) == c.lists.count(parameters) - 1 {
+      // `this` is the type itself.
+      let mut with_this = c.lists.elements(arguments);
+      with_this.push(t);
+      arguments = c.lists.list(&with_this);
+    }
+  }
+  resolve_declared_members(c, target);
+  let interface = c.types.interface(target);
+  let is_same = parameters == arguments || c.lists.is_empty(parameters) && c.lists.is_empty(arguments);
+  let mut members = Members {
+    scope: interface.declared_members,
+    calls: interface.declared_calls,
+    constructs: interface.declared_constructs,
+    infos: interface.declared_infos
+  };
+  let mapper = if is_same { Mapper::none() } else { type_mapper(c, parameters, arguments) };
+  if !is_same {
+    members.scope = instantiate_scope(c, members.scope, mapper);
+    members.calls = instantiate_signatures(c, members.calls, mapper);
+    members.constructs = instantiate_signatures(c, members.constructs, mapper);
+    members.infos = instantiate_infos(c, members.infos, mapper);
+  }
+  let bases = base_types_of(c, target);
+  let mut properties = named_members(c, members.scope);
+  c.types.add_object_flags(t, OBJECT_MEMBERS_RESOLVED);
+  set_all(c, t, members, &properties);
+  if c.lists.is_empty(bases) {
+    return;
+  }
+  if members.scope == interface.declared_members {
+    members.scope = c.symbols.copy_scope(members.scope);
+  }
+  let has_this = !c.lists.is_empty(arguments);
+  for i in 0..c.lists.count(bases) {
+    let mut base = c.lists.at(bases, i);
+    if has_this {
+      let instance = instantiate_type(c, base, mapper);
+      base = with_this_type(c, instance, c.lists.last(arguments), false);
+    }
+    inherit_properties(c, &mut properties, members.scope, base);
+    members = with_inherited(c, members, base);
+    set_all(c, t, members, &properties);
+  }
+}
+
+fn inherit_properties(
+  c: &mut Checker,
+  properties: &mut Vec<Symbol>,
+  scope: Scope,
+  base: Type
+) -> void {
+  let inherited = properties_of_type(c, base);
+  for i in 0..c.symbol_lists.count(inherited) {
+    let property = c.symbol_lists.at(inherited, i);
+    let name = c.symbols.name(property);
+    if is_inherited(c, scope, property) {
+      c.symbols.put(scope, name, property);
+      properties.push(property);
+    }
+  }
+}
+
+// Whether a property of a base type is not hidden by one with the same name.
+fn is_inherited(c: &Checker, scope: Scope, property: Symbol) -> bool {
+  let own = c.symbols.find(scope, c.symbols.name(property));
+  let is_hidden = own.exists() && c.symbols.has_flag(own, SYMBOL_VALUE);
+  return !is_hidden && !is_static_private(c, property);
+}
+
+fn is_static_private(c: &Checker, symbol: Symbol) -> bool {
+  let node = c.symbols.value_declaration(symbol);
+  return c.tree.is(c.tree.name(node), SyntaxKind::PrivateIdentifier) && is_static(&c.tree, node);
+}
+
+// The signatures and index signatures with those of a base type.
+fn with_inherited(c: &mut Checker, members: Members, base: Type) -> Members {
+  let calls = signatures_of_type(c, base, false);
+  let constructs = signatures_of_type(c, base, true);
+  let mut infos = c.info_lists.elements(members.infos);
+  if base == c.any_type {
+    if !info_with_key(c, members.infos, c.string_type).exists() {
+      infos.push(c.any_base_type_info);
+    }
+  } else {
+    let inherited = infos_of_type(c, base);
+    for i in 0..c.info_lists.count(inherited) {
+      let info = c.info_lists.at(inherited, i);
+      if !info_with_key(c, members.infos, c.types.info(info).key).exists() {
+        infos.push(info);
+      }
+    }
+  }
+  return Members {
+    scope: members.scope,
+    calls: joined_signatures(c, members.calls, calls),
+    constructs: joined_signatures(c, members.constructs, constructs),
+    infos: info_list(c, &infos)
+  };
+}
+
+fn joined_signatures(
+  c: &mut Checker,
+  first: SignatureList,
+  second: SignatureList
+) -> SignatureList {
+  if c.signature_lists.is_empty(second) {
+    return first;
+  }
+  if c.signature_lists.is_empty(first) {
+    return second;
+  }
+  let mut all = c.signature_lists.elements(first);
+  for signature in c.signature_lists.elements(second) {
+    all.push(signature);
+  }
+  return c.signature_lists.list(&all);
+}
+
+/// The list of these index signatures, or none if there are none.
+pub fn info_list(c: &mut Checker, infos: &Vec<IndexInfo>) -> IndexInfoList {
+  return if infos.is_empty() { IndexInfoList::none() } else { c.info_lists.list(infos) };
+}
+
+/// The list of these signatures, or none if there are none.
+pub fn signature_list(c: &mut Checker, signatures: &Vec<Signature>) -> SignatureList {
+  return if signatures.is_empty() {
+    SignatureList::none()
+  } else {
+    c.signature_lists.list(signatures)
+  };
+}
+
+/// Instances of all properties of a scope.
+pub fn instantiate_scope(c: &mut Checker, scope: Scope, mapper: Mapper) -> Scope {
+  let members = named_members(c, scope);
+  if members.is_empty() {
+    return Scope::none();
+  }
+  let made = c.symbols.add_scope();
+  for i in 0..members.len() {
+    let instance = instantiate_symbol(c, members[i], mapper);
+    c.symbols.put(made, c.symbols.name(members[i]), instance);
+  }
+  return made;
+}
+
+// Object types without a name: type literals, functions, classes as values, enums and namespaces.
+
+fn resolve_anonymous_members(c: &mut Checker, t: Type) -> void {
+  let shape = c.types.shape(t);
+  if shape.target.exists() {
+    set_members(c, t, only_properties(Scope::none()));
+    resolve_members(c, shape.target);
+    let old = c.types.shape(shape.target);
+    let scope = c.symbols.add_scope();
+    for property in c.symbol_lists.elements(old.properties) {
+      let instance = instantiate_symbol(c, property, shape.mapper);
+      c.symbols.put(scope, c.symbols.name(property), instance);
+    }
+    let members = Members {
+      scope: scope,
+      calls: instantiate_signatures(c, old.calls, shape.mapper),
+      constructs: instantiate_signatures(c, old.constructs, shape.mapper),
+      infos: instantiate_infos(c, old.infos, shape.mapper)
+    };
+    set_members(c, t, members);
+    return;
+  }
+  let symbol = merged_symbol(c, c.types.symbol(t));
+  if c.symbols.has_flag(symbol, SYMBOL_TYPE_LITERAL) {
+    set_members(c, t, only_properties(Scope::none()));
+    let scope = members_of_symbol(c, symbol);
+    let members = Members {
+      scope: scope,
+      calls: signatures_of_symbol(c, c.symbols.find(scope, Name::at(NAME_FOR_CALL))),
+      constructs: signatures_of_symbol(c, c.symbols.find(scope, Name::at(NAME_FOR_NEW))),
+      infos: infos_of_scope(c, scope)
+    };
+    set_members(c, t, members);
+    return;
+  }
+  resolve_exports(c, t, symbol);
+}
+
+// The members of something that has exports or static members.
+fn resolve_exports(c: &mut Checker, t: Type, symbol: Symbol) -> void {
+  let flags = c.symbols.flags(symbol);
+  let mut scope = exports_of_symbol(c, symbol);
+  if symbol == c.global_this_symbol {
+    scope = scope_of_global_this(c, scope);
+  }
+  let mut infos = Vec<IndexInfo>::new();
+  if flags & SYMBOL_CLASS != 0 {
+    let class = declared_class_or_interface(c, symbol);
+    let base = base_constructor_of(c, class);
+    if c.types.is(base, TYPE_OBJECT | TYPE_INTERSECTION | TYPE_TYPE_VARIABLE) {
+      scope = with_static_members(c, scope, base);
+    } else if base == c.any_type {
+      infos.push(c.any_base_type_info);
+    }
+  }
+  let mut members = only_properties(scope);
+  set_members(c, t, members);
+  if c.symbols.find(scope, Name::at(NAME_FOR_INDEX)).exists() {
+    members.infos = infos_of_scope(c, scope);
+  } else {
+    if flags & SYMBOL_ENUM != 0 && has_numbers(c, t, symbol) {
+      infos.push(c.enum_number_info);
+    }
+    members.infos = info_list(c, &infos);
+  }
+  let started = c.types.edit_shape(t);
+  started.infos = members.infos;
+  if flags & (SYMBOL_FUNCTION | SYMBOL_METHOD) != 0 {
+    let calls = signatures_of_symbol(c, symbol);
+    let shape = c.types.edit_shape(t);
+    shape.calls = calls;
+  }
+  if flags & SYMBOL_CLASS != 0 {
+    let class = declared_class_or_interface(c, symbol);
+    let constructor = c.symbols.find(c.symbols.members(symbol), Name::at(NAME_FOR_CONSTRUCTOR));
+    let mut constructs = signatures_of_symbol(c, constructor);
+    if c.signature_lists.is_empty(constructs) {
+      constructs = default_constructors(c, class);
+    }
+    c.types.edit_shape(t).constructs = constructs;
+  }
+}
+
+// `globalThis` does not have what `let`, `const` and `class` declare.
+fn scope_of_global_this(c: &mut Checker, scope: Scope) -> Scope {
+  let made = c.symbols.add_scope();
+  let all = c.symbols.bindings(scope);
+  for i in 0..all.len() {
+    let symbol = all[i].symbol;
+    if !c.symbols.has_flag(symbol, SYMBOL_BLOCK_SCOPED) && !is_only_ambient_module(c, symbol) {
+      c.symbols.put(made, all[i].name, symbol);
+    }
+  }
+  return made;
+}
+
+fn is_only_ambient_module(c: &Checker, symbol: Symbol) -> bool {
+  if !c.symbols.has_flag(symbol, SYMBOL_VALUE_MODULE) || !c.symbols.first_declaration(symbol).exists() {
+    return false;
+  }
+  for node in c.symbols.declarations(symbol) {
+    if !is_ambient_module(&c.tree, node) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// The exports of a class with the static members of its base.
+fn with_static_members(c: &mut Checker, scope: Scope, base: Type) -> Scope {
+  let properties = properties_of_type(c, base);
+  let mut all = scope;
+  for i in 0..c.symbol_lists.count(properties) {
+    let property = c.symbol_lists.at(properties, i);
+    if !is_inherited(c, all, property) {
+      continue;
+    }
+    if all == scope {
+      all = c.symbols.copy_scope(scope);
+    }
+    c.symbols.put(all, c.symbols.name(property), property);
+  }
+  return all;
+}
+
+// Whether a number can be used to look up the name of a member of the enum.
+fn has_numbers(c: &mut Checker, t: Type, symbol: Symbol) -> bool {
+  let declared = declared_type_of_symbol(c, symbol);
+  if c.types.is(declared, TYPE_ENUM) {
+    return true;
+  }
+  for property in c.symbol_lists.elements(c.types.shape(t).properties) {
+    let member = type_of_symbol(c, property);
+    if c.types.is(member, TYPE_NUMBER_LIKE) {
+      return true;
+    }
+  }
+  return false;
+}

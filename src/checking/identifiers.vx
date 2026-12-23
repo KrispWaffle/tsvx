@@ -1,0 +1,166 @@
+// Names that stand for values, and what may be done with what they stand for.
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::aliases;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::entity_names;
+import tsvx::checking::find_name;
+import tsvx::checking::late_members;
+import tsvx::checking::later;
+import tsvx::checking::properties;
+import tsvx::checking::symbol_types;
+import tsvx::syntax::assignments;
+import tsvx::syntax::declarations;
+import tsvx::syntax::kind;
+import tsvx::syntax::known_names;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::text::bytes;
+import tsvx::text::names;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+
+/// What the name in an expression stands for. When there is nothing, it is reported once, and the
+/// result is the unknown symbol.
+pub fn symbol_of_identifier(c: &mut Checker, node: Node) -> Symbol {
+  let known = c.node_links.get(node).symbol;
+  if known.exists() {
+    return known;
+  }
+  let mut symbol = Symbol::none();
+  if !c.tree.is_missing(node) {
+    let name = c.tree.text(node);
+    let message = message_for_missing_name(c, node);
+    symbol = find_name_or_report(c, node, name, SYMBOL_VALUE | SYMBOL_EXPORT_VALUE, message);
+  }
+  if !symbol.exists() {
+    symbol = c.unknown_symbol;
+  }
+  c.node_links.edit(node).set_symbol(symbol);
+  return symbol;
+}
+
+/// The text of the name of a property. Computed names have one when they are literals.
+pub fn text_of_property_name(c: &mut Checker, node: Node) -> Name {
+  if !c.tree.is(node, SyntaxKind::ComputedPropertyName) {
+    return c.tree.text(node);
+  }
+  let expression = c.tree.expression(node);
+  if is_string_or_number(c.tree.kind(expression)) {
+    return c.tree.text(expression);
+  }
+  if is_signed_number(&c.tree, expression) {
+    let digits = c.tree.text(c.tree.operand(expression));
+    if c.tree.token(expression) != SyntaxKind::MinusToken {
+      return digits;
+    }
+    let mut text = bytes_of("-");
+    push_all(&mut text, &c.names.bytes(digits));
+    return c.names.intern_all(&text);
+  }
+  return Name::at(NAME_FOR_MISSING);
+}
+
+/// Whether the node can be the name of a property.
+pub fn is_property_name(kind: SyntaxKind) -> bool {
+  return kind == SyntaxKind::Identifier || kind == SyntaxKind::PrivateIdentifier || kind == SyntaxKind::StringLiteral || kind == SyntaxKind::NumericLiteral || kind == SyntaxKind::ComputedPropertyName;
+}
+
+/// Whether nothing was wrong where the type comes from.
+pub fn is_error_type(c: &Checker, t: Type) -> bool {
+  return t == c.error_type || c.types.is(t, TYPE_ANY) && c.types.alias(t).exists();
+}
+
+/// Whether the name of the member can be found: it is written, or is a constant.
+pub fn has_bindable_name(c: &mut Checker, node: Node) -> bool {
+  return !has_computed_name(&c.tree, node) || has_late_name(c, node);
+}
+
+/// Whether the file is a CommonJS module.
+pub fn is_commonjs_module(c: &Checker, file: Node) -> bool {
+  return c.files.get_ref(file_of(c, file)).commonjs_mark.exists();
+}
+
+/// Whether `Object.defineProperty(a, "b", ..)` makes a property that nothing can be assigned to.
+pub fn is_readonly_definition(c: &mut Checker, node: Node) -> bool {
+  if !c.tree.is(node, SyntaxKind::CallExpression) {
+    return false;
+  }
+  let settings = check_expression_cached(c, c.tree.item(c.tree.arguments(node), 2));
+  let value_name = name_of(c, "value");
+  if !type_of_property(c, settings, value_name).exists() {
+    let set_name = name_of(c, "set");
+    return !type_of_property(c, settings, set_name).exists();
+  }
+  let writable_name = name_of(c, "writable");
+  let writable = property_of_type(c, settings, writable_name);
+  if !writable.exists() {
+    return true;
+  }
+  let declaration = c.symbols.value_declaration(writable);
+  let t = if c.tree.is(declaration, SyntaxKind::PropertyAssignment) {
+    check_expression(c, c.tree.initializer(declaration))
+  } else {
+    type_of_symbol(c, writable)
+  };
+  return t == c.false_type || t == c.regular_false_type;
+}
+
+/// Whether `holder.member` uses the member from within what it belongs to.
+pub fn is_own_access(c: &mut Checker, holder: Node, owner: Symbol) -> bool {
+  if c.tree.is(holder, SyntaxKind::ThisKeyword) {
+    return true;
+  }
+  if !owner.exists() || !is_dotted_name(&c.tree, holder) {
+    return false;
+  }
+  return owner == symbol_of_identifier(c, first_name(&c.tree, holder));
+}
+
+// The symbol of `a` in `a.b`, or none.
+fn symbol_of_holder(c: &mut Checker, node: Node) -> Symbol {
+  if !is_access(c.tree.kind(node)) {
+    return Symbol::none();
+  }
+  let holder = skip_parentheses(&c.tree, c.tree.expression(node));
+  if !c.tree.is(holder, SyntaxKind::Identifier) {
+    return Symbol::none();
+  }
+  return symbol_of_identifier(c, holder);
+}
+
+/// Whether the expression gets a value, and what it stands for cannot get one.
+pub fn is_assignment_to_readonly(c: &mut Checker, node: Node, symbol: Symbol) -> bool {
+  if !is_assignment_target(&c.tree, node) {
+    return false;
+  }
+  let holder = symbol_of_holder(c, node);
+  if c.symbols.has_flag(holder, SYMBOL_MODULE_EXPORTS) {
+    return false;
+  }
+  if !is_readonly_symbol(c, symbol) {
+    // Nothing in `import * as a` can change.
+    return c.symbols.has_flag(holder, SYMBOL_ALIAS) && c.tree.is(alias_declaration(c, holder), SyntaxKind::NamespaceImport);
+  }
+  let is_this = is_access(c.tree.kind(node)) && c.tree.is(c.tree.expression(node), SyntaxKind::ThisKeyword);
+  if !is_this || !c.symbols.has_flag(symbol, SYMBOL_PROPERTY) {
+    return true;
+  }
+  // A constructor may give its own properties their first value.
+  let function = flow_container(c, node);
+  if !c.tree.is(function, SyntaxKind::Constructor) {
+    return true;
+  }
+  let declaration = c.symbols.value_declaration(symbol);
+  if !declaration.exists() {
+    return true;
+  }
+  let class = c.tree.parent(function);
+  if c.tree.is(declaration, SyntaxKind::BinaryExpression) {
+    let owner = c.symbols.value_declaration(c.symbols.parent(symbol));
+    return owner != class && owner != function;
+  }
+  let place = c.tree.parent(declaration);
+  return place != class && place != function;
+}

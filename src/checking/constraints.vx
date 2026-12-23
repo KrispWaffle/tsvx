@@ -1,0 +1,400 @@
+// Constraints: what is known about a type parameter, as in `T extends string`.
+//
+// The base constraint of a type has no type parameters of the kind that nothing is known about: that
+// of `T[K]` is found from those of `T` and `K`.
+import core::marker;
+import std::vec;
+import tsvx::checking::arrays;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::conditional_types;
+import tsvx::checking::each_type;
+import tsvx::checking::generic_types;
+import tsvx::checking::identifiers;
+import tsvx::checking::indexed_access;
+import tsvx::checking::inferred_constraints;
+import tsvx::checking::instantiate;
+import tsvx::checking::intersections;
+import tsvx::checking::keys;
+import tsvx::checking::literals;
+import tsvx::checking::mapped_types;
+import tsvx::checking::recursion;
+import tsvx::checking::resolutions;
+import tsvx::checking::simplified_types;
+import tsvx::checking::substitutions;
+import tsvx::checking::template_types;
+import tsvx::checking::tuples;
+import tsvx::checking::type_nodes;
+import tsvx::checking::type_text;
+import tsvx::checking::unions;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::kind;
+import tsvx::syntax::numbered;
+import tsvx::syntax::tree;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+
+/// The base constraint of a type, or the type itself when it has none.
+pub fn base_constraint_or_type(c: &mut Checker, t: Type) -> Type {
+  let constraint = base_constraint_of(c, t);
+  return if constraint.exists() { constraint } else { t };
+}
+
+/// The base constraint of a type parameter or of a type made with some, or none.
+pub fn base_constraint_of(c: &mut Checker, t: Type) -> Type {
+  let kinds = TYPE_INSTANTIABLE_NON_PRIMITIVE | TYPE_UNION_OR_INTERSECTION | TYPE_TEMPLATE_LITERAL
+  | TYPE_STRING_MAPPING | TYPE_INDEX;
+  if !c.types.is(t, kinds) && !is_generic_tuple_type(c, t) {
+    return Type::none();
+  }
+  let mut path = Vec<Visit>::new();
+  return known_constraint(c, resolved_base_constraint(c, t, &mut path));
+}
+
+/// None for the types that say that there is no constraint or that it depends on itself.
+fn known_constraint(c: &Checker, t: Type) -> Type {
+  let is_known = t != c.no_constraint_type && t != c.circular_constraint_type;
+  return if is_known { t } else { Type::none() };
+}
+
+/// Whether the constraint of a type does not depend on itself.
+pub fn has_fine_constraint(c: &mut Checker, t: Type) -> bool {
+  let mut path = Vec<Visit>::new();
+  return resolved_base_constraint(c, t, &mut path) != c.circular_constraint_type;
+}
+
+/// A type on the way to a base constraint.
+struct Visit {
+  identity: Identity,
+  t: Type,
+}
+
+impl Copy for Visit {}
+
+const FREE_DEPTH : i32 = 10;
+const MOST_DEPTH : i32 = 50;
+
+fn is_repeated(path: &Vec<Visit>, identity: Identity, t: Type) -> bool {
+  for visit in path.iter() {
+    if visit.identity == identity && t.number() >= visit.t.number() {
+      return true;
+    }
+  }
+  return false;
+}
+
+fn resolved_base_constraint(c: &mut Checker, t: Type, path: &mut Vec<Visit>) -> Type {
+  let kinds = TYPE_STRUCTURED_OR_INSTANTIABLE | TYPE_INDEX | TYPE_TEMPLATE_LITERAL | TYPE_STRING_MAPPING;
+  if !c.types.is(t, kinds) {
+    return t;
+  }
+  let known = c.types.base_constraint(t);
+  if known.exists() {
+    return known;
+  }
+  if !start_resolving(c, t.number(), Question::BaseConstraint) {
+    return c.circular_constraint_type;
+  }
+  let mut constraint = Type::none();
+  let identity = recursion_identity(c, t);
+  if path.len() < FREE_DEPTH || path.len() < MOST_DEPTH && !is_repeated(path, identity, t) {
+    path.push(Visit { identity: identity, t: t });
+    let simple = simplified_type(c, t, false);
+    constraint = compute_base_constraint(c, simple, path);
+    path.pop();
+  }
+  if !end_resolving(c) {
+    report_circular_constraint(c, t);
+    constraint = c.circular_constraint_type;
+  }
+  if !constraint.exists() {
+    constraint = c.no_constraint_type;
+  }
+  if !c.types.base_constraint(t).exists() {
+    c.types.set_base_constraint(t, constraint);
+  }
+  return constraint;
+}
+
+fn report_circular_constraint(c: &mut Checker, t: Type) -> void {
+  let node = constraint_declaration(c, t);
+  if !c.types.is(t, TYPE_TYPE_PARAMETER) || !node.exists() {
+    return;
+  }
+  let text = type_text(c, t);
+  let number = error1(c, node, Message::Type_parameter_0_has_a_circular_constraint, text);
+  let current = c.current_node;
+  if current.exists() && !is_inside(&c.tree, node, current) && !is_inside(&c.tree, current, node) {
+    relate(c, number, current, Message::Circularity_originates_in_type_at_this_location, Vec<Vec<u8>>::new());
+  }
+}
+
+/// Whether a node is another one or a part of it.
+pub fn is_inside(tree: &Tree, node: Node, outer: Node) -> bool {
+  let mut at = node;
+  while at.exists() {
+    if at == outer {
+      return true;
+    }
+    at = tree.parent(at);
+  }
+  return false;
+}
+
+fn next_constraint(c: &mut Checker, t: Type, path: &mut Vec<Visit>) -> Type {
+  if !t.exists() {
+    return t;
+  }
+  let constraint = resolved_base_constraint(c, t, path);
+  return known_constraint(c, constraint);
+}
+
+const MOST_CONDITIONAL_DEPTH : i32 = 100;
+
+fn compute_base_constraint(c: &mut Checker, t: Type, path: &mut Vec<Visit>) -> Type {
+  let flags = c.types.flags(t);
+  if flags & TYPE_TYPE_PARAMETER != 0 {
+    let constraint = constraint_from_type_parameter(c, t);
+    return if c.types.parameter(t).is_this {
+      constraint
+    } else {
+      next_constraint(c, constraint, path)
+    };
+  }
+  if flags & TYPE_UNION_OR_INTERSECTION != 0 {
+    return constraint_of_combined(c, t, path);
+  }
+  if flags & TYPE_INDEX != 0 {
+    let target = c.types.target(t);
+    if is_generic_mapped_type(c, target) && name_of_mapped_type(c, target).exists() && !is_over_keys(c, target) {
+      let keys = index_type_of_mapped_type(c, target, INDEX_NONE);
+      return next_constraint(c, keys, path);
+    }
+    return c.string_number_symbol_type;
+  }
+  if flags & TYPE_TEMPLATE_LITERAL != 0 {
+    let template = c.types.template(t);
+    let types = c.lists.elements(template.types);
+    let mut constraints = Vec<Type>::new();
+    for part in types.iter() {
+      let constraint = next_constraint(c, *part, path);
+      if !constraint.exists() {
+        return c.string_type;
+      }
+      constraints.push(constraint);
+    }
+    return template_type(c, &c.text_lists.elements(template.texts), &constraints);
+  }
+  if flags & TYPE_STRING_MAPPING != 0 {
+    let target = c.types.target(t);
+    let constraint = next_constraint(c, target, path);
+    if constraint.exists() && constraint != target {
+      return string_mapping_type(c, c.types.symbol(t), constraint);
+    }
+    return c.string_type;
+  }
+  if flags & TYPE_INDEXED_ACCESS != 0 {
+    return constraint_of_access(c, t, path);
+  }
+  if flags & TYPE_CONDITIONAL != 0 {
+    if c.conditional_depth >= MOST_CONDITIONAL_DEPTH {
+      return Type::none();
+    }
+    c.conditional_depth += 1;
+    let constraint = constraint_from_conditional_type(c, t);
+    c.conditional_depth -= 1;
+    return next_constraint(c, constraint, path);
+  }
+  if flags & TYPE_SUBSTITUTION != 0 {
+    let both = substitution_intersection(c, t);
+    return next_constraint(c, both, path);
+  }
+  return if is_generic_tuple_type(c, t) { constraint_of_tuple(c, t, path) } else { t };
+}
+
+fn constraint_of_combined(c: &mut Checker, t: Type, path: &mut Vec<Visit>) -> Type {
+  let types = c.lists.elements(c.types.types_of(t));
+  let mut constraints = Vec<Type>::new();
+  let mut is_different = false;
+  for part in types.iter() {
+    let constraint = next_constraint(c, *part, path);
+    is_different = is_different || constraint != *part;
+    if constraint.exists() {
+      constraints.push(constraint);
+    }
+  }
+  if !is_different {
+    return t;
+  }
+  if c.types.is(t, TYPE_UNION) {
+    // If nothing is known about one of the types, nothing is known about the union.
+    let is_known = constraints.len() == types.len();
+    return if is_known { union_type(c, &constraints) } else { Type::none() };
+  }
+  return if constraints.is_empty() { Type::none() } else { intersection_type(c, &constraints) };
+}
+
+fn constraint_of_access(c: &mut Checker, t: Type, path: &mut Vec<Visit>) -> Type {
+  let access = c.types.access(t);
+  if is_access_of_mapped_type(c, t) {
+    let template = substituted_template(c, access.object, access.index);
+    return next_constraint(c, template, path);
+  }
+  let object = next_constraint(c, access.object, path);
+  let index = next_constraint(c, access.index, path);
+  if !object.exists() || !index.exists() {
+    return Type::none();
+  }
+  let found = indexed_access_or_none(
+    c,
+    object,
+    index,
+    access.flags,
+    Node::none(),
+    TypeAlias::none()
+  );
+  return next_constraint(c, found, path);
+}
+
+fn constraint_of_tuple(c: &mut Checker, t: Type, path: &mut Vec<Visit>) -> Type {
+  let mut types = element_types(c, t);
+  let elements = tuple_elements_of(c, t);
+  for i in 0..types.len() {
+    if !c.types.is(types[i], TYPE_TYPE_PARAMETER) || elements[i].flags & ELEMENT_VARIADIC == 0 {
+      continue;
+    }
+    let constraint = next_constraint(c, types[i], path);
+    if constraint.exists() && every_type(
+      c,
+      constraint,
+      |k: &mut Checker, part: Type| is_array_or_tuple_type(k, part) && !is_generic_tuple_type(k, part)
+    ) {
+      types[i] = constraint;
+    }
+  }
+  return tuple_type_with(c, &types, &elements, tuple_of(c, t).is_readonly);
+}
+
+/// The node of `string` in `T extends string`, or none.
+pub fn constraint_declaration(c: &Checker, t: Type) -> Node {
+  for node in c.symbols.declarations(c.types.symbol(t)) {
+    if c.tree.is(node, SyntaxKind::TypeParameter) {
+      let constraint = c.tree.constraint(node);
+      if constraint.exists() {
+        return constraint;
+      }
+    }
+  }
+  return Node::none();
+}
+
+/// What is known about a type parameter, `T[K]` or a conditional type, or none.
+pub fn constraint_of_type(c: &mut Checker, t: Type) -> Type {
+  let flags = c.types.flags(t);
+  if flags & TYPE_TYPE_PARAMETER != 0 {
+    return constraint_of_type_parameter(c, t);
+  }
+  if flags & TYPE_INDEXED_ACCESS != 0 {
+    return if has_fine_constraint(c, t) { constraint_from_access(c, t) } else { Type::none() };
+  }
+  if flags & TYPE_CONDITIONAL != 0 {
+    let is_fine = has_fine_constraint(c, t);
+    return if is_fine { constraint_from_conditional_type(c, t) } else { Type::none() };
+  }
+  return base_constraint_of(c, t);
+}
+
+/// The constraint of a type parameter, unless it depends on itself.
+pub fn constraint_of_type_parameter(c: &mut Checker, t: Type) -> Type {
+  return if has_fine_constraint(c, t) {
+    constraint_from_type_parameter(c, t)
+  } else {
+    Type::none()
+  };
+}
+
+/// The constraint of a type parameter as it was written, or none.
+pub fn constraint_from_type_parameter(c: &mut Checker, t: Type) -> Type {
+  if !c.types.is(t, TYPE_TYPE_PARAMETER) {
+    return Type::none();
+  }
+  let parameter = c.types.parameter(t);
+  if parameter.constraint.exists() {
+    return known_constraint(c, parameter.constraint);
+  }
+  let mut constraint = Type::none();
+  let node = constraint_declaration(c, t);
+  if parameter.target.exists() {
+    let of_target = constraint_of_type_parameter(c, parameter.target);
+    constraint = instantiate_type(c, of_target, parameter.mapper);
+  } else if node.exists() {
+    constraint = type_from_node(c, node);
+    if c.types.is(constraint, TYPE_ANY) && !is_error_type(c, constraint) {
+      // `T extends any` says nothing.
+      let place = c.tree.parent(c.tree.parent(node));
+      let is_mapped = c.tree.is(place, SyntaxKind::MappedType);
+      constraint = if is_mapped { c.string_number_symbol_type } else { c.unknown_type };
+    }
+  } else {
+    constraint = inferred_constraint(c, t, false);
+  }
+  if !constraint.exists() {
+    constraint = c.no_constraint_type;
+  }
+  let parameter = c.types.edit_parameter(t);
+  parameter.constraint = constraint;
+  return known_constraint(c, constraint);
+}
+
+/// The constraint of a type parameter, or `unknown`.
+pub fn constraint_or_unknown(c: &mut Checker, t: Type) -> Type {
+  let constraint = constraint_from_type_parameter(c, t);
+  return if constraint.exists() { constraint } else { c.unknown_type };
+}
+
+fn constraint_from_access(c: &mut Checker, t: Type) -> Type {
+  let known = c.types.access(t).constraint;
+  if known.exists() {
+    return known_constraint(c, known);
+  }
+  let found = compute_constraint_of_access(c, t);
+  let constraint = if found.exists() { found } else { c.no_constraint_type };
+  c.types.edit_access(t).constraint = constraint;
+  return found;
+}
+
+fn compute_constraint_of_access(c: &mut Checker, t: Type) -> Type {
+  let access = c.types.access(t);
+  if is_access_of_mapped_type(c, t) {
+    return substituted_template(c, access.object, access.index);
+  }
+  let no_node = Node::none();
+  let no_alias = TypeAlias::none();
+  let index = simplified_type_or_constraint(c, access.index);
+  if index.exists() && index != access.index {
+    let found = indexed_access_or_none(c, access.object, index, access.flags, no_node, no_alias);
+    if found.exists() {
+      return found;
+    }
+  }
+  let object = simplified_type_or_constraint(c, access.object);
+  if object.exists() && object != access.object {
+    return indexed_access_or_none(c, object, access.index, access.flags, no_node, no_alias);
+  }
+  return Type::none();
+}
+
+fn simplified_type_or_constraint(c: &mut Checker, t: Type) -> Type {
+  let simple = simplified_type(c, t, false);
+  return if simple != t { simple } else { constraint_of_type(c, t) };
+}
+
+/// Like `may_be`, but it also looks at the constraint.
+pub fn may_be_by_constraint(c: &mut Checker, t: Type, flags: i32) -> bool {
+  if may_be(c, t, flags) {
+    return true;
+  }
+  let constraint = base_constraint_or_type(c, t);
+  return may_be(c, constraint, flags);
+}

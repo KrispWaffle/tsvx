@@ -1,0 +1,86 @@
+// Says which types come from the same place in the program.
+//
+// A type such as `interface List<T> { next: List<List<T>> }` goes on for ever, always with new types.
+// The checker notices it when types with the same identity are inside of each other.
+import core::cmp;
+import core::marker;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::arrays;
+import tsvx::checking::checker;
+import tsvx::checking::each_type;
+import tsvx::checking::mapped_types;
+import tsvx::syntax::numbered;
+import tsvx::syntax::tree;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+
+/// The node, symbol or type that a type comes from.
+pub struct Identity {
+  kind: i32,
+  number: i32,
+}
+
+impl Copy for Identity {}
+
+impl PartialEq for Identity {
+  fn eq(self: &Identity, other: &Identity) -> bool {
+    return self.kind == other.kind && self.number == other.number;
+  }
+}
+
+fn of_node(node: Node) -> Identity {
+  return Identity { kind: 1, number: node.index() };
+}
+
+fn of_symbol(symbol: Symbol) -> Identity {
+  return Identity { kind: 2, number: symbol.index() };
+}
+
+fn of_type(t: Type) -> Identity {
+  return Identity { kind: 3, number: t.number() };
+}
+
+pub fn recursion_identity(c: &mut Checker, t: Type) -> Identity {
+  let source = recursion_source(c, t);
+  let flags = c.types.object_flags(source);
+  let symbol = c.types.symbol(source);
+  let is_literal = c.types.is_object(source, OBJECT_OBJECT_LITERAL | OBJECT_ARRAY_LITERAL);
+  if c.types.is(source, TYPE_OBJECT) && !is_literal {
+    if flags & OBJECT_REFERENCE != 0 && c.types.shape(source).node.exists() {
+      return of_node(c.types.shape(source).node);
+    }
+    let is_class_value = flags & OBJECT_ANONYMOUS != 0 && c.symbols.has_flag(symbol, SYMBOL_CLASS);
+    if symbol.exists() && !is_class_value && flags & OBJECT_FROM_TYPE_NODE == 0 {
+      return of_symbol(symbol);
+    }
+    if is_tuple_type(c, source) && flags & OBJECT_FROM_TYPE_NODE == 0 {
+      return of_type(c.types.target(source));
+    }
+  }
+  if c.types.is(source, TYPE_TYPE_PARAMETER) && symbol.exists() {
+    return of_symbol(symbol);
+  }
+  if c.types.is(source, TYPE_CONDITIONAL) {
+    return of_node(c.types.root(c.types.conditional(source).root).node);
+  }
+  return of_type(source);
+}
+
+/// `T` for `T[K]`, and the type that a mapped type changes.
+fn recursion_source(c: &mut Checker, t: Type) -> Type {
+  if c.types.is(t, TYPE_INDEXED_ACCESS) {
+    return recursion_source(c, c.types.access(t).object);
+  }
+  let is_instance = c.types.is(t, TYPE_OBJECT) && c.types.object_flags(t) & OBJECT_INSTANTIATED_MAPPED == OBJECT_INSTANTIATED_MAPPED;
+  if is_instance {
+    let target = modifiers_type_of(c, t);
+    for part in members_of(c, target).iter() {
+      let counts = c.types.symbol(*part).exists() && !c.types.is(target, TYPE_UNION);
+      if counts {
+        return recursion_source(c, target);
+      }
+    }
+  }
+  return t;
+}

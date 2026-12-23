@@ -1,0 +1,160 @@
+// Instances of symbols: the same property or parameter with other types for the type parameters.
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::checker;
+import tsvx::checking::instantiate;
+import tsvx::checking::mappers;
+import tsvx::checking::merge_symbols;
+import tsvx::syntax::kind;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+
+/// The symbol with what the mapper says for its type parameters.
+pub fn instantiate_symbol(c: &mut Checker, symbol: Symbol, mapper: Mapper) -> Symbol {
+  if !symbol.exists() || !mapper.exists() {
+    return symbol;
+  }
+  if maps_only_this(c, mapper) && is_without_this(c, symbol) {
+    return symbol;
+  }
+  let links = c.values.get(symbol);
+  let made = made_flags(c, symbol);
+  if links.resolved.exists() && !has_type_variables(c, links.resolved) {
+    if !c.symbols.has_flag(symbol, SYMBOL_SET_ACCESSOR) {
+      return symbol;
+    }
+    if links.write.exists() && !has_type_variables(c, links.write) {
+      return symbol;
+    }
+  }
+  let mut target = symbol;
+  let mut own_mapper = mapper;
+  if made & MADE_INSTANTIATED != 0 {
+    target = links.target;
+    own_mapper = combined_mapper(c, links.mapper, mapper);
+  }
+  let instance = c.symbols.add_like(target, c.symbols.flags(target));
+  let kept = MADE_READONLY | MADE_LATE | MADE_OPTIONAL_PARAMETER | MADE_REST_PARAMETER;
+  let flags = MADE_INSTANTIATED | made_flags(c, target) & kept;
+  set_made_flags(c, instance, flags);
+  let record = c.values.edit(instance);
+  record.target = target;
+  record.mapper = own_mapper;
+  record.name = links.name;
+  return instance;
+}
+
+/// A mapper that uses the first one and then the second one on what it gives.
+pub fn combined_mapper(c: &mut Checker, first: Mapper, second: Mapper) -> Mapper {
+  return if first.exists() { c.types.map_composite(first, second) } else { second };
+}
+
+/// Instances of a list of symbols.
+pub fn instantiate_symbols(c: &mut Checker, list: SymbolList, mapper: Mapper) -> SymbolList {
+  if c.symbol_lists.is_empty(list) {
+    return list;
+  }
+  let mut made = Vec<Symbol>::new();
+  for symbol in c.symbol_lists.elements(list) {
+    made.push(instantiate_symbol(c, symbol, mapper));
+  }
+  return c.symbol_lists.list(&made);
+}
+
+// Whether the declaration shows, without finding out any type, that nothing in it depends on `this`.
+fn is_without_this(c: &Checker, symbol: Symbol) -> bool {
+  if c.symbols.has_many_declarations(symbol) {
+    return false;
+  }
+  let node = c.symbols.first_declaration(symbol);
+  let kind = c.tree.kind(node);
+  if kind == SyntaxKind::Parameter || kind == SyntaxKind::PropertyDeclaration || kind == SyntaxKind::PropertySignature {
+    return is_plain_variable(&c.tree, node);
+  }
+  let is_function = is_method_or_accessor(kind) || kind == SyntaxKind::MethodSignature || kind == SyntaxKind::Constructor;
+  if !is_function {
+    return false;
+  }
+  if kind != SyntaxKind::Constructor && !is_plain_type(&c.tree, c.tree.type_node(node)) {
+    return false;
+  }
+  for parameter in c.tree.items(c.tree.parameters(node)) {
+    if !is_plain_variable(&c.tree, parameter) {
+      return false;
+    }
+  }
+  for parameter in c.tree.items(c.tree.type_parameters(node)) {
+    let constraint = c.tree.constraint(parameter);
+    if constraint.exists() && !is_plain_type(&c.tree, constraint) {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn is_plain_variable(tree: &Tree, node: Node) -> bool {
+  let written = tree.type_node(node);
+  return if written.exists() {
+    is_plain_type(tree, written)
+  } else {
+    !tree.initializer(node).exists()
+  };
+}
+
+fn is_plain_type(tree: &Tree, node: Node) -> bool {
+  return match tree.kind(node) {
+    SyntaxKind::AnyKeyword => {
+      true
+    },
+    SyntaxKind::UnknownKeyword => {
+      true
+    },
+    SyntaxKind::StringKeyword => {
+      true
+    },
+    SyntaxKind::NumberKeyword => {
+      true
+    },
+    SyntaxKind::BigIntKeyword => {
+      true
+    },
+    SyntaxKind::BooleanKeyword => {
+      true
+    },
+    SyntaxKind::SymbolKeyword => {
+      true
+    },
+    SyntaxKind::ObjectKeyword => {
+      true
+    },
+    SyntaxKind::VoidKeyword => {
+      true
+    },
+    SyntaxKind::UndefinedKeyword => {
+      true
+    },
+    SyntaxKind::NeverKeyword => {
+      true
+    },
+    SyntaxKind::LiteralType => {
+      true
+    },
+    SyntaxKind::ArrayType => {
+      is_plain_type(tree, tree.element_type(node))
+    },
+    SyntaxKind::TypeReference => {
+      for argument in tree.items(tree.type_arguments(node)) {
+        if !is_plain_type(tree, argument) {
+          return false;
+        }
+      }
+      true
+    },
+    _ => {
+      false
+    }
+  };
+}

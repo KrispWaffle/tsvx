@@ -1,0 +1,581 @@
+// The types that type nodes stand for: what comes after a `:`, for example.
+import std::vec;
+import tsvx::binding::symbols;
+import tsvx::checking::arrays;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::conditional_types;
+import tsvx::checking::constraints;
+import tsvx::checking::declared_types;
+import tsvx::checking::each_type;
+import tsvx::checking::find_name;
+import tsvx::checking::generic_types;
+import tsvx::checking::import_types;
+import tsvx::checking::indexed_access;
+import tsvx::checking::instantiate;
+import tsvx::checking::intersections;
+import tsvx::checking::keys;
+import tsvx::checking::late_members;
+import tsvx::checking::later;
+import tsvx::checking::literals;
+import tsvx::checking::mapped_types;
+import tsvx::checking::optional_types;
+import tsvx::checking::outer_parameters;
+import tsvx::checking::signatures;
+import tsvx::checking::substitutions;
+import tsvx::checking::template_types;
+import tsvx::checking::tuples;
+import tsvx::checking::type_names;
+import tsvx::checking::type_references;
+import tsvx::checking::unions;
+import tsvx::checking::widening;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::declarations;
+import tsvx::syntax::kind;
+import tsvx::syntax::known_names;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::text::bytes;
+import tsvx::text::characters;
+import tsvx::text::names;
+import tsvx::text::number;
+import tsvx::types::cache;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+import tsvx::types::types;
+
+/// The type that a type node stands for.
+pub fn type_from_node(c: &mut Checker, node: Node) -> Type {
+  let t = plain_type_of_node(c, node);
+  return if c.types.is(t, TYPE_ANY) { t } else { with_implied_constraint(c, t, node) };
+}
+
+fn plain_type_of_node(c: &mut Checker, node: Node) -> Type {
+  let kind = c.tree.kind(node);
+  let word = type_of_keyword(c, kind);
+  if word.exists() {
+    return word;
+  }
+  if kind == SyntaxKind::ParenthesizedType || kind == SyntaxKind::JSDocNonNullableType {
+    return type_from_node(c, c.tree.type_node(node));
+  }
+  let known = c.node_links.get(node).resolved;
+  if known.exists() {
+    return known;
+  }
+  let t = compute_type_of_node(c, node, kind);
+  let found = c.node_links.get(node).resolved;
+  if found.exists() {
+    return found;
+  }
+  c.node_links.edit(node).set_resolved(t);
+  return t;
+}
+
+// The type that a single word stands for, or none.
+fn type_of_keyword(c: &Checker, kind: SyntaxKind) -> Type {
+  return match kind {
+    SyntaxKind::AnyKeyword => {
+      c.any_type
+    },
+    SyntaxKind::JSDocAllType => {
+      c.any_type
+    },
+    SyntaxKind::UnknownKeyword => {
+      c.unknown_type
+    },
+    SyntaxKind::StringKeyword => {
+      c.string_type
+    },
+    SyntaxKind::NumberKeyword => {
+      c.number_type
+    },
+    SyntaxKind::BigIntKeyword => {
+      c.bigint_type
+    },
+    SyntaxKind::BooleanKeyword => {
+      c.boolean_type
+    },
+    SyntaxKind::SymbolKeyword => {
+      c.symbol_type
+    },
+    SyntaxKind::VoidKeyword => {
+      c.void_type
+    },
+    SyntaxKind::UndefinedKeyword => {
+      c.undefined_type
+    },
+    SyntaxKind::NullKeyword => {
+      c.null_type
+    },
+    SyntaxKind::NeverKeyword => {
+      c.never_type
+    },
+    SyntaxKind::ObjectKeyword => {
+      c.non_primitive_type
+    },
+    SyntaxKind::IntrinsicKeyword => {
+      c.intrinsic_marker_type
+    },
+    _ => {
+      Type::none()
+    }
+  };
+}
+
+fn compute_type_of_node(c: &mut Checker, node: Node, kind: SyntaxKind) -> Type {
+  let inner = c.tree.type_node(node);
+  return match kind {
+    SyntaxKind::JSDocNullableType => {
+      let t = type_from_node(c, inner);
+      let null = c.null_type;
+      if c.strict_null_checks && !c.types.is(t, TYPE_NULL) {
+        union_of_two(c, t, null)
+      } else {
+        t
+      }
+    },
+    SyntaxKind::JSDocVariadicType => {
+      let element = type_from_node(c, inner);
+      array_type(c, element)
+    },
+    SyntaxKind::JSDocOptionalType => {
+      let t = type_from_node(c, inner);
+      add_optionality(c, t, false, true)
+    },
+    SyntaxKind::ThisType => {
+      type_of_this_node(c, node)
+    },
+    SyntaxKind::ThisKeyword => {
+      type_of_this_node(c, node)
+    },
+    SyntaxKind::LiteralType => {
+      type_of_literal_node(c, node)
+    },
+    SyntaxKind::TypeReference => {
+      type_of_reference_node(c, node)
+    },
+    SyntaxKind::ExpressionWithTypeArguments => {
+      type_of_reference_node(c, node)
+    },
+    SyntaxKind::TypePredicate => {
+      if c.tree.asserts_modifier(node).exists() {
+        c.void_type
+      } else {
+        c.boolean_type
+      }
+    },
+    SyntaxKind::TypeQuery => {
+      let t = check_type_query(c, node);
+      let widened = widened_type(c, t);
+      regular_type(c, widened)
+    },
+    SyntaxKind::ArrayType => {
+      type_of_array_node(c, node)
+    },
+    SyntaxKind::TupleType => {
+      type_of_array_node(c, node)
+    },
+    SyntaxKind::OptionalType => {
+      let t = type_from_node(c, inner);
+      add_optionality(c, t, true, true)
+    },
+    SyntaxKind::NamedTupleMember => {
+      type_of_named_element(c, node)
+    },
+    SyntaxKind::RestType => {
+      type_of_rest_node(c, node)
+    },
+    SyntaxKind::UnionType => {
+      let types = types_of_nodes(c, c.tree.types(node));
+      let alias = alias_of_node(c, node);
+      union_with(c, &types, REDUCE_LITERALS, alias, Type::none())
+    },
+    SyntaxKind::IntersectionType => {
+      type_of_intersection_node(c, node)
+    },
+    SyntaxKind::FunctionType => {
+      type_of_members_node(c, node)
+    },
+    SyntaxKind::ConstructorType => {
+      type_of_members_node(c, node)
+    },
+    SyntaxKind::TypeLiteral => {
+      type_of_members_node(c, node)
+    },
+    SyntaxKind::TypeOperator => {
+      type_of_operator_node(c, node)
+    },
+    SyntaxKind::IndexedAccessType => {
+      let object = type_from_node(c, c.tree.object_type(node));
+      let index = type_from_node(c, c.tree.index_type(node));
+      let alias = alias_of_node(c, node);
+      indexed_access_with(c, object, index, ACCESS_NONE, node, alias)
+    },
+    SyntaxKind::TemplateLiteralType => {
+      type_of_template_node(c, node)
+    },
+    SyntaxKind::MappedType => {
+      type_of_mapped_node(c, node)
+    },
+    SyntaxKind::ConditionalType => {
+      type_of_conditional_node(c, node)
+    },
+    SyntaxKind::InferType => {
+      declared_type_parameter(c, c.tree.type_parameter(node))
+    },
+    SyntaxKind::ImportType => {
+      type_of_import_node(c, node)
+    },
+    _ => {
+      c.error_type
+    }
+  };
+}
+
+// In the first branch of `T extends string ? ... : ...` each `T` is also a `string`. The same holds for
+// `T[P]` in `{ [P in keyof T]: T[P] }` if `T` is an array: there `P` is the index of an element.
+fn with_implied_constraint(c: &mut Checker, t: Type, start: Node) -> Type {
+  let mut constraints = Vec<Type>::new();
+  let mut is_covariant = true;
+  let mut node = start;
+  while node.exists() && !is_statement(c.tree.kind(node)) && !c.tree.is(node, SyntaxKind::JSDoc) {
+    let parent = c.tree.parent(node);
+    let kind = c.tree.kind(parent);
+    if kind == SyntaxKind::Parameter {
+      is_covariant = !is_covariant;
+    }
+    let can_narrow = is_covariant || c.types.is(t, TYPE_TYPE_VARIABLE);
+    let is_parameter = c.types.is(t, TYPE_TYPE_PARAMETER);
+    let mut constraint = Type::none();
+    if can_narrow && kind == SyntaxKind::ConditionalType && node == c.tree.true_type(parent) {
+      constraint = implied_constraint(c, t, c.tree.check_type(parent), c.tree.extends_type(parent));
+    } else if is_parameter && kind == SyntaxKind::MappedType && node == c.tree.type_node(parent) {
+      constraint = constraint_as_index(c, t, parent);
+    }
+    if constraint.exists() {
+      constraints.push(constraint);
+    }
+    node = parent;
+  }
+  if constraints.is_empty() {
+    return t;
+  }
+  let all = intersection_type(c, &constraints);
+  return substitution_type(c, t, all);
+}
+
+fn implied_constraint(c: &mut Checker, t: Type, checked: Node, extended: Node) -> Type {
+  if has_one_element(&c.tree, checked) && has_one_element(&c.tree, extended) {
+    let inner = c.tree.first(c.tree.elements(checked));
+    return implied_constraint(c, t, inner, c.tree.first(c.tree.elements(extended)));
+  }
+  let checked_type = type_from_node(c, checked);
+  let variable = actual_type_variable(c, checked_type);
+  return if variable == actual_type_variable(c, t) {
+    type_from_node(c, extended)
+  } else {
+    Type::none()
+  };
+}
+
+fn has_one_element(tree: &Tree, node: Node) -> bool {
+  return tree.is(node, SyntaxKind::TupleType) && tree.count(tree.elements(node)) == 1;
+}
+
+fn constraint_as_index(c: &mut Checker, t: Type, node: Node) -> Type {
+  if c.tree.name_type(node).exists() {
+    return Type::none();
+  }
+  let mapped = type_from_node(c, node);
+  let parameter = parameter_of_mapped_type(c, mapped);
+  if parameter != actual_type_variable(c, t) {
+    return Type::none();
+  }
+  let variable = homomorphic_variable(c, mapped);
+  if !variable.exists() {
+    return Type::none();
+  }
+  let constraint = constraint_of_type_parameter(c, variable);
+  if !constraint.exists() || !every_type(c, constraint, |k: &mut Checker, part: Type| is_array_or_tuple_type(k, part)) {
+    return Type::none();
+  }
+  let number_type = c.number_type;
+  let numeric = c.numeric_string_type;
+  return union_of_two(c, number_type, numeric);
+}
+
+fn type_of_this_node(c: &mut Checker, node: Node) -> Type {
+  let container = this_container(&c.tree, node, false, false);
+  let parent = c.tree.parent(container);
+  let kind = c.tree.kind(parent);
+  let is_member = is_class(kind) || kind == SyntaxKind::InterfaceDeclaration;
+  if is_member && !is_static(&c.tree, container) {
+    let is_constructor = c.tree.is(container, SyntaxKind::Constructor);
+    if !is_constructor || is_inside(&c.tree, node, c.tree.body(container)) {
+      let symbol = symbol_of(c, parent);
+      let class = declared_class_or_interface(c, symbol);
+      let found = this_type_of(c, class);
+      return if found.exists() { found } else { c.error_type };
+    }
+  }
+  let message = Message::A_this_type_is_available_only_in_a_non_static_member_of_a_class_or_interface;
+  error(c, node, message);
+  return c.error_type;
+}
+
+fn type_of_literal_node(c: &mut Checker, node: Node) -> Type {
+  let literal = c.tree.literal(node);
+  if c.tree.is(literal, SyntaxKind::NullKeyword) {
+    return c.null_type;
+  }
+  let t = check_expression(c, literal);
+  return regular_type(c, t);
+}
+
+fn type_of_intersection_node(c: &mut Checker, node: Node) -> Type {
+  let alias = alias_of_node(c, node);
+  let types = types_of_nodes(c, c.tree.types(node));
+  let mut how = INTERSECT_NORMALLY;
+  // `string & {}` is not just `string`: it keeps the literals next to it in a union.
+  if types.len() == 2 && (types[0] == c.empty_type_literal_type || types[1] == c.empty_type_literal_type) {
+    let other = if types[0] == c.empty_type_literal_type { types[1] } else { types[0] };
+    if c.types.is(other, TYPE_STRING | TYPE_NUMBER | TYPE_BIGINT) || c.types.is(other, TYPE_TEMPLATE_LITERAL) && is_pattern_type(c, other) {
+      how = KEEP_SUPERTYPES;
+    }
+  }
+  return intersection_with(c, &types, how, alias);
+}
+
+fn type_of_members_node(c: &mut Checker, node: Node) -> Type {
+  let symbol = c.nodes.symbol(node);
+  let alias = alias_of_node(c, node);
+  let members = members_of_symbol(c, symbol);
+  if !symbol.exists() || c.symbols.count(members) == 0 && !alias.exists() {
+    return c.empty_type_literal_type;
+  }
+  let t = c.types.add_object(OBJECT_ANONYMOUS, symbol);
+  c.types.set_alias(t, alias);
+  return t;
+}
+
+fn type_of_operator_node(c: &mut Checker, node: Node) -> Type {
+  let inner = c.tree.type_node(node);
+  let operator = c.tree.token(node);
+  if operator == SyntaxKind::UniqueKeyword {
+    return if c.tree.is(inner, SyntaxKind::SymbolKeyword) {
+      let mut parent = c.tree.parent(node);
+      while c.tree.is(parent, SyntaxKind::ParenthesizedType) {
+        parent = c.tree.parent(parent);
+      }
+      unique_symbol_type(c, parent)
+    } else {
+      c.error_type
+    };
+  }
+  let t = type_from_node(c, inner);
+  return if operator == SyntaxKind::KeyOfKeyword { index_type(c, t) } else { t };
+}
+
+/// The type of a symbol that is only equal to itself, if the declaration can have one. Otherwise `symbol`.
+pub fn unique_symbol_type(c: &mut Checker, node: Node) -> Type {
+  if !can_be_unique_symbol(&c.tree, node) {
+    return c.symbol_type;
+  }
+  let symbol = symbol_of(c, node);
+  if !symbol.exists() {
+    return c.symbol_type;
+  }
+  let key = key1(CACHED_UNIQUE_SYMBOL, symbol);
+  let known = c.cache.get(key);
+  if known.exists() {
+    return known;
+  }
+  let mut text = Vec<u8>::new();
+  text.push(MADE_UP_NAME_MARK as u8);
+  text.push(AT_SIGN as u8);
+  push_all(&mut text, &c.names.bytes(c.symbols.name(symbol)));
+  text.push(AT_SIGN as u8);
+  push_decimal(&mut text, symbol.index() as u64, 1);
+  let name = c.names.intern_all(&text);
+  let made = c.types.add_named(TYPE_UNIQUE_SYMBOL, OBJECT_NONE, symbol, name);
+  c.cache.put(key, made);
+  return made;
+}
+
+fn can_be_unique_symbol(tree: &Tree, node: Node) -> bool {
+  let kind = tree.kind(node);
+  if kind == SyntaxKind::VariableDeclaration {
+    let list = tree.parent(node);
+    let is_statement = tree.is(list, SyntaxKind::VariableDeclarationList) && tree.is(tree.parent(list), SyntaxKind::VariableStatement);
+    let is_constant = all_flags_of(tree, node) & NODE_BLOCK_SCOPED == NODE_CONST;
+    return is_statement && is_constant && tree.is(tree.name(node), SyntaxKind::Identifier);
+  }
+  let is_readonly = has_modifier(tree, node, MODIFIER_READONLY);
+  return is_readonly && (kind == SyntaxKind::PropertySignature || kind == SyntaxKind::PropertyDeclaration && is_static(tree, node));
+}
+
+fn type_of_template_node(c: &mut Checker, node: Node) -> Type {
+  let mut texts = Vec<Name>::new();
+  let mut types = Vec<Type>::new();
+  texts.push(c.tree.text(c.tree.head(node)));
+  let spans = c.tree.template_spans(node);
+  for i in 0..c.tree.count(spans) {
+    let span = c.tree.item(spans, i);
+    texts.push(c.tree.text(c.tree.literal(span)));
+    types.push(type_from_node(c, c.tree.type_node(span)));
+  }
+  return template_type(c, &texts, &types);
+}
+
+fn type_of_mapped_node(c: &mut Checker, node: Node) -> Type {
+  let t = c.types.add_object(OBJECT_MAPPED, c.nodes.symbol(node));
+  let mapped = c.types.edit_mapped(t);
+  mapped.declaration = node;
+  let alias = alias_of_node(c, node);
+  c.types.set_alias(t, alias);
+  c.node_links.edit(node).set_resolved(t);
+  // The keys can depend on the type itself, which is an error that has to come up now.
+  keys_of_mapped_type(c, t);
+  return t;
+}
+
+// Aliases.
+
+/// The name that messages use for the type at a node: that of the alias whose whole type it is. None if
+/// it is only a part of a type.
+pub fn alias_of_node(c: &mut Checker, node: Node) -> TypeAlias {
+  let symbol = alias_symbol_of_node(c, node);
+  if !symbol.exists() {
+    return TypeAlias::none();
+  }
+  let parameters = own_type_parameters(c, symbol);
+  let list = parameter_list(c, &parameters);
+  return alias_of(c, symbol, list);
+}
+
+/// The type alias whose whole type a node is, or none.
+pub fn alias_symbol_of_node(c: &mut Checker, node: Node) -> Symbol {
+  let mut host = c.tree.parent(node);
+  while c.tree.is(host, SyntaxKind::ParenthesizedType) || is_readonly_operator(&c.tree, host) {
+    host = c.tree.parent(host);
+  }
+  return if is_type_alias(c.tree.kind(host)) { symbol_of(c, host) } else { Symbol::none() };
+}
+
+/// Whether the node is `readonly T[]`.
+pub fn is_readonly_operator(tree: &Tree, node: Node) -> bool {
+  return tree.is(node, SyntaxKind::TypeOperator) && tree.token(node) == SyntaxKind::ReadonlyKeyword;
+}
+
+// Arrays and tuples.
+
+fn type_of_array_node(c: &mut Checker, node: Node) -> Type {
+  let is_tuple = c.tree.is(node, SyntaxKind::TupleType);
+  let target = target_of_array_node(c, node);
+  if target == c.empty_generic_type {
+    return c.empty_object_type;
+  }
+  let elements = c.tree.elements(node);
+  let has_variadic = is_tuple && has_variadic_element(&c.tree, elements);
+  if !has_variadic && is_deferred_reference(c, node, false) {
+    // `type A = A[]` is fine because the type of the elements is only found when it is needed.
+    return if is_tuple && c.tree.count(elements) == 0 {
+      target
+    } else {
+      deferred_reference(c, target, node, Mapper::none(), TypeAlias::none())
+    };
+  }
+  let mut types = Vec<Type>::new();
+  if is_tuple {
+    types = types_of_nodes(c, elements);
+  } else {
+    types.push(type_from_node(c, c.tree.element_type(node)));
+  }
+  return if c.types.has(target, OBJECT_TUPLE) {
+    normalized_tuple(c, target, &types, OBJECT_FROM_TYPE_NODE)
+  } else {
+    type_reference_with(c, target, &types, OBJECT_FROM_TYPE_NODE)
+  };
+}
+
+/// The generic type that `T[]` or `[A, B]` is an instance of.
+pub fn target_of_array_node(c: &mut Checker, node: Node) -> Type {
+  let is_readonly = is_readonly_operator(&c.tree, c.tree.parent(node));
+  if array_element_node(&c.tree, node).exists() {
+    return if is_readonly { c.global_readonly_array_type } else { c.global_array_type };
+  }
+  let mut elements = Vec<TupleElement>::new();
+  for element in c.tree.items(c.tree.elements(node)) {
+    let is_named = c.tree.is(element, SyntaxKind::NamedTupleMember);
+    elements.push(TupleElement {
+      flags: element_flags(&c.tree, element),
+      label: if is_named { element } else { Node::none() }
+    });
+  }
+  return tuple_target(c, &elements, is_readonly);
+}
+
+// The node of the element type if the node is that of an array, or of a tuple `[...T[]]` that is one.
+fn array_element_node(tree: &Tree, node: Node) -> Node {
+  return match tree.kind(node) {
+    SyntaxKind::ParenthesizedType => {
+      array_element_node(tree, tree.type_node(node))
+    },
+    SyntaxKind::ArrayType => {
+      tree.element_type(node)
+    },
+    SyntaxKind::TupleType => {
+      let elements = tree.elements(node);
+      let first = tree.first(elements);
+      let is_named_rest = tree.is(first, SyntaxKind::NamedTupleMember) && tree.dot_dot_dot_token(first).exists();
+      if tree.count(elements) == 1 && (is_named_rest || tree.is(first, SyntaxKind::RestType)) {
+        array_element_node(tree, tree.type_node(first))
+      } else {
+        Node::none()
+      }
+    },
+    _ => {
+      Node::none()
+    }
+  };
+}
+
+/// The `ELEMENT_..` flag for an element of a tuple type.
+pub fn element_flags(tree: &Tree, node: Node) -> i32 {
+  let is_named = tree.is(node, SyntaxKind::NamedTupleMember);
+  if tree.is(node, SyntaxKind::OptionalType) || is_named && tree.question_token(node).exists() {
+    return ELEMENT_OPTIONAL;
+  }
+  if tree.is(node, SyntaxKind::RestType) || is_named && tree.dot_dot_dot_token(node).exists() {
+    let is_array = array_element_node(tree, tree.type_node(node)).exists();
+    return if is_array { ELEMENT_REST } else { ELEMENT_VARIADIC };
+  }
+  return ELEMENT_REQUIRED;
+}
+
+fn has_variadic_element(tree: &Tree, elements: NodeList) -> bool {
+  for element in tree.items(elements) {
+    if element_flags(tree, element) == ELEMENT_VARIADIC {
+      return true;
+    }
+  }
+  return false;
+}
+
+fn type_of_rest_node(c: &mut Checker, node: Node) -> Type {
+  let inner = c.tree.type_node(node);
+  let element = array_element_node(&c.tree, inner);
+  return type_from_node(c, if element.exists() { element } else { inner });
+}
+
+fn type_of_named_element(c: &mut Checker, node: Node) -> Type {
+  if c.tree.dot_dot_dot_token(node).exists() {
+    return type_of_rest_node(c, node);
+  }
+  let t = type_from_node(c, c.tree.type_node(node));
+  return add_optionality(c, t, true, c.tree.question_token(node).exists());
+}

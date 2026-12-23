@@ -1,0 +1,235 @@
+// Widening: the type of a variable without a type is not quite that of its first value. Without strict null
+// checks, `let a = null` can hold anything, and the objects of an array literal have all the properties
+// that one of them has.
+import core::option;
+import std::hash_map;
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::arrays;
+import tsvx::checking::checker;
+import tsvx::checking::combined_properties;
+import tsvx::checking::each_type;
+import tsvx::checking::empty_types;
+import tsvx::checking::index_infos;
+import tsvx::checking::intersections;
+import tsvx::checking::members;
+import tsvx::checking::outer_parameters;
+import tsvx::checking::properties;
+import tsvx::checking::symbol_types;
+import tsvx::checking::type_references;
+import tsvx::checking::unions;
+import tsvx::text::names;
+import tsvx::types::cache;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+
+// The object literals next to each other that a literal is widened together with.
+struct Siblings {
+  types: Vec<Type>,
+}
+
+/// The type that a variable gets when it starts with a value of type `t`.
+pub fn widened_type(c: &mut Checker, t: Type) -> Type {
+  if !c.types.has(t, OBJECT_REQUIRES_WIDENING) {
+    return t;
+  }
+  let key = key1(CACHED_WIDENED, t);
+  let known = c.cache.get(key);
+  if known.exists() {
+    return known;
+  }
+  let none = Siblings { types: Vec<Type>::new() };
+  let widened = widened_among(c, t, &none);
+  c.cache.put(key, widened);
+  return widened;
+}
+
+fn widened_among(c: &mut Checker, t: Type, siblings: &Siblings) -> Type {
+  if !c.types.has(t, OBJECT_REQUIRES_WIDENING) {
+    return t;
+  }
+  if c.types.is(t, TYPE_ANY | TYPE_NULLABLE) {
+    return c.any_type;
+  }
+  if c.types.has(t, OBJECT_OBJECT_LITERAL) {
+    return widened_object(c, t, siblings);
+  }
+  if c.types.is(t, TYPE_UNION) {
+    return widened_union(c, t, siblings);
+  }
+  if c.types.is(t, TYPE_INTERSECTION) {
+    let mut parts = c.lists.elements(c.types.types_of(t));
+    for i in 0..parts.len() {
+      parts[i] = widened_type(c, parts[i]);
+    }
+    return intersection_type(c, &parts);
+  }
+  if is_array_or_tuple_type(c, t) {
+    let argument_list = type_arguments_of(c, t);
+    let mut arguments = c.lists.elements(argument_list);
+    for i in 0..arguments.len() {
+      arguments[i] = widened_type(c, arguments[i]);
+    }
+    return type_reference(c, c.types.target(t), &arguments);
+  }
+  return t;
+}
+
+fn widened_union(c: &mut Checker, t: Type, siblings: &Siblings) -> Type {
+  let mut parts = c.lists.elements(c.types.types_of(t));
+  let own = Siblings {
+    types: c.lists.elements(c.types.types_of(t))
+  };
+  let mut has_empty = false;
+  for i in 0..parts.len() {
+    if !c.types.is(parts[i], TYPE_NULLABLE) {
+      parts[i] = widened_among(c, parts[i], if siblings.types.is_empty() {
+        &own
+      } else {
+        siblings
+      });
+    }
+    has_empty = has_empty || is_empty_object_type(c, parts[i]);
+  }
+  let reduction = if has_empty { REDUCE_SUBTYPES } else { REDUCE_LITERALS };
+  return union_with(c, &parts, reduction, TypeAlias::none(), Type::none());
+}
+
+fn widened_object(c: &mut Checker, t: Type, siblings: &Siblings) -> Type {
+  let scope = c.symbols.add_scope();
+  let properties = properties_of_object(c, t);
+  for property in c.symbol_lists.elements(properties) {
+    let name = c.symbols.name(property);
+    let widened = widened_property(c, property, siblings);
+    c.symbols.put(scope, name, widened);
+  }
+  for property in properties_of_siblings(c, siblings) {
+    let name = c.symbols.name(property);
+    if !c.symbols.find(scope, name).exists() {
+      let missing = missing_property(c, property);
+      c.symbols.put(scope, name, missing);
+    }
+  }
+  let mut infos = Vec<IndexInfo>::new();
+  let old_infos = infos_of_type(c, t);
+  for info in c.info_lists.elements(old_infos) {
+    let record = c.types.info(info);
+    let value = widened_type(c, record.value);
+    if value == record.value {
+      infos.push(info);
+    } else {
+      let made = c.types.add_info(record.key, value, record.is_readonly, record.declaration);
+      c.types.edit_info(made).components = record.components;
+      infos.push(made);
+    }
+  }
+  let mut members = only_properties(scope);
+  members.infos = info_list(c, &infos);
+  let made = anonymous_type(c, c.types.symbol(t), members);
+  let kept = OBJECT_JS_LITERAL | OBJECT_NON_INFERRABLE_TYPE;
+  c.types.add_object_flags(made, c.types.object_flags(t) & kept);
+  return made;
+}
+
+fn widened_property(c: &mut Checker, property: Symbol, siblings: &Siblings) -> Symbol {
+  if !c.symbols.has_flag(property, SYMBOL_PROPERTY) {
+    // Methods stay what they are.
+    return property;
+  }
+  let t = type_of_symbol(c, property);
+  if !c.types.has(t, OBJECT_REQUIRES_WIDENING) {
+    return property;
+  }
+  let own = siblings_in_property(c, siblings, c.symbols.name(property));
+  let widened = widened_among(c, t, &own);
+  return if widened == t { property } else { symbol_with_type(c, property, widened) };
+}
+
+// What the literals have in the property with this name.
+fn siblings_in_property(c: &mut Checker, siblings: &Siblings, name: Name) -> Siblings {
+  let mut types = Vec<Type>::new();
+  for i in 0..siblings.types.len() {
+    let sibling = siblings.types[i];
+    if !c.types.has(sibling, OBJECT_OBJECT_LITERAL) {
+      continue;
+    }
+    let property = property_of_object(c, sibling, name);
+    if property.exists() {
+      let t = type_of_symbol(c, property);
+      push_all_types(&mut types, &parts_of(c, t));
+    }
+  }
+  return Siblings { types: types };
+}
+
+fn properties_of_siblings(c: &mut Checker, siblings: &Siblings) -> Vec<Symbol> {
+  let mut found = Vec<Symbol>::new();
+  let mut places = HashMap<i32, i32>::new();
+  for i in 0..siblings.types.len() {
+    let sibling = siblings.types[i];
+    if !c.types.has(sibling, OBJECT_OBJECT_LITERAL) || c.types.has(sibling, OBJECT_CONTAINS_SPREAD) {
+      continue;
+    }
+    let properties = properties_of_type(c, sibling);
+    for property in c.symbol_lists.elements(properties) {
+      let name = c.symbols.name(property).index();
+      match places.get(&name) {
+        Option::Some(place) => {
+          found[*place] = property;
+        },
+        Option::None => {
+          places.insert(name, found.len());
+          found.push(property);
+        }
+      }
+    }
+  }
+  return found;
+}
+
+// The property as it is in the literals that do not have it.
+fn missing_property(c: &mut Checker, property: Symbol) -> Symbol {
+  let key = key1(CACHED_MISSING_PROPERTY, property);
+  if c.cache.has(key) {
+    return Symbol::at(c.cache.number(key));
+  }
+  let t = c.undefined_or_missing_type;
+  let made = symbol_with_type(c, property, t);
+  c.symbols.add_flags(made, SYMBOL_OPTIONAL);
+  c.cache.put_number(key, made.index());
+  return made;
+}
+
+/// The type of an object literal after it was assigned: it can then have properties that nothing asked
+/// for.
+pub fn regular_object_type(c: &mut Checker, t: Type) -> Type {
+  let fresh = OBJECT_FRESH_LITERAL | OBJECT_OBJECT_LITERAL;
+  if c.types.object_flags(t) & fresh != fresh {
+    return t;
+  }
+  let key = key1(CACHED_REGULAR_OBJECT, t);
+  let known = c.cache.get(key);
+  if known.exists() {
+    return known;
+  }
+  let scope = c.symbols.add_scope();
+  let properties = properties_of_object(c, t);
+  for property in c.symbol_lists.elements(properties) {
+    let old = type_of_symbol(c, property);
+    let regular = regular_object_type(c, old);
+    let name = c.symbols.name(property);
+    let changed = if regular == old { property } else { symbol_with_type(c, property, regular) };
+    c.symbols.put(scope, name, changed);
+  }
+  let shape = c.types.shape(t);
+  let made = anonymous_type(c, c.types.symbol(t), Members {
+    scope: scope,
+    calls: shape.calls,
+    constructs: shape.constructs,
+    infos: shape.infos
+  });
+  c.types.add_object_flags(made, c.types.object_flags(t) & !OBJECT_FRESH_LITERAL);
+  c.cache.put(key, made);
+  return made;
+}

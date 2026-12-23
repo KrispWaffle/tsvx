@@ -1,0 +1,208 @@
+// Instances of mapped types over `keyof T`.
+//
+// For a union that `T` stands for, there is one mapped type for each part. For an array it is an array
+// again, and for a tuple a tuple, with the elements changed instead of all members of the array.
+import std::vec;
+import tsvx::checking::arrays;
+import tsvx::checking::checker;
+import tsvx::checking::constraints;
+import tsvx::checking::each_type;
+import tsvx::checking::identifiers;
+import tsvx::checking::instances;
+import tsvx::checking::instantiate;
+import tsvx::checking::intersections;
+import tsvx::checking::literals;
+import tsvx::checking::mapped_types;
+import tsvx::checking::mappers;
+import tsvx::checking::optional_types;
+import tsvx::checking::reduced_types;
+import tsvx::checking::resolutions;
+import tsvx::checking::tuples;
+import tsvx::syntax::numbered;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+
+/// The instance of a mapped type. `parameters` are the outer type parameters that it uses.
+pub fn instance_of_mapped(
+  c: &mut Checker,
+  t: Type,
+  parameters: TypeList,
+  mapper: Mapper,
+  alias: TypeAlias
+) -> Type {
+  let variable = homomorphic_variable(c, t);
+  if variable.exists() {
+    let source = instantiate_type(c, variable, mapper);
+    if source != variable {
+      let parts = reduced_type(c, source);
+      return map_type_as(
+        c,
+        parts,
+        |k: &mut Checker, part: Type| instance_for_part(k, t, parameters, variable, part, mapper),
+        alias
+      );
+    }
+  }
+  let keys = keys_of_mapped_type(c, t);
+  if instantiate_type(c, keys, mapper) == c.wildcard_type {
+    return c.wildcard_type;
+  }
+  return anonymous_instance(c, t, mapper, alias);
+}
+
+// The mapped type for one part of the union that `variable` stands for.
+fn instance_for_part(
+  c: &mut Checker,
+  t: Type,
+  parameters: TypeList,
+  variable: Type,
+  part: Type,
+  mapper: Mapper
+) -> Type {
+  let with_members = TYPE_ANY_OR_UNKNOWN | TYPE_INSTANTIABLE_NON_PRIMITIVE | TYPE_OBJECT | TYPE_INTERSECTION;
+  if !c.types.is(part, with_members) || part == c.wildcard_type || is_error_type(c, part) {
+    return part;
+  }
+  if !c.tree.name_type(c.types.mapped(t).declaration).exists() {
+    let is_array = is_array_type(c, part) || c.types.is(part, TYPE_ANY) && stands_for_array(c, variable);
+    if is_array {
+      let own = mapper_after(c, variable, part, mapper);
+      return mapped_array(c, part, t, own);
+    }
+    if is_tuple_type(c, part) {
+      return mapped_tuple(c, part, t, variable, mapper);
+    }
+    if is_array_or_tuple_intersection(c, part) {
+      let mut instances = Vec<Type>::new();
+      let list = c.types.types_of(part);
+      for i in 0..c.lists.count(list) {
+        let inner = c.lists.at(list, i);
+        instances.push(instance_for_part(c, t, parameters, variable, inner, mapper));
+      }
+      return intersection_type(c, &instances);
+    }
+  }
+  return plain_instance(c, t, parameters, variable, part, mapper);
+}
+
+fn plain_instance(
+  c: &mut Checker,
+  t: Type,
+  parameters: TypeList,
+  variable: Type,
+  part: Type,
+  mapper: Mapper
+) -> Type {
+  let own = mapper_after(c, variable, part, mapper);
+  if apply_mapper(c, own, variable) != part {
+    return anonymous_instance(c, t, own, TypeAlias::none());
+  }
+  let alias = instantiate_alias(c, c.types.alias(t), own);
+  let arguments = apply_to_all(c, own, parameters);
+  let key = instance_key(t, arguments, alias, false);
+  let known = c.cache.get(key);
+  if known.exists() {
+    return known;
+  }
+  let instance = anonymous_instance(c, t, own, alias);
+  c.cache.put(key, instance);
+  return instance;
+}
+
+// Whether a type parameter can only stand for arrays and tuples.
+fn stands_for_array(c: &mut Checker, variable: Type) -> bool {
+  if is_resolving(c, variable.number(), Question::BaseConstraint) {
+    return false;
+  }
+  let constraint = constraint_of_type_parameter(c, variable);
+  return constraint.exists() && every_type(c, constraint, |k: &mut Checker, part: Type| is_array_or_tuple_type(k, part));
+}
+
+fn mapped_array(c: &mut Checker, array: Type, t: Type, mapper: Mapper) -> Type {
+  let key = c.number_type;
+  let element = mapped_element(c, t, key, true, mapper);
+  if is_error_type(c, element) {
+    return c.error_type;
+  }
+  let is_readonly = is_readonly_after(c, is_readonly_array_type(c, array), t);
+  return if is_readonly { readonly_array_type(c, element) } else { array_type(c, element) };
+}
+
+fn mapped_tuple(
+  c: &mut Checker,
+  tuple_type: Type,
+  t: Type,
+  variable: Type,
+  mapper: Mapper
+) -> Type {
+  let tuple = tuple_of(c, tuple_type);
+  let mut elements = tuple_elements_of(c, tuple_type);
+  let old = element_types(c, tuple_type);
+  let mut types = Vec<Type>::with_capacity(old.len());
+  let fixed = if tuple.fixed_length != 0 {
+    mapper_after(c, variable, tuple_type, mapper)
+  } else {
+    mapper
+  };
+  let modifiers = mapped_modifiers(c, t);
+  let mut has_error = false;
+  for i in 0..old.len() {
+    let flags = elements[i].flags;
+    let element = if i < tuple.fixed_length {
+      let key = string_literal_type(c, name_of_index(c, i));
+      mapped_element(c, t, key, flags & ELEMENT_OPTIONAL != 0, fixed)
+    } else if flags & ELEMENT_VARIADIC != 0 {
+      let own = mapper_after(c, variable, old[i], mapper);
+      instantiate_type(c, t, own)
+    } else {
+      let array = array_type(c, old[i]);
+      let own = mapper_after(c, variable, array, mapper);
+      let instance = instantiate_type(c, t, own);
+      let inner = element_type_of_array(c, instance);
+      if inner.exists() {
+        inner
+      } else {
+        c.unknown_type
+      }
+    };
+    if modifiers & MAPPED_INCLUDE_OPTIONAL != 0 && flags & ELEMENT_REQUIRED != 0 {
+      elements[i].flags = ELEMENT_OPTIONAL;
+    } else if modifiers & MAPPED_EXCLUDE_OPTIONAL != 0 && flags & ELEMENT_OPTIONAL != 0 {
+      elements[i].flags = ELEMENT_REQUIRED;
+    }
+    has_error = has_error || element == c.error_type;
+    types.push(element);
+  }
+  if has_error {
+    return c.error_type;
+  }
+  return tuple_type_with(c, &types, &elements, is_readonly_after(c, tuple.is_readonly, t));
+}
+
+// The type of the element with this key.
+fn mapped_element(c: &mut Checker, t: Type, key: Type, is_optional: bool, mapper: Mapper) -> Type {
+  let parameter = parameter_of_mapped_type(c, t);
+  let own = mapper_before(c, mapper, parameter, key);
+  let template = template_of_mapped_type(c, mapped_target(c, t));
+  let element = instantiate_type(c, template, own);
+  let modifiers = mapped_modifiers(c, t);
+  if !c.strict_null_checks {
+    return element;
+  }
+  if modifiers & MAPPED_INCLUDE_OPTIONAL != 0 && !may_be(c, element, TYPE_UNDEFINED | TYPE_VOID) {
+    return optional_type(c, element, true);
+  }
+  if modifiers & MAPPED_EXCLUDE_OPTIONAL != 0 && is_optional {
+    return remove_missing_or_undefined(c, element);
+  }
+  return element;
+}
+
+fn is_readonly_after(c: &Checker, is_readonly: bool, t: Type) -> bool {
+  let modifiers = mapped_modifiers(c, t);
+  if modifiers & MAPPED_INCLUDE_READONLY != 0 {
+    return true;
+  }
+  return is_readonly && modifiers & MAPPED_EXCLUDE_READONLY == 0;
+}

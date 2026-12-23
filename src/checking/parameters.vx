@@ -1,0 +1,259 @@
+// The parameters of signatures, by their place.
+//
+// The last parameter can be a rest parameter. If its type is a tuple, each element of the tuple counts
+// as one parameter.
+import tsvx::binding::symbols;
+import tsvx::checking::arrays;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::each_type;
+import tsvx::checking::indexed_access;
+import tsvx::checking::literals;
+import tsvx::checking::optional_types;
+import tsvx::checking::symbol_types;
+import tsvx::checking::tuples;
+import tsvx::syntax::kind;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::text::bytes;
+import tsvx::text::characters;
+import tsvx::text::names;
+import tsvx::text::number;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+import tsvx::types::types;
+
+pub fn has_rest_parameter(c: &Checker, signature: Signature) -> bool {
+  return c.types.signature_has(signature, SIGNATURE_HAS_REST_PARAMETER);
+}
+
+// The type of the rest parameter, or none.
+fn rest_type(c: &mut Checker, signature: Signature) -> Type {
+  if !has_rest_parameter(c, signature) {
+    return Type::none();
+  }
+  let list = c.types.signature(signature).parameters;
+  return type_of_symbol(c, c.symbol_lists.last(list));
+}
+
+/// How many parameters there are.
+pub fn parameter_count(c: &mut Checker, signature: Signature) -> i32 {
+  let count = c.symbol_lists.count(c.types.signature(signature).parameters);
+  let rest = rest_type(c, signature);
+  if !rest.exists() || !is_tuple_type(c, rest) {
+    return count;
+  }
+  let tuple = tuple_of(c, rest);
+  let has_more = tuple.combined_flags & ELEMENT_VARIABLE != 0;
+  return count + tuple.fixed_length - if has_more {
+    0
+  } else {
+    1
+  };
+}
+
+/// How many arguments a call must have.
+pub fn least_arguments(c: &mut Checker, signature: Signature) -> i32 {
+  let record = c.types.signature(signature);
+  if record.resolved_min_count >= 0 {
+    return record.resolved_min_count;
+  }
+  let is_untyped = record.flags & SIGNATURE_IS_UNTYPED_SIGNATURE_IN_JS_FILE != 0;
+  let written = written_least(c, signature);
+  if written < 0 && is_untyped {
+    return 0;
+  }
+  let mut count = if written < 0 { record.min_count } else { written };
+  // A parameter that can be `void` can be left out.
+  while count > 0 {
+    let t = type_at(c, signature, count - 1);
+    if !some_type(c, t, |k: &mut Checker, part: Type| k.types.is(part, TYPE_VOID)) {
+      break;
+    }
+    count -= 1;
+  }
+  c.types.edit_signature(signature).resolved_min_count = count;
+  return count;
+}
+
+/// The same, but parameters that can be `void` count, and `is_strict` also counts those of JavaScript
+/// functions without types.
+pub fn least_arguments_with_void(c: &mut Checker, signature: Signature, is_strict: bool) -> i32 {
+  let written = written_least(c, signature);
+  if written >= 0 {
+    return written;
+  }
+  let record = c.types.signature(signature);
+  let is_untyped = record.flags & SIGNATURE_IS_UNTYPED_SIGNATURE_IN_JS_FILE != 0;
+  return if is_untyped && !is_strict { 0 } else { record.min_count };
+}
+
+// The count that follows from the tuple of a rest parameter, or -1.
+fn written_least(c: &mut Checker, signature: Signature) -> i32 {
+  let rest = rest_type(c, signature);
+  if !rest.exists() || !is_tuple_type(c, rest) {
+    return -1;
+  }
+  let elements = tuple_elements_of(c, rest);
+  let mut required = 0;
+  while required < elements.len() && elements[required].flags & ELEMENT_REQUIRED != 0 {
+    required += 1;
+  }
+  let before = c.symbol_lists.count(c.types.signature(signature).parameters) - 1;
+  return if required > 0 { before + required } else { -1 };
+}
+
+/// Whether there can be any number of arguments.
+pub fn takes_any_count(c: &mut Checker, signature: Signature) -> bool {
+  let rest = rest_type(c, signature);
+  if !rest.exists() {
+    return false;
+  }
+  return !is_tuple_type(c, rest) || tuple_of(c, rest).combined_flags & ELEMENT_VARIABLE != 0;
+}
+
+/// The type of a parameter by its place. If there is none, it is `any`.
+pub fn type_at(c: &mut Checker, signature: Signature, place: i32) -> Type {
+  let found = type_at_or_none(c, signature, place);
+  return if found.exists() { found } else { c.any_type };
+}
+
+/// The type of a parameter by its place, or none.
+pub fn type_at_or_none(c: &mut Checker, signature: Signature, place: i32) -> Type {
+  let list = c.types.signature(signature).parameters;
+  let has_rest = has_rest_parameter(c, signature);
+  let count = c.symbol_lists.count(list) - if has_rest {
+    1
+  } else {
+    0
+  };
+  if place < count {
+    return type_of_parameter_symbol(c, c.symbol_lists.at(list, place));
+  }
+  if !has_rest {
+    return Type::none();
+  }
+  let rest = rest_type(c, signature);
+  let index = place - count;
+  if is_tuple_type(c, rest) {
+    let tuple = tuple_of(c, rest);
+    if tuple.combined_flags & ELEMENT_VARIABLE == 0 && index >= tuple.fixed_length {
+      return Type::none();
+    }
+  }
+  let number = number_literal_type(c, index as f64);
+  return indexed_access_type(c, rest, number);
+}
+
+/// The type of a parameter, with `undefined` if it can be left out.
+pub fn type_of_parameter_symbol(c: &mut Checker, symbol: Symbol) -> Type {
+  let node = c.symbols.value_declaration(symbol);
+  let is_optional = c.tree.initializer(node).exists() || c.tree.question_token(node).exists();
+  let t = type_of_symbol(c, symbol);
+  return add_optionality(c, t, false, is_optional);
+}
+
+/// The type of the rest parameter without what is fixed in it, or none.
+pub fn variable_rest_type(c: &mut Checker, signature: Signature) -> Type {
+  let rest = rest_type(c, signature);
+  if !rest.exists() {
+    return rest;
+  }
+  if !is_tuple_type(c, rest) {
+    return if c.types.is(rest, TYPE_ANY) { c.any_array_type } else { rest };
+  }
+  let tuple = tuple_of(c, rest);
+  if tuple.combined_flags & ELEMENT_VARIABLE == 0 {
+    return Type::none();
+  }
+  return slice_of_tuple(c, rest, tuple.fixed_length, 0);
+}
+
+/// The type of `this` in a signature, or none if it says nothing about it.
+pub fn this_type_of_signature(c: &mut Checker, signature: Signature) -> Type {
+  let parameter = c.types.signature(signature).this_parameter;
+  return if parameter.exists() { type_of_symbol(c, parameter) } else { Type::none() };
+}
+
+/// The name of a parameter by its place.
+pub fn name_at(c: &mut Checker, signature: Signature, place: i32) -> Name {
+  let list = c.types.signature(signature).parameters;
+  let has_rest = has_rest_parameter(c, signature);
+  let count = c.symbol_lists.count(list) - if has_rest {
+    1
+  } else {
+    0
+  };
+  if place < count {
+    return c.symbols.name(c.symbol_lists.at(list, place));
+  }
+  let parameter = c.symbol_lists.at(list, count);
+  let rest = rest_type(c, signature);
+  if rest.exists() && is_tuple_type(c, rest) {
+    let elements = tuple_elements_of(c, rest);
+    return label_of_element(c, elements[place - count], parameter, place - count);
+  }
+  return c.symbols.name(parameter);
+}
+
+/// The name for an element of a tuple that is used for parameters: its label, or a name made of that of
+/// the rest parameter, such as `args_0`.
+pub fn label_of_element(
+  c: &mut Checker,
+  element: TupleElement,
+  parameter: Symbol,
+  index: i32
+) -> Name {
+  if element.label.exists() {
+    return c.tree.text(c.tree.name(element.label));
+  }
+  let node = c.symbols.value_declaration(parameter);
+  if c.tree.is(node, SyntaxKind::Parameter) && is_binding_pattern(c.tree.kind(c.tree.name(node))) {
+    return label_of_pattern(c, node, index, element.flags);
+  }
+  let base = if parameter.exists() { c.symbols.name(parameter) } else { name_of(c, "arg") };
+  return numbered_name(c, base, index);
+}
+
+fn numbered_name(c: &mut Checker, base: Name, index: i32) -> Name {
+  let mut text = c.names.bytes(base);
+  text.push(UNDERSCORE as u8);
+  push_decimal(&mut text, index as u64, 1);
+  return c.names.intern_all(&text);
+}
+
+// The name of an element that a rest parameter such as `...[a, b]` takes apart.
+fn label_of_pattern(c: &mut Checker, node: Node, index: i32, flags: i32) -> Name {
+  let name = c.tree.name(node);
+  let is_rest = c.tree.dot_dot_dot_token(node).exists();
+  if c.tree.is(name, SyntaxKind::Identifier) {
+    let text = c.tree.text(name);
+    if is_rest {
+      return if flags & ELEMENT_VARIABLE != 0 { text } else { numbered_name(c, text, index) };
+    }
+    if flags & ELEMENT_FIXED != 0 {
+      return text;
+    }
+    let mut several = text_of(c, text);
+    push_all(&mut several, &bytes_of("_n"));
+    return c.names.intern_all(&several);
+  }
+  if is_rest && c.tree.is(name, SyntaxKind::ArrayBindingPattern) {
+    let elements = c.tree.elements(name);
+    let total = c.tree.count(elements);
+    let last = if total > 0 { c.tree.item(elements, total - 1) } else { Node::none() };
+    let has_rest = c.tree.is(last, SyntaxKind::BindingElement) && c.tree.dot_dot_dot_token(last).exists();
+    let count = if has_rest { total - 1 } else { total };
+    if index < count {
+      let element = c.tree.item(elements, index);
+      if c.tree.is(element, SyntaxKind::BindingElement) {
+        return label_of_pattern(c, element, index, flags);
+      }
+    } else if has_rest {
+      return label_of_pattern(c, last, index - count, flags);
+    }
+  }
+  let arg = name_of(c, "arg");
+  return numbered_name(c, arg, index);
+}

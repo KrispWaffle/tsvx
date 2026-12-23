@@ -1,0 +1,449 @@
+// The properties of unions and intersections.
+//
+// They are made of the properties with the same name that the types of the union or intersection have.
+// A union only has a property if all its types have it. The others are kept too, with a mark, because
+// `"a" in x` and narrowing need to know about them.
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::arrays;
+import tsvx::checking::checker;
+import tsvx::checking::generic_types;
+import tsvx::checking::identifiers;
+import tsvx::checking::index_infos;
+import tsvx::checking::intersections;
+import tsvx::checking::literals;
+import tsvx::checking::merge_symbols;
+import tsvx::checking::outer_parameters;
+import tsvx::checking::properties;
+import tsvx::checking::reduced_types;
+import tsvx::checking::symbol_types;
+import tsvx::checking::template_types;
+import tsvx::checking::tuples;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::tree;
+import tsvx::text::names;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+
+/// The property of a union or intersection, or none if one type of a union does not have it.
+pub fn property_of_combined(c: &mut Checker, t: Type, name: Name, skips_object: bool) -> Symbol {
+  let property = partial_property(c, t, name, skips_object);
+  let is_partial = property.exists() && made_flags(c, property) & MADE_READ_PARTIAL != 0;
+  return if is_partial { Symbol::none() } else { property };
+}
+
+/// The same, but also a property that only some types of a union have.
+pub fn partial_property(c: &mut Checker, t: Type, name: Name, skips_object: bool) -> Symbol {
+  let union = c.types.union_of(t);
+  let plain = c.symbols.find(union.property_cache_without_function, name);
+  if skips_object && plain.exists() {
+    return plain;
+  }
+  if !skips_object {
+    let known = c.symbols.find(union.property_cache, name);
+    if known.exists() {
+      return known;
+    }
+    if plain.exists() && made_flags(c, plain) & MADE_PARTIAL == 0 {
+      return plain;
+    }
+  }
+  let made = combine_property(c, t, name, skips_object);
+  if made.exists() {
+    note_property(c, t, name, made, skips_object);
+  }
+  return made;
+}
+
+fn note_property(c: &mut Checker, t: Type, name: Name, made: Symbol, skips_object: bool) -> void {
+  let union = c.types.union_of(t);
+  let mut scope = if skips_object {
+    union.property_cache_without_function
+  } else {
+    union.property_cache
+  };
+  if !scope.exists() {
+    scope = c.symbols.add_scope();
+    let record = c.types.edit_union(t);
+    if skips_object {
+      record.property_cache_without_function = scope;
+    } else {
+      record.property_cache = scope;
+    }
+  }
+  c.symbols.put(scope, name, made);
+}
+
+// What is collected while the types of a union or intersection are gone through.
+struct Combined {
+  is_union: bool,
+  // The `MADE_..` flags of the new property.
+  made: i32,
+  optional: i32,
+  kind: i32,
+  // The different properties with the name.
+  properties: Vec<Symbol>,
+  // The types of index signatures that a union has instead of the property.
+  index_types: Vec<Type>,
+  // Whether instances of the same property have been taken as one.
+  has_instances: bool,
+  is_method: bool,
+}
+
+fn combine_property(c: &mut Checker, t: Type, name: Name, skips_object: bool) -> Symbol {
+  let is_union = c.types.is(t, TYPE_UNION);
+  let mut combined = Combined {
+    is_union: is_union,
+    made: if is_union { MADE_NONE } else { MADE_READONLY },
+    optional: if is_union { SYMBOL_NONE } else { SYMBOL_OPTIONAL },
+    kind: SYMBOL_NONE,
+    properties: Vec<Symbol>::new(),
+    index_types: Vec<Type>::new(),
+    has_instances: false,
+    is_method: true
+  };
+  let list = c.types.types_of(t);
+  for i in 0..c.lists.count(list) {
+    let part = apparent_type(c, c.lists.at(list, i));
+    if is_error_type(c, part) || c.types.is(part, TYPE_NEVER) {
+      continue;
+    }
+    let property = property_of_type_with(c, part, name, skips_object, false);
+    if property.exists() {
+      note_part(c, &mut combined, property);
+    } else if is_union {
+      note_missing(c, &mut combined, part, name);
+    }
+  }
+  if combined.properties.is_empty() || !can_be_accessed(c, &mut combined) {
+    return Symbol::none();
+  }
+  let is_single = combined.properties.len() == 1 && combined.index_types.is_empty();
+  if is_single && combined.made & MADE_READ_PARTIAL == 0 {
+    let only = combined.properties[0];
+    return if combined.has_instances { copy_instance(c, t, only) } else { only };
+  }
+  return new_property(c, t, name, &combined);
+}
+
+fn note_part(c: &mut Checker, combined: &mut Combined, property: Symbol) -> void {
+  let flags = c.symbols.flags(property);
+  let kind = flags & SYMBOL_ACCESSOR;
+  if flags & SYMBOL_CLASS_MEMBER != 0 {
+    if combined.is_union {
+      combined.optional |= flags & SYMBOL_OPTIONAL;
+    } else {
+      combined.optional &= flags;
+    }
+  }
+  if combined.properties.is_empty() {
+    combined.properties.push(property);
+    combined.kind = if kind != 0 { kind } else { SYMBOL_PROPERTY };
+  } else {
+    let first = combined.properties[0];
+    if property != first {
+      if is_same_instance(c, first, property) {
+        combined.has_instances = is_member_of_generic(c, first);
+      } else if !has_symbol(&combined.properties, property) {
+        combined.properties.push(property);
+      }
+      if combined.kind & SYMBOL_ACCESSOR != 0 && kind != combined.kind & SYMBOL_ACCESSOR {
+        combined.kind = SYMBOL_PROPERTY;
+      }
+    }
+  }
+  let is_readonly = is_readonly_symbol(c, property);
+  if combined.is_union && is_readonly {
+    combined.made |= MADE_READONLY;
+  } else if !combined.is_union && !is_readonly {
+    combined.made &= !MADE_READONLY;
+  }
+  let modifiers = modifiers_for(c, property, false);
+  let writing = modifiers_for(c, property, true);
+  combined.made |= access_flag(
+    modifiers,
+    MADE_CONTAINS_PUBLIC,
+    MADE_CONTAINS_PROTECTED,
+    MADE_CONTAINS_PRIVATE
+  );
+  combined.made |= access_flag(
+    writing,
+    MADE_CONTAINS_WRITE_PUBLIC,
+    MADE_CONTAINS_WRITE_PROTECTED,
+    MADE_CONTAINS_WRITE_PRIVATE
+  );
+  if modifiers & MODIFIER_STATIC != 0 {
+    combined.made |= MADE_CONTAINS_STATIC;
+  }
+  let is_method = flags & SYMBOL_METHOD != 0 || made_flags(c, property) & MADE_SYNTHETIC_METHOD != 0;
+  combined.is_method = combined.is_method && is_method;
+}
+
+fn access_flag(modifiers: i32, for_public: i32, for_protected: i32, for_private: i32) -> i32 {
+  if modifiers & MODIFIER_PUBLIC == 0 {
+    if modifiers & MODIFIER_PROTECTED != 0 {
+      return for_protected;
+    }
+    if modifiers & MODIFIER_PRIVATE != 0 {
+      return for_private;
+    }
+  }
+  return for_public;
+}
+
+// Whether both are instances of one property and have the same type.
+fn is_same_instance(c: &mut Checker, a: Symbol, b: Symbol) -> bool {
+  if target_symbol(c, a) != target_symbol(c, b) || !are_same_properties(c, a, b) {
+    return false;
+  }
+  let a_type = present_type_of_symbol(c, a);
+  return a_type == present_type_of_symbol(c, b);
+}
+
+fn is_member_of_generic(c: &mut Checker, property: Symbol) -> bool {
+  let parent = c.symbols.parent(property);
+  return parent.exists() && !own_type_parameters(c, parent).is_empty();
+}
+
+pub fn has_symbol(symbols: &Vec<Symbol>, symbol: Symbol) -> bool {
+  for known in symbols.iter() {
+    if *known == symbol {
+      return true;
+    }
+  }
+  return false;
+}
+
+// A type of a union does not have the property. It can have an index signature, or it is an object
+// literal, of which is known that the property is not there.
+fn note_missing(c: &mut Checker, combined: &mut Combined, part: Type, name: Name) -> void {
+  let info = if is_unique_name(c, name) { IndexInfo::none() } else { info_for_name(c, part, name) };
+  if info.exists() {
+    let record = c.types.info(info);
+    combined.kind = combined.kind & !SYMBOL_ACCESSOR | SYMBOL_PROPERTY;
+    combined.made |= MADE_WRITE_PARTIAL | if record.is_readonly {
+      MADE_READONLY
+    } else {
+      MADE_NONE
+    };
+    let mut value = record.value;
+    if is_tuple_type(c, part) {
+      value = rest_of_tuple(c, part);
+      if !value.exists() {
+        value = c.undefined_type;
+      }
+    }
+    combined.index_types.push(value);
+  } else if c.types.is_object(part, OBJECT_OBJECT_LITERAL) && !c.types.has(part, OBJECT_CONTAINS_SPREAD) {
+    combined.made |= MADE_WRITE_PARTIAL;
+    combined.index_types.push(c.undefined_type);
+  } else {
+    combined.made |= MADE_READ_PARTIAL;
+  }
+}
+
+// Private and protected properties of a union only count if all types have the same one.
+fn can_be_accessed(c: &Checker, combined: &mut Combined) -> bool {
+  let hidden = MADE_CONTAINS_PRIVATE | MADE_CONTAINS_PROTECTED;
+  let hidden_to_write = MADE_CONTAINS_WRITE_PRIVATE | MADE_CONTAINS_WRITE_PROTECTED;
+  let has_many = combined.properties.len() > 1;
+  let is_mixed = has_many || combined.made & MADE_PARTIAL != 0;
+  if !combined.is_union || !is_mixed || combined.made & (hidden | hidden_to_write) == 0 {
+    return true;
+  }
+  if has_many && have_common_declaration(c, &combined.properties) {
+    return true;
+  }
+  if combined.made & hidden != 0 {
+    return false;
+  }
+  if combined.made & MADE_CONTAINS_WRITE_PRIVATE != 0 {
+    combined.made &= !(MADE_CONTAINS_WRITE_PUBLIC | MADE_CONTAINS_WRITE_PROTECTED);
+  } else {
+    combined.made &= !MADE_CONTAINS_WRITE_PUBLIC;
+  }
+  return true;
+}
+
+fn have_common_declaration(c: &Checker, properties: &Vec<Symbol>) -> bool {
+  for node in c.symbols.declarations(properties[0]) {
+    let mut is_common = true;
+    for property in properties.iter() {
+      let mut has_node = false;
+      for other in c.symbols.declarations(*property) {
+        has_node = has_node || other == node;
+      }
+      is_common = is_common && has_node;
+    }
+    if is_common {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// A new symbol with the declarations of another one and its own type.
+pub fn symbol_with_type(c: &mut Checker, source: Symbol, t: Type) -> Symbol {
+  let made = c.symbols.add_like(source, c.symbols.flags(source));
+  set_made_flags(c, made, made_flags(c, source) & MADE_READONLY);
+  let name = c.values.get(source).name;
+  let links = c.values.edit(made);
+  links.resolved = t;
+  links.target = source;
+  links.name = name;
+  return made;
+}
+
+fn copy_instance(c: &mut Checker, t: Type, property: Symbol) -> Symbol {
+  let old = c.values.get(property);
+  let made = symbol_with_type(c, property, old.resolved);
+  let node = c.symbols.value_declaration(property);
+  if node.exists() {
+    c.symbols.set_parent(made, c.symbols.parent(c.nodes.symbol(node)));
+  }
+  let write = write_type_of_symbol(c, property);
+  let links = c.values.edit(made);
+  links.containing = t;
+  links.mapper = old.mapper;
+  links.write = write;
+  return made;
+}
+
+fn new_property(c: &mut Checker, t: Type, name: Name, combined: &Combined) -> Symbol {
+  let mut made = combined.made | if combined.is_method {
+    MADE_SYNTHETIC_METHOD
+  } else {
+    MADE_SYNTHETIC_PROPERTY
+  };
+  let mut types = Vec<Type>::new();
+  let mut write_types = Vec<Type>::new();
+  let mut has_write_types = false;
+  let first = combined.properties[0];
+  for i in 0..combined.properties.len() {
+    let property = combined.properties[i];
+    let part = type_of_symbol(c, property);
+    let write = write_type_of_symbol(c, property);
+    has_write_types = has_write_types || write != part;
+    if i > 0 && part != types[0] {
+      made |= MADE_HAS_NON_UNIFORM_TYPE;
+    }
+    if is_literal_type(c, part) || is_pattern_type(c, part) {
+      made |= MADE_HAS_LITERAL_TYPE;
+    }
+    if c.types.is(part, TYPE_NEVER) && part != c.unique_literal_type {
+      made |= MADE_HAS_NEVER_TYPE;
+    }
+    types.push(part);
+    write_types.push(write);
+  }
+  push_all_types(&mut types, &combined.index_types);
+  let property = new_symbol_with(c, combined.kind | combined.optional, name, made);
+  add_declarations(c, property, &combined.properties);
+  let key = c.values.get(first).name;
+  let links = c.values.edit(property);
+  links.containing = t;
+  links.name = key;
+  if types.len() > 2 {
+    // The type is only put together when it is asked for.
+    set_made_flags(c, property, made | MADE_DEFERRED_TYPE);
+    let parts = c.lists.list(&types);
+    let write_parts = if has_write_types { c.lists.list(&write_types) } else { TypeList::none() };
+    let deferred = c.deferred.edit(property);
+    deferred.parent = t;
+    deferred.parts = parts;
+    deferred.write_parts = write_parts;
+    return property;
+  }
+  let resolved = combined_type(c, &types, combined.is_union);
+  c.values.edit(property).set_resolved(resolved);
+  if has_write_types {
+    let write = combined_type(c, &write_types, combined.is_union);
+    c.values.edit(property).write = write;
+  }
+  return property;
+}
+
+// Gives the new property the declarations of all properties that it is made of.
+fn add_declarations(c: &mut Checker, made: Symbol, properties: &Vec<Symbol>) -> void {
+  let mut nodes = Vec<Node>::new();
+  let mut value = Node::none();
+  let mut has_one_value = true;
+  for i in 0..properties.len() {
+    let own = c.symbols.value_declaration(properties[i]);
+    if !value.exists() {
+      value = own;
+    } else if own.exists() && own != value {
+      has_one_value = false;
+    }
+    for node in c.symbols.declarations(properties[i]) {
+      let mut is_new = true;
+      for known in nodes.iter() {
+        is_new = is_new && *known != node;
+      }
+      if is_new {
+        nodes.push(node);
+      }
+    }
+  }
+  for node in nodes.iter() {
+    c.symbols.add_declaration(made, *node);
+  }
+  if has_one_value && value.exists() {
+    c.symbols.set_value_declaration(made, value);
+    c.symbols.set_parent(made, c.symbols.parent(c.nodes.symbol(value)));
+  }
+}
+
+/// The type of a property that `new_property` has made for many types.
+pub fn deferred_type_of(c: &mut Checker, symbol: Symbol) -> Type {
+  let known = c.values.get(symbol).resolved;
+  if known.exists() {
+    return known;
+  }
+  let deferred = c.deferred.get(symbol);
+  let parts = c.lists.elements(deferred.parts);
+  let resolved = combined_type(c, &parts, c.types.is(deferred.parent, TYPE_UNION));
+  c.values.edit(symbol).resolved = resolved;
+  return resolved;
+}
+
+/// The type that can be written to such a property.
+pub fn deferred_write_type_of(c: &mut Checker, symbol: Symbol) -> Type {
+  let known = c.values.get(symbol).write;
+  if known.exists() {
+    return known;
+  }
+  let deferred = c.deferred.get(symbol);
+  let write = if c.lists.is_empty(deferred.write_parts) {
+    deferred_type_of(c, symbol)
+  } else {
+    let parts = c.lists.elements(deferred.write_parts);
+    combined_type(c, &parts, c.types.is(deferred.parent, TYPE_UNION))
+  };
+  c.values.edit(symbol).write = write;
+  return write;
+}
+
+/// Whether the types of a union can be told apart by this property.
+pub fn is_discriminant(c: &mut Checker, t: Type, name: Name) -> bool {
+  if !c.types.is(t, TYPE_UNION) {
+    return false;
+  }
+  let property = partial_property(c, t, name, false);
+  let made = made_flags(c, property);
+  if !property.exists() || made & MADE_SYNTHETIC_PROPERTY == 0 {
+    return false;
+  }
+  if made & MADE_IS_DISCRIMINANT_COMPUTED == 0 {
+    set_made_flags(c, property, made | MADE_IS_DISCRIMINANT_COMPUTED);
+    if made & MADE_NON_UNIFORM_AND_LITERAL == MADE_NON_UNIFORM_AND_LITERAL {
+      let resolved = type_of_symbol(c, property);
+      if !is_generic_type(c, resolved) {
+        set_made_flags(c, property, made_flags(c, property) | MADE_IS_DISCRIMINANT);
+      }
+    }
+  }
+  return made_flags(c, property) & MADE_IS_DISCRIMINANT != 0;
+}

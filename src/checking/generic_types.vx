@@ -1,0 +1,132 @@
+// Finds out whether a type still depends on type parameters, so that nothing can be looked up in it.
+import tsvx::checking::arrays;
+import tsvx::checking::checker;
+import tsvx::checking::each_type;
+import tsvx::checking::indexed_access;
+import tsvx::checking::instantiate;
+import tsvx::checking::mapped_types;
+import tsvx::checking::reduced_types;
+import tsvx::checking::template_types;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+
+pub fn is_generic_type(c: &mut Checker, t: Type) -> bool {
+  return generic_flags(c, t) != 0;
+}
+
+/// Whether it is not known what properties an object of this type has.
+pub fn is_generic_object_type(c: &mut Checker, t: Type) -> bool {
+  return generic_flags(c, t) & OBJECT_IS_GENERIC_OBJECT_TYPE != 0;
+}
+
+/// Whether it is not known what property a key of this type names.
+pub fn is_generic_index_type(c: &mut Checker, t: Type) -> bool {
+  return generic_flags(c, t) & OBJECT_IS_GENERIC_INDEX_TYPE != 0;
+}
+
+fn generic_flags(c: &mut Checker, t: Type) -> i32 {
+  let flags = c.types.flags(t);
+  if flags & (TYPE_UNION_OR_INTERSECTION | TYPE_SUBSTITUTION) != 0 {
+    if c.types.object_flags(t) & OBJECT_IS_GENERIC_TYPE_COMPUTED == 0 {
+      let mut found = 0;
+      if flags & TYPE_SUBSTITUTION != 0 {
+        let substitution = c.types.substitution(t);
+        found = generic_flags(c, substitution.base) | generic_flags(c, substitution.constraint);
+      } else {
+        for part in c.lists.elements(c.types.types_of(t)).iter() {
+          found |= generic_flags(c, *part);
+        }
+      }
+      c.types.add_object_flags(t, OBJECT_IS_GENERIC_TYPE_COMPUTED | found);
+    }
+    return c.types.object_flags(t) & OBJECT_IS_GENERIC_TYPE;
+  }
+  let mut found = 0;
+  if flags & TYPE_INSTANTIABLE_NON_PRIMITIVE != 0 || is_generic_mapped_type(c, t) || is_generic_tuple_type(c, t) {
+    found |= OBJECT_IS_GENERIC_OBJECT_TYPE;
+  }
+  if flags & (TYPE_INSTANTIABLE_NON_PRIMITIVE | TYPE_INDEX) != 0 || is_generic_string(c, t) {
+    found |= OBJECT_IS_GENERIC_INDEX_TYPE;
+  }
+  return found;
+}
+
+/// Whether a type is a tuple with an element `...T`.
+pub fn is_generic_tuple_type(c: &Checker, t: Type) -> bool {
+  return is_tuple_type(c, t) && tuple_of(c, t).combined_flags & ELEMENT_VARIADIC != 0;
+}
+
+/// Whether a type is a mapped type whose keys are not known.
+pub fn is_generic_mapped_type(c: &mut Checker, t: Type) -> bool {
+  if !c.types.is_object(t, OBJECT_MAPPED) {
+    return false;
+  }
+  let keys = keys_of_mapped_type(c, t);
+  if is_generic_index_type(c, keys) {
+    return true;
+  }
+  let name = name_of_mapped_type(c, t);
+  if !name.exists() {
+    return false;
+  }
+  let parameter = parameter_of_mapped_type(c, t);
+  let mapper = c.types.map_one(parameter, keys);
+  let names = instantiate_type(c, name, mapper);
+  return is_generic_index_type(c, names);
+}
+
+/// Whether a union can lose types when its type parameters are known, because an intersection in it
+/// has properties that exclude each other.
+pub fn is_generic_reducible_type(c: &mut Checker, t: Type) -> bool {
+  if c.types.is(t, TYPE_UNION) {
+    if !c.types.has(t, OBJECT_CONTAINS_INTERSECTIONS) {
+      return false;
+    }
+    for part in parts_of(c, t).iter() {
+      if is_generic_reducible_type(c, *part) {
+        return true;
+      }
+    }
+    return false;
+  }
+  return c.types.is(t, TYPE_INTERSECTION) && is_reducible_intersection(c, t);
+}
+
+// Whether the intersection is `never` when each type parameter stands for a value of its own.
+fn is_reducible_intersection(c: &mut Checker, t: Type) -> bool {
+  let known = c.types.union_of(t).unique_instance;
+  if known.exists() {
+    return reduced_type(c, known) != known;
+  }
+  let mapper = c.unique_literal_mapper;
+  let made = instantiate_type(c, t, mapper);
+  let union = c.types.edit_union(t);
+  union.unique_instance = made;
+  return reduced_type(c, made) != made;
+}
+
+/// The type parameter that a distributed one was made for, or the type itself.
+pub fn plain_parameter(c: &Checker, t: Type) -> Type {
+  if c.types.is(t, TYPE_TYPE_PARAMETER) && c.types.parameter(t).is_distributed {
+    return c.types.parameter(t).constraint;
+  }
+  return t;
+}
+
+/// The type parameter, or `T[K]` of type parameters, that a type stands for when nothing is known
+/// about it from the condition around it.
+pub fn actual_type_variable(c: &mut Checker, t: Type) -> Type {
+  if c.types.is(t, TYPE_SUBSTITUTION) {
+    return actual_type_variable(c, c.types.substitution(t).base);
+  }
+  if c.types.is(t, TYPE_INDEXED_ACCESS) {
+    let access = c.types.access(t);
+    let object = actual_type_variable(c, access.object);
+    let index = actual_type_variable(c, access.index);
+    if object != access.object || index != access.index {
+      return indexed_access_type(c, object, index);
+    }
+  }
+  return plain_parameter(c, t);
+}

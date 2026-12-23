@@ -1,0 +1,457 @@
+// The types that names stand for where a type is expected: `Name` and `Name<A, B>`.
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::declared_types;
+import tsvx::checking::entity_names;
+import tsvx::checking::find_name;
+import tsvx::checking::global_types;
+import tsvx::checking::index_infos;
+import tsvx::checking::instantiate;
+import tsvx::checking::later;
+import tsvx::checking::literals;
+import tsvx::checking::merge_symbols;
+import tsvx::checking::outer_parameters;
+import tsvx::checking::resolve_alias;
+import tsvx::checking::signatures;
+import tsvx::checking::type_nodes;
+import tsvx::checking::type_references;
+import tsvx::checking::type_text;
+import tsvx::checking::unions;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::kind;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::text::names;
+import tsvx::types::cache;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+
+/// The type of a reference to a class, an interface, an alias, an enum or a type parameter.
+pub fn type_of_reference_node(c: &mut Checker, node: Node) -> Type {
+  let parent = c.tree.parent(node);
+  if is_const_reference(&c.tree, node) && is_assertion(c.tree.kind(parent)) {
+    return check_expression_cached(c, c.tree.expression(parent));
+  }
+  let from_comment = type_of_jsdoc_name(c, node);
+  if from_comment.exists() {
+    return from_comment;
+  }
+  let symbol = symbol_of_type_reference(c, node);
+  let t = type_of_named(c, node, symbol);
+  if !c.types.is(t, TYPE_TYPE_PARAMETER) || c.types.parameter(t).is_distributed {
+    return t;
+  }
+  return if is_in_distributive_context(c, node, c.types.symbol(t)) {
+    distributed_parameter(c, t)
+  } else {
+    t
+  };
+}
+
+fn is_assertion(kind: SyntaxKind) -> bool {
+  return kind == SyntaxKind::AsExpression || kind == SyntaxKind::TypeAssertionExpression;
+}
+
+// The type parameter as it is in a conditional type that looks at each type of a union on its own.
+fn distributed_parameter(c: &mut Checker, t: Type) -> Type {
+  let known = c.types.parameter(t).distributed;
+  if known.exists() {
+    return known;
+  }
+  let made = c.types.add_type_parameter(c.types.symbol(t));
+  let record = c.types.edit_parameter(made);
+  record.is_distributed = true;
+  record.constraint = t;
+  c.types.edit_parameter(t).distributed = made;
+  return made;
+}
+
+/// The symbol that a type reference names. If there is none, it is a symbol with the name for messages.
+pub fn symbol_of_type_reference(c: &mut Checker, node: Node) -> Symbol {
+  let known = c.node_links.get(node).symbol;
+  if known.exists() {
+    return known;
+  }
+  let found = resolve_reference(c, node, SYMBOL_TYPE, false);
+  c.node_links.edit(node).set_symbol(found);
+  return found;
+}
+
+/// The name in a type reference, or none if there is something else.
+pub fn name_of_reference(tree: &Tree, node: Node) -> Node {
+  if tree.is(node, SyntaxKind::TypeReference) {
+    return tree.type_name(node);
+  }
+  let expression = tree.expression(node);
+  return if is_entity_name(tree, expression) { expression } else { Node::none() };
+}
+
+fn resolve_reference(c: &mut Checker, node: Node, flags: i32, ignores_errors: bool) -> Symbol {
+  let name = name_of_reference(&c.tree, node);
+  if !name.exists() {
+    return c.unknown_symbol;
+  }
+  let found = find_entity_name(c, name, flags, ignores_errors, false, Node::none());
+  if found.exists() && found != c.unknown_symbol {
+    return found;
+  }
+  return if ignores_errors { c.unknown_symbol } else { unresolved_symbol(c, name) };
+}
+
+// A symbol for a name that nothing declares. All uses of the name get the same one.
+fn unresolved_symbol(c: &mut Checker, name: Node) -> Symbol {
+  let mut parent = Symbol::none();
+  let mut last = name;
+  if c.tree.is(name, SyntaxKind::QualifiedName) {
+    last = c.tree.right(name);
+    parent = unresolved_symbol(c, c.tree.left(name));
+  } else if c.tree.is(name, SyntaxKind::PropertyAccessExpression) {
+    last = c.tree.name(name);
+    parent = unresolved_symbol(c, c.tree.expression(name));
+  }
+  let text = c.tree.text(last);
+  if text == Name::empty() {
+    return c.unknown_symbol;
+  }
+  let key = key2(CACHED_UNRESOLVED_SYMBOL, text, parent);
+  if c.cache.has(key) {
+    return Symbol::at(c.cache.number(key));
+  }
+  let made = new_symbol_with(c, SYMBOL_TYPE_ALIAS, text, MADE_UNRESOLVED);
+  c.symbols.set_parent(made, parent);
+  let unresolved = c.unresolved_type;
+  c.declared.edit(made).set_declared(unresolved);
+  c.cache.put_number(key, made.index());
+  return made;
+}
+
+/// The type of a reference whose name stands for a symbol.
+pub fn type_of_named(c: &mut Checker, node: Node, symbol: Symbol) -> Type {
+  if symbol == c.unknown_symbol {
+    return c.error_type;
+  }
+  if c.symbols.has_flag(symbol, SYMBOL_CLASS | SYMBOL_INTERFACE) {
+    return type_of_class_reference(c, node, symbol);
+  }
+  if c.symbols.has_flag(symbol, SYMBOL_TYPE_ALIAS) {
+    return type_of_alias_reference(c, node, symbol);
+  }
+  let declared = declared_type_or_none(c, symbol);
+  return if declared.exists() && has_no_arguments(c, node, symbol) {
+    regular_type(c, declared)
+  } else {
+    c.error_type
+  };
+}
+
+// Reports type arguments for something that is not generic.
+fn has_no_arguments(c: &mut Checker, node: Node, symbol: Symbol) -> bool {
+  if c.tree.count(c.tree.type_arguments(node)) == 0 {
+    return true;
+  }
+  let text = if symbol.exists() {
+    symbol_text(c, symbol)
+  } else {
+    written_name(c, c.tree.type_name(node))
+  };
+  error1(c, node, Message::Type_0_is_not_generic, text);
+  return false;
+}
+
+/// The type of a reference to a class or interface.
+pub fn type_of_class_reference(c: &mut Checker, node: Node, symbol: Symbol) -> Type {
+  let merged = merged_symbol(c, symbol);
+  let t = declared_class_or_interface(c, merged);
+  let parameters = local_parameters(c, t);
+  if parameters.is_empty() {
+    return if has_no_arguments(c, node, symbol) { t } else { c.error_type };
+  }
+  let count = c.tree.count(c.tree.type_arguments(node));
+  let least = least_argument_count(c, &parameters);
+  let is_javascript = c.tree.has_flag(node, NODE_JAVASCRIPT_FILE);
+  let is_checked = c.no_implicit_any || !is_javascript;
+  if is_checked && (count < least || count > parameters.len()) {
+    let is_missing_tag = is_javascript && c.tree.is(node, SyntaxKind::ExpressionWithTypeArguments);
+    report_argument_count(c, node, t, least, parameters.len(), is_missing_tag);
+    if !is_javascript {
+      return c.error_type;
+    }
+  }
+  if c.tree.is(node, SyntaxKind::TypeReference) && is_deferred_reference(c, node, count != parameters.len()) {
+    return deferred_reference(c, t, node, Mapper::none(), TypeAlias::none());
+  }
+  let written = written_type_arguments(c, node);
+  let own = fill_type_arguments(c, &written, &parameters, is_javascript);
+  let mut arguments = outer_parameters(c, t);
+  push_all_types(&mut arguments, &own);
+  return type_reference_with(c, t, &arguments, OBJECT_FROM_TYPE_NODE);
+}
+
+fn report_argument_count(
+  c: &mut Checker,
+  node: Node,
+  t: Type,
+  least: i32,
+  most: i32,
+  is_missing_tag: bool
+) -> void {
+  let message = if is_missing_tag {
+    if least < most {
+      Message::Expected_0_1_type_arguments_provide_these_with_an_extends_tag
+    } else {
+      Message::Expected_0_type_arguments_provide_these_with_an_extends_tag
+    }
+  } else if least < most {
+    Message::Generic_type_0_requires_between_1_and_2_type_arguments
+  } else {
+    Message::Generic_type_0_requires_1_type_argument_s
+  };
+  let text = generic_type_text(c, t);
+  error3(c, node, message, text, decimal_text(least), decimal_text(most));
+}
+
+fn type_of_alias_reference(c: &mut Checker, node: Node, symbol: Symbol) -> Type {
+  if made_flags(c, symbol) & MADE_UNRESOLVED != 0 {
+    return unresolved_type_of(c, node, symbol);
+  }
+  let t = declared_type_of_symbol(c, symbol);
+  let parameters = c.lists.elements(c.declared.get(symbol).parameters);
+  if parameters.is_empty() {
+    return if has_no_arguments(c, node, symbol) { t } else { c.error_type };
+  }
+  let count = c.tree.count(c.tree.type_arguments(node));
+  let least = least_argument_count(c, &parameters);
+  if count < least || count > parameters.len() {
+    let message = if least == parameters.len() {
+      Message::Generic_type_0_requires_1_type_argument_s
+    } else {
+      Message::Generic_type_0_requires_between_1_and_2_type_arguments
+    };
+    let text = symbol_text(c, symbol);
+    error3(c, node, message, text, decimal_text(least), decimal_text(parameters.len()));
+    return c.error_type;
+  }
+  let name = name_for_alias_reference(c, node, symbol);
+  let arguments = written_type_arguments(c, node);
+  return alias_instance(c, symbol, &arguments, name);
+}
+
+// `type A = B<string>` is called `A` in messages. If `B` was imported, `B<string>` is called what it is
+// called in its own file.
+fn name_for_alias_reference(c: &mut Checker, node: Node, symbol: Symbol) -> TypeAlias {
+  let around = alias_symbol_of_node(c, node);
+  if around.exists() && (is_local_alias(c, symbol) || !is_local_alias(c, around)) {
+    let parameters = own_type_parameters(c, around);
+    let list = parameter_list(c, &parameters);
+    return alias_of(c, around, list);
+  }
+  if !c.tree.is(node, SyntaxKind::TypeReference) && !c.tree.is(node, SyntaxKind::ExpressionWithTypeArguments) {
+    return TypeAlias::none();
+  }
+  let imported = resolve_reference(c, node, SYMBOL_ALIAS, true);
+  if imported == c.unknown_symbol {
+    return TypeAlias::none();
+  }
+  let target = resolve_alias(c, imported);
+  if !c.symbols.has_flag(target, SYMBOL_TYPE_ALIAS) {
+    return TypeAlias::none();
+  }
+  let arguments = written_type_arguments(c, node);
+  let list = parameter_list(c, &arguments);
+  return alias_of(c, target, list);
+}
+
+// Whether an alias is declared in a function.
+fn is_local_alias(c: &Checker, symbol: Symbol) -> bool {
+  let mut node = type_alias_declaration(c, symbol);
+  while node.exists() {
+    node = c.tree.parent(node);
+    if is_function_like(c.tree.kind(node)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// The type for a name that nothing declares. It is an error type that remembers its name.
+fn unresolved_type_of(c: &mut Checker, node: Node, symbol: Symbol) -> Type {
+  let arguments = written_type_arguments(c, node);
+  let list = parameter_list(c, &arguments);
+  let key = key2(CACHED_UNRESOLVED_TYPE, symbol, list);
+  let known = c.cache.get(key);
+  if known.exists() {
+    return known;
+  }
+  let word = name_of(c, "error");
+  let made = c.types.add_named(TYPE_ANY, OBJECT_NONE, Symbol::none(), word);
+  let name = alias_of(c, symbol, list);
+  c.types.set_alias(made, name);
+  c.cache.put(key, made);
+  return made;
+}
+
+// References that are only looked at when they are needed.
+
+/// Whether the type arguments of a reference must wait because they can depend on the alias that is being
+/// declared.
+pub fn is_deferred_reference(c: &mut Checker, node: Node, uses_defaults: bool) -> bool {
+  if alias_symbol_of_node(c, node).exists() {
+    return true;
+  }
+  if !is_part_of_alias(&c.tree, node) {
+    return false;
+  }
+  return match c.tree.kind(node) {
+    SyntaxKind::ArrayType => {
+      can_name_alias(c, c.tree.element_type(node))
+    },
+    SyntaxKind::TupleType => {
+      any_can_name_alias(c, c.tree.elements(node))
+    },
+    _ => {
+      uses_defaults || any_can_name_alias(c, c.tree.type_arguments(node))
+    }
+  };
+}
+
+fn is_part_of_alias(tree: &Tree, node: Node) -> bool {
+  let mut parent = tree.parent(node);
+  loop {
+    let kind = tree.kind(parent);
+    let goes_on = kind == SyntaxKind::ParenthesizedType || kind == SyntaxKind::NamedTupleMember || kind == SyntaxKind::TypeReference || kind == SyntaxKind::UnionType || kind == SyntaxKind::IntersectionType || kind == SyntaxKind::IndexedAccessType || kind == SyntaxKind::ConditionalType || kind == SyntaxKind::TypeOperator || kind == SyntaxKind::ArrayType || kind == SyntaxKind::TupleType;
+    if !goes_on {
+      return is_type_alias(kind);
+    }
+    parent = tree.parent(parent);
+  }
+}
+
+fn any_can_name_alias(c: &mut Checker, list: NodeList) -> bool {
+  for i in 0..c.tree.count(list) {
+    if can_name_alias(c, c.tree.item(list, i)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+fn can_name_alias(c: &mut Checker, node: Node) -> bool {
+  let inner = c.tree.type_node(node);
+  return match c.tree.kind(node) {
+    SyntaxKind::TypeReference => {
+      let symbol = resolve_reference(c, node, SYMBOL_TYPE, false);
+      c.symbols.has_flag(symbol, SYMBOL_TYPE_ALIAS)
+    },
+    SyntaxKind::TypeQuery => {
+      true
+    },
+    SyntaxKind::TypeOperator => {
+      c.tree.token(node) != SyntaxKind::UniqueKeyword && can_name_alias(c, inner)
+    },
+    SyntaxKind::ParenthesizedType => {
+      can_name_alias(c, inner)
+    },
+    SyntaxKind::OptionalType => {
+      can_name_alias(c, inner)
+    },
+    SyntaxKind::NamedTupleMember => {
+      can_name_alias(c, inner)
+    },
+    SyntaxKind::RestType => {
+      !c.tree.is(inner, SyntaxKind::ArrayType) || can_name_alias(c, c.tree.element_type(inner))
+    },
+    SyntaxKind::UnionType => {
+      any_can_name_alias(c, c.tree.types(node))
+    },
+    SyntaxKind::IntersectionType => {
+      any_can_name_alias(c, c.tree.types(node))
+    },
+    SyntaxKind::IndexedAccessType => {
+      can_name_alias(c, c.tree.object_type(node)) || can_name_alias(c, c.tree.index_type(node))
+    },
+    SyntaxKind::ConditionalType => {
+      can_name_alias(c, c.tree.check_type(node)) || can_name_alias(c, c.tree.extends_type(node)) || can_name_alias(c, c.tree.true_type(node)) || can_name_alias(c, c.tree.false_type(node))
+    },
+    _ => {
+      false
+    }
+  };
+}
+
+// Names in comments of JavaScript files. `String` means `string` there, for example.
+
+fn type_of_jsdoc_name(c: &mut Checker, node: Node) -> Type {
+  let name = c.tree.type_name(node);
+  let is_name = c.tree.has_flag(node, NODE_JSDOC) && c.tree.is(node, SyntaxKind::TypeReference) && c.tree.is(name, SyntaxKind::Identifier);
+  if !is_name || is_heritage(c.tree.kind(c.tree.parent(node))) {
+    return Type::none();
+  }
+  let text = c.tree.text(name);
+  let arguments = c.tree.type_arguments(node);
+  let count = c.tree.count(arguments);
+  let plain = plain_type_of_word(c, text);
+  if plain.exists() {
+    has_no_arguments(c, node, Symbol::none());
+    return plain;
+  }
+  if count == 0 && !c.no_implicit_any && text == name_of(c, "array") {
+    return c.any_array_type;
+  }
+  if count == 0 && !c.no_implicit_any && text == name_of(c, "promise") {
+    let any = c.any_type;
+    return promise_type(c, any);
+  }
+  if text != name_of(c, "Object") {
+    return Type::none();
+  }
+  if count == 2 {
+    let record = library_alias(c, "Record", 2);
+    let key = type_from_node(c, c.tree.first(arguments));
+    if record.exists() && is_valid_index_key(c, key) {
+      let types = written_type_arguments(c, node);
+      return alias_instance(c, record, &types, TypeAlias::none());
+    }
+    return c.any_type;
+  }
+  if c.no_implicit_any {
+    return Type::none();
+  }
+  has_no_arguments(c, node, Symbol::none());
+  return c.any_type;
+}
+
+fn is_heritage(kind: SyntaxKind) -> bool {
+  return kind == SyntaxKind::HeritageClause || kind == SyntaxKind::JSDocAugmentsTag || kind == SyntaxKind::JSDocImplementsTag;
+}
+
+fn plain_type_of_word(c: &mut Checker, text: Name) -> Type {
+  if text == name_of(c, "String") {
+    return c.string_type;
+  }
+  if text == name_of(c, "Number") {
+    return c.number_type;
+  }
+  if text == name_of(c, "BigInt") {
+    return c.bigint_type;
+  }
+  if text == name_of(c, "Boolean") {
+    return c.boolean_type;
+  }
+  if text == name_of(c, "Void") {
+    return c.void_type;
+  }
+  if text == name_of(c, "Undefined") {
+    return c.undefined_type;
+  }
+  if text == name_of(c, "Null") {
+    return c.null_type;
+  }
+  if text == name_of(c, "Function") || text == name_of(c, "function") {
+    return c.global_function_type;
+  }
+  return Type::none();
+}

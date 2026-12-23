@@ -157,3 +157,52 @@ for go, name, doc in (('Start', 'IDENTIFIER_START', 'start'), ('Part', 'IDENTIFI
     lines += [f'pub const {name}_RUNS : i32 = {len(runs)};', '']
 write('text/identifier_tables.vx', lines[:-1])
 print(len(kinds), 'kinds,', len(found), 'messages')
+
+# Upper and lower case.
+src = read('stringutil/js_case_generated.go')
+cases = {}
+for m in re.finditer(r'0x([0-9A-F]+):\s*\{lower: "([^"]*)", upper: "([^"]*)"', src):
+    cases[int(m[1], 16)] = [[int(h, 16) for h in re.findall(r'\\[uU]([0-9A-Fa-f]+)', s)] for s in (m[2], m[3])]
+runs, special = [], []
+for p in sorted(p for p in cases if p > 127):
+    low, up = cases[p]
+    if len(low) != 1 or len(up) != 1:
+        special.append((p, [low + [0] * (3 - len(low)), up + [0] * (3 - len(up))]))
+        continue
+    change = (low[0] - p, up[0] - p)
+    if runs and runs[-1][3:] == list(change) and (runs[-1][0] == runs[-1][1] and p - runs[-1][1] < 3 or runs[-1][2] == p - runs[-1][1]):
+        runs[-1][2] = p - runs[-1][1]
+        runs[-1][1] = p
+    else:
+        runs.append([p, p, 1, *change])
+
+
+def table(doc, name, numbers):
+    rows = ['  ' + ', '.join(map(str, numbers[i:i + 12])) + (',' if i + 12 < len(numbers) else '') for i in range(0, len(numbers), 12)]
+    return [f'/// {doc}', f'pub const {name} : Tensor<i32, [{len(numbers)}]> = ['] + rows + ['];', '']
+
+
+# The runs of one letter in upper and one in lower case are not sorted by their ends, but by their starts.
+lines = [NOTE + '//', '// The upper and lower case of letters outside ASCII.', '', f'pub const LETTER_RUNS : i32 = {len(runs)};', '']
+for i, (name, doc) in enumerate((('FIRST', 'The first letter of each run.'), ('LAST', 'The last letter of each run.'), ('STEP', 'How far the letters of the run are apart.'),
+                                 ('TO_LOWER', 'What to add to a letter of the run to get the small one.'), ('TO_UPPER', 'What to add to a letter of the run to get the capital one.'))):
+    lines += table(doc, 'LETTER_' + name, [r[i] for r in runs])
+lines += [f'pub const LONG_LETTERS : i32 = {len(special)};', '']
+lines += table('Letters that become more than one character.', 'LONG_LETTER_CODES', [p for p, _ in special])
+lines += table('Three characters for each of them, or fewer and zeros.', 'LONG_LETTER_LOWER', [x for _, (low, _) in special for x in low])
+lines += table('Three characters for each of them, or fewer and zeros.', 'LONG_LETTER_UPPER', [x for _, (_, up) in special for x in up])
+for go, name, doc in (('unicodeCasedRanges', 'CASED', 'have an upper or a lower case'), ('unicodeCaseIgnorableRanges', 'IGNORED', 'do not count when the case of a letter depends on the ones around it')):
+    t = re.search(r'%s = &unicode\.RangeTable\{(.*?)\n\}' % go, src, re.S)[1]
+    points, ranges = set(), []
+    for a, b, s in re.findall(r'\{0x([0-9A-Fa-f]+), 0x([0-9A-Fa-f]+), (\d+)\}', t):
+        points.update(range(int(a, 16), int(b, 16) + 1, int(s)))
+    for p in sorted(points):
+        if ranges and ranges[-1][1] == p - 1:
+            ranges[-1][1] = p
+        else:
+            ranges.append([p, p])
+    lines += [f'pub const {name}_RUNS : i32 = {len(ranges)};', '']
+    lines += table(f'The first character of each run of those that {doc}.', f'{name}_FIRST', [r[0] for r in ranges])
+    lines += table('The last character of each run.', f'{name}_LAST', [r[1] for r in ranges])
+write('text/letter_tables.vx', lines[:-1])
+print(len(runs), len(special))

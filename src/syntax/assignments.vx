@@ -1,0 +1,50 @@
+// How an expression is used by an assignment around it.
+import tsvx::syntax::kind;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+
+/// Whether something gives the expression a value.
+pub fn is_assignment_target(tree: &Tree, node: Node) -> bool {
+  return assignment_to(tree, node).exists();
+}
+
+/// Whether the expression only gets a value, and nothing needs the one that it had. `a ||= b` counts too.
+pub fn is_definite_assignment_target(tree: &Tree, node: Node) -> bool {
+  let assignment = assignment_to(tree, node);
+  if is_for_in_or_of(tree.kind(assignment)) {
+    return true;
+  }
+  let operator = binary_operator(tree, assignment);
+  return operator == SyntaxKind::EqualsToken || is_logical_assignment(operator);
+}
+
+/// Whether `node` is written to and not read. That counts names in patterns as well.
+pub fn is_only_written(tree: &Tree, node: Node) -> bool {
+  let parent = tree.parent(node);
+  let kind = tree.kind(parent);
+  if kind == SyntaxKind::ParenthesizedExpression || kind == SyntaxKind::ArrayLiteralExpression {
+    return is_only_written(tree, parent);
+  }
+  if kind == SyntaxKind::BinaryExpression {
+    return tree.left(parent) == node && binary_operator(tree, parent) == SyntaxKind::EqualsToken;
+  }
+  if kind == SyntaxKind::PropertyAccessExpression {
+    return tree.name(parent) == node && is_only_written(tree, parent);
+  }
+  if kind == SyntaxKind::PropertyAssignment {
+    // `{ a: b } = c` reads the property `a` and writes `b`.
+    let is_name = tree.name(parent) == node;
+    return is_only_written(tree, tree.parent(parent)) != is_name && !is_step_target(tree, parent, is_name);
+  }
+  if kind == SyntaxKind::ShorthandPropertyAssignment {
+    return tree.object_assignment_initializer(parent) != node && is_only_written(tree, tree.parent(parent));
+  }
+  return is_for_in_or_of(kind) && tree.initializer(parent) == node;
+}
+
+// Whether the name belongs to an object that is read and written at once, such as with `+=`.
+fn is_step_target(tree: &Tree, property: Node, is_name: bool) -> bool {
+  let object = tree.parent(property);
+  let assignment = assignment_to(tree, object);
+  return is_name && assignment.exists() && !is_only_written(tree, object);
+}

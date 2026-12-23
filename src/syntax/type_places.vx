@@ -1,0 +1,92 @@
+// Says which nodes are part of a type and not of an expression.
+import tsvx::syntax::kind;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+
+/// Whether the node stands for a type, or is a part of one.
+pub fn is_part_of_type(tree: &Tree, node: Node) -> bool {
+  let kind = tree.kind(node);
+  let parent = tree.parent(node);
+  return match kind {
+    SyntaxKind::VoidKeyword => {
+      !tree.is(parent, SyntaxKind::VoidExpression)
+    },
+    SyntaxKind::NullKeyword => {
+      true
+    },
+    SyntaxKind::ExpressionWithTypeArguments => {
+      is_implemented(tree, node)
+    },
+    SyntaxKind::TypeParameter => {
+      tree.is(parent, SyntaxKind::MappedType) || tree.is(parent, SyntaxKind::InferType)
+    },
+    SyntaxKind::Identifier => {
+      let is_last = tree.is(parent, SyntaxKind::QualifiedName) && tree.right(parent) == node || tree.is(parent, SyntaxKind::PropertyAccessExpression) && tree.name(parent) == node;
+      is_place_of_type(tree, if is_last { parent } else { node })
+    },
+    SyntaxKind::QualifiedName => {
+      is_place_of_type(tree, node)
+    },
+    SyntaxKind::PropertyAccessExpression => {
+      is_place_of_type(tree, node)
+    },
+    SyntaxKind::ThisKeyword => {
+      is_place_of_type(tree, node)
+    },
+    _ => {
+      is_type(kind)
+    }
+  };
+}
+
+fn is_place_of_type(tree: &Tree, node: Node) -> bool {
+  let parent = tree.parent(node);
+  let kind = tree.kind(parent);
+  return match kind {
+    SyntaxKind::TypeQuery => {
+      false
+    },
+    SyntaxKind::ImportType => {
+      !tree.has_detail(parent, IMPORT_TYPEOF)
+    },
+    SyntaxKind::ExpressionWithTypeArguments => {
+      is_implemented(tree, parent)
+    },
+    SyntaxKind::TypeParameter => {
+      node == tree.constraint(parent)
+    },
+    SyntaxKind::CallExpression => {
+      has_item(tree, tree.type_arguments(parent), node)
+    },
+    SyntaxKind::NewExpression => {
+      has_item(tree, tree.type_arguments(parent), node)
+    },
+    SyntaxKind::TaggedTemplateExpression => {
+      has_item(tree, tree.type_arguments(parent), node)
+    },
+    _ => {
+      is_type(kind) || node == tree.type_node(parent) && has_written_type(kind)
+    }
+  };
+}
+
+// Whether `: Type` can come after a node of this kind.
+fn has_written_type(kind: SyntaxKind) -> bool {
+  return is_function_like(kind) || kind == SyntaxKind::VariableDeclaration || kind == SyntaxKind::Parameter || kind == SyntaxKind::PropertyDeclaration || kind == SyntaxKind::PropertySignature || kind == SyntaxKind::TypeAssertionExpression;
+}
+
+fn has_item(tree: &Tree, list: NodeList, node: Node) -> bool {
+  for item in tree.items(list) {
+    if item == node {
+      return true;
+    }
+  }
+  return false;
+}
+
+// What a class extends is an expression. What it implements, and what an interface extends, are types.
+fn is_implemented(tree: &Tree, node: Node) -> bool {
+  let clause = tree.parent(node);
+  let is_of_class = is_class(tree.kind(tree.parent(clause)));
+  return tree.is(clause, SyntaxKind::HeritageClause) && (!is_of_class || tree.token(clause) == SyntaxKind::ImplementsKeyword);
+}

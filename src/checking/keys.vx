@@ -1,0 +1,369 @@
+// The type `keyof T`.
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::checker;
+import tsvx::checking::constraints;
+import tsvx::checking::each_type;
+import tsvx::checking::empty_types;
+import tsvx::checking::generic_types;
+import tsvx::checking::identifiers;
+import tsvx::checking::index_infos;
+import tsvx::checking::instances;
+import tsvx::checking::instantiate;
+import tsvx::checking::intersections;
+import tsvx::checking::late_members;
+import tsvx::checking::later;
+import tsvx::checking::literals;
+import tsvx::checking::mapped_types;
+import tsvx::checking::mappers;
+import tsvx::checking::properties;
+import tsvx::checking::reduced_types;
+import tsvx::checking::relations;
+import tsvx::checking::substitutions;
+import tsvx::checking::tuples;
+import tsvx::checking::unions;
+import tsvx::syntax::declarations;
+import tsvx::syntax::kind;
+import tsvx::syntax::kind_groups;
+import tsvx::syntax::known_names;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::types::cache;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+
+/// `keyof t`
+pub fn index_type(c: &mut Checker, t: Type) -> Type {
+  return index_type_with(c, t, INDEX_NONE);
+}
+
+/// The same with `INDEX_..` flags: maybe only strings, or no index signatures.
+pub fn index_type_with(c: &mut Checker, object: Type, flags: i32) -> Type {
+  let t = reduced_type(c, object);
+  if is_no_infer_type(c, t) {
+    let inner = index_type_with(c, c.types.substitution(t).base, flags);
+    return no_infer_type(c, inner);
+  }
+  if must_wait_for_keys(c, t, flags) {
+    return generic_index_type(c, t, flags);
+  }
+  if c.types.is(t, TYPE_UNION_OR_INTERSECTION) {
+    let mut keys = Vec<Type>::new();
+    let list = c.types.types_of(t);
+    for i in 0..c.lists.count(list) {
+      let part = c.lists.at(list, i);
+      keys.push(index_type_with(c, part, flags));
+    }
+    return combined_type(c, &keys, c.types.is(t, TYPE_INTERSECTION));
+  }
+  if c.types.is_object(t, OBJECT_MAPPED) {
+    return index_type_of_mapped_type(c, t, flags);
+  }
+  if t == c.wildcard_type {
+    return t;
+  }
+  if c.types.is(t, TYPE_UNKNOWN) {
+    return c.never_type;
+  }
+  if c.types.is(t, TYPE_ANY | TYPE_NEVER) {
+    return c.string_number_symbol_type;
+  }
+  let has_infos = flags & INDEX_NO_INDEX_SIGNATURES == 0;
+  let strings = if has_infos { TYPE_STRING_LIKE } else { TYPE_STRING_LITERAL };
+  let others = if flags & INDEX_STRINGS_ONLY != 0 {
+    TYPE_NONE
+  } else {
+    TYPE_NUMBER_LIKE | TYPE_SYMBOL_LIKE
+  };
+  return keys_of_properties(c, t, strings | others, flags == INDEX_NONE);
+}
+
+/// Whether the keys are not known before the type parameters are.
+pub fn must_wait_for_keys(c: &mut Checker, t: Type, flags: i32) -> bool {
+  if c.types.is(t, TYPE_INSTANTIABLE_NON_PRIMITIVE) || is_generic_tuple_type(c, t) {
+    return true;
+  }
+  if is_generic_mapped_type(c, t) && name_of_mapped_type(c, t).exists() {
+    return true;
+  }
+  if c.types.is(t, TYPE_UNION) {
+    return flags & INDEX_NO_REDUCIBLE_CHECK == 0 && is_generic_reducible_type(c, t);
+  }
+  if !c.types.is(t, TYPE_INTERSECTION) || !may_be(c, t, TYPE_INSTANTIABLE) {
+    return false;
+  }
+  for part in members_of(c, t) {
+    if is_empty_anonymous(c, part) {
+      return true;
+    }
+  }
+  return false;
+}
+
+fn generic_index_type(c: &mut Checker, t: Type, flags: i32) -> Type {
+  let only_strings = flags & INDEX_STRINGS_ONLY;
+  let key = key1(if only_strings != 0 { CACHED_STRING_INDEX } else { CACHED_INDEX }, t);
+  let known = c.cache.get(key);
+  if known.exists() {
+    return known;
+  }
+  let made = c.types.add_index(t, only_strings);
+  c.cache.put(key, made);
+  return made;
+}
+
+// The names of all properties as types, and the keys of the index signatures.
+fn keys_of_properties(c: &mut Checker, t: Type, include: i32, has_origin: bool) -> Type {
+  let key = key3(CACHED_KEYS, t, include, if has_origin { 1 } else { 0 });
+  let known = c.cache.get(key);
+  if known.exists() {
+    return known;
+  }
+  let is_named = c.types.has(t, OBJECT_CLASS_OR_INTERFACE | OBJECT_REFERENCE);
+  let mut origin = Type::none();
+  if has_origin && is_named || c.types.alias(t).exists() {
+    origin = c.types.add_index(t, INDEX_NONE);
+  }
+  let mut keys = Vec<Type>::new();
+  let properties = properties_of_type(c, t);
+  for i in 0..c.symbol_lists.count(properties) {
+    let property = c.symbol_lists.at(properties, i);
+    keys.push(key_of_property(c, property, include, false));
+  }
+  let infos = infos_of_type(c, t);
+  for i in 0..c.info_lists.count(infos) {
+    let info = c.info_lists.at(infos, i);
+    let of_info = c.types.info(info).key;
+    if info == c.enum_number_info || !is_key_included(c, of_info, include) {
+      continue;
+    }
+    let is_any_name = of_info == c.string_type && include & TYPE_NUMBER != 0;
+    keys.push(if is_any_name { c.string_or_number_type } else { of_info });
+  }
+  let made = union_with(c, &keys, REDUCE_LITERALS, TypeAlias::none(), origin);
+  c.cache.put(key, made);
+  return made;
+}
+
+fn is_key_included(c: &Checker, t: Type, include: i32) -> bool {
+  if c.types.is(t, include) {
+    return true;
+  }
+  if c.types.is(t, TYPE_INTERSECTION) {
+    let list = c.types.types_of(t);
+    for i in 0..c.lists.count(list) {
+      if is_key_included(c, c.lists.at(list, i), include) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/// The name of a property as a type, or `never` if it is private or not one of the kinds to include.
+pub fn key_of_property(
+  c: &mut Checker,
+  property: Symbol,
+  include: i32,
+  with_private: bool
+) -> Type {
+  let hidden = MODIFIER_PRIVATE | MODIFIER_PROTECTED;
+  if !with_private && modifiers_of_symbol(c, property) & hidden != 0 {
+    return c.never_type;
+  }
+  let late = late_symbol(c, property);
+  let mut key = c.values.get(late).name;
+  if !key.exists() {
+    let name = c.symbols.name(property);
+    if name.is(NAME_DEFAULT) {
+      key = string_literal_type(c, name);
+    } else {
+      let node = name_of_declaration(&c.tree, c.symbols.value_declaration(property));
+      if node.exists() {
+        key = key_of_name(c, node);
+      }
+      if !key.exists() && !is_known_symbol(c, property) {
+        key = string_literal_type(c, name);
+      }
+    }
+  }
+  return if key.exists() && c.types.is(key, include) { key } else { c.never_type };
+}
+
+/// The type of the name of a property where it is declared.
+pub fn key_of_name(c: &mut Checker, name: Node) -> Type {
+  let kind = c.tree.kind(name);
+  if kind == SyntaxKind::PrivateIdentifier {
+    return c.never_type;
+  }
+  if kind == SyntaxKind::ComputedPropertyName {
+    let computed = check_computed_name(c, name);
+    return regular_type(c, computed);
+  }
+  let is_text = kind == SyntaxKind::Identifier || is_string_literal(kind) || kind == SyntaxKind::JsxNamespacedName;
+  if is_text {
+    let text = text_of_property_name(c, name);
+    return string_literal_type(c, text);
+  }
+  if kind == SyntaxKind::NumericLiteral || is_left_hand_side(kind) {
+    let value = check_expression_cached(c, name);
+    return regular_type(c, value);
+  }
+  return c.never_type;
+}
+
+/// The keys that a mapped type has properties for.
+pub fn index_type_of_mapped_type(c: &mut Checker, t: Type, flags: i32) -> Type {
+  let keys = keys_of_mapped_type(c, t);
+  let name = name_of_mapped_type(c, mapped_target(c, t));
+  if !name.exists() && flags & INDEX_NO_INDEX_SIGNATURES == 0 {
+    return keys;
+  }
+  let is_generic = is_generic_index_type(c, keys);
+  let is_over = is_over_keys(c, t);
+  if is_generic && is_over {
+    return generic_index_type(c, t, flags);
+  }
+  let parts = if is_generic { parts_of(c, keys) } else { all_keys_of_mapped_type(c, t, flags) };
+  let parameter = parameter_of_mapped_type(c, t);
+  let mapper = c.types.shape(t).mapper;
+  let mut found = Vec<Type>::new();
+  for i in 0..parts.len() {
+    let mut key = parts[i];
+    if name.exists() {
+      let own = mapper_before(c, mapper, parameter, key);
+      key = instantiate_type(c, name, own);
+    }
+    found.push(if key == c.string_type { c.string_or_number_type } else { key });
+  }
+  let mut result = union_type(c, &found);
+  if flags & INDEX_NO_INDEX_SIGNATURES != 0 {
+    result = filter_type(
+      c,
+      result,
+      |k: &mut Checker, part: Type| !k.types.is(part, TYPE_ANY | TYPE_STRING)
+    );
+  }
+  let are_unions = c.types.is(result, TYPE_UNION) && c.types.is(keys, TYPE_UNION);
+  return if are_unions && c.types.types_of(result) == c.types.types_of(keys) {
+    keys
+  } else {
+    result
+  };
+}
+
+/// All keys that a mapped type goes through, before they are renamed.
+pub fn all_keys_of_mapped_type(c: &mut Checker, t: Type, flags: i32) -> Vec<Type> {
+  if is_over_keys(c, t) {
+    let source = modifiers_type_of(c, t);
+    let apparent = apparent_type(c, source);
+    return written_keys(c, apparent, flags & INDEX_STRINGS_ONLY != 0);
+  }
+  let keys = keys_of_mapped_type(c, t);
+  let bound = lower_bound_of_keys(c, keys);
+  return parts_of(c, bound);
+}
+
+/// The names of the properties of a type and the keys of its index signatures.
+pub fn written_keys(c: &mut Checker, t: Type, only_strings: bool) -> Vec<Type> {
+  let mut keys = Vec<Type>::new();
+  let properties = properties_of_type(c, t);
+  for i in 0..c.symbol_lists.count(properties) {
+    let property = c.symbol_lists.at(properties, i);
+    keys.push(key_of_property(c, property, TYPE_STRING_OR_NUMBER_LITERAL_OR_UNIQUE, false));
+  }
+  if c.types.is(t, TYPE_ANY) {
+    keys.push(c.string_type);
+    return keys;
+  }
+  let infos = infos_of_type(c, t);
+  for i in 0..c.info_lists.count(infos) {
+    let key = c.types.info(c.info_lists.at(infos, i)).key;
+    if !only_strings || c.types.is(key, TYPE_STRING | TYPE_TEMPLATE_LITERAL) {
+      keys.push(key);
+    }
+  }
+  return keys;
+}
+
+/// The keys that a type of keys has at least, when it depends on type parameters.
+pub fn lower_bound_of_keys(c: &mut Checker, t: Type) -> Type {
+  if c.types.is(t, TYPE_INDEX) {
+    let object = apparent_type(c, c.types.index(t).target);
+    if is_generic_tuple_type(c, object) {
+      return known_keys_of_tuple(c, object);
+    }
+    return index_type(c, object);
+  }
+  if c.types.is(t, TYPE_CONDITIONAL) {
+    let conditional = c.types.conditional(t);
+    let root = c.types.root(conditional.root);
+    if root.is_distributive {
+      let bound = lower_bound_of_keys(c, conditional.check);
+      if bound != conditional.check {
+        let mapper = mapper_after(c, root.check, bound, conditional.mapper);
+        return instance_of_conditional(c, t, mapper, false, TypeAlias::none());
+      }
+    }
+    return t;
+  }
+  if c.types.is(t, TYPE_UNION) {
+    return map_type_with(
+      c,
+      t,
+      |k: &mut Checker, part: Type| lower_bound_of_keys(k, part),
+      REDUCE_NOTHING
+    );
+  }
+  if !c.types.is(t, TYPE_INTERSECTION) {
+    return t;
+  }
+  let parts = c.lists.elements(c.types.types_of(t));
+  let is_primitive = c.types.is(parts[0], TYPE_STRING | TYPE_NUMBER | TYPE_BIGINT);
+  if parts.len() == 2 && is_primitive && parts[1] == c.empty_type_literal_type {
+    return t;
+  }
+  let mut bounds = Vec<Type>::new();
+  for i in 0..parts.len() {
+    bounds.push(lower_bound_of_keys(c, parts[i]));
+  }
+  return intersection_type(c, &bounds);
+}
+
+/// The names that a mapped type with `as` gives to all keys of its modifiers type.
+pub fn renamed_keys(c: &mut Checker, name: Type, t: Type) -> Type {
+  let source = modifiers_type_of(c, t);
+  let apparent = apparent_type(c, source);
+  let keys = written_keys(c, apparent, false);
+  let parameter = parameter_of_mapped_type(c, t);
+  let mapper = c.types.shape(t).mapper;
+  let mut names = Vec<Type>::new();
+  for i in 0..keys.len() {
+    let own = mapper_before(c, mapper, parameter, keys[i]);
+    names.push(instantiate_type(c, name, own));
+  }
+  return union_type(c, &names);
+}
+
+/// Whether an optional property of the type has a name that fits to `index`.
+pub fn can_be_optional_property(c: &mut Checker, t: Type, index: Type) -> bool {
+  let constraint = base_constraint_of(c, index);
+  if !constraint.exists() {
+    return false;
+  }
+  let properties = properties_of_type(c, t);
+  for i in 0..c.symbol_lists.count(properties) {
+    let property = c.symbol_lists.at(properties, i);
+    if !c.symbols.has_flag(property, SYMBOL_OPTIONAL) {
+      continue;
+    }
+    let key = key_of_property(c, property, TYPE_STRING_OR_NUMBER_LITERAL_OR_UNIQUE, false);
+    if is_type_assignable_to(c, key, constraint) {
+      return true;
+    }
+  }
+  return false;
+}

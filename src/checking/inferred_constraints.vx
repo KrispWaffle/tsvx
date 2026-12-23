@@ -1,0 +1,132 @@
+// What is known about the type parameter of `infer U` from the place where it is written.
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::checking::arrays;
+import tsvx::checking::checker;
+import tsvx::checking::conditional_types;
+import tsvx::checking::constraints;
+import tsvx::checking::identifiers;
+import tsvx::checking::instantiate;
+import tsvx::checking::intersections;
+import tsvx::checking::outer_parameters;
+import tsvx::checking::type_nodes;
+import tsvx::checking::type_references;
+import tsvx::syntax::kind;
+import tsvx::syntax::tree;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+
+/// The constraint that follows from the places of `infer U`, or none. `skips_references` leaves out type
+/// arguments, because looking at them could ask for this constraint again.
+pub fn inferred_constraint(c: &mut Checker, t: Type, skips_references: bool) -> Type {
+  let nodes = c.symbols.all_declarations(c.types.symbol(t));
+  let mut found = Vec<Type>::new();
+  for i in 0..nodes.len() {
+    let infer = c.tree.parent(nodes[i]);
+    if !c.tree.is(infer, SyntaxKind::InferType) {
+      continue;
+    }
+    let constraint = constraint_of_place(c, t, infer, skips_references);
+    if constraint.exists() {
+      found.push(constraint);
+    }
+  }
+  return if found.is_empty() { Type::none() } else { intersection_type(c, &found) };
+}
+
+fn constraint_of_place(c: &mut Checker, t: Type, infer: Node, skips_references: bool) -> Type {
+  let mut child = infer;
+  let mut parent = c.tree.parent(child);
+  while c.tree.is(parent, SyntaxKind::ParenthesizedType) {
+    child = parent;
+    parent = c.tree.parent(child);
+  }
+  let kind = c.tree.kind(parent);
+  if kind == SyntaxKind::TypeReference && !skips_references {
+    return constraint_of_argument(c, t, parent, child);
+  }
+  let can_be_rest = kind == SyntaxKind::Parameter || kind == SyntaxKind::NamedTupleMember;
+  let is_rest = can_be_rest && c.tree.dot_dot_dot_token(parent).exists();
+  if is_rest || kind == SyntaxKind::RestType {
+    let unknown = c.unknown_type;
+    return array_type(c, unknown);
+  }
+  if kind == SyntaxKind::TemplateLiteralTypeSpan {
+    return c.string_type;
+  }
+  if kind == SyntaxKind::TypeParameter && c.tree.is(c.tree.parent(parent), SyntaxKind::MappedType) {
+    return c.string_number_symbol_type;
+  }
+  return if kind == SyntaxKind::MappedType {
+    constraint_of_template(c, parent, infer)
+  } else {
+    Type::none()
+  };
+}
+
+// `F<infer U>`: `U` has the constraint of the type parameter of `F`.
+fn constraint_of_argument(c: &mut Checker, t: Type, reference: Node, argument: Node) -> Type {
+  let parameters = parameters_of_reference(c, reference);
+  let list = c.tree.type_arguments(reference);
+  for i in 0..c.tree.count(list) {
+    if c.tree.item(list, i) != argument || i >= parameters.len() {
+      continue;
+    }
+    let declared = constraint_of_type_parameter(c, parameters[i]);
+    if declared.exists() {
+      let sources = c.lists.list(&parameters);
+      let mapper = c.types.map_deferred(sources, reference);
+      let constraint = instantiate_type(c, declared, mapper);
+      if constraint != t {
+        return constraint;
+      }
+    }
+  }
+  return Type::none();
+}
+
+/// The type parameters of what a type node refers to.
+pub fn parameters_of_reference(c: &mut Checker, node: Node) -> Vec<Type> {
+  let t = type_from_node(c, node);
+  let symbol = c.node_links.get(node).symbol;
+  if is_error_type(c, t) || !symbol.exists() {
+    return Vec<Type>::new();
+  }
+  if c.symbols.has_flag(symbol, SYMBOL_TYPE_ALIAS) {
+    let parameters = c.declared.get(symbol).parameters;
+    if !c.lists.is_empty(parameters) {
+      return c.lists.elements(parameters);
+    }
+  }
+  if c.types.is_object(t, OBJECT_REFERENCE) {
+    let target = c.types.shape(t).target;
+    return local_parameters(c, target);
+  }
+  return Vec<Type>::new();
+}
+
+// `{ [P in K]: X } extends { [P in keyof T]: infer U }`: `U` has the constraint `X`.
+fn constraint_of_template(c: &mut Checker, mapped: Node, infer: Node) -> Type {
+  let conditional = c.tree.parent(mapped);
+  let is_template = skip_type_parentheses(&c.tree, c.tree.type_node(mapped)) == infer;
+  let is_extended = c.tree.is(conditional, SyntaxKind::ConditionalType) && c.tree.extends_type(conditional) == mapped;
+  if !is_template || !is_extended {
+    return Type::none();
+  }
+  let checked = c.tree.check_type(conditional);
+  let template_node = c.tree.type_node(checked);
+  if !c.tree.is(checked, SyntaxKind::MappedType) || !template_node.exists() {
+    return Type::none();
+  }
+  let template = type_from_node(c, template_node);
+  let node = c.tree.type_parameter(checked);
+  let parameter = declared_type_parameter(c, node);
+  let keys_node = c.tree.constraint(node);
+  let keys = if keys_node.exists() {
+    type_from_node(c, keys_node)
+  } else {
+    c.string_number_symbol_type
+  };
+  let mapper = c.types.map_one(parameter, keys);
+  return instantiate_type(c, template, mapper);
+}

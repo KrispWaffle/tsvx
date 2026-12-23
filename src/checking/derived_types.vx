@@ -1,0 +1,48 @@
+// Whether a type comes from another one by its declaration, and not only by what it looks like.
+import tsvx::checking::arrays;
+import tsvx::checking::checker;
+import tsvx::checking::class_bases;
+import tsvx::checking::constraints;
+import tsvx::checking::each_type;
+import tsvx::checking::empty_types;
+import tsvx::checking::facts_of_types;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+
+/// Whether `source` is `target`, or extends it. Everything that is an object comes from `Object`.
+pub fn is_derived_from(c: &mut Checker, source: Type, target: Type) -> bool {
+  if c.types.is(source, TYPE_UNION) {
+    return every_type(c, source, |k: &mut Checker, part: Type| is_derived_from(k, part, target));
+  }
+  if c.types.is(target, TYPE_UNION) {
+    return some_type(c, target, |k: &mut Checker, part: Type| is_derived_from(k, source, part));
+  }
+  if c.types.is(source, TYPE_INTERSECTION) {
+    for part in members_of(c, source) {
+      if is_derived_from(c, part, target) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if c.types.is(source, TYPE_INSTANTIABLE_NON_PRIMITIVE) {
+    let found = base_constraint_of(c, source);
+    let constraint = if found.exists() { found } else { c.unknown_type };
+    return is_derived_from(c, constraint, target);
+  }
+  let is_object = c.types.is(source, TYPE_OBJECT | TYPE_NON_PRIMITIVE);
+  if is_empty_anonymous(c, target) {
+    return is_object;
+  }
+  if target == c.global_object_type {
+    return is_object && !is_empty_anonymous(c, source);
+  }
+  if target == c.global_function_type {
+    return c.types.is(source, TYPE_OBJECT) && is_function_object(c, source);
+  }
+  if has_base_type(c, source, reference_target(c, target)) {
+    return true;
+  }
+  let is_mutable = is_array_type(c, target) && !is_readonly_array_type(c, target);
+  return is_mutable && is_derived_from(c, source, c.global_readonly_array_type);
+}

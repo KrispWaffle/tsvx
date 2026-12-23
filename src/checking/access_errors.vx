@@ -1,0 +1,281 @@
+// Reports what is wrong with an index in `T[K]` or `a[b]`.
+import core::option;
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::arrays;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::each_type;
+import tsvx::checking::entity_names;
+import tsvx::checking::find_name;
+import tsvx::checking::index_infos;
+import tsvx::checking::indexed_access;
+import tsvx::checking::late_members;
+import tsvx::checking::parameters;
+import tsvx::checking::properties;
+import tsvx::checking::relations;
+import tsvx::checking::signatures;
+import tsvx::checking::symbol_types;
+import tsvx::checking::type_text;
+import tsvx::checking::unions;
+import tsvx::diagnostics::diagnostic;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::assignments;
+import tsvx::syntax::declarations;
+import tsvx::syntax::kind;
+import tsvx::syntax::known_names;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::text::bytes;
+import tsvx::text::characters;
+import tsvx::text::names;
+import tsvx::text::number;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+
+/// Reports that a tuple does not have the element. It gives true for a negative index.
+pub fn report_missing_element(c: &mut Checker, access: Access, index: f64, text: &Vec<u8>) -> bool {
+  let is_fixed = every_type(
+    c,
+    access.object,
+    |k: &mut Checker, part: Type| tuple_of(k, part).combined_flags & ELEMENT_VARIABLE == 0
+  );
+  if !is_fixed {
+    return false;
+  }
+  let place = index_of_access(&c.tree, access.node);
+  let object = type_text(c, access.object);
+  if !is_tuple_type(c, access.object) {
+    error2(c, place, Message::Property_0_does_not_exist_on_type_1, copy_bytes(text), object);
+    return false;
+  }
+  if index < 0.0 {
+    error(c, place, Message::A_tuple_type_cannot_be_indexed_with_a_negative_value);
+    return true;
+  }
+  let mut count = Vec<u8>::new();
+  push_decimal(&mut count, arity_of(c, access.object) as u64, 1);
+  let message = Message::Tuple_type_0_of_length_1_has_no_element_at_index_2;
+  error3(c, place, message, object, count, copy_bytes(text));
+  return false;
+}
+
+/// Reports an assignment to what an index signature gives when that can only be read.
+pub fn check_readonly_index(c: &mut Checker, access: Access, info: IndexInfo) -> void {
+  let node = access.node;
+  if !info.exists() || !c.types.info(info).is_readonly || !c.tree.is(node, SyntaxKind::ElementAccessExpression) {
+    return;
+  }
+  if is_assignment_target(&c.tree, node) || is_delete_target(&c.tree, node) {
+    let text = type_text(c, access.object);
+    error1(c, node, Message::Index_signature_in_type_0_only_permits_reading, text);
+  }
+}
+
+/// Whether the node is what `delete` deletes.
+pub fn is_delete_target(tree: &Tree, node: Node) -> bool {
+  let mut parent = tree.parent(node);
+  while tree.is(parent, SyntaxKind::ParenthesizedExpression) {
+    parent = tree.parent(parent);
+  }
+  return is_access(tree.kind(node)) && tree.is(parent, SyntaxKind::DeleteExpression);
+}
+
+/// Reports an index signature of a type parameter, which nobody knows enough about.
+pub fn report_generic_index(c: &mut Checker, access: Access) -> void {
+  let object = type_text(c, access.original);
+  if access.flags & ACCESS_WRITING != 0 {
+    let message = Message::Type_0_is_generic_and_can_only_be_indexed_for_reading;
+    error1(c, access.node, message, object);
+  } else {
+    let index = type_text(c, access.index);
+    error2(c, access.node, Message::Type_0_cannot_be_used_to_index_type_1, index, object);
+  }
+}
+
+/// Reports an expression `a[b]` for which `a` has no property and no index signature. In an object
+/// literal the property is only missing, so that gives a type.
+pub fn report_unknown_index(c: &mut Checker, access: Access, name: Name) -> Type {
+  let node = access.node;
+  let object = access.object;
+  let has_name = !name.is(NAME_FOR_MISSING);
+  if c.types.is_object(object, OBJECT_OBJECT_LITERAL) {
+    let is_literal = c.types.is(access.index, TYPE_STRING_LITERAL | TYPE_NUMBER_LITERAL);
+    if c.no_implicit_any && is_literal {
+      report_missing_property(c, node, access.index, object);
+      return c.undefined_type;
+    }
+    if c.types.is(access.index, TYPE_NUMBER | TYPE_STRING) {
+      let mut types = Vec<Type>::new();
+      let properties = properties_of_object(c, object);
+      for i in 0..c.symbol_lists.count(properties) {
+        types.push(type_of_symbol(c, c.symbol_lists.at(properties, i)));
+      }
+      types.push(c.undefined_type);
+      return union_type(c, &types);
+    }
+  }
+  let global = c.global_this_symbol;
+  if has_name && c.types.symbol(object) == global {
+    let own = c.symbols.find(c.symbols.exports(global), name);
+    if c.symbols.has_flag(own, SYMBOL_BLOCK_SCOPED) {
+      let text = type_text(c, object);
+      error2(c, node, Message::Property_0_does_not_exist_on_type_1, c.names.bytes(name), text);
+      return Type::none();
+    }
+  }
+  if c.no_implicit_any && access.flags & ACCESS_SUPPRESS_NO_IMPLICIT_ANY_ERROR == 0 {
+    report_implicit_any(c, access, name);
+  }
+  return Type::none();
+}
+
+fn report_implicit_any(c: &mut Checker, access: Access, name: Name) -> void {
+  let node = access.node;
+  let index_node = c.tree.argument_expression(node);
+  let has_name = !name.is(NAME_FOR_MISSING);
+  let object = type_text(c, access.object);
+  if has_name && has_static_property(c, access.object, name) {
+    let mut better = copy_bytes(&object);
+    better.push(OPEN_BRACKET as u8);
+    push_all(&mut better, &text_of_node(c, index_node));
+    better.push(CLOSE_BRACKET as u8);
+    let message = Message::Property_0_does_not_exist_on_type_1_Did_you_mean_to_access_the_static_member_2_instead;
+    error3(c, node, message, c.names.bytes(name), object, better);
+    return;
+  }
+  let number = c.number_type;
+  if type_of_index(c, access.object, number).exists() {
+    let message = Message::Element_implicitly_has_an_any_type_because_index_expression_is_not_of_type_number;
+    error(c, index_node, message);
+    return;
+  }
+  if has_name {
+    let similar = similar_property(c, access.object, name);
+    if similar.exists() {
+      let better = c.names.bytes(c.symbols.name(similar));
+      let message = Message::Property_0_does_not_exist_on_type_1_Did_you_mean_2;
+      error3(c, index_node, message, c.names.bytes(name), object, better);
+      return;
+    }
+  }
+  let method = similar_method(c, access);
+  if !method.is_empty() {
+    let message = Message::Element_implicitly_has_an_any_type_because_type_0_has_no_index_signature_Did_you_mean_to_call_1;
+    error2(c, node, message, object, method);
+    return;
+  }
+  let full = type_text(c, access.full_index);
+  let message = Message::Element_implicitly_has_an_any_type_because_expression_of_type_0_can_t_be_used_to_index_type_1;
+  let mut found = message_at(c, node, message, texts2(full, copy_bytes(&object)));
+  let reason = reason_for_no_index(c, access, object);
+  match reason {
+    Option::Some(detail) => {
+      found.explain(detail);
+    },
+    Option::None => {
+    }
+  }
+  add_error(c, found);
+}
+
+fn reason_for_no_index(c: &mut Checker, access: Access, object: Vec<u8>) -> Option<Diagnostic> {
+  let index = access.index;
+  let node = access.node;
+  if c.types.is(index, TYPE_NUMBER | TYPE_STRING) {
+    let text = type_text(c, index);
+    let message = Message::No_index_signature_with_a_parameter_of_type_0_was_found_on_type_1;
+    return Option<Diagnostic>::Some(message_at(c, node, message, texts2(text, object)));
+  }
+  let mut name = Vec<u8>::new();
+  if c.types.is(index, TYPE_ENUM_LITERAL) {
+    name = in_brackets(&type_text(c, index));
+  } else if c.types.is(index, TYPE_UNIQUE_SYMBOL) {
+    name = in_brackets(&full_name(c, c.types.symbol(index), node));
+  } else if c.types.is(index, TYPE_STRING_LITERAL | TYPE_NUMBER_LITERAL) {
+    let property = property_name_of(c, index);
+    name = c.names.bytes(property);
+  } else {
+    return Option<Diagnostic>::None;
+  }
+  let message = Message::Property_0_does_not_exist_on_type_1;
+  return Option<Diagnostic>::Some(message_at(c, node, message, texts2(name, object)));
+}
+
+fn in_brackets(text: &Vec<u8>) -> Vec<u8> {
+  let mut out = Vec<u8>::new();
+  out.push(OPEN_BRACKET as u8);
+  push_all(&mut out, text);
+  out.push(CLOSE_BRACKET as u8);
+  return out;
+}
+
+fn report_missing_property(c: &mut Checker, place: Node, index: Type, object: Type) -> void {
+  let name = property_name_of(c, index);
+  let text = type_text(c, object);
+  error2(c, place, Message::Property_0_does_not_exist_on_type_1, c.names.bytes(name), text);
+}
+
+/// Whether the class that the type is an instance of has a static property with the name.
+pub fn has_static_property(c: &mut Checker, t: Type, name: Name) -> bool {
+  let symbol = c.types.symbol(t);
+  if !symbol.exists() {
+    return false;
+  }
+  let class = type_of_symbol(c, symbol);
+  let property = property_of_type(c, class, name);
+  let node = c.symbols.value_declaration(property);
+  return node.exists() && is_static(&c.tree, node);
+}
+
+/// The property whose name is the closest to a wrong one, or none.
+pub fn similar_property(c: &mut Checker, t: Type, name: Name) -> Symbol {
+  let properties = properties_of_type(c, t);
+  let symbols = c.symbol_lists.elements(properties);
+  let text = c.names.bytes(name);
+  return similar_symbol(c, &text, &symbols, SYMBOL_VALUE);
+}
+
+// `a.get` or `a.set` if such a method takes the index, and otherwise an empty text.
+fn similar_method(c: &mut Checker, access: Access) -> Vec<u8> {
+  let is_target = is_assignment_target(&c.tree, access.node);
+  let method = name_of(c, if is_target { "set" } else { "get" });
+  let property = property_of_object(c, access.object, method);
+  if !property.exists() {
+    return Vec<u8>::new();
+  }
+  let t = type_of_symbol(c, property);
+  let signature = single_call_signature(c, t);
+  if !signature.exists() || least_arguments(c, signature) < 1 {
+    return Vec<u8>::new();
+  }
+  let parameter = type_at(c, signature, 0);
+  if !is_type_assignable_to(c, access.index, parameter) {
+    return Vec<u8>::new();
+  }
+  let mut text = dotted_text(c, c.tree.expression(access.node));
+  if !text.is_empty() {
+    text.push(DOT as u8);
+  }
+  push_all(&mut text, &c.names.bytes(method));
+  return text;
+}
+
+/// Reports an index that cannot be used for the object.
+pub fn report_wrong_index(c: &mut Checker, access: Access) -> void {
+  let place = index_of_access(&c.tree, access.node);
+  let is_bigint = c.tree.is(place, SyntaxKind::BigIntLiteral);
+  if !is_bigint && c.types.is(access.index, TYPE_STRING_LITERAL | TYPE_NUMBER_LITERAL) {
+    report_missing_property(c, place, access.index, access.object);
+    return;
+  }
+  let index = if is_bigint { bytes_of("bigint") } else { type_text(c, access.index) };
+  if c.types.is(access.index, TYPE_STRING | TYPE_NUMBER) {
+    let object = type_text(c, access.object);
+    error2(c, place, Message::Type_0_has_no_matching_index_signature_for_type_1, object, index);
+  } else {
+    error1(c, place, Message::Type_0_cannot_be_used_as_an_index_type, index);
+  }
+}

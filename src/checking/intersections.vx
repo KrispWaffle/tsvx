@@ -1,0 +1,543 @@
+// Makes intersection types.
+//
+// An intersection keeps its types in the order in which they were written, because that decides which
+// of several overloads comes first. An intersection of unions becomes a union of intersections. Types
+// that have no value in common give `never`.
+import std::vec;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::compare_types;
+import tsvx::checking::constraints;
+import tsvx::checking::each_type;
+import tsvx::checking::empty_types;
+import tsvx::checking::identifiers;
+import tsvx::checking::literals;
+import tsvx::checking::relations;
+import tsvx::checking::template_types;
+import tsvx::checking::unions;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::numbered;
+import tsvx::types::cache;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+
+pub const INTERSECT_NORMALLY : i32 = 0;
+/// Keep `string` in `string & "a"`.
+pub const KEEP_SUPERTYPES : i32 = 1;
+/// Do not look at the constraint of `T` in `T & string`.
+pub const KEEP_CONSTRAINTS : i32 = 2;
+
+/// The intersection of the types.
+pub fn intersection_type(c: &mut Checker, types: &Vec<Type>) -> Type {
+  return intersection_with(c, types, INTERSECT_NORMALLY, TypeAlias::none());
+}
+
+/// `a & b`
+pub fn intersection_of_two(c: &mut Checker, a: Type, b: Type) -> Type {
+  return intersection_type(c, &both_types(a, b));
+}
+
+/// `a & b`, or only the one that exists.
+pub fn intersection_of_known(c: &mut Checker, a: Type, b: Type) -> Type {
+  if !a.exists() || !b.exists() {
+    return if a.exists() { a } else { b };
+  }
+  return intersection_of_two(c, a, b);
+}
+
+/// The union or the intersection of the types.
+pub fn combined_type(c: &mut Checker, types: &Vec<Type>, is_union: bool) -> Type {
+  return if is_union { union_type(c, types) } else { intersection_type(c, types) };
+}
+
+/// An intersection with a name, or one that keeps types which could be left out.
+pub fn intersection_with(c: &mut Checker, types: &Vec<Type>, how: i32, alias: TypeAlias) -> Type {
+  let mut set = Vec<Type>::new();
+  let includes = collect_types(c, types, &mut set, 0);
+  if includes & TYPE_NEVER != 0 {
+    let is_silent = index_of(&set, c.silent_never_type) >= 0;
+    return if is_silent { c.silent_never_type } else { c.never_type };
+  }
+  if has_nothing_in_common(c, includes) {
+    return c.never_type;
+  }
+  if includes & (TYPE_TEMPLATE_LITERAL | TYPE_STRING_MAPPING) != 0 && includes & TYPE_STRING_LITERAL != 0 && !remove_known_templates(c, &mut set) {
+    return c.never_type;
+  }
+  let whole = type_that_wins(c, includes);
+  if whole.exists() {
+    return whole;
+  }
+  if how & KEEP_SUPERTYPES == 0 {
+    remove_supertypes(c, &mut set, includes);
+  }
+  if includes & TYPE_INCLUDES_MISSING_TYPE != 0 {
+    let place = index_of(&set, c.undefined_type);
+    set[place] = c.missing_type;
+  }
+  if set.is_empty() {
+    return c.unknown_type;
+  }
+  if set.len() == 1 {
+    return set[0];
+  }
+  let mut object_flags = OBJECT_NONE;
+  if set.len() == 2 && how & KEEP_CONSTRAINTS == 0 {
+    let (reduced, is_constrained) = reduced_variable(c, &set, includes);
+    if reduced.exists() {
+      return reduced;
+    }
+    if is_constrained {
+      object_flags = OBJECT_IS_CONSTRAINED_TYPE_VARIABLE;
+    }
+  }
+  let list = c.lists.list(&set);
+  let name = if how & KEEP_CONSTRAINTS == 0 { alias.number() } else { -1 };
+  let key = key2(CACHED_INTERSECTION, list, name);
+  let known = c.cache.get(key);
+  if known.exists() {
+    return known;
+  }
+  let mut made = Type::none();
+  if includes & TYPE_UNION != 0 {
+    made = intersection_of_unions(c, set, types.len(), how, alias);
+  } else {
+    let flags = object_flags | propagating_flags(c, types, TYPE_NULLABLE);
+    made = c.types.add_union(TYPE_INTERSECTION, flags, list);
+    c.types.set_alias(made, alias);
+  }
+  c.cache.put(key, made);
+  return made;
+}
+
+/// Puts the types and those of intersections among them into `set`, and gives the flags of all.
+fn collect_types(c: &mut Checker, types: &Vec<Type>, set: &mut Vec<Type>, known: i32) -> i32 {
+  let mut includes = known;
+  for t in types.iter() {
+    let part = regular_type(c, *t);
+    if c.types.is(part, TYPE_INTERSECTION) {
+      let parts = c.lists.elements(c.types.types_of(part));
+      includes = collect_types(c, &parts, set, includes);
+    } else {
+      includes = collect_type(c, part, set, includes);
+    }
+  }
+  return includes;
+}
+
+fn collect_type(c: &mut Checker, t: Type, set: &mut Vec<Type>, known: i32) -> i32 {
+  let flags = c.types.flags(t);
+  let mut includes = known;
+  if is_empty_anonymous(c, t) {
+    if includes & TYPE_INCLUDES_EMPTY_OBJECT == 0 {
+      includes |= TYPE_INCLUDES_EMPTY_OBJECT;
+      set.push(t);
+    }
+    return includes | flags & TYPE_INCLUDES_MASK;
+  }
+  if flags & TYPE_ANY_OR_UNKNOWN != 0 {
+    if t == c.wildcard_type {
+      includes |= TYPE_INCLUDES_WILDCARD;
+    }
+    if is_error_type(c, t) {
+      includes |= TYPE_INCLUDES_ERROR;
+    }
+    return includes | flags & TYPE_INCLUDES_MASK;
+  }
+  if !c.strict_null_checks && flags & TYPE_NULLABLE != 0 {
+    return includes | flags & TYPE_INCLUDES_MASK;
+  }
+  let mut added = t;
+  if t == c.missing_type {
+    includes |= TYPE_INCLUDES_MISSING_TYPE;
+    added = c.undefined_type;
+  }
+  if index_of(set, added) < 0 {
+    if c.types.is(added, TYPE_UNIT) && includes & TYPE_UNIT != 0 {
+      // Two values, unless one is an enum member and the other its plain value.
+      if flags & TYPE_ENUM_LITERAL != 0 {
+        let literal = literal_of_enum_literal(c, added);
+        let place = index_of(set, literal);
+        if literal.exists() && place >= 0 {
+          set[place] = added;
+          return includes | flags & TYPE_INCLUDES_MASK;
+        }
+      } else if flags & TYPE_STRING_OR_NUMBER_LITERAL != 0 && includes & TYPE_ENUM_LITERAL != 0 {
+        for i in 0..set.len() {
+          if literal_of_enum_literal(c, set[i]) == added {
+            return includes;
+          }
+        }
+      }
+      includes |= TYPE_NON_PRIMITIVE;
+    }
+    set.push(added);
+  }
+  return includes | flags & TYPE_INCLUDES_MASK;
+}
+
+/// Whether the types are of kinds that have no value in common, such as strings and numbers.
+fn has_nothing_in_common(c: &Checker, includes: i32) -> bool {
+  let object_like = TYPE_OBJECT | TYPE_NON_PRIMITIVE | TYPE_INCLUDES_EMPTY_OBJECT;
+  if c.strict_null_checks && includes & TYPE_NULLABLE != 0 && includes & object_like != 0 {
+    return true;
+  }
+  return is_mixed(includes, TYPE_NON_PRIMITIVE) || is_mixed(includes, TYPE_STRING_LIKE) || is_mixed(includes, TYPE_NUMBER_LIKE) || is_mixed(includes, TYPE_BIGINT_LIKE) || is_mixed(includes, TYPE_SYMBOL_LIKE) || is_mixed(includes, TYPE_VOID_LIKE);
+}
+
+fn is_mixed(includes: i32, kind: i32) -> bool {
+  return includes & kind != 0 && includes & (TYPE_DISJOINT_DOMAINS & !kind) != 0;
+}
+
+/// `any`, or a type such as `null` when those are not checked, if the intersection is only that.
+fn type_that_wins(c: &Checker, includes: i32) -> Type {
+  if includes & TYPE_ANY != 0 {
+    if includes & TYPE_INCLUDES_WILDCARD != 0 {
+      return c.wildcard_type;
+    }
+    return if includes & TYPE_INCLUDES_ERROR != 0 { c.error_type } else { c.any_type };
+  }
+  if c.strict_null_checks || includes & TYPE_NULLABLE == 0 {
+    return Type::none();
+  }
+  if includes & TYPE_INCLUDES_EMPTY_OBJECT != 0 {
+    return c.never_type;
+  }
+  return if includes & TYPE_UNDEFINED != 0 { c.undefined_type } else { c.null_type };
+}
+
+/// Leaves out types that another one is a part of: `string` in `string & "a"`.
+fn remove_supertypes(c: &mut Checker, set: &mut Vec<Type>, includes: i32) -> void {
+  let string_like = TYPE_STRING_LITERAL | TYPE_TEMPLATE_LITERAL | TYPE_STRING_MAPPING;
+  let mut removed = 0;
+  if includes & string_like != 0 {
+    removed |= TYPE_STRING;
+  }
+  if includes & TYPE_NUMBER_LITERAL != 0 {
+    removed |= TYPE_NUMBER;
+  }
+  if includes & TYPE_BIGINT_LITERAL != 0 {
+    removed |= TYPE_BIGINT;
+  }
+  if includes & TYPE_UNIQUE_SYMBOL != 0 {
+    removed |= TYPE_SYMBOL;
+  }
+  if includes & TYPE_UNDEFINED != 0 {
+    removed |= TYPE_VOID;
+  }
+  let removes_empty = includes & TYPE_INCLUDES_EMPTY_OBJECT != 0 && includes & TYPE_DEFINITELY_NON_NULLABLE != 0;
+  if includes & removed == 0 && !removes_empty {
+    return;
+  }
+  let mut i = set.len() - 1;
+  while i >= 0 {
+    if c.types.is(set[i], removed) || removes_empty && is_empty_anonymous(c, set[i]) {
+      remove_at(set, i);
+    }
+    i -= 1;
+  }
+}
+
+/// Leaves out templates that all the string literals match. It gives false when one does not match.
+fn remove_known_templates(c: &mut Checker, set: &mut Vec<Type>) -> bool {
+  let mut literals = Vec<Type>::new();
+  for t in set.iter() {
+    if c.types.is(*t, TYPE_STRING_LITERAL) {
+      literals.push(*t);
+    }
+  }
+  let mut i = set.len() - 1;
+  while i >= 0 {
+    let t = set[i];
+    if c.types.is(t, TYPE_TEMPLATE_LITERAL | TYPE_STRING_MAPPING) {
+      for literal in literals.iter() {
+        if is_type_subtype_of(c, *literal, t) {
+          remove_at(set, i);
+          break;
+        }
+        if is_pattern_type(c, t) {
+          return false;
+        }
+      }
+    }
+    i -= 1;
+  }
+  return true;
+}
+
+/// Compares `C` in `T & C` with the constraint of `T`. It gives `T` or `never` if that is all, and
+/// otherwise whether the constraint has `C` as a part.
+fn reduced_variable(c: &mut Checker, set: &Vec<Type>, includes: i32) -> (Type, bool) {
+  let is_first = c.types.is(set[0], TYPE_TYPE_VARIABLE);
+  let variable = if is_first { set[0] } else { set[1] };
+  let other = if is_first { set[1] } else { set[0] };
+  if !c.types.is(variable, TYPE_TYPE_VARIABLE) {
+    return (Type::none(), false);
+  }
+  let is_simple = c.types.is(other, TYPE_PRIMITIVE | TYPE_NON_PRIMITIVE) && !is_generic_string(c, other);
+  if !is_simple && includes & TYPE_INCLUDES_EMPTY_OBJECT == 0 {
+    return (Type::none(), false);
+  }
+  let constraint = base_constraint_of(c, variable);
+  if !constraint.exists() || !every_type(c, constraint, |k: &mut Checker, t: Type| is_simple_type(k, t)) {
+    return (Type::none(), false);
+  }
+  if is_type_strict_subtype_of(c, constraint, other) {
+    return (variable, false);
+  }
+  let has_part = c.types.is(constraint, TYPE_UNION) && some_type(
+    c,
+    constraint,
+    |k: &mut Checker, t: Type| is_type_strict_subtype_of(k, t, other)
+  );
+  if !has_part && !is_type_strict_subtype_of(c, other, constraint) {
+    return (c.never_type, false);
+  }
+  return (Type::none(), true);
+}
+
+fn is_simple_type(c: &mut Checker, t: Type) -> bool {
+  return c.types.is(t, TYPE_PRIMITIVE | TYPE_NON_PRIMITIVE) || is_empty_anonymous(c, t);
+}
+
+/// The intersection of types of which at least one is a union. `count` is the number of types that were
+/// written.
+fn intersection_of_unions(
+  c: &mut Checker,
+  types: Vec<Type>,
+  count: i32,
+  how: i32,
+  alias: TypeAlias
+) -> Type {
+  let mut set = types;
+  if intersect_primitive_unions(c, &mut set) {
+    return intersection_with(c, &set, how, alias);
+  }
+  if all_have_part(c, &set, 1, TYPE_UNDEFINED) {
+    let mut empty_value = c.undefined_type;
+    for i in 0..set.len() {
+      if contains_missing_type(c, set[i]) {
+        empty_value = c.missing_type;
+      }
+      set[i] = filter_type(c, set[i], |k: &mut Checker, t: Type| !k.types.is(t, TYPE_UNDEFINED));
+    }
+    let rest = intersection_with(c, &set, how, TypeAlias::none());
+    return union_with(c, &both_types(rest, empty_value), REDUCE_LITERALS, alias, Type::none());
+  }
+  if all_have_part(c, &set, 2, TYPE_NULL) {
+    for i in 0..set.len() {
+      set[i] = filter_type(c, set[i], |k: &mut Checker, t: Type| !k.types.is(t, TYPE_NULL));
+    }
+    let rest = intersection_with(c, &set, how, TypeAlias::none());
+    return union_with(c, &both_types(rest, c.null_type), REDUCE_LITERALS, alias, Type::none());
+  }
+  if set.len() >= 3 && count > 2 {
+    // Halves can become smaller before each type of one meets each of the other.
+    let mut first = Vec<Type>::new();
+    let mut second = Vec<Type>::new();
+    for i in 0..set.len() {
+      if i < set.len() / 2 {
+        first.push(set[i]);
+      } else {
+        second.push(set[i]);
+      }
+    }
+    let left = intersection_with(c, &first, how, TypeAlias::none());
+    let right = intersection_with(c, &second, how, TypeAlias::none());
+    return intersection_with(c, &both_types(left, right), how, alias);
+  }
+  if !can_multiply(c, &set) {
+    return c.error_type;
+  }
+  let products = cross_product(c, &set, how);
+  let mut has_intersection = false;
+  for t in products.iter() {
+    has_intersection = has_intersection || c.types.is(*t, TYPE_INTERSECTION);
+  }
+  let mut origin = Type::none();
+  if has_intersection && written_count_of(c, &products) > written_count_of(c, &set) {
+    let list = c.lists.list(&set);
+    origin = c.types.add_union(TYPE_INTERSECTION, OBJECT_NONE, list);
+  }
+  return union_with(c, &products, REDUCE_LITERALS, alias, origin);
+}
+
+/// Whether all types are unions in which one of the first `count` types has the flag.
+fn all_have_part(c: &Checker, set: &Vec<Type>, count: i32, flag: i32) -> bool {
+  for t in set.iter() {
+    if !c.types.is(*t, TYPE_UNION) {
+      return false;
+    }
+    let list = c.types.types_of(*t);
+    let mut has_part = false;
+    for i in 0..count {
+      has_part = has_part || c.types.is(c.lists.at(list, i), flag);
+    }
+    if !has_part {
+      return false;
+    }
+  }
+  return true;
+}
+
+/// Whether a type has the value that an optional property has when it is not there.
+pub fn contains_missing_type(c: &Checker, t: Type) -> bool {
+  if c.types.is(t, TYPE_UNION) {
+    return c.lists.at(c.types.types_of(t), 0) == c.missing_type;
+  }
+  return t == c.missing_type;
+}
+
+// Replaces the unions of literals by the literals that are in all of them. It gives false when there are
+// not two of them.
+fn intersect_primitive_unions(c: &mut Checker, set: &mut Vec<Type>) -> bool {
+  let mut unions = Vec<Type>::new();
+  let mut place = -1;
+  let mut i = 0;
+  while i < set.len() {
+    if !c.types.is(set[i], TYPE_UNION) || !c.types.has(set[i], OBJECT_PRIMITIVE_UNION) {
+      i += 1;
+      continue;
+    }
+    unions.push(set[i]);
+    if place < 0 {
+      place = i;
+      i += 1;
+    } else {
+      remove_at(set, i);
+    }
+  }
+  if unions.len() < 2 {
+    return false;
+  }
+  let mut checked = Vec<Type>::new();
+  let mut common = Vec<Type>::new();
+  for union in unions.iter() {
+    for t in parts_of(c, *union).iter() {
+      if !insert_type(c, &mut checked, *t) || !is_in_each(c, &unions, *t) {
+        continue;
+      }
+      let first = if common.is_empty() { Type::none() } else { common[0] };
+      if *t == c.undefined_type && first == c.missing_type && first.exists() {
+        continue;
+      }
+      if *t == c.missing_type && first == c.undefined_type {
+        common[0] = c.missing_type;
+        continue;
+      }
+      insert_type(c, &mut common, *t);
+    }
+  }
+  set[place] = union_of_sorted(c, &common, OBJECT_PRIMITIVE_UNION, TypeAlias::none(), Type::none());
+  return true;
+}
+
+fn is_in_each(c: &mut Checker, unions: &Vec<Type>, t: Type) -> bool {
+  let literal = literal_of_enum_literal(c, t);
+  for union in unions.iter() {
+    let has_literal = literal.exists() && c.lists.has(c.types.types_of(*union), literal);
+    if !has_literal && !union_has_type(c, *union, t, true) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/// Whether a union has the type, or the type that it is a literal of.
+pub fn union_has_type(c: &Checker, union: Type, t: Type, takes_symbols: bool) -> bool {
+  let list = c.types.types_of(union);
+  if c.lists.has(list, t) {
+    return true;
+  }
+  if t == c.missing_type {
+    return c.lists.has(list, c.undefined_type);
+  }
+  if t == c.undefined_type {
+    return c.lists.has(list, c.missing_type);
+  }
+  let flags = c.types.flags(t);
+  if flags & TYPE_STRING_LITERAL != 0 {
+    return c.lists.has(list, c.string_type);
+  }
+  if flags & (TYPE_ENUM | TYPE_NUMBER_LITERAL) != 0 {
+    return c.lists.has(list, c.number_type);
+  }
+  if flags & TYPE_BIGINT_LITERAL != 0 {
+    return c.lists.has(list, c.bigint_type);
+  }
+  return takes_symbols && flags & TYPE_UNIQUE_SYMBOL != 0 && c.lists.has(list, c.symbol_type);
+}
+
+const MOST_PRODUCTS : i32 = 100000;
+
+/// Whether the union of all combinations of the types is not too large. Otherwise it reports an error.
+pub fn can_multiply(c: &mut Checker, types: &Vec<Type>) -> bool {
+  if product_count(c, types) < MOST_PRODUCTS {
+    return true;
+  }
+  let node = c.current_node;
+  error(c, node, Message::Expression_produces_a_union_type_that_is_too_complex_to_represent);
+  return false;
+}
+
+/// How many combinations of the types of the unions there are, or a large number.
+fn product_count(c: &Checker, types: &Vec<Type>) -> i32 {
+  let mut count = 1;
+  for t in types.iter() {
+    if c.types.is(*t, TYPE_NEVER) {
+      return 0;
+    }
+    if c.types.is(*t, TYPE_UNION) && count < MOST_PRODUCTS {
+      let more = c.lists.count(c.types.types_of(*t));
+      count = if more < MOST_PRODUCTS / count + 1 { count * more } else { MOST_PRODUCTS };
+    }
+  }
+  return count;
+}
+
+// The intersections of each type of one union with each type of the others.
+fn cross_product(c: &mut Checker, types: &Vec<Type>, how: i32) -> Vec<Type> {
+  let mut products = Vec<Type>::new();
+  for number in 0..product_count(c, types) {
+    let mut parts = Vec<Type>::new();
+    for t in types.iter() {
+      parts.push(*t);
+    }
+    let mut rest = number;
+    let mut i = types.len() - 1;
+    while i >= 0 {
+      if c.types.is(types[i], TYPE_UNION) {
+        let list = c.types.types_of(types[i]);
+        let count = c.lists.count(list);
+        parts[i] = c.lists.at(list, rest % count);
+        rest = rest / count;
+      }
+      i -= 1;
+    }
+    let product = intersection_with(c, &parts, how, TypeAlias::none());
+    if !c.types.is(product, TYPE_NEVER) {
+      products.push(product);
+    }
+  }
+  return products;
+}
+
+/// How many types one has to write down for a type.
+fn written_count(c: &Checker, t: Type) -> i32 {
+  if !c.types.is(t, TYPE_UNION_OR_INTERSECTION) || c.types.alias(t).exists() {
+    return 1;
+  }
+  let origin = c.types.union_of(t).origin;
+  if c.types.is(t, TYPE_UNION) && origin.exists() {
+    return written_count(c, origin);
+  }
+  return written_count_of(c, &c.lists.elements(c.types.types_of(t)));
+}
+
+fn written_count_of(c: &Checker, types: &Vec<Type>) -> i32 {
+  let mut count = 0;
+  for t in types.iter() {
+    count += written_count(c, *t);
+  }
+  return count;
+}

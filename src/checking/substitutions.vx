@@ -1,0 +1,70 @@
+// Substitution types: a type parameter together with what the condition around it says about it.
+//
+// In `T extends string ? F<T> : never`, the `T` of `F<T>` stands for `T & string`. A substitution type
+// whose constraint is `unknown` is something else: the type `NoInfer<T>`.
+import tsvx::checking::checker;
+import tsvx::checking::empty_types;
+import tsvx::checking::intersections;
+import tsvx::checking::template_types;
+import tsvx::types::cache;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+
+/// `base`, of which is known that it is a `constraint` too.
+pub fn substitution_type(c: &mut Checker, base: Type, constraint: Type) -> Type {
+  let says_nothing = c.types.is(constraint, TYPE_ANY_OR_UNKNOWN) || constraint == base;
+  if says_nothing || c.types.is(base, TYPE_ANY) {
+    return base;
+  }
+  return known_substitution(c, base, constraint);
+}
+
+fn known_substitution(c: &mut Checker, base: Type, constraint: Type) -> Type {
+  let key = key2(CACHED_SUBSTITUTION, base, constraint);
+  let known = c.cache.get(key);
+  if known.exists() {
+    return known;
+  }
+  let made = c.types.add_substitution(base, constraint);
+  c.cache.put(key, made);
+  return made;
+}
+
+/// The type that a substitution type stands for.
+pub fn substitution_intersection(c: &mut Checker, t: Type) -> Type {
+  let substitution = c.types.substitution(t);
+  if is_no_infer_type(c, t) {
+    return substitution.base;
+  }
+  return intersection_of_two(c, substitution.constraint, substitution.base);
+}
+
+/// `NoInfer<t>`
+pub fn no_infer_type(c: &mut Checker, t: Type) -> Type {
+  let unknown = c.unknown_type;
+  return if can_be_inferred_from(c, t) { known_substitution(c, t, unknown) } else { t };
+}
+
+pub fn is_no_infer_type(c: &Checker, t: Type) -> bool {
+  return c.types.is(t, TYPE_SUBSTITUTION) && c.types.is(c.types.substitution(t).constraint, TYPE_UNKNOWN);
+}
+
+// Only what has parts can say something about a type parameter.
+fn can_be_inferred_from(c: &mut Checker, t: Type) -> bool {
+  if c.types.is(t, TYPE_UNION_OR_INTERSECTION) {
+    let list = c.types.types_of(t);
+    for i in 0..c.lists.count(list) {
+      if can_be_inferred_from(c, c.lists.at(list, i)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if c.types.is(t, TYPE_SUBSTITUTION) {
+    return !is_no_infer_type(c, t) && can_be_inferred_from(c, c.types.substitution(t).base);
+  }
+  if c.types.is(t, TYPE_OBJECT) {
+    return !is_empty_anonymous(c, t);
+  }
+  return c.types.is(t, TYPE_INSTANTIABLE) && !is_pattern_type(c, t);
+}

@@ -1,0 +1,109 @@
+// Types that the library declares for all files.
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::declared_types;
+import tsvx::checking::resolve_alias;
+import tsvx::checking::type_references;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::kind;
+import tsvx::syntax::tree;
+import tsvx::text::names;
+import tsvx::text::number;
+import tsvx::types::cache;
+import tsvx::types::numbers;
+
+/// A class or interface of the library. If there is none with that many type parameters, it is an empty
+/// type, and an error if `reports_errors`.
+pub fn global_type(c: &mut Checker, name: Name, arity: i32, reports_errors: bool) -> Type {
+  let key = key2(CACHED_GLOBAL, name, Name::at(arity));
+  let known = c.cache.get(key);
+  let nothing = if arity == 0 { c.empty_object_type } else { c.empty_generic_type };
+  if known.exists() && (known != nothing || !reports_errors) {
+    return known;
+  }
+  let found = find_global_type(c, name, arity, reports_errors);
+  let t = if found.exists() { found } else { nothing };
+  c.cache.put(key, t);
+  return t;
+}
+
+/// The same for a type without type parameters, by its name.
+pub fn library_type(c: &mut Checker, word: *const i8) -> Type {
+  let name = name_of(c, word);
+  return global_type(c, name, 0, false);
+}
+
+/// The same for a type with one type parameter.
+pub fn library_generic(c: &mut Checker, word: *const i8, arity: i32) -> Type {
+  let name = name_of(c, word);
+  return global_type(c, name, arity, false);
+}
+
+fn find_global_type(c: &mut Checker, name: Name, arity: i32, reports_errors: bool) -> Type {
+  let symbol = global_symbol(c, name, SYMBOL_TYPE, reports_errors);
+  if !symbol.exists() {
+    return Type::none();
+  }
+  let is_object = c.symbols.has_flag(symbol, SYMBOL_CLASS | SYMBOL_INTERFACE);
+  if is_object {
+    let t = declared_type_of_symbol(c, symbol);
+    if parameters_of(c, t).len() == arity {
+      return t;
+    }
+  }
+  if reports_errors {
+    let node = declaration_of_global_type(c, symbol);
+    let text = text_of(c, c.symbols.name(symbol));
+    if is_object {
+      let count = decimal_text(arity);
+      error2(c, node, Message::Global_type_0_must_have_1_type_parameter_s, text, count);
+    } else {
+      error1(c, node, Message::Global_type_0_must_be_a_class_or_interface_type, text);
+    }
+  }
+  return Type::none();
+}
+
+/// The symbol that the library declares with one of these meanings, or none.
+pub fn global_symbol(c: &mut Checker, name: Name, flags: i32, reports_errors: bool) -> Symbol {
+  let globals = c.globals;
+  let found = symbol_in(c, globals, name, flags);
+  if !found.exists() && reports_errors {
+    let text = text_of(c, name);
+    error1(c, Node::none(), Message::Cannot_find_global_type_0, text);
+  }
+  return found;
+}
+
+fn declaration_of_global_type(c: &Checker, symbol: Symbol) -> Node {
+  for node in c.symbols.declarations(symbol) {
+    let kind = c.tree.kind(node);
+    let is_type = kind == SyntaxKind::ClassDeclaration || kind == SyntaxKind::InterfaceDeclaration || kind == SyntaxKind::EnumDeclaration || kind == SyntaxKind::TypeAliasDeclaration;
+    if is_type {
+      return node;
+    }
+  }
+  return Node::none();
+}
+
+/// A type alias of the library with that many type parameters, or none.
+pub fn library_alias(c: &mut Checker, word: *const i8, arity: i32) -> Symbol {
+  let name = name_of(c, word);
+  let symbol = global_symbol(c, name, SYMBOL_TYPE_ALIAS, false);
+  if !symbol.exists() {
+    return symbol;
+  }
+  declared_type_of_symbol(c, symbol);
+  let count = c.lists.count(c.declared.get(symbol).parameters);
+  return if count == arity { symbol } else { Symbol::none() };
+}
+
+/// A number as text.
+pub fn decimal_text(number: i32) -> Vec<u8> {
+  let mut text = Vec<u8>::new();
+  push_decimal(&mut text, number as u64, 1);
+  return text;
+}

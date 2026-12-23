@@ -1,0 +1,303 @@
+// Mapped types: `{ readonly [K in keyof T as N]?: T[K] }`.
+//
+// `K` is the parameter of the mapped type, `keyof T` its keys, `N` its name type and `T[K]` its
+// template. The type `T` is the modifiers type: a property is optional and readonly like the one of `T`
+// with the same name.
+import core::cmp;
+import core::marker;
+import tsvx::checking::arrays;
+import tsvx::checking::checker;
+import tsvx::checking::constraints;
+import tsvx::checking::each_type;
+import tsvx::checking::generic_types;
+import tsvx::checking::instantiate;
+import tsvx::checking::keys;
+import tsvx::checking::mappers;
+import tsvx::checking::optional_types;
+import tsvx::checking::outer_parameters;
+import tsvx::checking::relations;
+import tsvx::checking::type_nodes;
+import tsvx::syntax::kind;
+import tsvx::syntax::tree;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+
+/// The `MAPPED_..` flags for `readonly`, `?`, and both with a minus.
+pub fn mapped_modifiers(c: &Checker, t: Type) -> i32 {
+  let node = c.types.mapped(t).declaration;
+  let readonly = c.tree.readonly_token(node);
+  let question = c.tree.question_token(node);
+  let mut flags = 0;
+  if readonly.exists() {
+    let is_minus = c.tree.is(readonly, SyntaxKind::MinusToken);
+    flags |= if is_minus {
+      MAPPED_EXCLUDE_READONLY
+    } else {
+      MAPPED_INCLUDE_READONLY
+    };
+  }
+  if question.exists() {
+    let is_minus = c.tree.is(question, SyntaxKind::MinusToken);
+    flags |= if is_minus {
+      MAPPED_EXCLUDE_OPTIONAL
+    } else {
+      MAPPED_INCLUDE_OPTIONAL
+    };
+  }
+  return flags;
+}
+
+/// 1 if the mapped type makes properties optional, -1 if it makes them not optional, and otherwise 0.
+pub fn mapped_optionality(c: &Checker, t: Type) -> i32 {
+  let flags = mapped_modifiers(c, t);
+  if flags & MAPPED_EXCLUDE_OPTIONAL != 0 {
+    return -1;
+  }
+  return if flags & MAPPED_INCLUDE_OPTIONAL != 0 { 1 } else { 0 };
+}
+
+/// The same with what it takes over from its modifiers type.
+pub fn full_optionality(c: &mut Checker, t: Type) -> i32 {
+  if c.types.is_object(t, OBJECT_MAPPED) {
+    let own = mapped_optionality(c, t);
+    if own != 0 {
+      return own;
+    }
+    let source = modifiers_type_of(c, t);
+    return full_optionality(c, source);
+  }
+  if !c.types.is(t, TYPE_INTERSECTION) {
+    return 0;
+  }
+  let list = c.types.types_of(t);
+  let first = full_optionality(c, c.lists.at(list, 0));
+  for i in 1..c.lists.count(list) {
+    if full_optionality(c, c.lists.at(list, i)) != first {
+      return 0;
+    }
+  }
+  return first;
+}
+
+/// The mapped type that this one is an instance of, or the type itself.
+pub fn mapped_target(c: &Checker, t: Type) -> Type {
+  let target = c.types.shape(t).target;
+  return if target.exists() { target } else { t };
+}
+
+pub fn parameter_of_mapped_type(c: &mut Checker, t: Type) -> Type {
+  let known = c.types.mapped(t).type_parameter;
+  if known.exists() {
+    return known;
+  }
+  let parameter = declared_type_parameter(c, c.tree.type_parameter(c.types.mapped(t).declaration));
+  c.types.edit_mapped(t).type_parameter = parameter;
+  return parameter;
+}
+
+/// The type of the keys, which the mapped type has properties for.
+pub fn keys_of_mapped_type(c: &mut Checker, t: Type) -> Type {
+  let known = c.types.mapped(t).constraint_type;
+  if known.exists() {
+    return known;
+  }
+  let parameter = parameter_of_mapped_type(c, t);
+  let mut keys = constraint_of_type_parameter(c, parameter);
+  if !keys.exists() {
+    keys = c.error_type;
+  }
+  c.types.edit_mapped(t).constraint_type = keys;
+  return keys;
+}
+
+/// The type after `as`, or none.
+pub fn name_of_mapped_type(c: &mut Checker, t: Type) -> Type {
+  let mapped = c.types.mapped(t);
+  let node = c.tree.name_type(mapped.declaration);
+  if mapped.name_type.exists() || !node.exists() {
+    return mapped.name_type;
+  }
+  let declared = type_from_node(c, node);
+  let name = instantiate_type(c, declared, c.types.shape(t).mapper);
+  c.types.edit_mapped(t).name_type = name;
+  return name;
+}
+
+/// The type of the properties, with the parameter of the mapped type in it.
+pub fn template_of_mapped_type(c: &mut Checker, t: Type) -> Type {
+  let mapped = c.types.mapped(t);
+  if mapped.template_type.exists() {
+    return mapped.template_type;
+  }
+  let node = c.tree.type_node(mapped.declaration);
+  let mut template = c.error_type;
+  if node.exists() {
+    let declared = type_from_node(c, node);
+    let is_optional = mapped_modifiers(c, t) & MAPPED_INCLUDE_OPTIONAL != 0;
+    let whole = add_optionality(c, declared, true, is_optional);
+    template = instantiate_type(c, whole, c.types.shape(t).mapper);
+  }
+  c.types.edit_mapped(t).template_type = template;
+  return template;
+}
+
+fn keys_node(c: &Checker, t: Type) -> Node {
+  return c.tree.constraint(c.tree.type_parameter(c.types.mapped(t).declaration));
+}
+
+/// Whether the keys are written as `keyof T`.
+pub fn is_over_keys(c: &Checker, t: Type) -> bool {
+  let node = keys_node(c, t);
+  return c.tree.is(node, SyntaxKind::TypeOperator) && c.tree.token(node) == SyntaxKind::KeyOfKeyword;
+}
+
+/// The type from which the mapped type takes over what is optional and readonly.
+pub fn modifiers_type_of(c: &mut Checker, t: Type) -> Type {
+  let known = c.types.mapped(t).modifiers_type;
+  if known.exists() {
+    return known;
+  }
+  let mapper = c.types.shape(t).mapper;
+  let mut found = c.unknown_type;
+  if is_over_keys(c, t) {
+    let declared = type_from_node(c, c.tree.type_node(keys_node(c, t)));
+    found = instantiate_type(c, declared, mapper);
+  } else {
+    // For `K in P` with `P extends keyof T` it is `T` too.
+    let declared = type_from_node(c, c.types.mapped(t).declaration);
+    let mut keys = keys_of_mapped_type(c, declared);
+    if c.types.is(keys, TYPE_TYPE_PARAMETER) {
+      keys = constraint_of_type_parameter(c, plain_parameter(c, keys));
+    }
+    if keys.exists() && c.types.is(keys, TYPE_INDEX) {
+      found = instantiate_type(c, c.types.index(keys).target, mapper);
+    }
+  }
+  c.types.edit_mapped(t).modifiers_type = found;
+  return found;
+}
+
+/// How the `as` of a mapped type changes the names of the properties.
+pub enum Renaming {
+  // There is no `as`.
+  Nothing,
+  // It only leaves out some properties.
+  Filter,
+  Rename,
+}
+
+impl Copy for Renaming {}
+
+impl PartialEq for Renaming {
+  fn eq(self: &Renaming, other: &Renaming) -> bool {
+    return self.code() == other.code();
+  }
+}
+
+impl Renaming {
+  fn code(self: &Renaming) -> i32 {
+    return match *self {
+      Renaming::Nothing => {
+        0
+      },
+      Renaming::Filter => {
+        1
+      },
+      Renaming::Rename => {
+        2
+      }
+    };
+  }
+}
+
+pub fn renaming_of(c: &mut Checker, t: Type) -> Renaming {
+  let name = name_of_mapped_type(c, t);
+  if !name.exists() {
+    return Renaming::Nothing;
+  }
+  let parameter = parameter_of_mapped_type(c, t);
+  return if is_type_assignable_to(c, name, parameter) {
+    Renaming::Filter
+  } else {
+    Renaming::Rename
+  };
+}
+
+/// The type parameter `T` of a mapped type over `keyof T`, or none.
+pub fn homomorphic_variable(c: &mut Checker, t: Type) -> Type {
+  let keys = keys_of_mapped_type(c, t);
+  let keys_variable = actual_type_variable(c, keys);
+  if !c.types.is(keys_variable, TYPE_INDEX) {
+    return Type::none();
+  }
+  let variable = actual_type_variable(c, c.types.index(keys_variable).target);
+  return if c.types.is(variable, TYPE_TYPE_PARAMETER) { variable } else { Type::none() };
+}
+
+/// Whether the type is `M[K]`, where only the key is generic and the mapped type `M` is not.
+pub fn is_access_of_mapped_type(c: &mut Checker, t: Type) -> bool {
+  if !c.types.is(t, TYPE_INDEXED_ACCESS) {
+    return false;
+  }
+  let access = c.types.access(t);
+  if !c.types.is_object(access.object, OBJECT_MAPPED) || is_generic_mapped_type(c, access.object) {
+    return false;
+  }
+  let node = c.types.mapped(access.object).declaration;
+  return is_generic_index_type(c, access.index) && mapped_modifiers(c, access.object) & MAPPED_EXCLUDE_OPTIONAL == 0 && !c.tree.name_type(node).exists();
+}
+
+/// `M[K]` for a mapped type `M`: its template with `K` for the parameter.
+pub fn substituted_template(c: &mut Checker, t: Type, index: Type) -> Type {
+  let parameter = parameter_of_mapped_type(c, t);
+  let one = c.types.map_one(parameter, index);
+  let mapper = c.types.map_composite(c.types.shape(t).mapper, one);
+  let template = template_of_mapped_type(c, mapped_target(c, t));
+  let instance = instantiate_type(c, template, mapper);
+  let mut is_optional = mapped_optionality(c, t) > 0;
+  if !is_optional {
+    if is_generic_type(c, t) {
+      let source = modifiers_type_of(c, t);
+      is_optional = full_optionality(c, source) > 0;
+    } else {
+      is_optional = can_be_optional_property(c, t, index);
+    }
+  }
+  return add_optionality(c, instance, true, is_optional);
+}
+
+/// The type that has all members of a mapped type: over an array it is an array.
+pub fn apparent_mapped_type(c: &mut Checker, t: Type) -> Type {
+  let known = c.types.mapped(t).apparent_type;
+  if known.exists() {
+    return known;
+  }
+  let apparent = compute_apparent_mapped_type(c, t);
+  c.types.edit_mapped(t).apparent_type = apparent;
+  return apparent;
+}
+
+fn compute_apparent_mapped_type(c: &mut Checker, t: Type) -> Type {
+  let target = mapped_target(c, t);
+  let variable = homomorphic_variable(c, target);
+  if !variable.exists() || c.tree.name_type(c.types.mapped(target).declaration).exists() {
+    return t;
+  }
+  let source = modifiers_type_of(c, t);
+  let constraint = if is_generic_mapped_type(c, source) {
+    apparent_mapped_type(c, source)
+  } else {
+    base_constraint_of(c, source)
+  };
+  let is_array = constraint.exists() && every_type(
+    c,
+    constraint,
+    |k: &mut Checker, part: Type| is_array_or_tuple_type(k, part) || is_array_or_tuple_intersection(k, part)
+  );
+  if !is_array {
+    return t;
+  }
+  let mapper = mapper_after(c, variable, constraint, c.types.shape(t).mapper);
+  return instantiate_type(c, target, mapper);
+}

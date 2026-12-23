@@ -1,0 +1,432 @@
+// The type `T[K]`, and the type of the expression `a[b]`.
+import core::marker;
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::access_errors;
+import tsvx::checking::arrays;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::constraints;
+import tsvx::checking::each_type;
+import tsvx::checking::generic_types;
+import tsvx::checking::identifiers;
+import tsvx::checking::index_infos;
+import tsvx::checking::intersections;
+import tsvx::checking::late_members;
+import tsvx::checking::later;
+import tsvx::checking::properties;
+import tsvx::checking::reduced_types;
+import tsvx::checking::relations;
+import tsvx::checking::symbol_types;
+import tsvx::checking::tuples;
+import tsvx::checking::type_text;
+import tsvx::checking::unions;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::assignments;
+import tsvx::syntax::kind;
+import tsvx::syntax::known_names;
+import tsvx::syntax::tree;
+import tsvx::text::names;
+import tsvx::text::number;
+import tsvx::types::cache;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+
+/// `object[index]`
+pub fn indexed_access_type(c: &mut Checker, object: Type, index: Type) -> Type {
+  return indexed_access_with(c, object, index, ACCESS_NONE, Node::none(), TypeAlias::none());
+}
+
+/// The same. `flags` are `ACCESS_..` flags. With a node, errors are reported there.
+pub fn indexed_access_with(
+  c: &mut Checker,
+  object: Type,
+  index: Type,
+  flags: i32,
+  node: Node,
+  alias: TypeAlias
+) -> Type {
+  let found = indexed_access_or_none(c, object, index, flags, node, alias);
+  if found.exists() {
+    return found;
+  }
+  return if node.exists() { c.error_type } else { c.unknown_type };
+}
+
+/// The same, or none if the object has nothing for the index.
+pub fn indexed_access_or_none(
+  c: &mut Checker,
+  original: Type,
+  original_index: Type,
+  original_flags: i32,
+  node: Node,
+  alias: TypeAlias
+) -> Type {
+  if original == c.wildcard_type || original_index == c.wildcard_type {
+    return c.wildcard_type;
+  }
+  let object = reduced_type(c, original);
+  let mut index = original_index;
+  let mut flags = original_flags;
+  let can_be_string = has_only_string_index(c, object) && !c.types.is(index, TYPE_NULLABLE);
+  if can_be_string && fits_to_kind(c, index, TYPE_STRING | TYPE_NUMBER) {
+    // All keys give the same, so it is enough to know one of these types.
+    index = c.string_type;
+  }
+  if c.no_unchecked_indexed_access && flags & ACCESS_EXPRESSION_POSITION != 0 {
+    flags |= ACCESS_INCLUDE_UNDEFINED;
+  }
+  if must_wait_for_access(c, object, index, node) {
+    return generic_access(c, object, index, flags & ACCESS_PERSISTENT, alias);
+  }
+  let apparent = reduced_apparent_type(c, object);
+  if !c.types.is(index, TYPE_UNION) || c.types.is(index, TYPE_BOOLEAN) {
+    let access = Access {
+      original: object,
+      object: apparent,
+      index: index,
+      full_index: index,
+      node: node,
+      flags: flags | ACCESS_CACHE_SYMBOL | ACCESS_REPORT_DEPRECATED
+    };
+    return type_for_index(c, access);
+  }
+  let list = c.types.types_of(index);
+  let mut found = Vec<Type>::new();
+  let mut is_missing = false;
+  for i in 0..c.lists.count(list) {
+    let quiet = if is_missing { ACCESS_SUPPRESS_NO_IMPLICIT_ANY_ERROR } else { ACCESS_NONE };
+    let part = type_for_index(c, Access {
+      original: object,
+      object: apparent,
+      index: c.lists.at(list, i),
+      full_index: index,
+      node: node,
+      flags: flags | quiet
+    });
+    if part.exists() {
+      found.push(part);
+    } else if !node.exists() {
+      return part;
+    } else {
+      is_missing = true;
+    }
+  }
+  if is_missing {
+    return Type::none();
+  }
+  if flags & ACCESS_WRITING != 0 {
+    return intersection_with(c, &found, INTERSECT_NORMALLY, alias);
+  }
+  return union_with(c, &found, REDUCE_LITERALS, alias, Type::none());
+}
+
+fn generic_access(
+  c: &mut Checker,
+  object: Type,
+  index: Type,
+  flags: i32,
+  alias: TypeAlias
+) -> Type {
+  if c.types.is(object, TYPE_ANY_OR_UNKNOWN) {
+    return object;
+  }
+  let key = key4(CACHED_ACCESS, object, index, flags, alias);
+  let known = c.cache.get(key);
+  if known.exists() {
+    return known;
+  }
+  let made = c.types.add_indexed_access(object, index, flags);
+  c.types.set_alias(made, alias);
+  c.cache.put(key, made);
+  return made;
+}
+
+// Whether the type has nothing but `[key: string]: X`.
+fn has_only_string_index(c: &mut Checker, t: Type) -> bool {
+  if c.types.is(t, TYPE_UNION_OR_INTERSECTION) {
+    let list = c.types.types_of(t);
+    for i in 0..c.lists.count(list) {
+      if !has_only_string_index(c, c.lists.at(list, i)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  let is_named = c.types.has(t, OBJECT_CLASS_OR_INTERFACE | OBJECT_REFERENCE);
+  if !c.types.is(t, TYPE_OBJECT) || is_named || is_generic_mapped_type(c, t) {
+    return false;
+  }
+  let infos = infos_of_type(c, t);
+  let string = c.string_type;
+  if c.info_lists.count(infos) != 1 || !info_with_key(c, infos, string).exists() {
+    return false;
+  }
+  let properties = properties_of_type(c, t);
+  return c.symbol_lists.is_empty(properties);
+}
+
+// Whether the answer is not known before the type parameters are.
+fn must_wait_for_access(c: &mut Checker, object: Type, index: Type, node: Node) -> bool {
+  if is_generic_index_type(c, index) {
+    return true;
+  }
+  let is_tuple = is_tuple_type(c, object);
+  if node.exists() && !c.tree.is(node, SyntaxKind::IndexedAccessType) {
+    return is_generic_tuple_type(c, object) && !is_fixed_index(c, object, index);
+  }
+  let is_generic = is_generic_object_type(c, object);
+  return is_generic && !(is_tuple && is_fixed_index(c, object, index)) || is_generic_reducible_type(c, object);
+}
+
+// Whether the index is that of an element at the start of a tuple.
+fn is_fixed_index(c: &mut Checker, tuple: Type, index: Type) -> bool {
+  let limit = fixed_count(c, tuple_of(c, tuple)) as f64;
+  return every_type(
+    c,
+    index,
+    |k: &mut Checker, part: Type| {
+      if !k.types.is(part, TYPE_STRING_OR_NUMBER_LITERAL) {
+        return false;
+      }
+      let name = property_name_of(k, part);
+      let text = k.names.bytes(name);
+      let number = number_from_text(&text, 0, text.len());
+      return is_number_name(&text) && number >= 0.0 && number < limit;
+    }
+  );
+}
+
+/// Whether the type is of one of these kinds, or can be assigned to one.
+pub fn fits_to_kind(c: &mut Checker, t: Type, kinds: i32) -> bool {
+  return fits_to_kind_with(c, t, kinds, false);
+}
+
+/// The same. With `is_strict`, `any`, `undefined` and `null` do not fit.
+pub fn fits_to_kind_with(c: &mut Checker, t: Type, kinds: i32, is_strict: bool) -> bool {
+  if c.types.is(t, kinds) {
+    return true;
+  }
+  if is_strict && c.types.is(t, TYPE_ANY_OR_UNKNOWN | TYPE_VOID | TYPE_UNDEFINED | TYPE_NULL) {
+    return false;
+  }
+  return is_kind(c, t, kinds, TYPE_NUMBER_LIKE, c.number_type) || is_kind(c, t, kinds, TYPE_BIGINT_LIKE, c.bigint_type) || is_kind(c, t, kinds, TYPE_STRING_LIKE, c.string_type) || is_kind(c, t, kinds, TYPE_BOOLEAN_LIKE, c.boolean_type) || is_kind(c, t, kinds, TYPE_VOID, c.void_type) || is_kind(c, t, kinds, TYPE_NEVER, c.never_type) || is_kind(c, t, kinds, TYPE_NULL, c.null_type) || is_kind(c, t, kinds, TYPE_UNDEFINED, c.undefined_type) || is_kind(c, t, kinds, TYPE_SYMBOL, c.symbol_type) || is_kind(c, t, kinds, TYPE_NON_PRIMITIVE, c.non_primitive_type);
+}
+
+// Whether one of the `kinds` is asked for, and the type is assignable to the type for it.
+fn is_kind(c: &mut Checker, t: Type, kinds: i32, kind: i32, whole: Type) -> bool {
+  return kinds & kind != 0 && is_type_assignable_to(c, t, whole);
+}
+
+/// One look at what an object has for an index.
+pub struct Access {
+  // The object as it was written, for messages.
+  pub original: Type,
+  // The type that has the members.
+  pub object: Type,
+  pub index: Type,
+  // The union that the index is a part of, for messages.
+  pub full_index: Type,
+  // The type `T[K]`, the expression `a[b]` or the name in a pattern, or none.
+  pub node: Node,
+  // `ACCESS_..`
+  pub flags: i32,
+}
+
+impl Copy for Access {}
+
+fn type_for_index(c: &mut Checker, access: Access) -> Type {
+  let is_private = c.tree.is(access.node, SyntaxKind::PrivateIdentifier);
+  let name = if is_private { Name::at(NAME_FOR_MISSING) } else { name_of_access(c, access) };
+  let has_name = !name.is(NAME_FOR_MISSING);
+  if has_name {
+    if access.flags & ACCESS_CONTEXTUAL != 0 {
+      let expected = type_of_contextual_property(c, access.object, name);
+      return if expected.exists() { expected } else { c.any_type };
+    }
+    let property = property_of_type(c, access.object, name);
+    if property.exists() {
+      return type_of_accessed_property(c, access, property);
+    }
+    let text = c.names.bytes(name);
+    let are_tuples = every_type(c, access.object, |k: &mut Checker, part: Type| is_tuple_type(k, part));
+    if are_tuples && is_number_name(&text) {
+      let index = number_from_text(&text, 0, text.len());
+      if access.node.exists() && access.flags & ACCESS_ALLOW_MISSING == 0 {
+        if report_missing_element(c, access, index, &text) {
+          return c.undefined_type;
+        }
+      }
+      if index >= 0.0 {
+        let number = c.number_type;
+        let info = info_of_type(c, access.object, number);
+        check_readonly_index(c, access, info);
+        let has_undefined = access.flags & ACCESS_INCLUDE_UNDEFINED != 0;
+        let missing = if has_undefined { c.missing_type } else { Type::none() };
+        return type_after_start(c, access.object, index, missing);
+      }
+    }
+  }
+  let is_key = !c.types.is(access.index, TYPE_NULLABLE);
+  if is_key && fits_to_kind(c, access.index, TYPE_STRING_LIKE | TYPE_NUMBER_LIKE | TYPE_SYMBOL_LIKE) {
+    if c.types.is(access.object, TYPE_ANY | TYPE_NEVER) {
+      return access.object;
+    }
+    let mut info = info_for_key(c, access.object, access.index);
+    if !info.exists() {
+      let string = c.string_type;
+      info = info_of_type(c, access.object, string);
+    }
+    if info.exists() {
+      return type_of_index_signature(c, access, info);
+    }
+    if c.types.is(access.index, TYPE_NEVER) {
+      return c.never_type;
+    }
+    if is_javascript_literal(c, access.object) {
+      return c.any_type;
+    }
+    let is_expression = c.tree.is(access.node, SyntaxKind::ElementAccessExpression);
+    if is_expression && !is_const_enum_object(c, access.object) {
+      return report_unknown_index(c, access, name);
+    }
+  }
+  if access.flags & ACCESS_ALLOW_MISSING != 0 && c.types.is_object(access.object, OBJECT_OBJECT_LITERAL) {
+    return c.undefined_type;
+  }
+  if is_javascript_literal(c, access.object) {
+    return c.any_type;
+  }
+  if access.node.exists() {
+    report_wrong_index(c, access);
+  }
+  return if c.types.is(access.index, TYPE_ANY) { access.index } else { Type::none() };
+}
+
+// The name of the property that the index stands for, or the name for a missing one.
+fn name_of_access(c: &mut Checker, access: Access) -> Name {
+  if can_name_property(c, access.index) {
+    return property_name_of(c, access.index);
+  }
+  let node = access.node;
+  if node.exists() && is_property_name(c.tree.kind(node)) {
+    return text_of_property_name(c, node);
+  }
+  return Name::at(NAME_FOR_MISSING);
+}
+
+fn type_of_accessed_property(c: &mut Checker, access: Access, property: Symbol) -> Type {
+  let node = access.node;
+  let is_expression = c.tree.is(node, SyntaxKind::ElementAccessExpression);
+  if is_expression {
+    let holder = c.tree.expression(node);
+    let is_self = is_own_access(c, holder, c.types.symbol(access.object));
+    mark_property_as_used(c, property, node, is_self);
+    if is_assignment_to_readonly(c, node, property) {
+      let text = symbol_text(c, property);
+      let place = c.tree.argument_expression(node);
+      error1(c, place, Message::Cannot_assign_to_0_because_it_is_a_read_only_property, text);
+      return Type::none();
+    }
+    if access.flags & ACCESS_CACHE_SYMBOL != 0 {
+      c.node_links.edit(node).set_symbol(property);
+    }
+    if is_own_access_in_constructor(c, node, property) {
+      return c.auto_type;
+    }
+  }
+  let t = if access.flags & ACCESS_WRITING != 0 {
+    write_type_of_symbol(c, property)
+  } else {
+    type_of_symbol(c, property)
+  };
+  if is_expression && !is_definite_assignment_target(&c.tree, node) {
+    return flow_type_of_reference(c, node, t);
+  }
+  if c.tree.is(node, SyntaxKind::IndexedAccessType) && contains_missing_type(c, t) {
+    let undefined = c.undefined_type;
+    return union_of_two(c, t, undefined);
+  }
+  return t;
+}
+
+fn type_of_index_signature(c: &mut Checker, access: Access, info: IndexInfo) -> Type {
+  let record = c.types.info(info);
+  let is_expression = c.tree.is(access.node, SyntaxKind::ElementAccessExpression);
+  if access.flags & ACCESS_NO_INDEX_SIGNATURES != 0 && record.key != c.number_type {
+    if is_expression {
+      report_generic_index(c, access);
+    }
+    return Type::none();
+  }
+  let missing = c.missing_type;
+  let has_undefined = access.flags & ACCESS_INCLUDE_UNDEFINED != 0;
+  if access.node.exists() && record.key == c.string_type && !fits_to_kind(c, access.index, TYPE_STRING | TYPE_NUMBER) {
+    let text = type_text(c, access.index);
+    let place = index_of_access(&c.tree, access.node);
+    error1(c, place, Message::Type_0_cannot_be_used_as_an_index_type, text);
+    return if has_undefined { union_of_two(c, record.value, missing) } else { record.value };
+  }
+  check_readonly_index(c, access, info);
+  if has_undefined && !is_enum_with_member(c, access.object, access.index) {
+    return union_of_two(c, record.value, missing);
+  }
+  return record.value;
+}
+
+// `E[E.A]` always gives a name.
+fn is_enum_with_member(c: &mut Checker, object: Type, index: Type) -> bool {
+  let symbol = c.types.symbol(object);
+  let member = c.types.symbol(index);
+  return c.symbols.has_flag(symbol, SYMBOL_REGULAR_ENUM | SYMBOL_CONST_ENUM) && member.exists() && c.types.is(index, TYPE_ENUM_LITERAL) && parent_symbol(c, member) == symbol;
+}
+
+/// Whether the type is that of a `const enum`, whose members can only be used by name.
+pub fn is_const_enum_object(c: &Checker, t: Type) -> bool {
+  return c.types.is_object(t, OBJECT_ANONYMOUS) && c.symbols.has_flag(c.types.symbol(t), SYMBOL_CONST_ENUM);
+}
+
+/// Whether the type is that of an object literal in a JavaScript file, which can have any property.
+pub fn is_javascript_literal(c: &mut Checker, t: Type) -> bool {
+  if c.no_implicit_any {
+    return false;
+  }
+  if c.types.has(t, OBJECT_JS_LITERAL) && c.types.is(t, TYPE_OBJECT) {
+    return true;
+  }
+  if c.types.is(t, TYPE_UNION_OR_INTERSECTION) {
+    let is_union = c.types.is(t, TYPE_UNION);
+    let list = c.types.types_of(t);
+    for i in 0..c.lists.count(list) {
+      if is_javascript_literal(c, c.lists.at(list, i)) != is_union {
+        return !is_union;
+      }
+    }
+    return is_union;
+  }
+  if c.types.is(t, TYPE_INSTANTIABLE) {
+    let constraint = base_constraint_of(c, t);
+    return constraint.exists() && constraint != t && is_javascript_literal(c, constraint);
+  }
+  return false;
+}
+
+/// The part of an access that is the index.
+pub fn index_of_access(tree: &Tree, node: Node) -> Node {
+  return match tree.kind(node) {
+    SyntaxKind::ElementAccessExpression => {
+      tree.argument_expression(node)
+    },
+    SyntaxKind::IndexedAccessType => {
+      tree.index_type(node)
+    },
+    SyntaxKind::ComputedPropertyName => {
+      tree.expression(node)
+    },
+    _ => {
+      node
+    }
+  };
+}

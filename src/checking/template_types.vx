@@ -1,0 +1,537 @@
+// Template literal types, such as `a${string}`, and `Uppercase<T>` with its relatives.
+//
+// A pattern is a template type that has no type parameters: it stands for all strings of that form.
+import core::marker;
+import std::vec;
+import tsvx::binding::symbols;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::constraints;
+import tsvx::checking::each_type;
+import tsvx::checking::generic_types;
+import tsvx::checking::intersections;
+import tsvx::checking::literals;
+import tsvx::checking::relations;
+import tsvx::diagnostics::messages;
+import tsvx::text::bytes;
+import tsvx::text::characters;
+import tsvx::text::letter_case;
+import tsvx::text::names;
+import tsvx::text::number;
+import tsvx::types::cache;
+import tsvx::types::numbers;
+import tsvx::types::relation;
+import tsvx::types::type_flags;
+import tsvx::types::types;
+
+/// Whether a type stands for all strings of some form.
+pub fn is_pattern_type(c: &Checker, t: Type) -> bool {
+  if c.types.is(t, TYPE_STRING_MAPPING) {
+    return is_pattern_part(c, c.types.target(t));
+  }
+  if !c.types.is(t, TYPE_TEMPLATE_LITERAL) {
+    return false;
+  }
+  let parts = c.types.types_of(t);
+  for i in 0..c.lists.count(parts) {
+    if !is_pattern_part(c, c.lists.at(parts, i)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/// Whether a type inside of `${..}` keeps the template a pattern.
+pub fn is_pattern_part(c: &Checker, t: Type) -> bool {
+  if !c.types.is(t, TYPE_INTERSECTION) {
+    return c.types.is(t, TYPE_ANY | TYPE_STRING | TYPE_NUMBER | TYPE_BIGINT) || is_pattern_type(c, t);
+  }
+  let parts = c.types.types_of(t);
+  let mut has_pattern = false;
+  for i in 0..c.lists.count(parts) {
+    let part = c.lists.at(parts, i);
+    if c.types.is(part, TYPE_LITERAL | TYPE_NULLABLE) || is_pattern_part(c, part) {
+      has_pattern = true;
+    } else if !c.types.is(part, TYPE_OBJECT) {
+      return false;
+    }
+  }
+  return has_pattern;
+}
+
+/// Whether a type is a template or `Uppercase<T>` that depends on a type parameter.
+pub fn is_generic_string(c: &Checker, t: Type) -> bool {
+  return c.types.is(t, TYPE_TEMPLATE_LITERAL | TYPE_STRING_MAPPING) && !is_pattern_type(c, t);
+}
+
+const MOST_TEMPLATE_LENGTH : i32 = 50000000;
+const MOST_TEMPLATE_PARTS : i32 = 100000;
+
+/// A template while its literal parts become part of the text around them.
+struct TemplateBuilder {
+  texts: Vec<Name>,
+  types: Vec<Type>,
+  // The text since the last type.
+  text: Vec<u8>,
+  length: i32,
+}
+
+enum Fit {
+  Fits,
+  IsAnyString,
+  IsTooLarge,
+}
+
+impl Copy for Fit {}
+
+/// The type of a template with one more text than types.
+pub fn template_type(c: &mut Checker, texts: &Vec<Name>, types: &Vec<Type>) -> Type {
+  for i in 0..types.len() {
+    if c.types.is(types[i], TYPE_NEVER | TYPE_UNION) {
+      return template_of_union(c, texts, types, i);
+    }
+  }
+  for t in types.iter() {
+    if *t == c.wildcard_type {
+      return c.wildcard_type;
+    }
+  }
+  let mut made = TemplateBuilder {
+    texts: Vec<Name>::new(),
+    types: Vec<Type>::new(),
+    text: c.names.bytes(texts[0]),
+    length: 0
+  };
+  match add_parts(c, &mut made, texts, types) {
+    Fit::Fits => {
+    },
+    Fit::IsAnyString => {
+      return c.string_type;
+    },
+    Fit::IsTooLarge => {
+      let node = c.current_node;
+      error(c, node, Message::Type_instantiation_is_excessively_deep_and_possibly_infinite);
+      return c.error_type;
+    }
+  }
+  let last = c.names.intern_all(&made.text);
+  if made.types.is_empty() {
+    return string_literal_type(c, last);
+  }
+  made.texts.push(last);
+  if has_only_types(&made.texts) {
+    let is_only_strings = !has_other_type(c, &made.types, TYPE_STRING);
+    if is_only_strings {
+      return c.string_type;
+    }
+    if made.types.len() == 1 && is_pattern_type(c, made.types[0]) {
+      return made.types[0];
+    }
+  }
+  let text_list = c.text_lists.list(&made.texts);
+  let type_list = c.lists.list(&made.types);
+  let key = key2(CACHED_TEMPLATE, text_list, type_list);
+  let known = c.cache.get(key);
+  if known.exists() {
+    return known;
+  }
+  let added = c.types.add_template(text_list, type_list);
+  c.cache.put(key, added);
+  return added;
+}
+
+fn has_only_types(texts: &Vec<Name>) -> bool {
+  for text in texts.iter() {
+    if *text != Name::empty() {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn has_other_type(c: &Checker, types: &Vec<Type>, flags: i32) -> bool {
+  for t in types.iter() {
+    if !c.types.is(*t, flags) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// The union of the templates with each type of the union at `place`.
+fn template_of_union(c: &mut Checker, texts: &Vec<Name>, types: &Vec<Type>, place: i32) -> Type {
+  if !can_multiply(c, types) {
+    return c.error_type;
+  }
+  let text_list = c.text_lists.list(texts);
+  let type_list = c.lists.list(types);
+  return map_type(c, types[place], |k: &mut Checker, part: Type| {
+    let mut parts = k.lists.elements(type_list);
+    parts[place] = part;
+    let same_texts = k.text_lists.elements(text_list);
+    return template_type(k, &same_texts, &parts);
+  });
+}
+
+fn add_parts(
+  c: &mut Checker,
+  made: &mut TemplateBuilder,
+  texts: &Vec<Name>,
+  types: &Vec<Type>
+) -> Fit {
+  for i in 0..types.len() {
+    let t = types[i];
+    if c.types.is(t, TYPE_LITERAL | TYPE_NULLABLE) {
+      push_all(&mut made.text, &text_of_part(c, t));
+    } else if c.types.is(t, TYPE_TEMPLATE_LITERAL) {
+      let inner = c.types.template(t);
+      let inner_texts = c.text_lists.elements(inner.texts);
+      push_all(&mut made.text, &c.names.bytes(inner_texts[0]));
+      match add_parts(c, made, &inner_texts, &c.lists.elements(inner.types)) {
+        Fit::Fits => {
+        },
+        Fit::IsAnyString => {
+          return Fit::IsAnyString;
+        },
+        Fit::IsTooLarge => {
+          return Fit::IsTooLarge;
+        }
+      }
+    } else if is_generic_index_type(c, t) || is_pattern_part(c, t) {
+      made.types.push(t);
+      made.texts.push(c.names.intern_all(&made.text));
+      made.length += made.text.len();
+      made.text.clear();
+    } else {
+      return Fit::IsAnyString;
+    }
+    push_all(&mut made.text, &c.names.bytes(texts[i + 1]));
+    if made.length + made.text.len() > MOST_TEMPLATE_LENGTH || made.types.len() > MOST_TEMPLATE_PARTS {
+      return Fit::IsTooLarge;
+    }
+  }
+  return Fit::Fits;
+}
+
+/// The text of a literal type inside of `${..}`.
+fn text_of_part(c: &mut Checker, t: Type) -> Vec<u8> {
+  if c.types.is(t, TYPE_NULLABLE) {
+    return bytes_of(if c.types.is(t, TYPE_NULL) { "null" } else { "undefined" });
+  }
+  return match c.types.literal(t).value {
+    LiteralValue::Text(text) => {
+      c.names.bytes(text)
+    },
+    LiteralValue::Bigint(digits) => {
+      c.names.bytes(digits)
+    },
+    LiteralValue::Number(number) => {
+      let text = number_name(c, number);
+      c.names.bytes(text)
+    },
+    LiteralValue::Flag(flag) => {
+      bytes_of(if flag { "true" } else { "false" })
+    },
+    LiteralValue::Computed => {
+      Vec<u8>::new()
+    }
+  };
+}
+
+/// `${t}`, or the type itself if all its values are strings.
+pub fn string_like_type(c: &mut Checker, t: Type) -> Type {
+  if c.types.is(t, TYPE_ANY | TYPE_STRING_LIKE) {
+    return t;
+  }
+  return template_around(c, t);
+}
+
+fn template_around(c: &mut Checker, t: Type) -> Type {
+  let mut texts = Vec<Name>::new();
+  texts.push(Name::empty());
+  texts.push(Name::empty());
+  let mut types = Vec<Type>::new();
+  types.push(t);
+  return template_type(c, &texts, &types);
+}
+
+// `Uppercase<T>`, `Lowercase<T>`, `Capitalize<T>` and `Uncapitalize<T>`.
+
+/// The type for one of the four aliases that change the case of strings.
+pub fn string_mapping_type(c: &mut Checker, symbol: Symbol, t: Type) -> Type {
+  let flags = c.types.flags(t);
+  if flags & (TYPE_UNION | TYPE_NEVER) != 0 {
+    return map_type(c, t, |k: &mut Checker, part: Type| string_mapping_type(k, symbol, part));
+  }
+  if flags & TYPE_STRING_LITERAL != 0 {
+    let text = changed_case(c, symbol, c.types.literal(t).value.name());
+    return string_literal_type(c, text);
+  }
+  if flags & TYPE_TEMPLATE_LITERAL != 0 {
+    return mapped_template(c, symbol, c.types.template(t));
+  }
+  if flags & TYPE_STRING_MAPPING != 0 && c.types.symbol(t) == symbol {
+    return t;
+  }
+  if flags & (TYPE_ANY | TYPE_STRING | TYPE_STRING_MAPPING) != 0 || is_generic_index_type(c, t) {
+    return generic_string_mapping(c, symbol, t);
+  }
+  if is_pattern_part(c, t) {
+    let template = template_around(c, t);
+    return generic_string_mapping(c, symbol, template);
+  }
+  return t;
+}
+
+fn generic_string_mapping(c: &mut Checker, symbol: Symbol, t: Type) -> Type {
+  let key = key2(CACHED_STRING_MAPPING, symbol, t);
+  let known = c.cache.get(key);
+  if known.exists() {
+    return known;
+  }
+  let made = c.types.add_string_mapping(symbol, t);
+  c.cache.put(key, made);
+  return made;
+}
+
+fn is_for_upper(c: &Checker, symbol: Symbol) -> bool {
+  let name = text_of(c, c.symbols.name(symbol));
+  return is_text(&name, "Uppercase") || is_text(&name, "Capitalize");
+}
+
+fn is_for_first_letter(c: &Checker, symbol: Symbol) -> bool {
+  let name = text_of(c, c.symbols.name(symbol));
+  return is_text(&name, "Capitalize") || is_text(&name, "Uncapitalize");
+}
+
+fn changed_case(c: &mut Checker, symbol: Symbol, name: Name) -> Name {
+  let text = c.names.bytes(name);
+  let is_upper = is_for_upper(c, symbol);
+  let mut size = text.len();
+  if is_for_first_letter(c, symbol) && size > 0 {
+    size = character_at(&text, 0).size;
+  }
+  let start = part_of(&text, 0, size);
+  let mut changed = if is_upper { upper_case_text(&start) } else { lower_case_text(&start) };
+  push_range(&mut changed, &text, size, text.len());
+  return c.names.intern_all(&changed);
+}
+
+fn mapped_template(c: &mut Checker, symbol: Symbol, template: TemplateType) -> Type {
+  let mut texts = c.text_lists.elements(template.texts);
+  let mut types = c.lists.elements(template.types);
+  if !is_for_first_letter(c, symbol) {
+    for i in 0..texts.len() {
+      texts[i] = changed_case(c, symbol, texts[i]);
+    }
+    for i in 0..types.len() {
+      types[i] = string_mapping_type(c, symbol, types[i]);
+    }
+  } else if texts[0] != Name::empty() {
+    texts[0] = changed_case(c, symbol, texts[0]);
+  } else {
+    types[0] = string_mapping_type(c, symbol, types[0]);
+  }
+  return template_type(c, &texts, &types);
+}
+
+// Whether a string has the form of a pattern.
+
+/// Whether a string literal type is one of the strings of a pattern.
+pub fn is_string_matched(c: &mut Checker, t: Type, pattern: Type) -> bool {
+  if c.types.is(pattern, TYPE_TEMPLATE_LITERAL) {
+    return matches_template(c, t, pattern, Relation::Assignable);
+  }
+  return is_in_string_mapping(c, t, pattern);
+}
+
+/// Whether changing the case of a string as `Uppercase` does leaves it as it is.
+pub fn is_in_string_mapping(c: &mut Checker, source: Type, target: Type) -> bool {
+  if c.types.is(target, TYPE_ANY) {
+    return true;
+  }
+  if c.types.is(target, TYPE_STRING | TYPE_TEMPLATE_LITERAL) {
+    return is_type_assignable_to(c, source, target);
+  }
+  if !c.types.is(target, TYPE_STRING_MAPPING) {
+    return false;
+  }
+  let (mapped, inner) = apply_mappings(c, source, target);
+  return mapped == source && is_in_string_mapping(c, source, inner);
+}
+
+/// Applies nested aliases such as `Capitalize<Lowercase<T>>` to the source. It also gives `T`.
+fn apply_mappings(c: &mut Checker, source: Type, target: Type) -> (Type, Type) {
+  let inner = c.types.target(target);
+  let symbol = c.types.symbol(target);
+  if c.types.is(inner, TYPE_STRING_MAPPING) {
+    let (changed, innermost) = apply_mappings(c, source, inner);
+    return (string_mapping_type(c, symbol, changed), innermost);
+  }
+  return (string_mapping_type(c, symbol, source), inner);
+}
+
+/// Whether a string or a template has the form of the template `target`.
+pub fn matches_template(c: &mut Checker, source: Type, target: Type, relation: Relation) -> bool {
+  let found = parts_for_template(c, source, target, relation);
+  let wanted = c.lists.elements(c.types.types_of(target));
+  if found.len() != wanted.len() {
+    return false;
+  }
+  for i in 0..found.len() {
+    if !fits_in_template(c, found[i], wanted[i], relation) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/// What stands in `source` for each type of the template `target`, or an empty list when it does not
+/// have that form.
+pub fn parts_for_template(
+  c: &mut Checker,
+  source: Type,
+  target: Type,
+  relation: Relation
+) -> Vec<Type> {
+  let template = c.types.template(target);
+  if c.types.is(source, TYPE_STRING_LITERAL) {
+    let mut texts = Vec<Name>::new();
+    texts.push(c.types.literal(source).value.name());
+    return match_texts(c, &texts, &Vec<Type>::new(), template);
+  }
+  if !c.types.is(source, TYPE_TEMPLATE_LITERAL) {
+    return Vec<Type>::new();
+  }
+  let own = c.types.template(source);
+  let texts = c.text_lists.elements(own.texts);
+  let mut types = c.lists.elements(own.types);
+  if own.texts != template.texts {
+    return match_texts(c, &texts, &types, template);
+  }
+  for i in 0..types.len() {
+    let constraint = base_constraint_or_type(c, types[i]);
+    let wanted = base_constraint_or_type(c, c.lists.at(template.types, i));
+    if !is_related_to(c, constraint, wanted, relation) {
+      types[i] = string_like_type(c, types[i]);
+    }
+  }
+  return types;
+}
+
+/// Where the parts of a string are that match a template: a text of the source and a place in it.
+struct Matching {
+  // The texts of the source, without the start and the end that the template has too.
+  texts: Vec<Vec<u8>>,
+  text: i32,
+  at: i32,
+  found: Vec<Type>,
+}
+
+fn match_texts(
+  c: &mut Checker,
+  texts: &Vec<Name>,
+  types: &Vec<Type>,
+  target: TemplateType
+) -> Vec<Type> {
+  let last = texts.len() - 1;
+  let wanted = c.text_lists.elements(target.texts);
+  let start = c.names.bytes(wanted[0]);
+  let end = c.names.bytes(wanted[wanted.len() - 1]);
+  let mut parts = Vec<Vec<u8>>::new();
+  for text in texts.iter() {
+    parts.push(c.names.bytes(*text));
+  }
+  let last_length = parts.get_ref(last).len();
+  if last == 0 && last_length < start.len() + end.len() || find_text(parts.get_ref(0), &start, 0) != 0 || last_length < end.len() || part_of(parts.get_ref(last), last_length - end.len(), last_length) != end {
+    return Vec<Type>::new();
+  }
+  parts[last] = part_of(parts.get_ref(last), 0, last_length - end.len());
+  let mut m = Matching {
+    texts: parts,
+    text: 0,
+    at: start.len(),
+    found: Vec<Type>::new()
+  };
+  for i in 1..wanted.len() - 1 {
+    let between = c.names.bytes(wanted[i]);
+    let here = m.texts.get_ref(m.text).len();
+    if !between.is_empty() {
+      let mut text = m.text;
+      let mut at = find_text(m.texts.get_ref(text), &between, m.at);
+      while at < 0 {
+        text += 1;
+        if text > last {
+          return Vec<Type>::new();
+        }
+        at = find_text(m.texts.get_ref(text), &between, 0);
+      }
+      add_match(c, &mut m, types, text, at);
+      m.at += between.len();
+    } else if m.at < here {
+      let next = m.at + character_at(m.texts.get_ref(m.text), m.at).size;
+      let text = m.text;
+      add_match(c, &mut m, types, text, next);
+    } else if m.text < last {
+      let text = m.text + 1;
+      add_match(c, &mut m, types, text, 0);
+    } else {
+      return Vec<Type>::new();
+    }
+  }
+  let rest = m.texts.get_ref(last).len();
+  add_match(c, &mut m, types, last, rest);
+  return m.found;
+}
+
+/// Adds what is between the place of the last match and byte `at` of text number `text`.
+fn add_match(c: &mut Checker, m: &mut Matching, types: &Vec<Type>, text: i32, at: i32) -> void {
+  let first = m.texts.get_ref(m.text);
+  if text == m.text {
+    let name = c.names.intern(first, m.at, at);
+    m.found.push(string_literal_type(c, name));
+  } else {
+    let mut names = Vec<Name>::new();
+    let mut parts = Vec<Type>::new();
+    names.push(c.names.intern(first, m.at, first.len()));
+    for i in m.text + 1..text + 1 {
+      let more = m.texts.get_ref(i);
+      names.push(c.names.intern(more, 0, if i == text { at } else { more.len() }));
+      parts.push(types[i - 1]);
+    }
+    m.found.push(template_type(c, &names, &parts));
+  }
+  m.text = text;
+  m.at = at;
+}
+
+/// Whether a part of a string can stand for the type `target` in a template: `12` for `${number}`.
+pub fn fits_in_template(c: &mut Checker, source: Type, target: Type, relation: Relation) -> bool {
+  let flags = c.types.flags(target);
+  if flags & TYPE_INTERSECTION != 0 {
+    for part in c.lists.elements(c.types.types_of(target)).iter() {
+      if *part != c.empty_type_literal_type && !fits_in_template(c, source, *part, relation) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if flags & TYPE_STRING != 0 || is_related_to(c, source, target, relation) {
+    return true;
+  }
+  if c.types.is(source, TYPE_TEMPLATE_LITERAL) {
+    let own = c.types.template(source);
+    return c.text_lists.count(own.texts) == 2 && has_only_types(&c.text_lists.elements(own.texts)) && is_related_to(c, c.lists.at(own.types, 0), target, relation);
+  }
+  if !c.types.is(source, TYPE_STRING_LITERAL) {
+    return false;
+  }
+  let text = c.names.bytes(c.types.literal(source).value.name());
+  if flags & TYPE_NUMBER != 0 && is_number_text(&text, false) || flags & TYPE_BIGINT != 0 && is_bigint_text(&text, false) {
+    return true;
+  }
+  if flags & (TYPE_BOOLEAN_LITERAL | TYPE_NULLABLE) != 0 {
+    return text == text_of_part(c, target);
+  }
+  return flags & TYPE_STRING_MAPPING != 0 && is_in_string_mapping(c, source, target) || flags & TYPE_TEMPLATE_LITERAL != 0 && matches_template(c, source, target, relation);
+}

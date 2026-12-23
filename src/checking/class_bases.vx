@@ -1,0 +1,472 @@
+// What classes and interfaces extend.
+import core::option;
+import std::hash_set;
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::arrays;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::combined_members;
+import tsvx::checking::constraints;
+import tsvx::checking::declared_types;
+import tsvx::checking::generic_types;
+import tsvx::checking::identifiers;
+import tsvx::checking::indexed_access;
+import tsvx::checking::later;
+import tsvx::checking::members;
+import tsvx::checking::properties;
+import tsvx::checking::reduced_types;
+import tsvx::checking::resolutions;
+import tsvx::checking::signature_instances;
+import tsvx::checking::signatures;
+import tsvx::checking::type_names;
+import tsvx::checking::type_nodes;
+import tsvx::checking::type_references;
+import tsvx::checking::type_text;
+import tsvx::checking::unions;
+import tsvx::diagnostics::diagnostic;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::declarations;
+import tsvx::syntax::kind;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::numbered;
+import tsvx::syntax::tree;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+import tsvx::types::types;
+
+/// The types that a class or interface extends, or the array that a tuple is.
+pub fn base_types_of(c: &mut Checker, t: Type) -> TypeList {
+  if !c.types.has(t, OBJECT_CLASS_OR_INTERFACE | OBJECT_TUPLE) {
+    return TypeList::none();
+  }
+  let known = c.types.interface(t);
+  if known.has_base_types {
+    return known.base_types;
+  }
+  if !start_resolving(c, t.number(), Question::BaseTypes) {
+    return known.base_types;
+  }
+  let symbol = c.types.symbol(t);
+  if c.types.has(t, OBJECT_TUPLE) {
+    let base = base_of_tuple(c, t);
+    add_base(c, t, base);
+  } else {
+    if c.symbols.has_flag(symbol, SYMBOL_CLASS) {
+      find_base_of_class(c, t);
+    }
+    if c.symbols.has_flag(symbol, SYMBOL_INTERFACE) {
+      find_bases_of_interface(c, t);
+    }
+  }
+  if !end_resolving(c) {
+    for node in c.symbols.all_declarations(symbol) {
+      let kind = c.tree.kind(node);
+      if kind == SyntaxKind::ClassDeclaration || kind == SyntaxKind::InterfaceDeclaration {
+        report_circular_base(c, node, t);
+      }
+    }
+  }
+  let flags = c.types.object_flags(t);
+  c.types.set_object_flags(t, flags & !OBJECT_MEMBERS_RESOLVED);
+  let interface = c.types.edit_interface(t);
+  interface.has_base_types = true;
+  return c.types.interface(t).base_types;
+}
+
+fn add_base(c: &mut Checker, t: Type, base: Type) -> void {
+  let mut all = c.lists.elements(c.types.interface(t).base_types);
+  all.push(base);
+  let list = c.lists.list(&all);
+  c.types.edit_interface(t).base_types = list;
+}
+
+fn report_circular_base(c: &mut Checker, node: Node, t: Type) -> void {
+  let text = generic_type_text(c, t);
+  error1(c, node, Message::Type_0_recursively_references_itself_as_a_base_type, text);
+}
+
+// `[A, B]` is an array of `A | B`.
+fn base_of_tuple(c: &mut Checker, t: Type) -> Type {
+  let parameters = parameters_of(c, t);
+  let tuple = c.types.tuple(t);
+  let mut elements = Vec<Type>::new();
+  for i in 0..parameters.len() {
+    let is_variadic = c.types.tuple_element(tuple, i).flags & ELEMENT_VARIADIC != 0;
+    let number_type = c.number_type;
+    elements.push(if is_variadic {
+      indexed_access_type(c, parameters[i], number_type)
+    } else {
+      parameters[i]
+    });
+  }
+  let element = union_type(c, &elements);
+  return if tuple.is_readonly { readonly_array_type(c, element) } else { array_type(c, element) };
+}
+
+/// The nodes after `extends`.
+pub fn extended_nodes(tree: &Tree, node: Node) -> Vec<Node> {
+  let mut found = Vec<Node>::new();
+  for clause in tree.items(tree.heritage_clauses(node)) {
+    if tree.token(clause) == SyntaxKind::ExtendsKeyword {
+      for item in tree.items(tree.types(clause)) {
+        found.push(item);
+      }
+      return found;
+    }
+  }
+  return found;
+}
+
+/// The node after `extends` of a class, or none.
+pub fn extended_node(tree: &Tree, class: Node) -> Node {
+  let nodes = extended_nodes(tree, class);
+  return if nodes.is_empty() { Node::none() } else { nodes[0] };
+}
+
+/// The declaration of a class, or none.
+pub fn class_declaration(c: &Checker, symbol: Symbol) -> Node {
+  for node in c.symbols.declarations(symbol) {
+    if is_class(c.tree.kind(node)) {
+      return node;
+    }
+  }
+  return Node::none();
+}
+
+/// The node after `extends` in the declaration of the class `t`, or none.
+pub fn base_class_node(c: &Checker, t: Type) -> Node {
+  let node = class_declaration(c, c.types.symbol(t));
+  return if node.exists() { extended_node(&c.tree, node) } else { node };
+}
+
+// Classes. What comes after `extends` is an expression, whose type has a construct signature.
+
+/// The type of the expression after `extends`, or `undefined` if the class extends nothing.
+pub fn base_constructor_of(c: &mut Checker, t: Type) -> Type {
+  let known = c.types.interface(t).base_constructor;
+  if known.exists() {
+    return known;
+  }
+  let node = base_class_node(c, t);
+  if !node.exists() {
+    let undefined = c.undefined_type;
+    c.types.edit_interface(t).base_constructor = undefined;
+    return undefined;
+  }
+  if !start_resolving(c, t.number(), Question::BaseConstructor) {
+    return c.error_type;
+  }
+  let expression = c.tree.expression(node);
+  let mut base = check_expression(c, expression);
+  if c.types.is(base, TYPE_OBJECT | TYPE_INTERSECTION) {
+    // This can find out that the base depends on itself.
+    resolve_members(c, base);
+  }
+  if !end_resolving(c) {
+    let symbol = c.types.symbol(t);
+    let name = symbol_text(c, symbol);
+    let message = Message::X_0_is_referenced_directly_or_indirectly_in_its_own_base_expression;
+    error1(c, c.symbols.value_declaration(symbol), message, name);
+    base = c.error_type;
+  } else if !c.types.is(base, TYPE_ANY) && base != c.null_widening_type && !is_constructor_type(c, base) {
+    report_no_constructor(c, expression, base);
+    base = c.error_type;
+  }
+  let found = c.types.interface(t).base_constructor;
+  if found.exists() {
+    return found;
+  }
+  c.types.edit_interface(t).base_constructor = base;
+  return base;
+}
+
+fn report_no_constructor(c: &mut Checker, expression: Node, base: Type) -> void {
+  let text = type_text(c, base);
+  let number = error1(c, expression, Message::Type_0_is_not_a_constructor_function_type, text);
+  if !c.types.is(base, TYPE_TYPE_PARAMETER) {
+    return;
+  }
+  let constraint = constraint_from_type_parameter(c, base);
+  let mut result = c.unknown_type;
+  if constraint.exists() {
+    let constructs = signatures_of_type(c, constraint, true);
+    if !c.signature_lists.is_empty(constructs) {
+      result = return_type_of(c, c.signature_lists.at(constructs, 0));
+    }
+  }
+  let symbol = c.types.symbol(base);
+  let node = c.symbols.first_declaration(symbol);
+  if node.exists() {
+    let name = symbol_text(c, symbol);
+    let result_text = type_text(c, result);
+    let message = Message::Did_you_mean_for_0_to_be_constrained_to_type_new_args_Colon_any_1;
+    relate(c, number, node, message, texts2(name, result_text));
+  }
+}
+
+/// Whether a value of the type can be used after `new`.
+pub fn is_constructor_type(c: &mut Checker, t: Type) -> bool {
+  let constructors = signatures_of_type(c, t, true);
+  if !c.signature_lists.is_empty(constructors) {
+    return true;
+  }
+  if !c.types.is(t, TYPE_TYPE_VARIABLE) {
+    return false;
+  }
+  let constraint = base_constraint_of(c, t);
+  return constraint.exists() && is_mixin_constructor(c, constraint);
+}
+
+fn find_base_of_class(c: &mut Checker, t: Type) -> void {
+  let written = base_constructor_of(c, t);
+  let constructor = apparent_type(c, written);
+  if !c.types.is(constructor, TYPE_OBJECT | TYPE_INTERSECTION | TYPE_ANY) {
+    return;
+  }
+  let node = base_class_node(c, t);
+  let base = instance_type_of_base(c, node, constructor);
+  if !base.exists() || is_error_type(c, base) {
+    return;
+  }
+  let reduced = reduced_type(c, base);
+  if !is_fine_base(c, reduced) {
+    report_wrong_base(c, c.tree.expression(node), base, reduced);
+  } else if t == reduced || has_base_type(c, reduced, t) {
+    let text = type_text(c, t);
+    let place = c.symbols.value_declaration(c.types.symbol(t));
+    error1(c, place, Message::Type_0_recursively_references_itself_as_a_base_type, text);
+  } else {
+    let list = c.lists.one(reduced);
+    c.types.edit_interface(t).base_types = list;
+  }
+}
+
+// The type of what the base constructor makes, or none.
+fn instance_type_of_base(c: &mut Checker, node: Node, constructor: Type) -> Type {
+  let symbol = c.types.symbol(constructor);
+  if c.symbols.has_flag(symbol, SYMBOL_CLASS) {
+    let declared = declared_type_of_symbol(c, symbol);
+    if has_own_outer_arguments(c, declared) {
+      return type_of_class_reference(c, node, symbol);
+    }
+  }
+  if c.types.is(constructor, TYPE_ANY) {
+    return constructor;
+  }
+  let constructors = constructors_with_arguments(c, constructor, node);
+  if constructors.is_empty() {
+    let message = Message::No_base_constructor_has_the_specified_number_of_type_arguments;
+    error(c, c.tree.expression(node), message);
+    return Type::none();
+  }
+  return return_type_of(c, constructors[0]);
+}
+
+// Whether the type parameters around the class are known. They are not for a class that a generic function
+// makes, when that class comes from a call of the function.
+fn has_own_outer_arguments(c: &mut Checker, t: Type) -> bool {
+  let outer = outer_parameters(c, t);
+  if outer.is_empty() {
+    return true;
+  }
+  let last = outer.len() - 1;
+  let argument_list = type_arguments_of(c, t);
+  let argument = c.lists.at(argument_list, last);
+  return c.types.symbol(outer[last]) != c.types.symbol(argument);
+}
+
+/// The construct signatures of a type that can have the type arguments written at `node`, with those.
+pub fn constructors_with_arguments(c: &mut Checker, t: Type, node: Node) -> Vec<Signature> {
+  let count = c.tree.count(c.tree.type_arguments(node));
+  let constructor_list = signatures_of_type(c, t, true);
+  let all = c.signature_lists.elements(constructor_list);
+  let mut found = Vec<Signature>::new();
+  for i in 0..all.len() {
+    let parameters = type_parameters_of(c, all[i]);
+    if count < least_argument_count(c, &parameters) || count > parameters.len() {
+      continue;
+    }
+    if parameters.is_empty() {
+      found.push(all[i]);
+    } else {
+      let arguments = written_type_arguments(c, node);
+      let is_javascript = c.tree.has_flag(node, NODE_JAVASCRIPT_FILE);
+      found.push(signature_with_arguments(c, all[i], &arguments, is_javascript));
+    }
+  }
+  return found;
+}
+
+/// The construct signatures of a class without a constructor: those of its base.
+pub fn default_constructors(c: &mut Checker, class: Type) -> SignatureList {
+  let base = base_constructor_of(c, class);
+  let inherited_list = signatures_of_type(c, base, true);
+  let inherited = c.signature_lists.elements(inherited_list);
+  let node = class_declaration(c, c.types.symbol(class));
+  let is_abstract = node.exists() && has_modifier(&c.tree, node, MODIFIER_ABSTRACT);
+  let own = local_parameters(c, class);
+  let own_list = parameter_list(c, &own);
+  if inherited.is_empty() {
+    let mut record = no_signature();
+    record.flags = if is_abstract {
+      SIGNATURE_CONSTRUCT | SIGNATURE_ABSTRACT
+    } else {
+      SIGNATURE_CONSTRUCT
+    };
+    record.type_parameters = own_list;
+    record.return_type = class;
+    let made = c.types.add_signature(record);
+    return c.signature_lists.one(made);
+  }
+  let is_javascript = c.tree.has_flag(node, NODE_JAVASCRIPT_FILE);
+  let arguments = written_type_arguments(c, base_class_node(c, class));
+  let mut found = Vec<Signature>::new();
+  for i in 0..inherited.len() {
+    let parameters = type_parameters_of(c, inherited[i]);
+    let least = least_argument_count(c, &parameters);
+    if !is_javascript && (arguments.len() < least || arguments.len() > parameters.len()) {
+      continue;
+    }
+    let made = if parameters.is_empty() {
+      clone_signature(c, inherited[i])
+    } else {
+      let all = fill_type_arguments(c, &arguments, &parameters, is_javascript);
+      own_signature_with_arguments(c, inherited[i], &all)
+    };
+    let record = c.types.edit_signature(made);
+    record.type_parameters = own_list;
+    record.return_type = class;
+    record.flags = record.flags & !SIGNATURE_ABSTRACT | if is_abstract {
+      SIGNATURE_ABSTRACT
+    } else {
+      0
+    };
+    found.push(made);
+  }
+  return signature_list(c, &found);
+}
+
+fn report_wrong_base(c: &mut Checker, node: Node, base: Type, reduced: Type) -> void {
+  let text = type_text(c, reduced);
+  let message = Message::Base_constructor_return_type_0_is_not_an_object_type_or_intersection_of_object_types_with_statically_known_members;
+  let mut found = message_at(c, node, message, texts1(text));
+  match why_never(c, base) {
+    Option::Some(detail) => {
+      found.explain(detail);
+    },
+    Option::None => {
+    }
+  }
+  add_error(c, found);
+}
+
+/// Says why an intersection is `never`, if the types of a property are the reason.
+pub fn why_never(c: &mut Checker, t: Type) -> Option<Diagnostic> {
+  if !c.types.is(t, TYPE_INTERSECTION) || !c.types.has(t, OBJECT_IS_NEVER_INTERSECTION) {
+    return Option<Diagnostic>::None;
+  }
+  let property_list = properties_of_combined(c, t);
+  let properties = c.symbol_lists.elements(property_list);
+  let mut message = Message::The_intersection_0_was_reduced_to_never_because_property_1_has_conflicting_types_in_some_constituents;
+  let mut culprit = Symbol::none();
+  for i in 0..properties.len() {
+    if !culprit.exists() && is_never_discriminant(c, properties[i]) {
+      culprit = properties[i];
+    }
+  }
+  if !culprit.exists() {
+    message = Message::The_intersection_0_was_reduced_to_never_because_property_1_exists_in_multiple_constituents_and_is_private_in_some;
+    for i in 0..properties.len() {
+      if !culprit.exists() && is_private_conflict(c, properties[i]) {
+        culprit = properties[i];
+      }
+    }
+  }
+  if !culprit.exists() {
+    return Option<Diagnostic>::None;
+  }
+  let whole = unreduced_type_text(c, t);
+  let name = symbol_text(c, culprit);
+  return Option<Diagnostic>::Some(Diagnostic::general(message, texts2(whole, name)));
+}
+
+// Interfaces.
+
+fn find_bases_of_interface(c: &mut Checker, t: Type) -> void {
+  for node in c.symbols.all_declarations(c.types.symbol(t)) {
+    if !c.tree.is(node, SyntaxKind::InterfaceDeclaration) {
+      continue;
+    }
+    for written in extended_nodes(&c.tree, node) {
+      let found = type_from_node(c, written);
+      let base = reduced_type(c, found);
+      if is_error_type(c, base) {
+        continue;
+      }
+      if !is_fine_base(c, base) {
+        let message = Message::An_interface_can_only_extend_an_object_type_or_intersection_of_object_types_with_statically_known_members;
+        error(c, written, message);
+      } else if t == base || has_base_type(c, base, t) {
+        report_circular_base(c, node, t);
+      } else {
+        add_base(c, t, base);
+      }
+    }
+  }
+}
+
+/// Whether something can extend the type.
+pub fn is_fine_base(c: &mut Checker, t: Type) -> bool {
+  if c.types.is(t, TYPE_TYPE_PARAMETER) {
+    let constraint = base_constraint_of(c, t);
+    if constraint.exists() {
+      return is_fine_base(c, constraint);
+    }
+  }
+  if c.types.is(t, TYPE_INTERSECTION) {
+    for part in c.lists.elements(c.types.types_of(t)) {
+      if !is_fine_base(c, part) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return c.types.is(t, TYPE_OBJECT | TYPE_NON_PRIMITIVE | TYPE_ANY) && !is_generic_mapped_type(c, t);
+}
+
+/// Whether a type extends another one, directly or through others.
+pub fn has_base_type(c: &mut Checker, t: Type, base: Type) -> bool {
+  let mut seen = HashSet<i32>::new();
+  return is_based_on(c, t, base, &mut seen);
+}
+
+fn is_based_on(c: &mut Checker, t: Type, base: Type, seen: &mut HashSet<i32>) -> bool {
+  let mut parts = TypeList::none();
+  let mut about = t;
+  if c.types.has(t, OBJECT_CLASS_OR_INTERFACE | OBJECT_REFERENCE) {
+    about = reference_target(c, t);
+    if about == base {
+      return true;
+    }
+    parts = base_types_of(c, about);
+  } else if c.types.is(t, TYPE_INTERSECTION) {
+    parts = c.types.types_of(t);
+  }
+  if c.lists.is_empty(parts) || seen.contains(&about.number()) {
+    return false;
+  }
+  if c.lists.count(parts) > 1 {
+    seen.insert(about.number());
+  }
+  for part in c.lists.elements(parts) {
+    if is_based_on(c, part, base, seen) {
+      return true;
+    }
+  }
+  return false;
+}

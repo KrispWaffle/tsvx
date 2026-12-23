@@ -1,0 +1,231 @@
+// The simplest type that is the same as another one, and the type that has its members.
+import std::hash_set;
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::checker;
+import tsvx::checking::combined_properties;
+import tsvx::checking::constraints;
+import tsvx::checking::global_types;
+import tsvx::checking::intersections;
+import tsvx::checking::mapped_types;
+import tsvx::checking::merge_symbols;
+import tsvx::checking::properties;
+import tsvx::checking::symbol_types;
+import tsvx::checking::type_references;
+import tsvx::checking::unions;
+import tsvx::text::names;
+import tsvx::types::cache;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+
+/// The type without intersections that no value can have, such as `{ kind: "a" } & { kind: "b" }`.
+pub fn reduced_type(c: &mut Checker, t: Type) -> Type {
+  if c.types.is(t, TYPE_UNION) && c.types.has(t, OBJECT_CONTAINS_INTERSECTIONS) {
+    let known = c.types.union_of(t).reduced;
+    if known.exists() {
+      return known;
+    }
+    let reduced = reduced_union(c, t);
+    c.types.edit_union(t).reduced = reduced;
+    return reduced;
+  }
+  if !c.types.is(t, TYPE_INTERSECTION) {
+    return t;
+  }
+  if !c.types.has(t, OBJECT_IS_NEVER_INTERSECTION_COMPUTED) {
+    c.types.add_object_flags(t, OBJECT_IS_NEVER_INTERSECTION_COMPUTED);
+    if !is_mapping_of_same_type(c, t) && has_impossible_property(c, t) {
+      c.types.add_object_flags(t, OBJECT_IS_NEVER_INTERSECTION);
+    }
+  }
+  return if c.types.has(t, OBJECT_IS_NEVER_INTERSECTION) { c.never_type } else { t };
+}
+
+fn reduced_union(c: &mut Checker, t: Type) -> Type {
+  let parts = c.lists.elements(c.types.types_of(t));
+  let mut reduced = Vec<Type>::with_capacity(parts.len());
+  let mut is_same = true;
+  for i in 0..parts.len() {
+    let part = reduced_type(c, parts[i]);
+    is_same = is_same && part == parts[i];
+    reduced.push(part);
+  }
+  if is_same {
+    return t;
+  }
+  let made = union_type(c, &reduced);
+  if c.types.is(made, TYPE_UNION) {
+    c.types.edit_union(made).reduced = made;
+  }
+  return made;
+}
+
+// Mapped types over the same object have the same properties, and all of them can be there together.
+fn is_mapping_of_same_type(c: &mut Checker, t: Type) -> bool {
+  let parts = c.lists.elements(c.types.types_of(t));
+  if parts.is_empty() || !c.types.is_object(parts[0], OBJECT_MAPPED) {
+    return false;
+  }
+  let first = modifiers_type_of(c, parts[0]);
+  if !c.types.is(first, TYPE_OBJECT) {
+    return false;
+  }
+  for i in 1..parts.len() {
+    let is_mapped = c.types.is_object(parts[i], OBJECT_MAPPED);
+    if !is_mapped || modifiers_type_of(c, parts[i]) != first {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Whether a property is in several parts of an intersection and cannot have a value that fits to all.
+fn has_impossible_property(c: &mut Checker, t: Type) -> bool {
+  let parts = c.lists.elements(c.types.types_of(t));
+  let mut seen = HashSet<i32>::new();
+  let mut repeated = Vec<Name>::new();
+  for i in 0..parts.len() {
+    let properties = properties_of_type(c, parts[i]);
+    for j in 0..c.symbol_lists.count(properties) {
+      let name = c.symbols.name(c.symbol_lists.at(properties, j));
+      if seen.contains(&name.index()) {
+        repeated.push(name);
+      } else {
+        seen.insert(name.index());
+      }
+    }
+  }
+  for i in 0..repeated.len() {
+    let property = property_of_combined(c, t, repeated[i], true);
+    if property.exists() && is_impossible_property(c, property) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// Whether the property makes an intersection impossible.
+pub fn is_impossible_property(c: &mut Checker, property: Symbol) -> bool {
+  return is_never_discriminant(c, property) || is_private_conflict(c, property);
+}
+
+/// Whether the parts of an intersection say with different literals what a property is.
+pub fn is_never_discriminant(c: &mut Checker, property: Symbol) -> bool {
+  let flags = made_flags(c, property) & (MADE_NON_UNIFORM_AND_LITERAL | MADE_HAS_NEVER_TYPE);
+  if c.symbols.has_flag(property, SYMBOL_OPTIONAL) || flags != MADE_NON_UNIFORM_AND_LITERAL {
+    return false;
+  }
+  let t = type_of_symbol(c, property);
+  return c.types.is(t, TYPE_NEVER);
+}
+
+/// Whether a private property is declared in one part and again in another.
+pub fn is_private_conflict(c: &Checker, property: Symbol) -> bool {
+  let is_private = made_flags(c, property) & MADE_CONTAINS_PRIVATE != 0;
+  return is_private && !c.symbols.value_declaration(property).exists();
+}
+
+// The type that has the members.
+
+/// The type whose members a value of type `t` has: for a type parameter its constraint, for `string` the
+/// interface `String`.
+pub fn apparent_type(c: &mut Checker, original: Type) -> Type {
+  if c.types.is(original, TYPE_OBJECT) && !c.types.has(original, OBJECT_MAPPED) {
+    return original;
+  }
+  let mut t = original;
+  if c.types.is(original, TYPE_INSTANTIABLE) {
+    t = base_constraint_of(c, original);
+    if !t.exists() {
+      t = c.unknown_type;
+    }
+  }
+  if c.types.is(t, TYPE_OBJECT) {
+    if c.types.has(t, OBJECT_MAPPED) {
+      return apparent_mapped_type(c, t);
+    }
+    let is_other = t != original && c.types.has(t, OBJECT_REFERENCE);
+    return if is_other { with_this_type(c, t, original, false) } else { t };
+  }
+  if c.types.is(t, TYPE_INTERSECTION) {
+    return apparent_intersection(c, t, original);
+  }
+  return apparent_primitive(c, t);
+}
+
+fn apparent_primitive(c: &mut Checker, t: Type) -> Type {
+  if c.types.is(t, TYPE_STRING_LIKE) {
+    return c.global_string_type;
+  }
+  if c.types.is(t, TYPE_NUMBER_LIKE) {
+    return c.global_number_type;
+  }
+  if c.types.is(t, TYPE_BIGINT_LIKE) {
+    return library_type(c, "BigInt");
+  }
+  if c.types.is(t, TYPE_BOOLEAN_LIKE) {
+    return c.global_boolean_type;
+  }
+  if c.types.is(t, TYPE_SYMBOL_LIKE) {
+    return library_type(c, "Symbol");
+  }
+  if c.types.is(t, TYPE_INDEX) {
+    return c.string_number_symbol_type;
+  }
+  let is_object = c.types.is(t, TYPE_NON_PRIMITIVE);
+  return if is_object || c.types.is(t, TYPE_UNKNOWN) && !c.strict_null_checks {
+    c.empty_object_type
+  } else {
+    t
+  };
+}
+
+fn apparent_intersection(c: &mut Checker, t: Type, this_type: Type) -> Type {
+  let key = key2(CACHED_APPARENT, t, this_type);
+  let known = c.cache.get(key);
+  if known.exists() {
+    return known;
+  }
+  let made = with_this_type(c, t, this_type, true);
+  c.cache.put(key, made);
+  return made;
+}
+
+/// The type with `this_type` for `this` in its members. Without one it stays the `this` of the class.
+pub fn with_this_type(c: &mut Checker, t: Type, this_type: Type, is_apparent: bool) -> Type {
+  if c.types.is_object(t, OBJECT_REFERENCE) {
+    let target = c.types.shape(t).target;
+    let list = type_arguments_of(c, t);
+    let interface = c.types.interface(target);
+    if c.lists.count(interface.all_parameters) - 1 != c.lists.count(list) {
+      return t;
+    }
+    let mut arguments = c.lists.elements(list);
+    arguments.push(if this_type.exists() { this_type } else { interface.this_type });
+    return type_reference(c, target, &arguments);
+  }
+  if c.types.is(t, TYPE_INTERSECTION) {
+    let parts = c.lists.elements(c.types.types_of(t));
+    let mut changed = Vec<Type>::with_capacity(parts.len());
+    let mut is_same = true;
+    for i in 0..parts.len() {
+      let part = with_this_type(c, parts[i], this_type, is_apparent);
+      is_same = is_same && part == parts[i];
+      changed.push(part);
+    }
+    return if is_same { t } else { intersection_type(c, &changed) };
+  }
+  return if is_apparent { apparent_type(c, t) } else { t };
+}
+
+/// The type that has the members, in its simplest form.
+pub fn reduced_apparent_type(c: &mut Checker, t: Type) -> Type {
+  if c.types.is(t, TYPE_OBJECT) && !c.types.has(t, OBJECT_MAPPED) {
+    return t;
+  }
+  let reduced = reduced_type(c, t);
+  let apparent = apparent_type(c, reduced);
+  return reduced_type(c, apparent);
+}

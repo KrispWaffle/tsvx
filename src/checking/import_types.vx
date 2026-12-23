@@ -1,0 +1,127 @@
+// The types of `import("module").Name` and `typeof import("module").name`.
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::entity_names;
+import tsvx::checking::import_attributes;
+import tsvx::checking::instantiation_expressions;
+import tsvx::checking::late_members;
+import tsvx::checking::merge_symbols;
+import tsvx::checking::module_names;
+import tsvx::checking::module_values;
+import tsvx::checking::properties;
+import tsvx::checking::resolve_alias;
+import tsvx::checking::symbol_types;
+import tsvx::checking::type_names;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::assigned_members;
+import tsvx::syntax::kind;
+import tsvx::syntax::tree;
+import tsvx::types::numbers;
+
+/// The type of an import type.
+pub fn type_of_import_node(c: &mut Checker, node: Node) -> Type {
+  let argument = c.tree.argument(node);
+  let specifier = c.tree.literal(argument);
+  if !c.tree.is(argument, SyntaxKind::LiteralType) || !c.tree.is(specifier, SyntaxKind::StringLiteral) {
+    error(c, argument, Message::String_literal_expected);
+    return no_import(c, node);
+  }
+  let attributes = type_of_import_attributes(c, c.tree.attributes(node));
+  let module = module_named(c, node, specifier, false, attributes);
+  if !module.exists() {
+    return no_import(c, node);
+  }
+  let is_value = c.tree.has_detail(node, IMPORT_TYPEOF);
+  let wanted = if is_value { SYMBOL_VALUE } else { SYMBOL_TYPE };
+  let value = module_value(c, module, false);
+  let qualifier = c.tree.qualifier(node);
+  if !qualifier.exists() || c.tree.is_missing(qualifier) {
+    if symbol_flags(c, value) & wanted != 0 {
+      return type_of_imported(c, node, value, is_value);
+    }
+    let message = if is_value {
+      Message::Module_0_does_not_refer_to_a_value_but_is_used_as_a_value_here
+    } else {
+      Message::Module_0_does_not_refer_to_a_type_but_is_used_as_a_type_here_Did_you_mean_typeof_import_0
+    };
+    error1(c, node, message, text_of(c, c.tree.text(specifier)));
+    return no_import(c, node);
+  }
+  let mut names = Vec<Node>::new();
+  add_names(&c.tree, &mut names, qualifier);
+  let mut current = value;
+  for i in 0..names.len() {
+    let flags = if i == names.len() - 1 { wanted } else { SYMBOL_NAMESPACE };
+    let next = imported_member(c, module, current, names[i], flags, is_value);
+    if !next.exists() {
+      let owner = full_name(c, current, Node::none());
+      let name = written_name(c, names[i]);
+      error2(c, names[i], Message::Namespace_0_has_no_exported_member_1, owner, name);
+      return c.error_type;
+    }
+    c.node_links.edit(names[i]).set_symbol(next);
+    c.node_links.edit(c.tree.parent(names[i])).set_symbol(next);
+    current = next;
+  }
+  return type_of_imported(c, node, current, is_value);
+}
+
+fn no_import(c: &mut Checker, node: Node) -> Type {
+  let unknown = c.unknown_symbol;
+  c.node_links.edit(node).set_symbol(unknown);
+  return c.error_type;
+}
+
+// `a.b.c` as `a`, `b` and `c`
+fn add_names(tree: &Tree, names: &mut Vec<Node>, node: Node) -> void {
+  if tree.is(node, SyntaxKind::QualifiedName) {
+    add_names(tree, names, tree.left(node));
+    names.push(tree.right(node));
+  } else {
+    names.push(node);
+  }
+}
+
+fn imported_member(
+  c: &mut Checker,
+  module: Symbol,
+  owner: Symbol,
+  name: Node,
+  flags: i32,
+  is_value: bool
+) -> Symbol {
+  let target = resolve_symbol(c, owner);
+  let merged = merged_symbol(c, target);
+  let text = c.tree.text(name);
+  if is_value {
+    let t = type_of_symbol(c, merged);
+    return property_of_type_with(c, t, text, false, true);
+  }
+  let exports = exports_of_symbol(c, merged);
+  let found = symbol_in(c, exports, text, flags);
+  if found.exists() {
+    return found;
+  }
+  // With `module.exports = value`, the types are next to the value.
+  let assigned = module_value(c, module, true);
+  for node in c.symbols.all_declarations(assigned) {
+    if assigned_member(&c.tree, node) == AssignedMember::ModuleExports {
+      let others = exports_of_symbol(c, c.symbols.parent(assigned));
+      return symbol_in(c, others, text, flags);
+    }
+  }
+  return found;
+}
+
+fn type_of_imported(c: &mut Checker, node: Node, symbol: Symbol, is_value: bool) -> Type {
+  let target = resolve_symbol(c, symbol);
+  c.node_links.edit(node).set_symbol(target);
+  if is_value {
+    let t = type_of_symbol(c, symbol);
+    return type_with_arguments(c, t, node);
+  }
+  return type_of_named(c, node, target);
+}

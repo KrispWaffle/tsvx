@@ -1,0 +1,246 @@
+// What is known about the values of a type: which `typeof` they have, and what they can be equal to.
+import std::vec;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::constraints;
+import tsvx::checking::declared_types;
+import tsvx::checking::each_type;
+import tsvx::checking::empty_types;
+import tsvx::checking::global_types;
+import tsvx::checking::intersections;
+import tsvx::checking::literals;
+import tsvx::checking::members;
+import tsvx::checking::relations;
+import tsvx::checking::unions;
+import tsvx::syntax::numbered;
+import tsvx::text::names;
+import tsvx::types::numbers;
+import tsvx::types::type_facts;
+import tsvx::types::type_flags;
+
+/// The facts of `mask` that are true for some value of the type.
+pub fn facts_of_type(c: &mut Checker, t: Type, mask: i32) -> i32 {
+  return compute_facts(c, t, mask) & mask;
+}
+
+/// Whether one of the facts can be true for a value of the type.
+pub fn has_facts(c: &mut Checker, t: Type, mask: i32) -> bool {
+  return facts_of_type(c, t, mask) != 0;
+}
+
+/// The parts of a union for which one of the facts can be true.
+pub fn type_with_facts(c: &mut Checker, t: Type, include: i32) -> Type {
+  return filter_type(c, t, |k: &mut Checker, part: Type| has_facts(k, part, include));
+}
+
+fn either(is_strict: bool, strict: i32, loose: i32) -> i32 {
+  return if is_strict { strict } else { loose };
+}
+
+fn compute_facts(c: &mut Checker, original: Type, needed: i32) -> i32 {
+  let mut t = original;
+  if c.types.is(original, TYPE_INTERSECTION | TYPE_INSTANTIABLE) {
+    t = base_constraint_of(c, original);
+    if !t.exists() {
+      t = c.unknown_type;
+    }
+  }
+  let flags = c.types.flags(t);
+  let strict = c.strict_null_checks;
+  if flags & TYPE_UNION != 0 && flags & TYPE_BOOLEAN == 0 {
+    let list = c.types.types_of(t);
+    let mut facts = FACTS_NONE;
+    for i in 0..c.lists.count(list) {
+      facts |= compute_facts(c, c.lists.at(list, i), needed);
+    }
+    return facts;
+  }
+  if flags & TYPE_INTERSECTION != 0 {
+    return facts_of_intersection(c, t, needed);
+  }
+  if flags & TYPE_OBJECT != 0 {
+    return facts_of_object(c, t, needed);
+  }
+  if flags & (TYPE_STRING_LITERAL | TYPE_TEMPLATE_LITERAL) != 0 {
+    let is_empty = flags & TYPE_STRING_LITERAL != 0 && c.types.literal(t).value.name() == Name::empty();
+    return if is_empty {
+      either(strict, FACTS_EMPTY_STRING_STRICT_FACTS, FACTS_EMPTY_STRING_FACTS)
+    } else {
+      either(strict, FACTS_NON_EMPTY_STRING_STRICT_FACTS, FACTS_NON_EMPTY_STRING_FACTS)
+    };
+  }
+  if flags & (TYPE_STRING | TYPE_STRING_MAPPING) != 0 {
+    return either(strict, FACTS_STRING_STRICT_FACTS, FACTS_STRING_FACTS);
+  }
+  if flags & (TYPE_NUMBER | TYPE_ENUM) != 0 {
+    return either(strict, FACTS_NUMBER_STRICT_FACTS, FACTS_NUMBER_FACTS);
+  }
+  if flags & TYPE_NUMBER_LITERAL != 0 {
+    return if c.types.literal(t).value.number() == 0.0 {
+      either(strict, FACTS_ZERO_NUMBER_STRICT_FACTS, FACTS_ZERO_NUMBER_FACTS)
+    } else {
+      either(strict, FACTS_NON_ZERO_NUMBER_STRICT_FACTS, FACTS_NON_ZERO_NUMBER_FACTS)
+    };
+  }
+  if flags & TYPE_BIGINT != 0 {
+    return either(strict, FACTS_BIGINT_STRICT_FACTS, FACTS_BIGINT_FACTS);
+  }
+  if flags & TYPE_BIGINT_LITERAL != 0 {
+    return if t == c.zero_bigint_type || regular_type(c, t) == c.zero_bigint_type {
+      either(strict, FACTS_ZERO_BIGINT_STRICT_FACTS, FACTS_ZERO_BIGINT_FACTS)
+    } else {
+      either(strict, FACTS_NON_ZERO_BIGINT_STRICT_FACTS, FACTS_NON_ZERO_BIGINT_FACTS)
+    };
+  }
+  if flags & TYPE_BOOLEAN != 0 {
+    return either(strict, FACTS_BOOLEAN_STRICT_FACTS, FACTS_BOOLEAN_FACTS);
+  }
+  if flags & TYPE_BOOLEAN_LIKE != 0 {
+    return if t == c.false_type || t == c.regular_false_type {
+      either(strict, FACTS_FALSE_STRICT_FACTS, FACTS_FALSE_FACTS)
+    } else {
+      either(strict, FACTS_TRUE_STRICT_FACTS, FACTS_TRUE_FACTS)
+    };
+  }
+  if flags & TYPE_VOID != 0 {
+    return FACTS_VOID_FACTS;
+  }
+  if flags & TYPE_UNDEFINED != 0 {
+    return FACTS_UNDEFINED_FACTS;
+  }
+  if flags & TYPE_NULL != 0 {
+    return FACTS_NULL_FACTS;
+  }
+  if flags & TYPE_SYMBOL_LIKE != 0 {
+    return either(strict, FACTS_SYMBOL_STRICT_FACTS, FACTS_SYMBOL_FACTS);
+  }
+  if flags & TYPE_NON_PRIMITIVE != 0 {
+    return either(strict, FACTS_OBJECT_STRICT_FACTS, FACTS_OBJECT_FACTS);
+  }
+  return if flags & TYPE_NEVER != 0 { FACTS_NONE } else { FACTS_UNKNOWN_FACTS };
+}
+
+fn facts_of_object(c: &mut Checker, t: Type, needed: i32) -> i32 {
+  let strict = c.strict_null_checks;
+  let of_empty = either(strict, FACTS_EMPTY_OBJECT_STRICT_FACTS, FACTS_EMPTY_OBJECT_FACTS);
+  let of_function = either(strict, FACTS_FUNCTION_STRICT_FACTS, FACTS_FUNCTION_FACTS);
+  let of_object = either(strict, FACTS_OBJECT_STRICT_FACTS, FACTS_OBJECT_FACTS);
+  if needed & (of_empty | of_function | of_object) == 0 {
+    // The members do not matter, and looking them up could go round in a circle.
+    return FACTS_NONE;
+  }
+  if c.types.has(t, OBJECT_ANONYMOUS) && is_empty_object_type(c, t) {
+    return of_empty;
+  }
+  return if is_function_object(c, t) { of_function } else { of_object };
+}
+
+/// Whether the values of an object type are functions.
+pub fn is_function_object(c: &mut Checker, t: Type) -> bool {
+  if c.types.has(t, OBJECT_EVOLVING_ARRAY) {
+    return false;
+  }
+  resolve_members(c, t);
+  let shape = c.types.shape(t);
+  if !c.signature_lists.is_empty(shape.calls) || !c.signature_lists.is_empty(shape.constructs) {
+    return true;
+  }
+  let bind = name_of(c, "bind");
+  let function = c.global_function_type;
+  return c.symbols.find(shape.members, bind).exists() && is_type_subtype_of(c, t, function);
+}
+
+// For `string & { brand: 1 }` the object does not matter, because the value is a string.
+fn facts_of_intersection(c: &mut Checker, t: Type, needed: i32) -> i32 {
+  let has_primitive = may_be(c, t, TYPE_PRIMITIVE);
+  let list = c.types.types_of(t);
+  let mut any = FACTS_NONE;
+  let mut all = FACTS_ALL;
+  for i in 0..c.lists.count(list) {
+    let part = c.lists.at(list, i);
+    if has_primitive && c.types.is(part, TYPE_OBJECT) {
+      continue;
+    }
+    let facts = compute_facts(c, part, needed);
+    any |= facts;
+    all &= facts;
+  }
+  return any & FACTS_OR_FACTS_MASK | all & FACTS_AND_FACTS_MASK;
+}
+
+/// The type of a value after a check such as `x !== undefined`. What can be `undefined` or `null` without
+/// saying so, such as `unknown` and type parameters, is intersected with `{}`.
+pub fn narrowed_by_facts(c: &mut Checker, t: Type, facts: i32) -> Type {
+  let is_unknown = c.strict_null_checks && c.types.is(t, TYPE_UNKNOWN);
+  let source = if is_unknown { c.unknown_union_type } else { t };
+  let mut reduced = type_with_facts(c, source, facts);
+  if reduced == c.unknown_union_type {
+    reduced = c.unknown_type;
+  }
+  if !c.strict_null_checks {
+    return reduced;
+  }
+  if facts == FACTS_NE_UNDEFINED {
+    let null = c.null_type;
+    return without_nullable(c, reduced, FACTS_EQ_UNDEFINED, FACTS_EQ_NULL, FACTS_IS_NULL, null);
+  }
+  if facts == FACTS_NE_NULL {
+    let undefined = c.undefined_type;
+    let is_other = FACTS_IS_UNDEFINED;
+    return without_nullable(c, reduced, FACTS_EQ_NULL, FACTS_EQ_UNDEFINED, is_other, undefined);
+  }
+  if facts != FACTS_NE_UNDEFINED_OR_NULL && facts != FACTS_TRUTHY {
+    return reduced;
+  }
+  return map_type(
+    c,
+    reduced,
+    |k: &mut Checker, part: Type| {
+      return if has_facts(k, part, FACTS_EQ_UNDEFINED_OR_NULL) {
+        non_nullable_type(k, part)
+      } else {
+        part
+      };
+    }
+  );
+}
+
+fn without_nullable(
+  c: &mut Checker,
+  t: Type,
+  removed: i32,
+  other: i32,
+  is_other: i32,
+  other_type: Type
+) -> Type {
+  let all = FACTS_EQ_UNDEFINED | FACTS_EQ_NULL | FACTS_IS_UNDEFINED | FACTS_IS_NULL;
+  let facts = facts_of_type(c, t, all);
+  if facts & removed == 0 {
+    return t;
+  }
+  let empty = c.empty_object_type;
+  let empty_or_other = union_of_two(c, empty, other_type);
+  return map_type(
+    c,
+    t,
+    |k: &mut Checker, part: Type| {
+      if !has_facts(k, part, removed) {
+        return part;
+      }
+      let keeps_other = facts & is_other == 0 && has_facts(k, part, other);
+      return intersection_of_two(k, part, if keeps_other { empty_or_other } else { empty });
+    }
+  );
+}
+
+/// `NonNullable<t>`
+pub fn non_nullable_type(c: &mut Checker, t: Type) -> Type {
+  let alias = library_alias(c, "NonNullable", 1);
+  if alias.exists() {
+    let mut arguments = Vec<Type>::new();
+    arguments.push(t);
+    return alias_instance(c, alias, &arguments, TypeAlias::none());
+  }
+  let empty = c.empty_object_type;
+  return intersection_of_two(c, t, empty);
+}

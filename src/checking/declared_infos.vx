@@ -1,0 +1,210 @@
+// The index signatures that are written in a type, and those that follow from members with computed names.
+import core::marker;
+import std::vec;
+import tsvx::binding::symbols;
+import tsvx::checking::checker;
+import tsvx::checking::each_type;
+import tsvx::checking::index_infos;
+import tsvx::checking::indexed_access;
+import tsvx::checking::late_members;
+import tsvx::checking::later;
+import tsvx::checking::members;
+import tsvx::checking::properties;
+import tsvx::checking::relations;
+import tsvx::checking::symbol_types;
+import tsvx::checking::type_nodes;
+import tsvx::checking::unions;
+import tsvx::syntax::declarations;
+import tsvx::syntax::kind;
+import tsvx::syntax::known_names;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::tree;
+import tsvx::text::names;
+import tsvx::text::number;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+
+struct Computed {
+  is_there: bool,
+  is_readonly: bool,
+}
+
+impl Copy for Computed {}
+
+impl Computed {
+  fn note(self: &mut Computed, is_readonly: bool) -> void {
+    self.is_there = true;
+    self.is_readonly = self.is_readonly && is_readonly;
+  }
+}
+
+fn no_computed() -> Computed {
+  return Computed { is_there: false, is_readonly: true };
+}
+
+/// The index signatures among the members of a type.
+pub fn infos_of_scope(c: &mut Checker, scope: Scope) -> IndexInfoList {
+  let symbol = c.symbols.find(scope, Name::at(NAME_FOR_INDEX));
+  if !symbol.exists() {
+    return IndexInfoList::none();
+  }
+  let mut infos = Vec<IndexInfo>::new();
+  let mut strings = no_computed();
+  let mut numbers = no_computed();
+  let mut unique = no_computed();
+  let mut members = Vec<Symbol>::new();
+  for node in c.symbols.all_declarations(symbol) {
+    if c.tree.is(node, SyntaxKind::IndexSignature) {
+      add_written_infos(c, &mut infos, node);
+      continue;
+    }
+    if !has_late_index_name(c, node) {
+      continue;
+    }
+    let key = type_of_computed_name(c, node);
+    if has_key(c, &infos, key) || !is_type_assignable_to(c, key, c.string_number_symbol_type) {
+      continue;
+    }
+    let is_readonly = has_modifier(&c.tree, node, MODIFIER_READONLY);
+    if is_type_assignable_to(c, key, c.number_type) {
+      numbers.note(is_readonly);
+    } else if is_type_assignable_to(c, key, c.symbol_type) {
+      unique.note(is_readonly);
+    } else {
+      strings.note(is_readonly);
+    }
+    members.push(c.nodes.symbol(node));
+  }
+  if strings.is_there || numbers.is_there || unique.is_there {
+    let all = c.symbols.bindings(scope);
+    for i in 0..all.len() {
+      if all[i].symbol != symbol {
+        members.push(all[i].symbol);
+      }
+    }
+    add_computed_info(c, &mut infos, strings, &members, c.string_type);
+    add_computed_info(c, &mut infos, numbers, &members, c.number_type);
+    add_computed_info(c, &mut infos, unique, &members, c.symbol_type);
+  }
+  return info_list(c, &infos);
+}
+
+fn has_key(c: &Checker, infos: &Vec<IndexInfo>, key: Type) -> bool {
+  for info in infos {
+    if c.types.info(*info).key == key {
+      return true;
+    }
+  }
+  return false;
+}
+
+fn add_written_infos(c: &mut Checker, infos: &mut Vec<IndexInfo>, node: Node) -> void {
+  let parameters = c.tree.parameters(node);
+  let written = c.tree.type_node(c.tree.first(parameters));
+  if c.tree.count(parameters) != 1 || !written.exists() {
+    return;
+  }
+  let result = c.tree.type_node(node);
+  let value = if result.exists() { type_from_node(c, result) } else { c.any_type };
+  let keys = type_from_node(c, written);
+  let is_readonly = has_modifier(&c.tree, node, MODIFIER_READONLY);
+  for key in parts_of(c, keys) {
+    if is_valid_index_key(c, key) && !has_key(c, infos, key) {
+      infos.push(c.types.add_info(key, value, is_readonly, node));
+    }
+  }
+}
+
+fn type_of_computed_name(c: &mut Checker, node: Node) -> Type {
+  let is_assignment = c.tree.is(node, SyntaxKind::BinaryExpression);
+  let name = if is_assignment { c.tree.left(node) } else { c.tree.name(node) };
+  return if c.tree.is(name, SyntaxKind::ElementAccessExpression) {
+    check_expression_cached(c, c.tree.argument_expression(name))
+  } else {
+    check_computed_name(c, name)
+  };
+}
+
+fn add_computed_info(
+  c: &mut Checker,
+  infos: &mut Vec<IndexInfo>,
+  computed: Computed,
+  members: &Vec<Symbol>,
+  key: Type
+) -> void {
+  if computed.is_there && !has_key(c, infos, key) {
+    infos.push(info_of_members(c, computed.is_readonly, members, key));
+  }
+}
+
+/// The index signature that stands for those of the members whose names have the type `key`.
+pub fn info_of_members(
+  c: &mut Checker,
+  is_readonly: bool,
+  members: &Vec<Symbol>,
+  key: Type
+) -> IndexInfo {
+  let mut types = Vec<Type>::new();
+  let mut components = Vec<Node>::new();
+  for i in 0..members.len() {
+    let member = members[i];
+    if !has_name_of_type(c, member, key) {
+      continue;
+    }
+    types.push(type_of_symbol(c, member));
+    let node = c.symbols.first_declaration(member);
+    if is_computed_name(&c.tree, c.tree.name(node)) {
+      components.push(node);
+    }
+  }
+  let value = if types.is_empty() {
+    c.undefined_type
+  } else {
+    union_with(c, &types, REDUCE_SUBTYPES, TypeAlias::none(), Type::none())
+  };
+  let info = c.types.add_info(key, value, is_readonly, Node::none());
+  if !components.is_empty() {
+    let list = c.node_lists.list(&components);
+    c.types.edit_info(info).components = list;
+  }
+  return info;
+}
+
+fn has_name_of_type(c: &mut Checker, member: Symbol, key: Type) -> bool {
+  if key == c.number_type {
+    return has_numeric_name(c, member);
+  }
+  return has_symbol_name(c, member) == (key == c.symbol_type);
+}
+
+/// Whether the name of a member is a symbol, and not a text or number.
+fn has_symbol_name(c: &mut Checker, member: Symbol) -> bool {
+  if is_known_symbol(c, member) {
+    return true;
+  }
+  let name = c.tree.name(c.symbols.first_declaration(member));
+  if !c.tree.is(name, SyntaxKind::ComputedPropertyName) {
+    return false;
+  }
+  let t = check_computed_name(c, name);
+  return fits_to_kind(c, t, TYPE_SYMBOL);
+}
+
+fn has_numeric_name(c: &mut Checker, member: Symbol) -> bool {
+  let text = c.names.bytes(c.symbols.name(member));
+  if is_number_name(&text) {
+    return true;
+  }
+  return is_numeric_name(c, c.tree.name(c.symbols.first_declaration(member)));
+}
+
+/// Whether the name of a member is a number, written or computed.
+pub fn is_numeric_name(c: &mut Checker, name: Node) -> bool {
+  if c.tree.is(name, SyntaxKind::ComputedPropertyName) {
+    let t = check_computed_name(c, name);
+    return fits_to_kind(c, t, TYPE_NUMBER_LIKE);
+  }
+  let kind = c.tree.kind(name);
+  let can_be_number = kind == SyntaxKind::Identifier || kind == SyntaxKind::NumericLiteral || kind == SyntaxKind::StringLiteral;
+  return can_be_number && is_number_name(&c.names.bytes(c.tree.text(name)));
+}

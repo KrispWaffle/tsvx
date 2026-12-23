@@ -1,0 +1,295 @@
+// Other ways to write a generic type that say more about it.
+//
+// `T["a" | "b"]` is `T["a"] | T["b"]`, but only when it is read. A value that is written to it must fit
+// to both, so for writing it is `T["a"] & T["b"]`.
+import std::vec;
+import tsvx::checking::arrays;
+import tsvx::checking::checker;
+import tsvx::checking::class_bases;
+import tsvx::checking::conditional_types;
+import tsvx::checking::each_type;
+import tsvx::checking::empty_types;
+import tsvx::checking::generic_types;
+import tsvx::checking::indexed_access;
+import tsvx::checking::instantiate;
+import tsvx::checking::intersections;
+import tsvx::checking::keys;
+import tsvx::checking::late_members;
+import tsvx::checking::literals;
+import tsvx::checking::mapped_types;
+import tsvx::checking::mappers;
+import tsvx::checking::reduced_types;
+import tsvx::checking::relations;
+import tsvx::checking::substitutions;
+import tsvx::checking::tuples;
+import tsvx::checking::type_references;
+import tsvx::checking::unions;
+import tsvx::syntax::kind;
+import tsvx::types::cache;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+
+/// The type `T[K]`, `keyof T` or conditional type in a form that says more, or the type itself.
+pub fn simplified_type(c: &mut Checker, t: Type, is_writing: bool) -> Type {
+  if c.types.is(t, TYPE_INDEXED_ACCESS) {
+    return simplified_access(c, t, is_writing);
+  }
+  if c.types.is(t, TYPE_CONDITIONAL) {
+    return simplified_conditional(c, t, is_writing);
+  }
+  if c.types.is(t, TYPE_INDEX) {
+    let target = c.types.index(t).target;
+    let is_generic = is_generic_mapped_type(c, target);
+    if is_generic && name_of_mapped_type(c, target).exists() && !is_over_keys(c, target) {
+      return index_type_of_mapped_type(c, target, INDEX_NONE);
+    }
+  }
+  return t;
+}
+
+fn simplified_access(c: &mut Checker, t: Type, is_writing: bool) -> Type {
+  let key = key1(if is_writing { CACHED_ACCESS_WRITTEN } else { CACHED_ACCESS_READ }, t);
+  let known = c.cache.get(key);
+  if known.exists() {
+    return known;
+  }
+  // When the type comes up again in the meantime, it stays as it is.
+  c.cache.put(key, t);
+  let mut simple = compute_simplified_access(c, t, is_writing);
+  if simple != t {
+    simple = remove_type(c, simple, t);
+    c.cache.put(key, simple);
+  }
+  return simple;
+}
+
+fn compute_simplified_access(c: &mut Checker, t: Type, is_writing: bool) -> Type {
+  let access = c.types.access(t);
+  let object = simplified_type(c, access.object, is_writing);
+  let index = simplified_type(c, access.index, is_writing);
+  if c.types.is(index, TYPE_UNION) {
+    let list = c.types.types_of(index);
+    let mut parts = Vec<Type>::new();
+    for i in 0..c.lists.count(list) {
+      let part = indexed_access_type(c, object, c.lists.at(list, i));
+      parts.push(simplified_type(c, part, is_writing));
+    }
+    return combined_type(c, &parts, !is_writing);
+  }
+  let is_known_index = !c.types.is(index, TYPE_INSTANTIABLE);
+  if is_known_index && can_be_split(c, object) {
+    let list = c.types.types_of(object);
+    let mut parts = Vec<Type>::new();
+    for i in 0..c.lists.count(list) {
+      let part = indexed_access_type(c, c.lists.at(list, i), index);
+      parts.push(simplified_type(c, part, is_writing));
+    }
+    return combined_type(c, &parts, !is_writing && c.types.is(object, TYPE_UNION));
+  }
+  if is_generic_tuple_type(c, object) && c.types.is(index, TYPE_NUMBER_LIKE) {
+    let is_any = c.types.is(index, TYPE_NUMBER);
+    let from = if is_any { 0 } else { tuple_of(c, object).fixed_length };
+    let element = type_of_slice(c, object, from, 0, is_writing, REDUCE_LITERALS);
+    if element.exists() {
+      return element;
+    }
+  }
+  if is_generic_mapped_type(c, object) && renaming_of(c, object) != Renaming::Rename {
+    let template = substituted_template(c, object, access.index);
+    return map_type(
+      c,
+      template,
+      |k: &mut Checker, part: Type| simplified_type(k, part, is_writing)
+    );
+  }
+  return t;
+}
+
+// Whether `(A | B)[K]` can be done for `A` and `B`.
+fn can_be_split(c: &mut Checker, t: Type) -> bool {
+  if c.types.is(t, TYPE_UNION) {
+    return true;
+  }
+  return c.types.is(t, TYPE_INTERSECTION) && !must_wait_for_keys(c, t, INDEX_NONE);
+}
+
+fn simplified_conditional(c: &mut Checker, t: Type, is_writing: bool) -> Type {
+  let key = key1(if is_writing { CACHED_CONDITIONAL_WRITTEN } else { CACHED_CONDITIONAL_READ }, t);
+  let known = c.cache.get(key);
+  if known.exists() {
+    return known;
+  }
+  let simple = compute_simplified_conditional(c, t, is_writing);
+  c.cache.put(key, simple);
+  return simple;
+}
+
+// `T extends U ? T : never` is `T` if `T` always fits to `U`, and `never` if it never does.
+fn compute_simplified_conditional(c: &mut Checker, t: Type, is_writing: bool) -> Type {
+  let conditional = c.types.conditional(t);
+  let check = conditional.check;
+  let true_type = true_type_of(c, t);
+  let false_type = false_type_of(c, t);
+  let variable = actual_type_variable(c, check);
+  if c.types.is(false_type, TYPE_NEVER) && actual_type_variable(c, true_type) == variable {
+    if c.types.is(check, TYPE_ANY) || always_fits(c, check, conditional.extended) {
+      return simplified_type(c, true_type, is_writing);
+    }
+    let is_empty = have_nothing_in_common(c, check, conditional.extended);
+    return if is_empty { c.never_type } else { t };
+  }
+  if c.types.is(true_type, TYPE_NEVER) && actual_type_variable(c, false_type) == variable {
+    let is_any = c.types.is(check, TYPE_ANY);
+    if !is_any && always_fits(c, check, conditional.extended) {
+      return c.never_type;
+    }
+    if is_any || have_nothing_in_common(c, check, conditional.extended) {
+      return simplified_type(c, false_type, is_writing);
+    }
+  }
+  return t;
+}
+
+fn always_fits(c: &mut Checker, source: Type, target: Type) -> bool {
+  let strict_source = restrictive_instance(c, source);
+  let strict_target = restrictive_instance(c, target);
+  return is_type_assignable_to(c, strict_source, strict_target);
+}
+
+fn have_nothing_in_common(c: &mut Checker, a: Type, b: Type) -> bool {
+  let both = intersection_of_two(c, a, b);
+  let never = c.never_type;
+  let union = union_of_two(c, both, never);
+  return c.types.is(union, TYPE_NEVER);
+}
+
+// Normal forms, in which types are compared.
+
+/// The form of a type in which it is compared with others.
+pub fn normalized_type(c: &mut Checker, original: Type, is_writing: bool) -> Type {
+  let mut t = original;
+  loop {
+    let next = normalized_once(c, t, is_writing);
+    if next == t {
+      return t;
+    }
+    t = next;
+  }
+}
+
+fn normalized_once(c: &mut Checker, t: Type, is_writing: bool) -> Type {
+  if is_fresh(c, t) {
+    return c.types.literal(t).regular;
+  }
+  if c.types.is_object(t, OBJECT_REFERENCE) {
+    if is_generic_tuple_type(c, t) {
+      return simplified_tuple(c, t, is_writing);
+    }
+    if c.types.shape(t).node.exists() {
+      let list = type_arguments_of(c, t);
+      let arguments = c.lists.elements(list);
+      return type_reference(c, c.types.shape(t).target, &arguments);
+    }
+    let base = base_with_same_members(c, t);
+    return if base.exists() { base } else { t };
+  }
+  if c.types.is(t, TYPE_UNION_OR_INTERSECTION) {
+    return normalized_combined(c, t, is_writing);
+  }
+  if c.types.is(t, TYPE_SUBSTITUTION) {
+    return if is_writing { c.types.substitution(t).base } else { substitution_intersection(c, t) };
+  }
+  return if c.types.is(t, TYPE_SIMPLIFIABLE) { simplified_type(c, t, is_writing) } else { t };
+}
+
+fn simplified_tuple(c: &mut Checker, t: Type, is_writing: bool) -> Type {
+  let elements = element_types(c, t);
+  let mut simple = Vec<Type>::with_capacity(elements.len());
+  let mut is_same = true;
+  for i in 0..elements.len() {
+    let can_change = c.types.is(elements[i], TYPE_SIMPLIFIABLE);
+    let element = if can_change {
+      simplified_type(c, elements[i], is_writing)
+    } else {
+      elements[i]
+    };
+    is_same = is_same && element == elements[i];
+    simple.push(element);
+  }
+  if is_same {
+    return t;
+  }
+  return normalized_tuple(c, c.types.shape(t).target, &simple, OBJECT_NONE);
+}
+
+fn normalized_combined(c: &mut Checker, t: Type, is_writing: bool) -> Type {
+  let reduced = reduced_type(c, t);
+  if reduced != t || !c.types.is(t, TYPE_INTERSECTION) || !must_be_normalized(c, t) {
+    return reduced;
+  }
+  let parts = c.lists.elements(c.types.types_of(t));
+  let mut normal = Vec<Type>::with_capacity(parts.len());
+  let mut is_same = true;
+  for i in 0..parts.len() {
+    let part = normalized_type(c, parts[i], is_writing);
+    is_same = is_same && part == parts[i];
+    normal.push(part);
+  }
+  return if is_same { t } else { intersection_type(c, &normal) };
+}
+
+// An intersection such as `T[K] & {}` is simpler when `T[K]` is.
+fn must_be_normalized(c: &mut Checker, t: Type) -> bool {
+  let parts = c.lists.elements(c.types.types_of(t));
+  let mut has_generic = false;
+  let mut has_nothing = false;
+  for i in 0..parts.len() {
+    has_generic = has_generic || c.types.is(parts[i], TYPE_INSTANTIABLE);
+    has_nothing = has_nothing || c.types.is(parts[i], TYPE_NULLABLE) || is_empty_anonymous(c, parts[i]);
+  }
+  return has_generic && has_nothing;
+}
+
+// The base of an interface or a class that adds nothing to it, or none.
+fn base_with_same_members(c: &mut Checker, t: Type) -> Type {
+  let target = c.types.shape(t).target;
+  if !c.types.has(target, OBJECT_CLASS_OR_INTERFACE) {
+    return Type::none();
+  }
+  let key = key1(CACHED_SAME_BASE, t);
+  if c.cache.has(key) {
+    return c.cache.get(key);
+  }
+  c.cache.put(key, Type::none());
+  if c.types.has(target, OBJECT_CLASS) {
+    let written = c.tree.expression(base_class_node(c, target));
+    let is_name = c.tree.is(written, SyntaxKind::Identifier) || c.tree.is(written, SyntaxKind::PropertyAccessExpression);
+    if written.exists() && !is_name {
+      return Type::none();
+    }
+  }
+  let bases = base_types_of(c, target);
+  if c.lists.count(bases) != 1 {
+    return Type::none();
+  }
+  let members = members_of_symbol(c, c.types.symbol(t));
+  if c.symbols.count(members) != 0 {
+    return Type::none();
+  }
+  let parameters = parameters_of(c, target);
+  let argument_list = type_arguments_of(c, t);
+  let arguments = c.lists.elements(argument_list);
+  let mut base = c.lists.at(bases, 0);
+  if !parameters.is_empty() {
+    let sources = c.lists.list(&parameters);
+    let targets = c.lists.part(&arguments, 0, parameters.len());
+    let mapper = type_mapper(c, sources, targets);
+    base = instantiate_type(c, base, mapper);
+  }
+  if arguments.len() > parameters.len() {
+    base = with_this_type(c, base, arguments[arguments.len() - 1], false);
+  }
+  c.cache.put(key, base);
+  return base;
+}

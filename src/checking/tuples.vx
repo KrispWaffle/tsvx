@@ -1,0 +1,476 @@
+// Tuples: `[a: string, b?: number, ...rest: boolean[]]`.
+//
+// All tuples with the same kinds of elements are references to one generic type, with one type argument
+// for each element. A tuple always has first the required elements, then the optional ones, then at most
+// one of any length, and then required ones again.
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::arrays;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::each_type;
+import tsvx::checking::generic_types;
+import tsvx::checking::index_infos;
+import tsvx::checking::indexed_access;
+import tsvx::checking::intersections;
+import tsvx::checking::keys;
+import tsvx::checking::literals;
+import tsvx::checking::merge_symbols;
+import tsvx::checking::optional_types;
+import tsvx::checking::properties;
+import tsvx::checking::type_references;
+import tsvx::checking::unions;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::numbered;
+import tsvx::syntax::tree;
+import tsvx::syntax::type_places;
+import tsvx::text::names;
+import tsvx::text::number;
+import tsvx::types::cache;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+import tsvx::types::types;
+
+/// How long a tuple can be.
+const MOST_ELEMENTS: i32 = 10000;
+
+/// The tuple with these elements, which are all required.
+pub fn tuple_type(c: &mut Checker, types: &Vec<Type>) -> Type {
+  let mut elements = Vec<TupleElement>::with_capacity(types.len());
+  for _t in types.iter() {
+    elements.push(required_element());
+  }
+  return tuple_type_with(c, types, &elements, false);
+}
+
+pub fn required_element() -> TupleElement {
+  return TupleElement {
+    flags: ELEMENT_REQUIRED,
+    label: Node::none()
+  };
+}
+
+/// The tuple with these elements.
+pub fn tuple_type_with(
+  c: &mut Checker,
+  types: &Vec<Type>,
+  elements: &Vec<TupleElement>,
+  is_readonly: bool
+) -> Type {
+  let target = tuple_target(c, elements, is_readonly);
+  if target == c.empty_generic_type {
+    return c.empty_object_type;
+  }
+  return if types.is_empty() { target } else { normalized_reference(c, target, types) };
+}
+
+/// The generic type for all tuples with these kinds of elements. A tuple with nothing but a rest is an
+/// array.
+pub fn tuple_target(c: &mut Checker, elements: &Vec<TupleElement>, is_readonly: bool) -> Type {
+  if elements.len() == 1 && elements[0].flags & ELEMENT_REST != 0 {
+    return if is_readonly { c.global_readonly_array_type } else { c.global_array_type };
+  }
+  let mut numbers = Vec<Type>::with_capacity(elements.len() * 2);
+  for element in elements.iter() {
+    numbers.push(Type::of_number(element.flags));
+    numbers.push(Type::of_number(element.label.number()));
+  }
+  // A list of numbers that are no types here, only to have one number for all of them.
+  let list = c.lists.list(&numbers);
+  let key = key2(CACHED_TUPLE_TARGET, list, if is_readonly { 1 } else { 0 });
+  let known = c.cache.get(key);
+  if known.exists() {
+    return known;
+  }
+  let made = new_tuple_target(c, elements, is_readonly);
+  c.cache.put(key, made);
+  return made;
+}
+
+fn new_tuple_target(c: &mut Checker, elements: &Vec<TupleElement>, is_readonly: bool) -> Type {
+  let members = c.symbols.add_scope();
+  let made = if is_readonly { MADE_READONLY } else { MADE_NONE };
+  let mut parameters = Vec<Type>::with_capacity(elements.len() + 1);
+  let mut combined = ELEMENT_NONE;
+  let mut least = 0;
+  for i in 0..elements.len() {
+    let parameter = c.types.add_type_parameter(Symbol::none());
+    parameters.push(parameter);
+    let flags = elements[i].flags;
+    combined |= flags;
+    if flags & (ELEMENT_REQUIRED | ELEMENT_VARIADIC) != 0 {
+      least += 1;
+    }
+    if combined & ELEMENT_VARIABLE == 0 {
+      let optional = if flags & ELEMENT_OPTIONAL != 0 { SYMBOL_OPTIONAL } else { 0 };
+      let name = name_of_index(c, i);
+      let property = new_symbol_with(c, SYMBOL_PROPERTY | optional, name, made);
+      c.values.edit(property).set_resolved(parameter);
+      c.symbols.put(members, name, property);
+    }
+  }
+  let length_name = name_of(c, "length");
+  let length = new_symbol_with(c, SYMBOL_PROPERTY, length_name, made);
+  let length_type = if combined & ELEMENT_VARIABLE != 0 {
+    c.number_type
+  } else {
+    counts_type(c, least, elements.len())
+  };
+  c.values.edit(length).set_resolved(length_type);
+  c.symbols.put(members, length_name, length);
+  let t = c.types.add_object(OBJECT_TUPLE | OBJECT_REFERENCE, Symbol::none());
+  let this_type = c.types.add_type_parameter(Symbol::none());
+  let parameter = c.types.edit_parameter(this_type);
+  parameter.is_this = true;
+  parameter.constraint = t;
+  note_own_reference(c, t, &parameters);
+  parameters.push(this_type);
+  let all = c.lists.list(&parameters);
+  let interface = c.types.edit_interface(t);
+  interface.all_parameters = all;
+  interface.this_type = this_type;
+  interface.has_declared_members = true;
+  interface.declared_members = members;
+  c.types.set_tuple(t, elements, is_readonly);
+  return t;
+}
+
+// The union of the numbers from `least` to `most`.
+fn counts_type(c: &mut Checker, least: i32, most: i32) -> Type {
+  let mut counts = Vec<Type>::new();
+  for i in least..most + 1 {
+    counts.push(number_literal_type(c, i as f64));
+  }
+  return union_type(c, &counts);
+}
+
+/// The name of the property for an element.
+pub fn name_of_index(c: &mut Checker, index: i32) -> Name {
+  let mut text = Vec<u8>::new();
+  push_decimal(&mut text, index as u64, 1);
+  return c.names.intern_all(&text);
+}
+
+// References to tuples.
+
+/// A reference to a generic type. For a tuple the type arguments can be other tuples and arrays that
+/// are spread into it.
+pub fn normalized_reference(c: &mut Checker, target: Type, arguments: &Vec<Type>) -> Type {
+  if c.types.has(target, OBJECT_TUPLE) {
+    return normalized_tuple(c, target, arguments, OBJECT_NONE);
+  }
+  return type_reference(c, target, arguments);
+}
+
+/// The reference to a tuple in which nothing is spread any more that is known.
+pub fn normalized_tuple(
+  c: &mut Checker,
+  target: Type,
+  types: &Vec<Type>,
+  object_flags: i32
+) -> Type {
+  let tuple = c.types.tuple(target);
+  if tuple.combined_flags & ELEMENT_NON_REQUIRED == 0 {
+    return type_reference_with(c, target, types, object_flags);
+  }
+  let elements = tuple_elements_of(c, target);
+  if tuple.combined_flags & ELEMENT_VARIADIC != 0 {
+    let place = spread_union(c, types, &elements);
+    if place >= 0 {
+      return union_of_tuples(c, target, types, place, object_flags);
+    }
+  }
+  let mut parts = TupleParts::new();
+  for i in 0..elements.len() {
+    if !parts.add_element(c, types[i], elements[i]) {
+      return c.error_type;
+    }
+  }
+  parts.order_elements(c);
+  if types.len() > elements.len() {
+    parts.types.push(types[elements.len()]);
+  }
+  let new_target = tuple_target(c, &parts.elements, tuple.is_readonly);
+  if new_target == c.empty_generic_type {
+    return c.empty_object_type;
+  }
+  if parts.types.is_empty() {
+    return new_target;
+  }
+  return type_reference_with(c, new_target, &parts.types, object_flags);
+}
+
+// The place of a union that is spread into the tuple, or -1. There is one tuple for each of its types.
+fn spread_union(c: &mut Checker, types: &Vec<Type>, elements: &Vec<TupleElement>) -> i32 {
+  let mut place = -1;
+  let mut spread = Vec<Type>::with_capacity(types.len());
+  for i in 0..types.len() {
+    let is_spread = i < elements.len() && elements[i].flags & ELEMENT_VARIADIC != 0;
+    if is_spread && place < 0 && c.types.is(types[i], TYPE_NEVER | TYPE_UNION) {
+      place = i;
+    }
+    spread.push(if is_spread { types[i] } else { c.unknown_type });
+  }
+  return if place >= 0 && can_multiply(c, &spread) { place } else { -1 };
+}
+
+fn union_of_tuples(
+  c: &mut Checker,
+  target: Type,
+  types: &Vec<Type>,
+  place: i32,
+  object_flags: i32
+) -> Type {
+  let list = c.lists.list(types);
+  return map_type(
+    c,
+    types[place],
+    |k: &mut Checker, part: Type| {
+      let mut changed = k.lists.elements(list);
+      changed[place] = part;
+      return normalized_tuple(k, target, &changed, object_flags);
+    }
+  );
+}
+
+// The elements of a tuple while it is put together.
+struct TupleParts {
+  types: Vec<Type>,
+  elements: Vec<TupleElement>,
+  last_required: i32,
+  first_rest: i32,
+  last_optional_or_rest: i32,
+}
+
+impl TupleParts {
+  fn new() -> TupleParts {
+    return TupleParts {
+      types: Vec<Type>::new(),
+      elements: Vec<TupleElement>::new(),
+      last_required: -1,
+      first_rest: -1,
+      last_optional_or_rest: -1
+    };
+  }
+
+  fn add(self: &mut TupleParts, c: &mut Checker, t: Type, element: TupleElement) -> void {
+    let place = self.types.len();
+    if element.flags & ELEMENT_REQUIRED != 0 {
+      self.last_required = place;
+    }
+    if element.flags & ELEMENT_REST != 0 && self.first_rest < 0 {
+      self.first_rest = place;
+    }
+    if element.flags & (ELEMENT_OPTIONAL | ELEMENT_REST) != 0 {
+      self.last_optional_or_rest = place;
+    }
+    self.types.push(add_optionality(c, t, true, element.flags & ELEMENT_OPTIONAL != 0));
+    self.elements.push(element);
+  }
+
+  // Adds an element, or all elements of what is spread. It gives false if the tuple is too long.
+  fn add_element(self: &mut TupleParts, c: &mut Checker, t: Type, element: TupleElement) -> bool {
+    if element.flags & ELEMENT_VARIADIC == 0 || is_unknown_spread(c, t) {
+      self.add(c, t, element);
+      return true;
+    }
+    if is_tuple_type(c, t) {
+      let spread = element_types(c, t);
+      if spread.len() + self.types.len() >= MOST_ELEMENTS {
+        report_long_tuple(c);
+        return false;
+      }
+      let elements = tuple_elements_of(c, t);
+      for i in 0..spread.len() {
+        self.add(c, spread[i], elements[i]);
+      }
+      return true;
+    }
+    let mut inner = Type::none();
+    if c.types.is(t, TYPE_ANY) {
+      inner = t;
+    } else if is_array_like_type(c, t) {
+      let number = c.number_type;
+      inner = type_of_index(c, t, number);
+    }
+    if !inner.exists() {
+      inner = c.error_type;
+    }
+    self.add(c, inner, TupleElement {
+      flags: ELEMENT_REST,
+      label: element.label
+    });
+    return true;
+  }
+
+  // An optional element before a required one is not optional, and everything from the first rest to the
+  // last one is one rest.
+  fn order_elements(self: &mut TupleParts, c: &mut Checker) -> void {
+    for i in 0..self.last_required {
+      if self.elements[i].flags & ELEMENT_OPTIONAL != 0 {
+        self.elements[i].flags = ELEMENT_REQUIRED;
+      }
+    }
+    let first = self.first_rest;
+    let last = self.last_optional_or_rest;
+    if first < 0 || first >= last {
+      return;
+    }
+    let number = c.number_type;
+    let mut rest = Vec<Type>::new();
+    for i in first..last + 1 {
+      let t = self.types[i];
+      let is_spread = self.elements[i].flags & ELEMENT_VARIADIC != 0;
+      rest.push(if is_spread { indexed_access_type(c, t, number) } else { t });
+    }
+    self.types[first] = union_type(c, &rest);
+    for i in last + 1..self.types.len() {
+      self.types[first + i - last] = self.types[i];
+      self.elements[first + i - last] = self.elements[i];
+    }
+    let count = self.types.len() - (last - first);
+    self.types.truncate(count);
+    self.elements.truncate(count);
+  }
+}
+
+// Whether something generic is spread, of which nobody knows how many elements it has.
+fn is_unknown_spread(c: &mut Checker, t: Type) -> bool {
+  let parts = if c.types.is(t, TYPE_UNION_OR_INTERSECTION) {
+    c.lists.elements(c.types.types_of(t))
+  } else {
+    let mut only = Vec<Type>::new();
+    only.push(t);
+    only
+  };
+  for i in 0..parts.len() {
+    let part = parts[i];
+    if c.types.is(part, TYPE_INSTANTIABLE_NON_PRIMITIVE) || is_generic_mapped_type(c, part) {
+      return true;
+    }
+  }
+  return false;
+}
+
+fn report_long_tuple(c: &mut Checker) -> void {
+  let node = c.current_node;
+  if !node.exists() {
+    return;
+  }
+  let message = if is_part_of_type(&c.tree, node) {
+    Message::Type_produces_a_tuple_type_that_is_too_large_to_represent
+  } else {
+    Message::Expression_produces_a_tuple_type_that_is_too_large_to_represent
+  };
+  error(c, node, message);
+}
+
+// Parts of tuples.
+
+/// The tuple with the elements from `from` on, but the last `end_skip`.
+pub fn slice_of_tuple(c: &mut Checker, t: Type, from: i32, end_skip: i32) -> Type {
+  let none = Vec<Type>::new();
+  let end = arity_of(c, t) - if end_skip > 0 {
+    end_skip
+  } else {
+    0
+  };
+  if from > tuple_of(c, t).fixed_length {
+    let rest = rest_of_tuple(c, t);
+    return if rest.exists() { array_type(c, rest) } else { tuple_type(c, &none) };
+  }
+  if from >= end {
+    return tuple_type(c, &none);
+  }
+  let all = element_types(c, t);
+  let all_elements = tuple_elements_of(c, t);
+  let mut types = Vec<Type>::new();
+  let mut elements = Vec<TupleElement>::new();
+  for i in from..end {
+    types.push(all[i]);
+    elements.push(all_elements[i]);
+  }
+  return tuple_type_with(c, &types, &elements, false);
+}
+
+/// The type of the elements after the fixed ones at the start, or none.
+pub fn rest_of_tuple(c: &mut Checker, t: Type) -> Type {
+  let from = tuple_of(c, t).fixed_length;
+  return type_of_slice(c, t, from, 0, false, REDUCE_LITERALS);
+}
+
+/// The type of any element from `from` on, but the last `end_skip`, or none if there is none.
+pub fn type_of_slice(
+  c: &mut Checker,
+  t: Type,
+  from: i32,
+  end_skip: i32,
+  is_writing: bool,
+  reduction: i32
+) -> Type {
+  let end = arity_of(c, t) - end_skip;
+  if from >= end {
+    return Type::none();
+  }
+  let list = type_arguments_of(c, t);
+  let elements = tuple_elements_of(c, t);
+  let number = c.number_type;
+  let mut types = Vec<Type>::new();
+  for i in from..end {
+    let element = c.lists.at(list, i);
+    let is_spread = elements[i].flags & ELEMENT_VARIADIC != 0;
+    types.push(if is_spread { indexed_access_type(c, element, number) } else { element });
+  }
+  if is_writing {
+    return intersection_type(c, &types);
+  }
+  return union_with(c, &types, reduction, TypeAlias::none(), Type::none());
+}
+
+/// The type of an element that is not one of the fixed ones at the start. `missing` is added when it is
+/// not sure that there is one.
+pub fn type_after_start(c: &mut Checker, t: Type, index: f64, missing: Type) -> Type {
+  return map_type(
+    c,
+    t,
+    |k: &mut Checker, part: Type| {
+      let rest = rest_of_tuple(k, part);
+      if !rest.exists() {
+        return k.undefined_type;
+      }
+      if missing.exists() && index >= fixed_count(k, tuple_of(k, part)) as f64 {
+        return union_of_two(k, rest, missing);
+      }
+      return rest;
+    }
+  );
+}
+
+/// The type of an element of a tuple, or none.
+pub fn type_of_element(c: &mut Checker, t: Type, index: i32) -> Type {
+  let name = name_of_index(c, index);
+  let known = type_of_property(c, t, name);
+  if known.exists() {
+    return known;
+  }
+  if !every_type(c, t, |k: &mut Checker, part: Type| is_tuple_type(k, part)) {
+    return Type::none();
+  }
+  let missing = if c.no_unchecked_indexed_access { c.undefined_type } else { Type::none() };
+  return type_after_start(c, t, index as f64, missing);
+}
+
+/// The names of the elements that a tuple has for sure, and the keys of an array.
+pub fn known_keys_of_tuple(c: &mut Checker, t: Type) -> Type {
+  let tuple = tuple_of(c, t);
+  let mut keys = Vec<Type>::new();
+  for i in 0..tuple.fixed_length {
+    let name = name_of_index(c, i);
+    keys.push(string_literal_type(c, name));
+  }
+  let array = if tuple.is_readonly { c.global_readonly_array_type } else { c.global_array_type };
+  keys.push(index_type(c, array));
+  return union_type(c, &keys);
+}

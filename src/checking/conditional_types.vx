@@ -1,0 +1,456 @@
+// Conditional types: `T extends U ? X : Y`.
+//
+// Each conditional type in the source has one root. A type is a root with what its type parameters
+// stand for. When that is enough to know the answer, the result is `X` or `Y`, and otherwise the
+// question stays open in a conditional type.
+import core::marker;
+import std::vec;
+import tsvx::binding::symbols;
+import tsvx::checking::arrays;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::constraints;
+import tsvx::checking::each_type;
+import tsvx::checking::generic_types;
+import tsvx::checking::inference;
+import tsvx::checking::instances;
+import tsvx::checking::instantiate;
+import tsvx::checking::mappers;
+import tsvx::checking::outer_parameters;
+import tsvx::checking::relations;
+import tsvx::checking::simplified_types;
+import tsvx::checking::type_nodes;
+import tsvx::checking::unions;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::kind;
+import tsvx::syntax::tree;
+import tsvx::types::cache;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+import tsvx::types::types;
+
+/// How often a conditional type can go on with another one before it is taken as endless.
+const MOST_TAIL_CALLS: i32 = 1000;
+
+/// The type of a node such as `T extends U ? X : Y`.
+pub fn type_of_conditional_node(c: &mut Checker, node: Node) -> Type {
+  let known = c.node_links.get(node).resolved;
+  if known.exists() {
+    return known;
+  }
+  let check = type_from_node(c, c.tree.check_type(node));
+  let alias = alias_of_node(c, node);
+  let all = outer_type_parameters(c, node, true);
+  let is_named = !c.lists.is_empty(c.types.alias_arguments(alias));
+  let mut used = Vec<Type>::new();
+  for i in 0..all.len() {
+    if is_named || can_be_used_in(c, all[i], node) {
+      used.push(all[i]);
+    }
+  }
+  let outer = c.lists.list(&used);
+  let extended = type_from_node(c, c.tree.extends_type(node));
+  let inferred = infer_type_parameters(c, node);
+  let infer_list = if inferred.is_empty() { TypeList::none() } else { c.lists.list(&inferred) };
+  let root = c.types.add_root(RootRecord {
+    node: node,
+    check: check,
+    extended: extended,
+    is_distributive: c.types.is(check, TYPE_TYPE_PARAMETER),
+    infer_parameters: infer_list,
+    outer_parameters: outer,
+    alias: alias
+  });
+  let made = conditional_type(c, root, Mapper::none(), false, TypeAlias::none());
+  c.node_links.edit(node).set_resolved(made);
+  if !used.is_empty() && !is_in_distributive_context(c, node, Symbol::none()) {
+    c.cache.put(conditional_key(root, outer, TypeAlias::none(), false), made);
+  }
+  return made;
+}
+
+/// What a conditional type gives when its type parameters stand for what the mapper says.
+/// `is_for_constraint` also takes what could come out when the check fails only for now.
+pub fn conditional_type(
+  c: &mut Checker,
+  first_root: ConditionalRoot,
+  first_mapper: Mapper,
+  is_for_constraint: bool,
+  first_alias: TypeAlias
+) -> Type {
+  let mut number = first_root;
+  let mut mapper = first_mapper;
+  let mut alias = first_alias;
+  let mut extra = Vec<Type>::new();
+  let mut tail_calls = 0;
+  let mut result = Type::none();
+  while !result.exists() {
+    if tail_calls == MOST_TAIL_CALLS {
+      let node = c.current_node;
+      error(c, node, Message::Type_instantiation_is_excessively_deep_and_possibly_infinite);
+      return c.error_type;
+    }
+    let root = c.types.root(number);
+    let question = ask(c, root, mapper);
+    if question.answer == ANSWER_ERROR {
+      return c.error_type;
+    }
+    if question.answer == ANSWER_WILDCARD {
+      return c.wildcard_type;
+    }
+    let true_mapper = if question.combined.exists() { question.combined } else { mapper };
+    if question.answer == ANSWER_NO {
+      if could_be_true(c, question, is_for_constraint) {
+        let declared = type_from_node(c, c.tree.true_type(root.node));
+        extra.push(instantiate_type(c, declared, true_mapper));
+      }
+      let false_type = type_from_node(c, c.tree.false_type(root.node));
+      let next = next_after_false(c, root, false_type);
+      if next.exists() {
+        number = next;
+        continue;
+      }
+      let tail = tail_call(c, false_type, mapper);
+      if tail.root.exists() {
+        number = tail.root;
+        mapper = tail.mapper;
+        alias = TypeAlias::none();
+        tail_calls += if c.types.root(number).alias.exists() {
+          1
+        } else {
+          0
+        };
+        continue;
+      }
+      result = instantiate_type(c, false_type, mapper);
+    } else if question.answer == ANSWER_YES {
+      let true_type = type_from_node(c, c.tree.true_type(root.node));
+      let tail = tail_call(c, true_type, true_mapper);
+      if tail.root.exists() {
+        number = tail.root;
+        mapper = tail.mapper;
+        alias = TypeAlias::none();
+        tail_calls += if c.types.root(number).alias.exists() {
+          1
+        } else {
+          0
+        };
+        continue;
+      }
+      result = instantiate_type(c, true_type, true_mapper);
+    } else {
+      result = open_conditional(c, number, mapper, question.combined, alias);
+    }
+  }
+  if extra.is_empty() {
+    return result;
+  }
+  extra.push(result);
+  return union_type(c, &extra);
+}
+
+// A conditional type whose answer is not known yet.
+fn open_conditional(
+  c: &mut Checker,
+  number: ConditionalRoot,
+  mapper: Mapper,
+  combined: Mapper,
+  alias: TypeAlias
+) -> Type {
+  let root = c.types.root(number);
+  let check = instantiate_type(c, root.check, mapper);
+  let extended = instantiate_type(c, root.extended, mapper);
+  let made = c.types.add_conditional(number, check, extended, mapper, combined);
+  let name = if alias.exists() { alias } else { instantiate_alias(c, root.alias, mapper) };
+  c.types.set_alias(made, name);
+  return made;
+}
+
+const ANSWER_OPEN: i32 = 0;
+const ANSWER_YES: i32 = 1;
+const ANSWER_NO: i32 = 2;
+const ANSWER_ERROR: i32 = 3;
+const ANSWER_WILDCARD: i32 = 4;
+
+// Whether `check extends extended`.
+struct Answer {
+  answer: i32,
+  check: Type,
+  // What comes after `extends`, with what was found for `infer`.
+  extended: Type,
+  // The mapper with what was found for `infer`, or none.
+  combined: Mapper,
+}
+
+impl Copy for Answer {}
+
+fn ask(c: &mut Checker, root: RootRecord, mapper: Mapper) -> Answer {
+  let variable = actual_type_variable(c, root.check);
+  let check = instantiate_type(c, variable, mapper);
+  let extended = instantiate_type(c, root.extended, mapper);
+  let mut answer = Answer {
+    answer: ANSWER_OPEN,
+    check: check,
+    extended: extended,
+    combined: Mapper::none()
+  };
+  if check == c.error_type || extended == c.error_type {
+    answer.answer = ANSWER_ERROR;
+    return answer;
+  }
+  if check == c.wildcard_type || extended == c.wildcard_type {
+    answer.answer = ANSWER_WILDCARD;
+    return answer;
+  }
+  // `[T] extends [U]` is only open if an element is.
+  let has_tuples = are_simple_tuples(&c.tree, root.node);
+  let is_open = is_open_type(c, check, has_tuples);
+  if !c.lists.is_empty(root.infer_parameters) {
+    let context = new_inference(c, root.infer_parameters);
+    if mapper.exists() {
+      let not_fixing = not_fixing_mapper(c, context);
+      let combined = c.types.map_composite(not_fixing, mapper);
+      set_not_fixing_mapper(c, context, combined);
+    }
+    if !is_open {
+      infer_types(c, context, check, extended, PRIORITY_NO_CONSTRAINTS | PRIORITY_ALWAYS_STRICT);
+    }
+    let found = fixing_mapper(c, context);
+    answer.combined = if mapper.exists() { c.types.map_composite(found, mapper) } else { found };
+    answer.extended = instantiate_type(c, root.extended, answer.combined);
+  }
+  if is_open || is_open_type(c, answer.extended, has_tuples) {
+    return answer;
+  }
+  let takes_all = c.types.is(answer.extended, TYPE_ANY_OR_UNKNOWN);
+  if !takes_all {
+    let is_any = c.types.is(check, TYPE_ANY);
+    if is_any || !can_ever_fit(c, check, answer.extended) {
+      answer.answer = ANSWER_NO;
+      return answer;
+    }
+  }
+  let strict_check = restrictive_instance(c, check);
+  let strict_extended = restrictive_instance(c, answer.extended);
+  if takes_all || is_type_assignable_to(c, strict_check, strict_extended) {
+    answer.answer = ANSWER_YES;
+  }
+  return answer;
+}
+
+fn can_ever_fit(c: &mut Checker, source: Type, target: Type) -> bool {
+  let loose_source = permissive_instance(c, source);
+  let loose_target = permissive_instance(c, target);
+  return is_type_assignable_to(c, loose_source, loose_target);
+}
+
+// Although the check fails, the first branch can be possible: `any` is everything, and for a constraint
+// the type parameter can still stand for something smaller.
+fn could_be_true(c: &mut Checker, question: Answer, is_for_constraint: bool) -> bool {
+  if c.types.is(question.check, TYPE_ANY) {
+    return true;
+  }
+  if !is_for_constraint || c.types.is(question.extended, TYPE_NEVER) {
+    return false;
+  }
+  let loose_check = permissive_instance(c, question.check);
+  let loose_extended = permissive_instance(c, question.extended);
+  return some_type(
+    c,
+    loose_extended,
+    |k: &mut Checker, part: Type| is_type_assignable_to(k, part, loose_check)
+  );
+}
+
+fn are_simple_tuples(tree: &Tree, node: Node) -> bool {
+  let check = skip_type_parentheses(tree, tree.check_type(node));
+  let extended = skip_type_parentheses(tree, tree.extends_type(node));
+  return is_simple_tuple(tree, check) && is_simple_tuple(tree, extended) && tree.count(tree.elements(check)) == tree.count(tree.elements(extended));
+}
+
+/// The type inside of all parentheses.
+pub fn skip_type_parentheses(tree: &Tree, node: Node) -> Node {
+  let mut inner = node;
+  while tree.is(inner, SyntaxKind::ParenthesizedType) {
+    inner = tree.type_node(inner);
+  }
+  return inner;
+}
+
+fn is_simple_tuple(tree: &Tree, node: Node) -> bool {
+  if !tree.is(node, SyntaxKind::TupleType) || tree.count(tree.elements(node)) == 0 {
+    return false;
+  }
+  for element in tree.items(tree.elements(node)) {
+    let is_named = tree.is(element, SyntaxKind::NamedTupleMember);
+    let is_marked = tree.question_token(element).exists() || tree.dot_dot_dot_token(element).exists();
+    let is_special = tree.is(element, SyntaxKind::OptionalType) || tree.is(element, SyntaxKind::RestType);
+    if is_special || is_named && is_marked {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn is_open_type(c: &mut Checker, t: Type, has_tuples: bool) -> bool {
+  if is_generic_type(c, t) {
+    return true;
+  }
+  if !has_tuples || !is_tuple_type(c, t) {
+    return false;
+  }
+  let elements = element_types(c, t);
+  for i in 0..elements.len() {
+    if is_generic_type(c, elements[i]) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// When the false branch is a conditional type about the same type, it can go on without a new instance.
+fn next_after_false(c: &Checker, root: RootRecord, false_type: Type) -> ConditionalRoot {
+  if !c.types.is(false_type, TYPE_CONDITIONAL) {
+    return ConditionalRoot::none();
+  }
+  let number = c.types.conditional(false_type).root;
+  let next = c.types.root(number);
+  let is_next = c.tree.parent(next.node) == root.node;
+  let is_same = !next.is_distributive || next.check == root.check;
+  return if is_next && is_same { number } else { ConditionalRoot::none() };
+}
+
+struct TailCall {
+  root: ConditionalRoot,
+  mapper: Mapper,
+}
+
+impl Copy for TailCall {}
+
+// The root and mapper to go on with when a branch is another conditional type, so that a type can use
+// itself very often. It is not possible for a union, which needs one answer for each type.
+fn tail_call(c: &mut Checker, t: Type, mapper: Mapper) -> TailCall {
+  let mut call = TailCall {
+    root: ConditionalRoot::none(),
+    mapper: Mapper::none()
+  };
+  if !c.types.is(t, TYPE_CONDITIONAL) || !mapper.exists() {
+    return call;
+  }
+  let conditional = c.types.conditional(t);
+  let root = c.types.root(conditional.root);
+  if c.lists.is_empty(root.outer_parameters) {
+    return call;
+  }
+  let combined = c.types.map_composite(conditional.mapper, mapper);
+  let arguments = apply_to_all(c, combined, root.outer_parameters);
+  let next = type_mapper(c, root.outer_parameters, arguments);
+  if root.is_distributive {
+    let check = mapped_type(c, root.check, next);
+    if check != root.check && c.types.is(check, TYPE_UNION | TYPE_NEVER) {
+      return call;
+    }
+  }
+  call.root = conditional.root;
+  call.mapper = next;
+  return call;
+}
+
+// The branches of an open conditional type.
+
+pub fn true_type_of(c: &mut Checker, t: Type) -> Type {
+  let conditional = c.types.conditional(t);
+  if conditional.true_type.exists() {
+    return conditional.true_type;
+  }
+  let declared = type_from_node(c, c.tree.true_type(c.types.root(conditional.root).node));
+  let branch = instantiate_type(c, declared, conditional.mapper);
+  c.types.edit_conditional(t).true_type = branch;
+  return branch;
+}
+
+pub fn false_type_of(c: &mut Checker, t: Type) -> Type {
+  let conditional = c.types.conditional(t);
+  if conditional.false_type.exists() {
+    return conditional.false_type;
+  }
+  let declared = type_from_node(c, c.tree.false_type(c.types.root(conditional.root).node));
+  let branch = instantiate_type(c, declared, conditional.mapper);
+  c.types.edit_conditional(t).false_type = branch;
+  return branch;
+}
+
+/// The first branch with what was found for `infer`.
+pub fn inferred_true_type_of(c: &mut Checker, t: Type) -> Type {
+  let conditional = c.types.conditional(t);
+  if conditional.inferred_true_type.exists() {
+    return conditional.inferred_true_type;
+  }
+  let branch = if conditional.combined_mapper.exists() {
+    let declared = type_from_node(c, c.tree.true_type(c.types.root(conditional.root).node));
+    instantiate_type(c, declared, conditional.combined_mapper)
+  } else {
+    true_type_of(c, t)
+  };
+  c.types.edit_conditional(t).inferred_true_type = branch;
+  return branch;
+}
+
+// What is known about an open conditional type.
+
+/// The type that all values of a conditional type have.
+pub fn constraint_from_conditional_type(c: &mut Checker, t: Type) -> Type {
+  let distributive = distributive_constraint(c, t);
+  return if distributive.exists() { distributive } else { default_constraint(c, t) };
+}
+
+/// The union of both branches.
+pub fn default_constraint(c: &mut Checker, t: Type) -> Type {
+  let known = c.types.conditional(t).default_constraint;
+  if known.exists() {
+    return known;
+  }
+  let true_type = inferred_true_type_of(c, t);
+  let false_type = false_type_of(c, t);
+  let constraint = if c.types.is(true_type, TYPE_ANY) {
+    false_type
+  } else if c.types.is(false_type, TYPE_ANY) {
+    true_type
+  } else {
+    union_of_two(c, true_type, false_type)
+  };
+  c.types.edit_conditional(t).default_constraint = constraint;
+  return constraint;
+}
+
+/// What the conditional type gives for the constraint of the type that it checks, or none.
+pub fn distributive_constraint(c: &mut Checker, t: Type) -> Type {
+  let conditional = c.types.conditional(t);
+  if conditional.has_distributive_constraint {
+    return conditional.distributive_constraint;
+  }
+  let found = compute_distributive_constraint(c, t);
+  let record = c.types.edit_conditional(t);
+  record.has_distributive_constraint = true;
+  record.distributive_constraint = found;
+  return found;
+}
+
+fn compute_distributive_constraint(c: &mut Checker, t: Type) -> Type {
+  let conditional = c.types.conditional(t);
+  let root = c.types.root(conditional.root);
+  if !root.is_distributive || c.cache.get(key1(CACHED_RESTRICTIVE_INSTANCE, t)) == t {
+    return Type::none();
+  }
+  let mut constraint = simplified_type(c, conditional.check, false);
+  if constraint == conditional.check {
+    constraint = constraint_of_type(c, constraint);
+  }
+  if !constraint.exists() || constraint == conditional.check {
+    return Type::none();
+  }
+  let mapper = mapper_after(c, root.check, constraint, conditional.mapper);
+  let instance = instance_of_conditional(c, t, mapper, true, TypeAlias::none());
+  return if c.types.is(instance, TYPE_NEVER) { Type::none() } else { instance };
+}

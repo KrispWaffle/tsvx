@@ -1,0 +1,598 @@
+// Makes union types.
+//
+// A union has its types in a fixed order and each of them once. Types that say nothing new are left
+// out: `string | "a"` is `string`. Two unions with the same types are the same type, unless they
+// have names or were written in another way, which the messages show.
+import std::vec;
+import tsvx::binding::symbols;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::compare_types;
+import tsvx::checking::constraints;
+import tsvx::checking::derived_types;
+import tsvx::checking::each_type;
+import tsvx::checking::empty_types;
+import tsvx::checking::generic_types;
+import tsvx::checking::identifiers;
+import tsvx::checking::literals;
+import tsvx::checking::members;
+import tsvx::checking::properties;
+import tsvx::checking::relations;
+import tsvx::checking::symbol_types;
+import tsvx::checking::template_types;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::numbered;
+import tsvx::types::cache;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+
+/// Only leave out types that are there twice.
+pub const REDUCE_NOTHING : i32 = 0;
+/// Leave out literal types whose base type is there.
+pub const REDUCE_LITERALS : i32 = 1;
+/// Leave out all types that are subtypes of others.
+pub const REDUCE_SUBTYPES : i32 = 2;
+
+/// The union of the types.
+pub fn union_type(c: &mut Checker, types: &Vec<Type>) -> Type {
+  return union_with(c, types, REDUCE_LITERALS, TypeAlias::none(), Type::none());
+}
+
+/// `a | b`
+pub fn union_of_two(c: &mut Checker, a: Type, b: Type) -> Type {
+  return union_type(c, &both_types(a, b));
+}
+
+pub fn both_types(a: Type, b: Type) -> Vec<Type> {
+  let mut types = Vec<Type>::with_capacity(2);
+  types.push(a);
+  types.push(b);
+  return types;
+}
+
+/// A union with one of the `REDUCE_..` numbers. `alias` is its name, and `origin` a type that shows how
+/// it was written, or none.
+pub fn union_with(
+  c: &mut Checker,
+  types: &Vec<Type>,
+  reduction: i32,
+  alias: TypeAlias,
+  origin: Type
+) -> Type {
+  if types.is_empty() {
+    return c.never_type;
+  }
+  if types.len() == 1 {
+    return types[0];
+  }
+  let has_union = c.types.is(types[0], TYPE_UNION) || c.types.is(types[1], TYPE_UNION);
+  if types.len() > 2 || origin.exists() || !has_union {
+    return new_union(c, types, reduction, alias, origin);
+  }
+  let is_in_order = types[0].number() < types[1].number();
+  let first = if is_in_order { types[0] } else { types[1] };
+  let second = if is_in_order { types[1] } else { types[0] };
+  let key = key4(CACHED_UNION_OF_TWO, first, second, reduction, alias);
+  let known = c.cache.get(key);
+  if known.exists() {
+    return known;
+  }
+  let made = new_union(c, types, reduction, alias, origin);
+  c.cache.put(key, made);
+  return made;
+}
+
+fn new_union(
+  c: &mut Checker,
+  types: &Vec<Type>,
+  reduction: i32,
+  alias: TypeAlias,
+  origin: Type
+) -> Type {
+  let mut set = Vec<Type>::new();
+  let includes = collect_types(c, types, &mut set);
+  if reduction != REDUCE_NOTHING {
+    let whole = type_that_takes_all(c, includes);
+    if whole.exists() {
+      return whole;
+    }
+    if !reduce(c, &mut set, includes, reduction) {
+      return c.error_type;
+    }
+    if set.is_empty() {
+      return empty_union(c, includes);
+    }
+  }
+  let mut new_origin = origin;
+  if !origin.exists() && includes & TYPE_UNION != 0 {
+    let named = named_unions(c, types);
+    let rest = types_without_name(c, &set, &named);
+    if !alias.exists() && named.len() == 1 && rest.is_empty() {
+      return named[0];
+    }
+    new_origin = origin_of(c, &set, &named, rest);
+  }
+  let mut object_flags = OBJECT_NONE;
+  if includes & TYPE_NOT_PRIMITIVE_UNION == 0 {
+    object_flags |= OBJECT_PRIMITIVE_UNION;
+  }
+  if includes & TYPE_INTERSECTION != 0 {
+    object_flags |= OBJECT_CONTAINS_INTERSECTIONS;
+  }
+  return union_of_sorted(c, &set, object_flags, alias, new_origin);
+}
+
+/// Puts the types and those of unions among them into `set`, in order, and gives the flags of all.
+fn collect_types(c: &Checker, types: &Vec<Type>, set: &mut Vec<Type>) -> i32 {
+  let mut includes = 0;
+  for i in 0..types.len() {
+    let t = types[i];
+    if i > 0 && t == types[i - 1] {
+      continue;
+    }
+    if !c.types.is(t, TYPE_UNION) {
+      includes |= collect_type(c, t, set);
+      continue;
+    }
+    let union = c.types.union_of(t);
+    if c.types.alias(t).exists() || union.origin.exists() {
+      includes |= TYPE_UNION;
+    }
+    for j in 0..c.lists.count(union.types) {
+      includes |= collect_type(c, c.lists.at(union.types, j), set);
+    }
+  }
+  sort_types(c, set);
+  return includes;
+}
+
+fn collect_type(c: &Checker, t: Type, set: &mut Vec<Type>) -> i32 {
+  let flags = c.types.flags(t);
+  if flags & TYPE_NEVER != 0 {
+    return 0;
+  }
+  let mut includes = flags & TYPE_INCLUDES_MASK;
+  if flags & TYPE_INSTANTIABLE != 0 {
+    includes |= TYPE_INCLUDES_INSTANTIABLE;
+  }
+  if is_constrained_variable(c, t) {
+    includes |= TYPE_INCLUDES_CONSTRAINED_TYPE_VARIABLE;
+  }
+  if t == c.wildcard_type {
+    includes |= TYPE_INCLUDES_WILDCARD;
+  }
+  if is_error_type(c, t) {
+    includes |= TYPE_INCLUDES_ERROR;
+  }
+  if !c.strict_null_checks && flags & TYPE_NULLABLE != 0 {
+    if !c.types.has(t, OBJECT_CONTAINS_WIDENING_TYPE) {
+      includes |= TYPE_INCLUDES_NON_WIDENING_TYPE;
+    }
+    return includes;
+  }
+  set.push(t);
+  return includes;
+}
+
+/// `any` or `unknown`, if one of them is among the types.
+fn type_that_takes_all(c: &Checker, includes: i32) -> Type {
+  if includes & TYPE_ANY_OR_UNKNOWN == 0 {
+    return Type::none();
+  }
+  if includes & TYPE_ANY == 0 {
+    return c.unknown_type;
+  }
+  if includes & TYPE_INCLUDES_WILDCARD != 0 {
+    return c.wildcard_type;
+  }
+  return if includes & TYPE_INCLUDES_ERROR != 0 { c.error_type } else { c.any_type };
+}
+
+/// Leaves out the types that say nothing new. It gives false after an error, when there are too many.
+fn reduce(c: &mut Checker, set: &mut Vec<Type>, includes: i32, reduction: i32) -> bool {
+  if includes & TYPE_UNDEFINED != 0 && set.len() >= 2 && set[0] == c.undefined_type && set[1] == c.missing_type {
+    remove_at(set, 1);
+  }
+  let literal_like = TYPE_ENUM | TYPE_LITERAL | TYPE_UNIQUE_SYMBOL | TYPE_TEMPLATE_LITERAL | TYPE_STRING_MAPPING;
+  let has_empty_values = includes & TYPE_VOID != 0 && includes & TYPE_UNDEFINED != 0;
+  if includes & literal_like != 0 || has_empty_values {
+    remove_known_literals(c, set, includes, reduction == REDUCE_SUBTYPES);
+  }
+  if includes & TYPE_STRING_LITERAL != 0 && includes & (TYPE_TEMPLATE_LITERAL | TYPE_STRING_MAPPING) != 0 {
+    remove_matched_strings(c, set);
+  }
+  if includes & TYPE_INCLUDES_CONSTRAINED_TYPE_VARIABLE != 0 {
+    join_constrained_variables(c, set);
+  }
+  return reduction != REDUCE_SUBTYPES || remove_subtypes(c, set, includes & TYPE_OBJECT != 0);
+}
+
+/// What is left of a union of `null` and `undefined` when those are not checked, or `never`.
+fn empty_union(c: &Checker, includes: i32) -> Type {
+  let is_wide = includes & TYPE_INCLUDES_NON_WIDENING_TYPE == 0;
+  if includes & TYPE_NULL != 0 {
+    return if is_wide { c.null_widening_type } else { c.null_type };
+  }
+  if includes & TYPE_UNDEFINED != 0 {
+    return if is_wide { c.undefined_widening_type } else { c.undefined_type };
+  }
+  return c.never_type;
+}
+
+/// The unions among the types that have names, also those that other unions were made from.
+fn named_unions(c: &Checker, types: &Vec<Type>) -> Vec<Type> {
+  let mut named = Vec<Type>::new();
+  add_named_unions(c, types, &mut named);
+  return named;
+}
+
+fn add_named_unions(c: &Checker, types: &Vec<Type>, named: &mut Vec<Type>) -> void {
+  for t in types.iter() {
+    if !c.types.is(*t, TYPE_UNION) {
+      continue;
+    }
+    let origin = c.types.union_of(*t).origin;
+    let is_of_unions = origin.exists() && c.types.is(origin, TYPE_UNION);
+    if c.types.alias(*t).exists() || origin.exists() && !is_of_unions {
+      if index_of(named, *t) < 0 {
+        named.push(*t);
+      }
+    } else if is_of_unions {
+      add_named_unions(c, &c.lists.elements(c.types.types_of(origin)), named);
+    }
+  }
+}
+
+/// Takes the type at `index` out of a list.
+pub fn remove_at(types: &mut Vec<Type>, index: i32) -> void {
+  for i in index + 1..types.len() {
+    types[i - 1] = types[i];
+  }
+  types.truncate(types.len() - 1);
+}
+
+/// Where the type is among the others, or -1.
+pub fn index_of(types: &Vec<Type>, t: Type) -> i32 {
+  for i in 0..types.len() {
+    if types[i] == t {
+      return i;
+    }
+  }
+  return -1;
+}
+
+fn types_without_name(c: &Checker, set: &Vec<Type>, named: &Vec<Type>) -> Vec<Type> {
+  let mut rest = Vec<Type>::new();
+  for t in set.iter() {
+    let mut is_named = false;
+    for union in named.iter() {
+      is_named = is_named || c.lists.has(c.types.types_of(*union), *t);
+    }
+    if !is_named {
+      rest.push(*t);
+    }
+  }
+  return rest;
+}
+
+/// The union of the named unions and the other types, if that has each type once.
+fn origin_of(c: &mut Checker, set: &Vec<Type>, named: &Vec<Type>, rest: Vec<Type>) -> Type {
+  let mut count = rest.len();
+  for union in named.iter() {
+    count += c.lists.count(c.types.types_of(*union));
+  }
+  if count != set.len() {
+    return Type::none();
+  }
+  let mut parts = rest;
+  for union in named.iter() {
+    insert_type(c, &mut parts, *union);
+  }
+  let list = c.lists.list(&parts);
+  return c.types.add_union(TYPE_UNION, OBJECT_NONE, list);
+}
+
+/// The union of types that are in order already.
+pub fn union_of_sorted(
+  c: &mut Checker,
+  types: &Vec<Type>,
+  object_flags: i32,
+  alias: TypeAlias,
+  origin: Type
+) -> Type {
+  if types.is_empty() {
+    return c.never_type;
+  }
+  if types.len() == 1 {
+    return types[0];
+  }
+  let list = c.lists.list(types);
+  let key = union_key(c, list, alias, origin);
+  let known = c.cache.get(key);
+  if known.exists() {
+    return known;
+  }
+  let is_boolean = types.len() == 2 && c.types.is(types[0], TYPE_BOOLEAN_LITERAL) && c.types.is(types[1], TYPE_BOOLEAN_LITERAL);
+  let flags = if is_boolean { TYPE_UNION | TYPE_BOOLEAN } else { TYPE_UNION };
+  let from_parts = propagating_flags(c, types, TYPE_NULLABLE);
+  let made = c.types.add_union(flags, object_flags | from_parts, list);
+  let union = c.types.edit_union(made);
+  union.origin = origin;
+  c.types.set_alias(made, alias);
+  c.cache.put(key, made);
+  return made;
+}
+
+fn union_key(c: &Checker, list: TypeList, alias: TypeAlias, origin: Type) -> Key {
+  if !origin.exists() {
+    return key2(CACHED_UNION, list, alias);
+  }
+  if c.types.is(origin, TYPE_UNION) {
+    return key3(CACHED_UNION_OF_UNION, list, alias, c.types.types_of(origin));
+  }
+  if c.types.is(origin, TYPE_INTERSECTION) {
+    return key3(CACHED_UNION_OF_INTERSECTION, list, alias, c.types.types_of(origin));
+  }
+  return key3(CACHED_UNION_OF_KEYS, list, alias, c.types.index(origin).target);
+}
+
+/// What a type that is made of others has in common with them. It ignores those with a flag of
+/// `excluded`.
+pub fn propagating_flags(c: &Checker, types: &Vec<Type>, excluded: i32) -> i32 {
+  let mut flags = 0;
+  for t in types.iter() {
+    if !c.types.is(*t, excluded) {
+      flags |= c.types.object_flags(*t);
+    }
+  }
+  return flags & OBJECT_PROPAGATING_FLAGS;
+}
+
+/// The alias with these type arguments. Equal ones have the same number.
+pub fn alias_of(c: &mut Checker, symbol: Symbol, arguments: TypeList) -> TypeAlias {
+  if !symbol.exists() {
+    return TypeAlias::none();
+  }
+  let key = key2(CACHED_ALIAS, symbol, arguments);
+  let known = c.cache.number(key);
+  if known != 0 {
+    return TypeAlias::of_number(known);
+  }
+  let made = c.types.add_alias(symbol, arguments);
+  c.cache.put_number(key, made.number());
+  return made;
+}
+
+// Leaves out literal types whose base type is there, and fresh ones that are there as regular ones.
+fn remove_known_literals(
+  c: &Checker,
+  set: &mut Vec<Type>,
+  includes: i32,
+  is_void_wider: bool
+) -> void {
+  let string_like = TYPE_STRING_LITERAL | TYPE_TEMPLATE_LITERAL | TYPE_STRING_MAPPING;
+  let mut i = set.len() - 1;
+  while i >= 0 {
+    let t = set[i];
+    let flags = c.types.flags(t);
+    let is_known = flags & string_like != 0 && includes & TYPE_STRING != 0 || flags & TYPE_NUMBER_LITERAL != 0 && includes & TYPE_NUMBER != 0 || flags & TYPE_BIGINT_LITERAL != 0 && includes & TYPE_BIGINT != 0 || flags & TYPE_UNIQUE_SYMBOL != 0 && includes & TYPE_SYMBOL != 0 || is_void_wider && flags & TYPE_UNDEFINED != 0 && includes & TYPE_VOID != 0 || is_fresh(c, t) && has_type(c, set, c.types.literal(t).regular);
+    if is_known {
+      remove_at(set, i);
+    }
+    i -= 1;
+  }
+}
+
+// Leaves out `"ab"` when `a${string}` is there.
+fn remove_matched_strings(c: &mut Checker, set: &mut Vec<Type>) -> void {
+  let mut templates = Vec<Type>::new();
+  for t in set.iter() {
+    if is_pattern_type(c, *t) {
+      templates.push(*t);
+    }
+  }
+  let mut i = set.len() - 1;
+  while i >= 0 && !templates.is_empty() {
+    let t = set[i];
+    for template in templates.iter() {
+      if c.types.is(t, TYPE_STRING_LITERAL) && is_string_matched(c, t, *template) {
+        remove_at(set, i);
+        break;
+      }
+    }
+    i -= 1;
+  }
+}
+
+/// Whether a type is `T & C`, where `T` is a type parameter and `C` is part of its constraint.
+fn is_constrained_variable(c: &Checker, t: Type) -> bool {
+  return c.types.is(t, TYPE_INTERSECTION) && c.types.has(t, OBJECT_IS_CONSTRAINED_TYPE_VARIABLE);
+}
+
+/// The type parameter of `T & C` and the other part, whatever their order is.
+fn variable_and_part(c: &Checker, t: Type) -> (Type, Type) {
+  let list = c.types.types_of(t);
+  let first = c.lists.at(list, 0);
+  let second = c.lists.at(list, 1);
+  if c.types.is(first, TYPE_TYPE_VARIABLE) {
+    return (first, second);
+  }
+  return (second, first);
+}
+
+// Writes `T & A | T & B` as `T`, if the constraint of `T` is `A | B`.
+fn join_constrained_variables(c: &mut Checker, set: &mut Vec<Type>) -> void {
+  let mut variables = Vec<Type>::new();
+  for t in set.iter() {
+    if is_constrained_variable(c, *t) {
+      let (variable, _part) = variable_and_part(c, *t);
+      if index_of(&variables, variable) < 0 {
+        variables.push(variable);
+      }
+    }
+  }
+  for wanted in variables.iter() {
+    let mut parts = Vec<Type>::new();
+    for t in set.iter() {
+      if is_constrained_variable(c, *t) {
+        let (variable, part) = variable_and_part(c, *t);
+        if variable == *wanted {
+          insert_type(c, &mut parts, part);
+        }
+      }
+    }
+    let constraint = base_constraint_of(c, *wanted);
+    if !has_all_types(c, &parts, constraint) {
+      continue;
+    }
+    let mut i = set.len() - 1;
+    while i >= 0 {
+      if is_constrained_variable(c, set[i]) {
+        let (variable, _part) = variable_and_part(c, set[i]);
+        if variable == *wanted {
+          remove_at(set, i);
+        }
+      }
+      i -= 1;
+    }
+    insert_type(c, set, *wanted);
+  }
+}
+
+fn has_all_types(c: &Checker, types: &Vec<Type>, union: Type) -> bool {
+  for part in parts_of(c, union).iter() {
+    if !has_type(c, types, *part) {
+      return false;
+    }
+  }
+  return true;
+}
+
+const MOST_COMPARISONS : i32 = 100000;
+
+// Leaves out all types that are subtypes of others.
+fn remove_subtypes(c: &mut Checker, set: &mut Vec<Type>, has_objects: bool) -> bool {
+  if set.len() < 2 {
+    return true;
+  }
+  let key = key1(CACHED_WITHOUT_SUBTYPES, c.lists.list(set));
+  let known = c.cache.number(key);
+  if known != 0 {
+    set.clear();
+    for t in c.lists.elements(TypeList::of_number(known)).iter() {
+      set.push(*t);
+    }
+    return true;
+  }
+  let mut has_empty = false;
+  if has_objects {
+    for t in set.iter() {
+      has_empty = has_empty || is_object_without_members(c, *t);
+    }
+  }
+  let length = set.len();
+  let mut count = 0;
+  let mut i = length - 1;
+  while i >= 0 {
+    let source = set[i];
+    if has_empty || c.types.is(source, TYPE_STRUCTURED_OR_INSTANTIABLE) {
+      if has_union_constraint(c, source) {
+        if is_subtype_of_rest(c, set, source) {
+          remove_at(set, i);
+        }
+        i -= 1;
+        continue;
+      }
+      let property = key_property(c, source);
+      let mut j = 0;
+      while j < set.len() {
+        let target = set[j];
+        j += 1;
+        if target == source {
+          continue;
+        }
+        if count == MOST_COMPARISONS && count / (length - i) * length > 1000000 {
+          let node = c.current_node;
+          error(c, node, Message::Expression_produces_a_union_type_that_is_too_complex_to_represent);
+          return false;
+        }
+        count += 1;
+        if can_leave_out(c, source, target, property) {
+          remove_at(set, i);
+          break;
+        }
+      }
+    }
+    i -= 1;
+  }
+  let list = c.lists.list(set);
+  c.cache.put_number(key, list.number());
+  return true;
+}
+
+fn is_object_without_members(c: &mut Checker, t: Type) -> bool {
+  if !c.types.is(t, TYPE_OBJECT) || is_generic_mapped_type(c, t) {
+    return false;
+  }
+  resolve_members(c, t);
+  return is_empty_resolved(c, t);
+}
+
+fn has_union_constraint(c: &mut Checker, t: Type) -> bool {
+  if !c.types.is(t, TYPE_TYPE_PARAMETER) {
+    return false;
+  }
+  let constraint = base_constraint_or_type(c, t);
+  return c.types.is(constraint, TYPE_UNION);
+}
+
+fn is_subtype_of_rest(c: &mut Checker, set: &Vec<Type>, source: Type) -> bool {
+  let mut others = Vec<Type>::new();
+  for t in set.iter() {
+    others.push(if *t == source { c.never_type } else { *t });
+  }
+  let rest = union_type(c, &others);
+  return is_type_strict_subtype_of(c, source, rest);
+}
+
+/// A property whose type has only one value. Objects with another value there cannot be related.
+fn key_property(c: &mut Checker, t: Type) -> Symbol {
+  if c.types.is(t, TYPE_OBJECT | TYPE_INTERSECTION | TYPE_INSTANTIABLE_NON_PRIMITIVE) {
+    let properties = properties_of_type(c, t);
+    for i in 0..c.symbol_lists.count(properties) {
+      let property = c.symbol_lists.at(properties, i);
+      let its_type = type_of_symbol(c, property);
+      if is_unit_type(c, its_type) {
+        return property;
+      }
+    }
+  }
+  return Symbol::none();
+}
+
+fn can_leave_out(c: &mut Checker, source: Type, target: Type, property: Symbol) -> bool {
+  let object_like = TYPE_OBJECT | TYPE_INTERSECTION | TYPE_INSTANTIABLE_NON_PRIMITIVE;
+  if property.exists() && c.types.is(target, object_like) {
+    let name = c.symbols.name(property);
+    let other = type_of_property(c, target, name);
+    if other.exists() && is_unit_type(c, other) {
+      let own = type_of_symbol(c, property);
+      if regular_type(c, other) != regular_type(c, own) {
+        return false;
+      }
+    }
+  }
+  let is_plain_empty = source == c.empty_object_type || source == c.unknown_empty_object_type;
+  if is_plain_empty && c.types.symbol(target).exists() && is_empty_anonymous(c, target) {
+    return false;
+  }
+  if !is_type_strict_subtype_of(c, source, target) {
+    return false;
+  }
+  return !is_class_like(c, source) || !is_class_like(c, target) || is_derived_from(c, source, target);
+}
+
+fn is_class_like(c: &Checker, t: Type) -> bool {
+  let target = if c.types.is_object(t, OBJECT_REFERENCE) { c.types.target(t) } else { t };
+  return c.types.is_object(target, OBJECT_CLASS);
+}

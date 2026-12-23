@@ -1,0 +1,332 @@
+// Instances of types that have a declaration: type literals, functions, mapped and conditional types.
+//
+// The type of a declaration can use the type parameters of all code around it. An instance is made for
+// those that the declaration really uses, so `{ a: T }` in a function `f<T, U>` is not made again for
+// each `U`.
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::checker;
+import tsvx::checking::conditional_types;
+import tsvx::checking::constraints;
+import tsvx::checking::each_type;
+import tsvx::checking::entity_names;
+import tsvx::checking::identifiers;
+import tsvx::checking::instantiate;
+import tsvx::checking::mapped_instances;
+import tsvx::checking::mapped_types;
+import tsvx::checking::mappers;
+import tsvx::checking::outer_parameters;
+import tsvx::checking::reduced_types;
+import tsvx::checking::type_names;
+import tsvx::checking::type_references;
+import tsvx::checking::unions;
+import tsvx::syntax::kind;
+import tsvx::syntax::known_names;
+import tsvx::syntax::tree;
+import tsvx::types::cache;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+
+/// The instance of a type that has a declaration.
+pub fn instance_of_declared(c: &mut Checker, t: Type, mapper: Mapper, alias: TypeAlias) -> Type {
+  let shape = c.types.shape(t);
+  let is_reference = c.types.has(t, OBJECT_REFERENCE);
+  let is_single = c.types.has(t, OBJECT_SINGLE_SIGNATURE_TYPE);
+  let has_own_node = is_reference || c.types.has(t, OBJECT_INSTANTIATION_EXPRESSION_TYPE);
+  let node = if has_own_node { shape.node } else { c.symbols.first_declaration(c.types.symbol(t)) };
+  let target = if is_reference {
+    c.node_links.get(node).resolved
+  } else if c.types.has(t, OBJECT_INSTANTIATED) {
+    shape.target
+  } else {
+    t
+  };
+  let parameters = used_outer_parameters(c, t, target, node, has_own_node);
+  if c.lists.is_empty(parameters) {
+    return t;
+  }
+  let mut arguments = Vec<Type>::new();
+  for i in 0..c.lists.count(parameters) {
+    let parameter = c.lists.at(parameters, i);
+    arguments.push(mapped_type_twice(c, parameter, shape.mapper, mapper));
+  }
+  let list = c.lists.list(&arguments);
+  let name = alias_or_instance(c, alias, t, mapper);
+  let key = instance_key(target, list, name, is_single);
+  let known = c.cache.get(key);
+  if known.exists() {
+    return known;
+  }
+  let is_same = list == parameters && !is_single && name == c.types.alias(target);
+  if is_same && !is_in_distributive_context(c, node, Symbol::none()) {
+    c.cache.put(key, target);
+    return target;
+  }
+  let mut combined = type_mapper(c, parameters, list);
+  if c.types.has(target, OBJECT_SINGLE_SIGNATURE_TYPE) {
+    combined = c.types.map_composite(combined, mapper);
+  }
+  let instance = if is_reference {
+    deferred_reference(c, shape.target, node, combined, name)
+  } else if c.types.has(target, OBJECT_MAPPED) {
+    instance_of_mapped(c, target, parameters, combined, name)
+  } else {
+    anonymous_instance(c, target, combined, name)
+  };
+  c.cache.put(key, instance);
+  note_variables_of_instance(c, instance, list);
+  return instance;
+}
+
+/// The key of an instance of `target`.
+pub fn instance_key(target: Type, arguments: TypeList, alias: TypeAlias, is_single: bool) -> Key {
+  let kind = if is_single { CACHED_SINGLE_INSTANCE } else { CACHED_INSTANCE };
+  return key3(kind, target, arguments, alias);
+}
+
+// An instance has type parameters when its type arguments have some.
+fn note_variables_of_instance(c: &mut Checker, instance: Type, arguments: TypeList) -> void {
+  let has_flags = c.types.is(instance, TYPE_OBJECT_FLAGS_TYPE);
+  if !has_flags || c.types.has(instance, OBJECT_COULD_CONTAIN_TYPE_VARIABLES_COMPUTED) {
+    return;
+  }
+  let answer = any_has_type_variables(c, arguments);
+  if c.types.has(instance, OBJECT_COULD_CONTAIN_TYPE_VARIABLES_COMPUTED) {
+    return;
+  }
+  let is_made_here = c.types.has(instance, OBJECT_MAPPED | OBJECT_ANONYMOUS | OBJECT_REFERENCE);
+  if is_made_here || !answer {
+    note_type_variables(c, instance, answer);
+  }
+}
+
+// The type parameters of the code around `node` that are used in it.
+fn used_outer_parameters(
+  c: &mut Checker,
+  t: Type,
+  target: Type,
+  node: Node,
+  has_own_node: bool
+) -> TypeList {
+  let links = c.node_links.get(node);
+  if links.has_outer_parameters {
+    return links.outer_parameters;
+  }
+  let all = outer_type_parameters(c, node, true);
+  let mut used = Vec<Type>::new();
+  let symbol = c.types.symbol(target);
+  let is_named = !c.lists.is_empty(c.types.alias_arguments(c.types.alias(target)));
+  let is_small = c.symbols.has_flag(symbol, SYMBOL_METHOD | SYMBOL_TYPE_LITERAL);
+  let nodes = c.symbols.all_declarations(c.types.symbol(t));
+  for i in 0..all.len() {
+    let mut is_used = is_named || !has_own_node && !is_small;
+    if !is_used && has_own_node {
+      is_used = can_be_used_in(c, all[i], node);
+    } else if !is_used {
+      for j in 0..nodes.len() {
+        is_used = is_used || can_be_used_in(c, all[i], nodes[j]);
+      }
+    }
+    if is_used {
+      used.push(all[i]);
+    }
+  }
+  let list = c.lists.list(&used);
+  c.node_links.edit(node).set_outer_parameters(list);
+  return list;
+}
+
+/// Whether the type in `node` can depend on a type parameter.
+pub fn can_be_used_in(c: &mut Checker, parameter: Type, node: Node) -> bool {
+  let symbol = c.types.symbol(parameter);
+  if !symbol.exists() || c.symbols.has_many_declarations(symbol) {
+    return true;
+  }
+  let container = c.tree.parent(c.symbols.first_declaration(symbol));
+  let mut current = node;
+  while current != container {
+    if !current.exists() || c.tree.is(current, SyntaxKind::Block) {
+      return true;
+    }
+    if c.tree.is(current, SyntaxKind::ConditionalType) {
+      let extended = c.tree.extends_type(current);
+      if uses_parameter(c, parameter, extended) {
+        return true;
+      }
+    }
+    current = c.tree.parent(current);
+  }
+  return uses_parameter(c, parameter, node);
+}
+
+fn uses_parameter(c: &mut Checker, parameter: Type, node: Node) -> bool {
+  let is_this = c.types.parameter(parameter).is_this;
+  let kind = c.tree.kind(node);
+  if kind == SyntaxKind::ThisType {
+    return is_this;
+  }
+  if kind == SyntaxKind::TypeReference && !is_this && c.tree.count(c.tree.type_arguments(node)) == 0 {
+    if symbol_of_type_reference(c, node) == c.types.symbol(parameter) {
+      return true;
+    }
+  }
+  if kind == SyntaxKind::TypeQuery {
+    return query_uses_parameter(c, parameter, node);
+  }
+  if kind == SyntaxKind::MethodDeclaration || kind == SyntaxKind::MethodSignature {
+    let result = c.tree.type_node(node);
+    if !result.exists() && c.tree.body(node).exists() {
+      return true;
+    }
+    return any_uses_parameter(c, parameter, c.tree.type_parameters(node)) || any_uses_parameter(c, parameter, c.tree.parameters(node)) || result.exists() && uses_parameter(c, parameter, result);
+  }
+  let mut walk = c.tree.walk(node);
+  let mut child = c.tree.next_child(&mut walk);
+  while child.exists() {
+    if uses_parameter(c, parameter, child) {
+      return true;
+    }
+    child = c.tree.next_child(&mut walk);
+  }
+  return false;
+}
+
+fn any_uses_parameter(c: &mut Checker, parameter: Type, list: NodeList) -> bool {
+  for i in 0..c.tree.count(list) {
+    let node = c.tree.item(list, i);
+    if uses_parameter(c, parameter, node) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// `typeof a` depends on a type parameter when `a` is declared where that can be used.
+fn query_uses_parameter(c: &mut Checker, parameter: Type, node: Node) -> bool {
+  let name = first_name(&c.tree, c.tree.expr_name(node));
+  if is_this_name(&c.tree, name) {
+    return true;
+  }
+  let symbol = symbol_of_identifier(c, name);
+  let declaration = c.symbols.first_declaration(c.types.symbol(parameter));
+  let mut scope = Node::none();
+  if c.tree.is(declaration, SyntaxKind::TypeParameter) {
+    scope = c.tree.parent(declaration);
+  } else if c.types.parameter(parameter).is_this {
+    scope = declaration;
+  }
+  if !scope.exists() {
+    return true;
+  }
+  for place in c.symbols.declarations(symbol) {
+    if is_inside(&c.tree, place, scope) {
+      return true;
+    }
+  }
+  return any_uses_parameter(c, parameter, c.tree.type_arguments(node));
+}
+
+/// Whether the node is `this`, also where it is written like a name.
+pub fn is_this_name(tree: &Tree, node: Node) -> bool {
+  let is_word = tree.is(node, SyntaxKind::Identifier) && tree.text(node).is(NAME_THIS);
+  return is_word || tree.is(node, SyntaxKind::ThisKeyword);
+}
+
+/// An instance of an anonymous or mapped type. Its members are only found when they are asked for.
+pub fn anonymous_instance(c: &mut Checker, t: Type, mapper: Mapper, alias: TypeAlias) -> Type {
+  let known = OBJECT_COULD_CONTAIN_TYPE_VARIABLES_COMPUTED | OBJECT_COULD_CONTAIN_TYPE_VARIABLES
+  | OBJECT_MEMBERS_RESOLVED;
+  let flags = c.types.object_flags(t) & !known | OBJECT_INSTANTIATED;
+  let made = c.types.add_object(flags, c.types.symbol(t));
+  let mut own_mapper = mapper;
+  if flags & OBJECT_MAPPED != 0 {
+    let old = parameter_of_mapped_type(c, t);
+    let fresh = clone_type_parameter(c, old);
+    let one = c.types.map_one(old, fresh);
+    own_mapper = c.types.map_composite(one, mapper);
+    let parameter = c.types.edit_parameter(fresh);
+    parameter.mapper = own_mapper;
+    let declaration = c.types.mapped(t).declaration;
+    let record = c.types.edit_mapped(made);
+    record.declaration = declaration;
+    record.type_parameter = fresh;
+  } else if flags & OBJECT_INSTANTIATION_EXPRESSION_TYPE != 0 {
+    let node = c.types.shape(t).node;
+    c.types.edit_shape(made).node = node;
+  }
+  let name = alias_or_instance(c, alias, t, own_mapper);
+  c.types.set_alias(made, name);
+  let arguments = c.lists.elements(c.types.alias_arguments(name));
+  c.types.add_object_flags(made, propagating_flags(c, &arguments, TYPE_NONE));
+  let shape = c.types.edit_shape(made);
+  shape.target = t;
+  shape.mapper = own_mapper;
+  return made;
+}
+
+/// A new type parameter for an instance of what has the old one.
+pub fn clone_type_parameter(c: &mut Checker, t: Type) -> Type {
+  let made = c.types.add_type_parameter(c.types.symbol(t));
+  c.types.edit_parameter(made).target = t;
+  return made;
+}
+
+/// The instance of a conditional type. `T extends U ? X : Y` is done for each type of a union that `T`
+/// stands for.
+pub fn instance_of_conditional(
+  c: &mut Checker,
+  t: Type,
+  mapper: Mapper,
+  is_for_constraint: bool,
+  alias: TypeAlias
+) -> Type {
+  let number = c.types.conditional(t).root;
+  let root = c.types.root(number);
+  if c.lists.is_empty(root.outer_parameters) {
+    return t;
+  }
+  let arguments = apply_to_all(c, mapper, root.outer_parameters);
+  let key = conditional_key(number, arguments, alias, is_for_constraint);
+  let known = c.cache.get(key);
+  if known.exists() {
+    return known;
+  }
+  let fresh = type_mapper(c, root.outer_parameters, arguments);
+  let mut parts = root.check;
+  if root.is_distributive {
+    let checked = mapped_type(c, root.check, fresh);
+    parts = reduced_type(c, checked);
+  }
+  let instance = if parts != root.check && c.types.is(parts, TYPE_UNION | TYPE_NEVER) {
+    let check = root.check;
+    map_type_as(
+      c,
+      parts,
+      |k: &mut Checker, part: Type| {
+        let own = mapper_after(k, check, part, fresh);
+        return conditional_type(k, number, own, is_for_constraint, TypeAlias::none());
+      },
+      alias
+    )
+  } else {
+    conditional_type(c, number, fresh, is_for_constraint, alias)
+  };
+  c.cache.put(key, instance);
+  return instance;
+}
+
+/// The key of an instance of a conditional type.
+pub fn conditional_key(
+  root: ConditionalRoot,
+  arguments: TypeList,
+  alias: TypeAlias,
+  is_for_constraint: bool
+) -> Key {
+  let kind = if is_for_constraint {
+    CACHED_CONDITIONAL_CONSTRAINT
+  } else {
+    CACHED_CONDITIONAL_INSTANCE
+  };
+  return key3(kind, root, arguments, alias);
+}

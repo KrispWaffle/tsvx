@@ -1,0 +1,269 @@
+// Instances of signatures: the same parameters and result with other types for the type parameters.
+import std::vec;
+import tsvx::binding::symbols;
+import tsvx::checking::checker;
+import tsvx::checking::constraints;
+import tsvx::checking::instances;
+import tsvx::checking::instantiate;
+import tsvx::checking::mappers;
+import tsvx::checking::members;
+import tsvx::checking::signatures;
+import tsvx::checking::symbol_instances;
+import tsvx::checking::type_references;
+import tsvx::syntax::kind;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::numbered;
+import tsvx::types::cache;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+import tsvx::types::types;
+
+/// The signature with what the mapper says for the type variables in it. Its own type parameters get new
+/// ones in their place.
+pub fn instantiate_signature(c: &mut Checker, signature: Signature, mapper: Mapper) -> Signature {
+  return instantiate_signature_with(c, signature, mapper, mapper == c.permissive_mapper);
+}
+
+/// The same. With `erases` the result has no type parameters: the mapper says what they are.
+pub fn instantiate_signature_with(
+  c: &mut Checker,
+  signature: Signature,
+  mapper: Mapper,
+  erases: bool
+) -> Signature {
+  let old = c.types.signature(signature);
+  let mut own_mapper = mapper;
+  let mut fresh = Vec<Type>::new();
+  if !erases && !c.lists.is_empty(old.type_parameters) {
+    for parameter in c.lists.elements(old.type_parameters) {
+      fresh.push(clone_type_parameter(c, parameter));
+    }
+    let renamed = type_mapper(c, old.type_parameters, c.lists.list(&fresh));
+    own_mapper = combined_mapper(c, renamed, mapper);
+    for i in 0..fresh.len() {
+      c.types.edit_parameter(fresh[i]).mapper = own_mapper;
+    }
+  }
+  let mut made = no_signature();
+  made.flags = old.flags & SIGNATURE_PROPAGATING_FLAGS;
+  made.min_count = old.min_count;
+  made.declaration = old.declaration;
+  made.type_parameters = parameter_list(c, &fresh);
+  made.this_parameter = instantiate_symbol(c, old.this_parameter, own_mapper);
+  made.parameters = instantiate_symbols(c, old.parameters, own_mapper);
+  made.target = signature;
+  made.mapper = own_mapper;
+  return c.types.add_signature(made);
+}
+
+/// Instances of all signatures of a list.
+pub fn instantiate_signatures(
+  c: &mut Checker,
+  list: SignatureList,
+  mapper: Mapper
+) -> SignatureList {
+  if c.signature_lists.is_empty(list) {
+    return list;
+  }
+  let mut made = Vec<Signature>::new();
+  for signature in c.signature_lists.elements(list) {
+    made.push(instantiate_signature(c, signature, mapper));
+  }
+  return c.signature_lists.list(&made);
+}
+
+/// A copy of a signature whose parts can be changed.
+pub fn clone_signature(c: &mut Checker, signature: Signature) -> Signature {
+  let old = c.types.signature(signature);
+  let mut made = no_signature();
+  made.flags = old.flags & SIGNATURE_PROPAGATING_FLAGS;
+  made.min_count = old.min_count;
+  made.declaration = old.declaration;
+  made.type_parameters = old.type_parameters;
+  made.this_parameter = old.this_parameter;
+  made.parameters = old.parameters;
+  made.target = old.target;
+  made.mapper = old.mapper;
+  made.composite = old.composite;
+  made.is_of_union = old.is_of_union;
+  return c.types.add_signature(made);
+}
+
+/// The type parameters of a signature.
+pub fn type_parameters_of(c: &Checker, signature: Signature) -> Vec<Type> {
+  return c.lists.elements(c.types.signature(signature).type_parameters);
+}
+
+pub fn is_generic_signature(c: &Checker, signature: Signature) -> bool {
+  return !c.lists.is_empty(c.types.signature(signature).type_parameters);
+}
+
+/// The signature for a call with these type arguments. Those that are missing get their defaults.
+pub fn signature_with_arguments(
+  c: &mut Checker,
+  signature: Signature,
+  arguments: &Vec<Type>,
+  is_javascript: bool
+) -> Signature {
+  let parameters = type_parameters_of(c, signature);
+  let all = fill_type_arguments(c, arguments, &parameters, is_javascript);
+  let list = c.lists.list(&all);
+  let key = key2(CACHED_SIGNATURE_INSTANCE, signature, list);
+  if c.cache.has(key) {
+    return Signature::of_number(c.cache.number(key));
+  }
+  let mapper = mapper_for_arguments(c, signature, list);
+  let made = instantiate_signature_with(c, signature, mapper, true);
+  c.cache.put_number(key, made.number());
+  return made;
+}
+
+/// The same for a call of a generic function that gives a generic function: that one gets the type
+/// parameters that the inference could not find types for.
+pub fn signature_with_inferred(
+  c: &mut Checker,
+  signature: Signature,
+  arguments: &Vec<Type>,
+  is_javascript: bool,
+  inferred: TypeList
+) -> Signature {
+  let made = signature_with_arguments(c, signature, arguments, is_javascript);
+  if c.lists.is_empty(inferred) {
+    return made;
+  }
+  let result = return_type_of(c, made);
+  let returned = single_call_or_construct_signature(c, result);
+  if !returned.exists() {
+    return made;
+  }
+  let generic = clone_signature(c, returned);
+  let own = c.types.edit_signature(generic);
+  own.type_parameters = inferred;
+  let t = type_of_signature(c, generic);
+  let mapper = c.types.signature(made).mapper;
+  let shape = c.types.edit_shape(t);
+  shape.mapper = mapper;
+  let changed = clone_signature(c, made);
+  let joined = c.types.edit_signature(changed);
+  joined.return_type = t;
+  return changed;
+}
+
+/// An instance for the constructors of a class, which are changed afterwards and so never shared.
+pub fn own_signature_with_arguments(
+  c: &mut Checker,
+  signature: Signature,
+  arguments: &Vec<Type>
+) -> Signature {
+  let list = c.lists.list(arguments);
+  let mapper = mapper_for_arguments(c, signature, list);
+  return instantiate_signature_with(c, signature, mapper, true);
+}
+
+/// The mapper that puts type arguments in the place of the type parameters of a signature.
+pub fn mapper_for_arguments(c: &mut Checker, signature: Signature, arguments: TypeList) -> Mapper {
+  // The parameters of an instance have constraints and defaults that must be seen through its mapper.
+  let mut parameters = Vec<Type>::new();
+  for parameter in type_parameters_of(c, signature) {
+    let mapper = c.types.parameter(parameter).mapper;
+    parameters.push(if mapper.exists() {
+      instantiate_type(c, parameter, mapper)
+    } else {
+      parameter
+    });
+  }
+  let sources = c.lists.list(&parameters);
+  return type_mapper(c, sources, arguments);
+}
+
+/// The signature with `any` for each of its type parameters.
+pub fn erased_signature(c: &mut Checker, signature: Signature) -> Signature {
+  if !is_generic_signature(c, signature) {
+    return signature;
+  }
+  let key = key1(CACHED_ERASED_SIGNATURE, signature);
+  if c.cache.has(key) {
+    return Signature::of_number(c.cache.number(key));
+  }
+  let mapper = c.types.map_all_to(c.types.signature(signature).type_parameters, c.any_type);
+  let made = instantiate_signature_with(c, signature, mapper, true);
+  c.cache.put_number(key, made.number());
+  return made;
+}
+
+/// The signature with the type parameters that were written, and not copies of them. Two instances of one
+/// generic signature that say the same become equal in this way.
+pub fn canonical_signature(c: &mut Checker, signature: Signature) -> Signature {
+  if !is_generic_signature(c, signature) {
+    return signature;
+  }
+  let key = key1(CACHED_CANONICAL_SIGNATURE, signature);
+  if c.cache.has(key) {
+    return Signature::of_number(c.cache.number(key));
+  }
+  let mut arguments = type_parameters_of(c, signature);
+  for i in 0..arguments.len() {
+    let target = c.types.parameter(arguments[i]).target;
+    if target.exists() && !constraint_of_type_parameter(c, target).exists() {
+      arguments[i] = target;
+    }
+  }
+  let is_javascript = c.tree.has_flag(c.types.signature(signature).declaration, NODE_JAVASCRIPT_FILE);
+  let made = signature_with_arguments(c, signature, &arguments, is_javascript);
+  c.cache.put_number(key, made.number());
+  return made;
+}
+
+/// The signature with the constraint of each of its type parameters in its place.
+pub fn base_signature(c: &mut Checker, signature: Signature) -> Signature {
+  if !is_generic_signature(c, signature) {
+    return signature;
+  }
+  let key = key1(CACHED_BASE_SIGNATURE, signature);
+  if c.cache.has(key) {
+    return Signature::of_number(c.cache.number(key));
+  }
+  let list = c.types.signature(signature).type_parameters;
+  let mut constraints = Vec<Type>::new();
+  for parameter in type_parameters_of(c, signature) {
+    let constraint = constraint_of_type_parameter(c, parameter);
+    constraints.push(if constraint.exists() { constraint } else { c.unknown_type });
+  }
+  // A constraint can be about the next parameter, whose constraint is about the one after it.
+  let bases = c.lists.list(&constraints);
+  let mapper = type_mapper(c, list, bases);
+  let mut found = list;
+  for _ in 0..constraints.len() {
+    found = instantiate_types(c, found, mapper);
+  }
+  let to_any = c.types.map_all_to(list, c.any_type);
+  found = instantiate_types(c, found, to_any);
+  let final_mapper = type_mapper(c, list, found);
+  let made = instantiate_signature_with(c, signature, final_mapper, true);
+  c.cache.put_number(key, made.number());
+  return made;
+}
+
+/// The type of a function that only has this signature.
+pub fn type_of_signature(c: &mut Checker, signature: Signature) -> Type {
+  let record = c.types.signature(signature);
+  if record.isolated_type.exists() {
+    return record.isolated_type;
+  }
+  let node = record.declaration;
+  let kind = c.tree.kind(node);
+  let is_construct = !node.exists() || kind == SyntaxKind::Constructor || kind == SyntaxKind::ConstructSignature || kind == SyntaxKind::ConstructorType;
+  let symbol = c.nodes.symbol(node);
+  let t = c.types.add_object(OBJECT_ANONYMOUS | OBJECT_SINGLE_SIGNATURE_TYPE, symbol);
+  let one = c.signature_lists.one(signature);
+  let mut members = only_properties(Scope::none());
+  if is_construct {
+    members.constructs = one;
+  } else {
+    members.calls = one;
+  }
+  set_members(c, t, members);
+  c.types.edit_signature(signature).isolated_type = t;
+  return t;
+}

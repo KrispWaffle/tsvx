@@ -1,0 +1,201 @@
+// Index signatures: `[key: string]: T`.
+import std::vec;
+import tsvx::checking::checker;
+import tsvx::checking::generic_types;
+import tsvx::checking::instantiate;
+import tsvx::checking::intersections;
+import tsvx::checking::literals;
+import tsvx::checking::members;
+import tsvx::checking::properties;
+import tsvx::checking::reduced_types;
+import tsvx::checking::relations;
+import tsvx::checking::template_types;
+import tsvx::checking::unions;
+import tsvx::syntax::tree;
+import tsvx::text::names;
+import tsvx::text::number;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+
+/// The index signatures of a type.
+pub fn infos_of_type(c: &mut Checker, t: Type) -> IndexInfoList {
+  let object = reduced_apparent_type(c, t);
+  if !c.types.is(object, TYPE_STRUCTURED_TYPE) {
+    return IndexInfoList::none();
+  }
+  resolve_members(c, object);
+  return c.types.shape(object).infos;
+}
+
+/// The index signature with exactly this type of keys, or none.
+pub fn info_of_type(c: &mut Checker, t: Type, key: Type) -> IndexInfo {
+  let infos = infos_of_type(c, t);
+  return info_with_key(c, infos, key);
+}
+
+pub fn info_with_key(c: &Checker, infos: IndexInfoList, key: Type) -> IndexInfo {
+  for i in 0..c.info_lists.count(infos) {
+    let info = c.info_lists.at(infos, i);
+    if c.types.info(info).key == key {
+      return info;
+    }
+  }
+  return IndexInfo::none();
+}
+
+/// The type of what the index signature with this type of keys gives, or none.
+pub fn type_of_index(c: &mut Checker, t: Type, key: Type) -> Type {
+  let info = info_of_type(c, t, key);
+  return if info.exists() { c.types.info(info).value } else { Type::none() };
+}
+
+/// The index signature that a key of this type can use, or none.
+pub fn info_for_key(c: &mut Checker, t: Type, key: Type) -> IndexInfo {
+  let infos = infos_of_type(c, t);
+  return info_in_list(c, infos, key);
+}
+
+/// The index signature that a property with this name can use, or none.
+pub fn info_for_name(c: &mut Checker, t: Type, name: Name) -> IndexInfo {
+  let infos = infos_of_type(c, t);
+  if c.info_lists.is_empty(infos) {
+    return IndexInfo::none();
+  }
+  let key = if is_unique_name(c, name) { c.symbol_type } else { string_literal_type(c, name) };
+  return info_in_list(c, infos, key);
+}
+
+fn info_in_list(c: &mut Checker, infos: IndexInfoList, key: Type) -> IndexInfo {
+  let mut for_strings = IndexInfo::none();
+  let mut found = Vec<IndexInfo>::new();
+  let mut is_readonly = true;
+  for i in 0..c.info_lists.count(infos) {
+    let info = c.info_lists.at(infos, i);
+    let record = c.types.info(info);
+    if record.key == c.string_type {
+      for_strings = info;
+    } else if fits_index_key(c, key, record.key) {
+      found.push(info);
+      is_readonly = is_readonly && record.is_readonly;
+    }
+  }
+  if found.is_empty() {
+    let string = c.string_type;
+    let is_string = for_strings.exists() && fits_index_key(c, key, string);
+    return if is_string { for_strings } else { IndexInfo::none() };
+  }
+  if found.len() == 1 {
+    return found[0];
+  }
+  let mut values = Vec<Type>::new();
+  for info in found.iter() {
+    values.push(c.types.info(*info).value);
+  }
+  let value = intersection_type(c, &values);
+  return c.types.add_info(c.unknown_type, value, is_readonly, Node::none());
+}
+
+/// Whether a key of type `source` can use an index signature for keys of type `target`.
+pub fn fits_index_key(c: &mut Checker, source: Type, target: Type) -> bool {
+  if is_type_assignable_to(c, source, target) {
+    return true;
+  }
+  if target == c.string_type {
+    let number = c.number_type;
+    return is_type_assignable_to(c, source, number);
+  }
+  if target != c.number_type {
+    return false;
+  }
+  if source == c.numeric_string_type {
+    return true;
+  }
+  return c.types.is(source, TYPE_STRING_LITERAL) && is_number_name(&c.names.bytes(c.types.literal(source).value.name()));
+}
+
+/// Whether index signatures can have keys of this type.
+pub fn is_valid_index_key(c: &mut Checker, t: Type) -> bool {
+  if c.types.is(t, TYPE_STRING | TYPE_NUMBER | TYPE_SYMBOL) || is_pattern_type(c, t) {
+    return true;
+  }
+  if !c.types.is(t, TYPE_INTERSECTION) || is_generic_type(c, t) {
+    return false;
+  }
+  let list = c.types.types_of(t);
+  for i in 0..c.lists.count(list) {
+    if is_valid_index_key(c, c.lists.at(list, i)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// Adds an index signature, or makes one of it and the one with the same keys.
+pub fn add_index_info(
+  c: &mut Checker,
+  infos: &mut Vec<IndexInfo>,
+  info: IndexInfo,
+  is_union: bool
+) -> void {
+  let added = c.types.info(info);
+  for i in 0..infos.len() {
+    let known = c.types.info(infos[i]);
+    if known.key != added.key {
+      continue;
+    }
+    let values = both_types(known.value, added.value);
+    let value = combined_type(c, &values, is_union);
+    let is_readonly = if is_union {
+      known.is_readonly || added.is_readonly
+    } else {
+      known.is_readonly && added.is_readonly
+    };
+    infos[i] = c.types.add_info(known.key, value, is_readonly, Node::none());
+    return;
+  }
+  infos.push(info);
+}
+
+/// The index signatures that all types of a union have.
+pub fn infos_of_union(c: &mut Checker, types: TypeList) -> IndexInfoList {
+  let first = infos_of_type(c, c.lists.at(types, 0));
+  let mut found = Vec<IndexInfo>::new();
+  for i in 0..c.info_lists.count(first) {
+    let key = c.types.info(c.info_lists.at(first, i)).key;
+    let mut values = Vec<Type>::new();
+    let mut is_readonly = false;
+    for j in 0..c.lists.count(types) {
+      let info = info_of_type(c, c.lists.at(types, j), key);
+      if info.exists() {
+        values.push(c.types.info(info).value);
+        is_readonly = is_readonly || c.types.info(info).is_readonly;
+      }
+    }
+    if values.len() == c.lists.count(types) {
+      let value = union_type(c, &values);
+      found.push(c.types.add_info(key, value, is_readonly, Node::none()));
+    }
+  }
+  return c.info_lists.list(&found);
+}
+
+/// The instance of an index signature.
+pub fn instantiate_info(c: &mut Checker, info: IndexInfo, mapper: Mapper) -> IndexInfo {
+  let record = c.types.info(info);
+  let value = instantiate_type(c, record.value, mapper);
+  if value == record.value {
+    return info;
+  }
+  let made = c.types.add_info(record.key, value, record.is_readonly, record.declaration);
+  c.types.edit_info(made).components = record.components;
+  return made;
+}
+
+/// The instances of a list of index signatures.
+pub fn instantiate_infos(c: &mut Checker, infos: IndexInfoList, mapper: Mapper) -> IndexInfoList {
+  let mut instances = Vec<IndexInfo>::new();
+  for i in 0..c.info_lists.count(infos) {
+    instances.push(instantiate_info(c, c.info_lists.at(infos, i), mapper));
+  }
+  return c.info_lists.list(&instances);
+}

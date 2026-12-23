@@ -1,0 +1,210 @@
+// What a type stands for in an instance of a generic type.
+import std::vec;
+import tsvx::checking::checker;
+import tsvx::checking::constraints;
+import tsvx::checking::generic_types;
+import tsvx::checking::inference;
+import tsvx::checking::instantiate;
+import tsvx::checking::type_nodes;
+import tsvx::checking::type_references;
+import tsvx::types::cache;
+import tsvx::types::numbers;
+import tsvx::types::relation;
+import tsvx::types::type_flags;
+import tsvx::types::types;
+
+/// The mapper for which each type parameter of `sources` stands for the type at the same place.
+pub fn type_mapper(c: &mut Checker, sources: TypeList, targets: TypeList) -> Mapper {
+  if c.lists.count(sources) == 1 {
+    return c.types.map_one(c.lists.at(sources, 0), c.lists.at(targets, 0));
+  }
+  return c.types.map_many(sources, targets);
+}
+
+/// `source` stands for `target`, and what that gives is mapped by `mapper`.
+pub fn mapper_after(c: &mut Checker, source: Type, target: Type, mapper: Mapper) -> Mapper {
+  let one = c.types.map_one(plain_parameter(c, source), target);
+  return if mapper.exists() { c.types.map_merged(one, mapper) } else { one };
+}
+
+/// First `mapper`, and then `source` stands for `target`.
+pub fn mapper_before(c: &mut Checker, mapper: Mapper, source: Type, target: Type) -> Mapper {
+  let one = c.types.map_one(plain_parameter(c, source), target);
+  return c.types.map_merged(mapper, one);
+}
+
+/// What a type parameter stands for.
+pub fn mapped_type(c: &mut Checker, t: Type, mapper: Mapper) -> Type {
+  return apply_mapper(c, mapper, plain_parameter(c, t));
+}
+
+/// What a type parameter stands for after two mappers.
+pub fn mapped_type_twice(c: &mut Checker, t: Type, first: Mapper, second: Mapper) -> Type {
+  if first.exists() {
+    let once = mapped_type(c, t, first);
+    if once != t {
+      return instantiate_type(c, once, second);
+    }
+  }
+  return mapped_type(c, t, second);
+}
+
+/// What the mapper gives for each type of a list.
+pub fn apply_to_all(c: &mut Checker, mapper: Mapper, list: TypeList) -> TypeList {
+  let mut mapped = Vec<Type>::with_capacity(c.lists.count(list));
+  for i in 0..c.lists.count(list) {
+    let t = c.lists.at(list, i);
+    mapped.push(apply_mapper(c, mapper, t));
+  }
+  return c.lists.list(&mapped);
+}
+
+/// What the mapper gives for exactly this type.
+pub fn apply_mapper(c: &mut Checker, mapper: Mapper, t: Type) -> Type {
+  let record = c.types.mapper_record(mapper);
+  return match record.kind {
+    MapperKind::One => {
+      if t == record.source {
+        record.target
+      } else {
+        t
+      }
+    },
+    MapperKind::Many => {
+      let place = c.lists.find(record.sources, t);
+      if place >= 0 {
+        c.lists.at(record.targets, place)
+      } else {
+        t
+      }
+    },
+    MapperKind::AllToOne => {
+      if c.lists.has(record.sources, t) {
+        record.target
+      } else {
+        t
+      }
+    },
+    MapperKind::Merged => {
+      let once = apply_mapper(c, record.first, t);
+      apply_mapper(c, record.second, once)
+    },
+    MapperKind::Composite => {
+      let once = apply_mapper(c, record.first, t);
+      if once != t {
+        instantiate_type(c, once, record.second)
+      } else {
+        apply_mapper(c, record.second, t)
+      }
+    },
+    MapperKind::Fixing => {
+      inferred_or_same(c, record.context, t, true)
+    },
+    MapperKind::NotFixing => {
+      inferred_or_same(c, record.context, t, false)
+    },
+    MapperKind::UniqueLiteral => {
+      if c.types.is(t, TYPE_TYPE_PARAMETER) {
+        c.unique_literal_type
+      } else {
+        t
+      }
+    },
+    MapperKind::Unreliable => {
+      note_marker(c, t, COMPARED_UNRELIABLE)
+    },
+    MapperKind::Unmeasurable => {
+      note_marker(c, t, COMPARED_UNMEASURABLE)
+    },
+    MapperKind::Restrictive => {
+      restrictive_parameter(c, t)
+    },
+    MapperKind::Permissive => {
+      if c.types.is(t, TYPE_TYPE_PARAMETER) {
+        c.wildcard_type
+      } else {
+        t
+      }
+    },
+    MapperKind::Deferred => {
+      let place = c.lists.find(record.sources, t);
+      if place >= 0 {
+        deferred_target(c, record, place)
+      } else {
+        t
+      }
+    }
+  };
+}
+
+// While the checker finds out how a generic type depends on its type parameters, it notes when that
+// cannot be told by comparing two examples.
+fn note_marker(c: &mut Checker, t: Type, flag: i32) -> Type {
+  if t == c.marker_super_type || t == c.marker_sub_type || t == c.marker_other_type {
+    c.reliability |= flag;
+  }
+  return t;
+}
+
+// The same type parameter without its constraint.
+fn restrictive_parameter(c: &mut Checker, t: Type) -> Type {
+  if !c.types.is(t, TYPE_TYPE_PARAMETER) {
+    return t;
+  }
+  let constraint = c.types.parameter(t).constraint;
+  let is_free = !constraint.exists() && !constraint_declaration(c, t).exists();
+  if is_free || constraint == c.no_constraint_type {
+    return t;
+  }
+  let key = key1(CACHED_RESTRICTIVE, t);
+  let known = c.cache.get(key);
+  if known.exists() {
+    return known;
+  }
+  let made = c.types.add_type_parameter(c.types.symbol(t));
+  c.types.edit_parameter(made).constraint = c.no_constraint_type;
+  c.cache.put(key, made);
+  return made;
+}
+
+// The type argument that a reference has at `place`, or the default.
+fn deferred_target(c: &mut Checker, record: MapperRecord, place: i32) -> Type {
+  let written = c.tree.type_arguments(record.node);
+  if place < c.tree.count(written) {
+    return type_from_node(c, c.tree.item(written, place));
+  }
+  let parameters = c.lists.elements(record.sources);
+  let arguments = filled_type_arguments(c, record.node, &parameters);
+  return arguments[place];
+}
+
+/// Whether the mapper only says what `this` stands for.
+pub fn maps_only_this(c: &Checker, mapper: Mapper) -> bool {
+  let record = c.types.mapper_record(mapper);
+  return match record.kind {
+    MapperKind::One => {
+      is_this_parameter_type(c, record.source)
+    },
+    MapperKind::Many => {
+      has_only_this(c, record.sources)
+    },
+    MapperKind::AllToOne => {
+      has_only_this(c, record.sources)
+    },
+    MapperKind::Deferred => {
+      has_only_this(c, record.sources)
+    },
+    _ => {
+      false
+    }
+  };
+}
+
+fn has_only_this(c: &Checker, sources: TypeList) -> bool {
+  return c.lists.count(sources) == 1 && is_this_parameter_type(c, c.lists.at(sources, 0));
+}
+
+/// Whether the type is the type of `this` in a class or an interface.
+pub fn is_this_parameter_type(c: &Checker, t: Type) -> bool {
+  return c.types.is(t, TYPE_TYPE_PARAMETER) && c.types.parameter(t).is_this;
+}

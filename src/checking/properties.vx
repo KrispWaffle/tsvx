@@ -1,0 +1,318 @@
+// The properties of types.
+import std::hash_set;
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::checker;
+import tsvx::checking::combined_properties;
+import tsvx::checking::identifiers;
+import tsvx::checking::index_infos;
+import tsvx::checking::members;
+import tsvx::checking::merge_symbols;
+import tsvx::checking::module_exports;
+import tsvx::checking::optional_types;
+import tsvx::checking::reduced_types;
+import tsvx::checking::resolve_alias;
+import tsvx::checking::symbol_types;
+import tsvx::syntax::declarations;
+import tsvx::syntax::kind;
+import tsvx::syntax::known_names;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::tree;
+import tsvx::text::characters;
+import tsvx::text::names;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+
+/// The property with this name, also if it comes from the interface `Object` or `Function`. It is none
+/// if there is no such property.
+pub fn property_of_type(c: &mut Checker, t: Type, name: Name) -> Symbol {
+  return property_of_type_with(c, t, name, false, false);
+}
+
+/// The same. `skips_object` leaves out what comes from `Object` and `Function`, and `takes_types` also
+/// finds what is only exported for types.
+pub fn property_of_type_with(
+  c: &mut Checker,
+  original: Type,
+  name: Name,
+  skips_object: bool,
+  takes_types: bool
+) -> Symbol {
+  let t = reduced_apparent_type(c, original);
+  if c.types.is(t, TYPE_UNION) {
+    return property_of_combined(c, t, name, skips_object);
+  }
+  if c.types.is(t, TYPE_INTERSECTION) {
+    let own = property_of_combined(c, t, name, true);
+    let is_enough = own.exists() || skips_object;
+    return if is_enough { own } else { property_of_combined(c, t, name, false) };
+  }
+  if !c.types.is(t, TYPE_OBJECT) {
+    return Symbol::none();
+  }
+  resolve_members(c, t);
+  let shape = c.types.shape(t);
+  let member = c.symbols.find(shape.members, name);
+  if member.exists() {
+    let module = c.types.symbol(t);
+    let is_module = c.symbols.has_flag(module, SYMBOL_VALUE_MODULE);
+    if !takes_types && is_module && type_only_star(c, module, name).exists() {
+      return Symbol::none();
+    }
+    if stands_for_value(c, member, takes_types) {
+      return member;
+    }
+  }
+  if skips_object {
+    return Symbol::none();
+  }
+  let mut function = Type::none();
+  if t == c.any_function_type {
+    function = c.global_function_type;
+  } else if !c.signature_lists.is_empty(shape.calls) {
+    function = c.global_callable_function_type;
+  } else if !c.signature_lists.is_empty(shape.constructs) {
+    function = c.global_newable_function_type;
+  }
+  if function.exists() {
+    let of_function = property_of_object(c, function, name);
+    if of_function.exists() {
+      return of_function;
+    }
+  }
+  return property_of_object(c, c.global_object_type, name);
+}
+
+/// The property that an object type itself has, or none.
+pub fn property_of_object(c: &mut Checker, t: Type, name: Name) -> Symbol {
+  if !c.types.is(t, TYPE_OBJECT) {
+    return Symbol::none();
+  }
+  resolve_members(c, t);
+  let member = c.symbols.find(c.types.shape(t).members, name);
+  return if member.exists() && stands_for_value(c, member, false) {
+    member
+  } else {
+    Symbol::none()
+  };
+}
+
+/// Whether the symbol is a value, or an alias for one.
+pub fn stands_for_value(c: &mut Checker, symbol: Symbol, takes_types: bool) -> bool {
+  if c.symbols.has_flag(symbol, SYMBOL_VALUE) {
+    return true;
+  }
+  return c.symbols.has_flag(symbol, SYMBOL_ALIAS) && symbol_flags_with(c, symbol, !takes_types, false) & SYMBOL_VALUE != 0;
+}
+
+/// The type of the property with this name, or none.
+pub fn type_of_property(c: &mut Checker, t: Type, name: Name) -> Type {
+  let property = property_of_type(c, t, name);
+  return if property.exists() { type_of_symbol(c, property) } else { Type::none() };
+}
+
+/// All properties of a type.
+pub fn properties_of_type(c: &mut Checker, original: Type) -> SymbolList {
+  let t = reduced_apparent_type(c, original);
+  if c.types.is(t, TYPE_UNION_OR_INTERSECTION) {
+    return properties_of_combined(c, t);
+  }
+  return properties_of_object(c, t);
+}
+
+/// All properties of an object type, and nothing for all other types.
+pub fn properties_of_object(c: &mut Checker, t: Type) -> SymbolList {
+  if !c.types.is(t, TYPE_OBJECT) {
+    return SymbolList::none();
+  }
+  resolve_members(c, t);
+  return c.types.shape(t).properties;
+}
+
+pkg fn properties_of_combined(c: &mut Checker, t: Type) -> SymbolList {
+  let known = c.types.union_of(t).all_properties;
+  if known.exists() {
+    return known;
+  }
+  let is_union = c.types.is(t, TYPE_UNION);
+  let mut parts = c.lists.elements(c.types.types_of(t));
+  if is_union {
+    // A union only has what all its types have, so it is enough to look at the smallest.
+    let smallest = smallest_type(c, &parts);
+    if smallest.exists() {
+      parts.clear();
+      parts.push(smallest);
+    }
+  }
+  let mut seen = HashSet<i32>::new();
+  let mut found = Vec<Symbol>::new();
+  for i in 0..parts.len() {
+    let properties = properties_of_type(c, parts[i]);
+    for j in 0..c.symbol_lists.count(properties) {
+      let name = c.symbols.name(c.symbol_lists.at(properties, j));
+      if seen.contains(&name.index()) {
+        continue;
+      }
+      seen.insert(name.index());
+      let combined = property_of_combined(c, t, name, !is_union);
+      if combined.exists() {
+        found.push(combined);
+      }
+    }
+  }
+  let list = c.symbol_lists.list(&found);
+  c.types.edit_union(t).all_properties = list;
+  return list;
+}
+
+// The type with the fewest properties among those without index signatures, or none.
+fn smallest_type(c: &mut Checker, types: &Vec<Type>) -> Type {
+  let mut smallest = Type::none();
+  let mut least = 0;
+  for i in 0..types.len() {
+    let infos = infos_of_type(c, types[i]);
+    if !c.info_lists.is_empty(infos) {
+      continue;
+    }
+    let properties = properties_of_type(c, types[i]);
+    let count = c.symbol_lists.count(properties);
+    if !smallest.exists() || count < least {
+      smallest = types[i];
+      least = count;
+    }
+  }
+  return smallest;
+}
+
+// What is known about a property.
+
+/// The modifiers of the declaration of a property, such as `private`.
+pub fn modifiers_of_symbol(c: &Checker, symbol: Symbol) -> i32 {
+  return modifiers_for(c, symbol, false);
+}
+
+/// The modifiers for reading a property or for writing it, which can be different for a setter.
+pub fn modifiers_for(c: &Checker, symbol: Symbol, is_writing: bool) -> i32 {
+  let made = made_flags(c, symbol);
+  if made & MADE_SYNTHETIC != 0 {
+    let is_public = if is_writing { MADE_CONTAINS_WRITE_PUBLIC } else { MADE_CONTAINS_PUBLIC };
+    let is_protected = if is_writing {
+      MADE_CONTAINS_WRITE_PROTECTED
+    } else {
+      MADE_CONTAINS_PROTECTED
+    };
+    let is_private = if is_writing { MADE_CONTAINS_WRITE_PRIVATE } else { MADE_CONTAINS_PRIVATE };
+    let mut flags = 0;
+    if made & is_public != 0 {
+      flags = MODIFIER_PUBLIC;
+    } else if made & is_protected != 0 {
+      flags = MODIFIER_PROTECTED;
+    } else if made & is_private != 0 {
+      flags = MODIFIER_PRIVATE;
+    }
+    return if made & MADE_CONTAINS_STATIC != 0 { flags | MODIFIER_STATIC } else { flags };
+  }
+  let value = c.symbols.value_declaration(symbol);
+  if !value.exists() {
+    let is_prototype = c.symbols.has_flag(symbol, SYMBOL_PROTOTYPE);
+    return if is_prototype { MODIFIER_PUBLIC | MODIFIER_STATIC } else { 0 };
+  }
+  let mut node = Node::none();
+  if is_writing {
+    node = declaration_of_kind(c, symbol, SyntaxKind::SetAccessor);
+  }
+  if !node.exists() && c.symbols.has_flag(symbol, SYMBOL_GET_ACCESSOR) {
+    node = declaration_of_kind(c, symbol, SyntaxKind::GetAccessor);
+  }
+  let flags = all_modifiers_of(&c.tree, if node.exists() { node } else { value });
+  let is_of_class = c.symbols.has_flag(c.symbols.parent(symbol), SYMBOL_CLASS);
+  return if is_of_class {
+    flags
+  } else {
+    flags & !(MODIFIER_PUBLIC | MODIFIER_PROTECTED | MODIFIER_PRIVATE)
+  };
+}
+
+/// The first declaration of this kind that a symbol has, or none.
+pub fn declaration_of_kind(c: &Checker, symbol: Symbol, kind: SyntaxKind) -> Node {
+  for node in c.symbols.declarations(symbol) {
+    if c.tree.is(node, kind) {
+      return node;
+    }
+  }
+  return Node::none();
+}
+
+/// Whether nothing can be assigned to the variable or property.
+pub fn is_readonly_symbol(c: &mut Checker, symbol: Symbol) -> bool {
+  if made_flags(c, symbol) & MADE_READONLY != 0 {
+    return true;
+  }
+  let flags = c.symbols.flags(symbol);
+  if flags & SYMBOL_PROPERTY != 0 && modifiers_of_symbol(c, symbol) & MODIFIER_READONLY != 0 {
+    return true;
+  }
+  let is_only_read = flags & SYMBOL_ACCESSOR != 0 && flags & SYMBOL_SET_ACCESSOR == 0;
+  if is_only_read || flags & SYMBOL_ENUM_MEMBER != 0 || is_constant_variable(c, symbol) {
+    return true;
+  }
+  let nodes = c.symbols.all_declarations(symbol);
+  for i in 0..nodes.len() {
+    if is_readonly_definition(c, nodes[i]) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// Whether the symbol is a variable that is declared with `const` or `using`.
+pub fn is_constant_variable(c: &Checker, symbol: Symbol) -> bool {
+  let node = c.symbols.value_declaration(symbol);
+  return c.symbols.has_flag(symbol, SYMBOL_VARIABLE) && node.exists() && all_flags_of(&c.tree, node) & NODE_CONSTANT != 0;
+}
+
+/// The symbol that this one is an instance of, or the symbol itself.
+pub fn target_symbol(c: &Checker, symbol: Symbol) -> Symbol {
+  let is_instance = made_flags(c, symbol) & MADE_INSTANTIATED != 0;
+  return if is_instance { c.values.get(symbol).target } else { symbol };
+}
+
+/// Whether two properties are declared in the same way and have the same type.
+pub fn are_same_properties(c: &mut Checker, a: Symbol, b: Symbol) -> bool {
+  if a == b {
+    return true;
+  }
+  let hidden = MODIFIER_PRIVATE | MODIFIER_PROTECTED;
+  let access = modifiers_of_symbol(c, a) & hidden;
+  if access != modifiers_of_symbol(c, b) & hidden {
+    return false;
+  }
+  if access != 0 && target_symbol(c, a) != target_symbol(c, b) {
+    return false;
+  }
+  let a_optional = c.symbols.has_flag(a, SYMBOL_OPTIONAL);
+  if access == 0 && a_optional != c.symbols.has_flag(b, SYMBOL_OPTIONAL) {
+    return false;
+  }
+  return is_readonly_symbol(c, a) == is_readonly_symbol(c, b);
+}
+
+/// The type of a property without what stands for a property that is not there.
+pub fn present_type_of_symbol(c: &mut Checker, symbol: Symbol) -> Type {
+  let t = type_of_symbol(c, symbol);
+  return remove_missing_type(c, t, c.symbols.has_flag(symbol, SYMBOL_OPTIONAL));
+}
+
+/// Whether the name is that of a unique symbol, and not one that can be written.
+pub fn is_unique_name(c: &Checker, name: Name) -> bool {
+  let text = c.names.bytes(name);
+  return text.len() > 1 && text[0] as i32 == MADE_UP_NAME_MARK && text[1] as i32 == AT_SIGN;
+}
+
+/// Whether the symbol is a property whose name is a unique symbol.
+pub fn is_known_symbol(c: &Checker, symbol: Symbol) -> bool {
+  return is_unique_name(c, c.symbols.name(symbol));
+}
