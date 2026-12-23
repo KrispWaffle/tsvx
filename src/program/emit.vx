@@ -6,6 +6,7 @@ import std::fs;
 import std::vec;
 import tsvx::binding::bound_file;
 import tsvx::checking::one_file;
+import tsvx::declaring::file;
 import tsvx::diagnostics::diagnostic;
 import tsvx::diagnostics::messages;
 import tsvx::files::path;
@@ -59,6 +60,15 @@ fn print_options_of(settings: &Settings) -> PrintOptions {
   return options;
 }
 
+/// How to print declaration files.
+pub fn declaration_options_of(settings: &Settings) -> PrintOptions {
+  let mut options = print_options_of(settings);
+  options.keeps_only_jsdoc = true;
+  options.removes_helpers = true;
+  options.makes_map = settings.is_on(OPTION_DECLARATION_MAP);
+  return options;
+}
+
 /// Prints a JSON file, which stays as it is.
 fn print_json(text: Vec<u8>, source: SourceFile, options: PrintOptions) -> Printer {
   let root = source.root;
@@ -103,7 +113,7 @@ fn address_from(path: &Vec<u8>, folder: &Vec<u8>) -> Vec<u8> {
   return address;
 }
 
-fn header_of(plan: &Plan, path: &Vec<u8>, script: &Vec<u8>) -> MapHeader {
+fn header_of(plan: &Plan, path: &Vec<u8>, script: &Vec<u8>, has_text: bool) -> MapHeader {
   let mut source_root = plan.settings.text(OPTION_SOURCE_ROOT);
   if !source_root.is_empty() && code_at(&source_root, source_root.len() - 1) != SLASH {
     source_root.push(SLASH as u8);
@@ -119,18 +129,13 @@ fn header_of(plan: &Plan, path: &Vec<u8>, script: &Vec<u8>) -> MapHeader {
     file: base_name(script),
     source_root: source_root,
     source: address_from(path, &folder),
-    has_text: plan.settings.is_on(OPTION_INLINE_SOURCES)
+    has_text: has_text
   };
 }
 
-/// How the output names its source map.
-fn map_address(plan: &Plan, path: &Vec<u8>, paths: &OutputPaths, map: &Vec<u8>) -> Vec<u8> {
-  if plan.settings.is_on(OPTION_INLINE_SOURCE_MAP) {
-    let mut address = bytes_of("data:application/json;base64,");
-    push_base64(&mut address, map);
-    return address;
-  }
-  let name = base_name(&paths.script_map);
+/// How the output `output` names its source map, which has the path `map`.
+fn map_address(plan: &Plan, path: &Vec<u8>, output: &Vec<u8>, map: &Vec<u8>) -> Vec<u8> {
+  let name = base_name(map);
   if !plan.settings.has_text(OPTION_MAP_ROOT) {
     return path_as_address(&name);
   }
@@ -138,7 +143,7 @@ fn map_address(plan: &Plan, path: &Vec<u8>, paths: &OutputPaths, map: &Vec<u8>) 
   if is_rooted(&plan.settings.text(OPTION_MAP_ROOT)) {
     return path_as_address(&place);
   }
-  return path_as_address(&address_from(&place, &folder_of(&paths.script)));
+  return path_as_address(&address_from(&place, &folder_of(output)));
 }
 
 /// Why a file could not be written, in words.
@@ -199,7 +204,6 @@ impl Emitted {
     } else {
       Vec<u8>::new()
     };
-    let is_windows = settings.number(OPTION_NEW_LINE) == NEW_LINE_CRLF;
     let mut options = plan.print;
     options.makes_map = has_map;
     let mut printer = if format.is_json {
@@ -207,25 +211,55 @@ impl Emitted {
     } else {
       print_script(plan, text, &path, bound, format, options)
     };
-    let mut out = if settings.is_on(OPTION_EMIT_BOM) { byte_order_mark() } else { Vec<u8>::new() };
-    push_all(&mut out, printer.text());
-    if printer.text().len() > 0 && code_at(&out, out.len() - 1) != LINE_FEED {
-      push_all(&mut out, &if is_windows {
-        bytes_of("\r\n")
-      } else {
-        bytes_of("\n")
-      });
-    }
+    let mut out = start_of_output(settings, printer.text());
     if has_map {
-      let map = map_text(&header_of(plan, &path, &paths.script), printer.mappings(), &source_text);
+      let has_text = settings.is_on(OPTION_INLINE_SOURCES);
+      let map = map_text(&header_of(plan, &path, &paths.script, has_text), printer.mappings(), &source_text);
       push_all(&mut out, &bytes_of("//# sourceMappingURL="));
-      push_all(&mut out, &map_address(plan, &path, paths, &map));
+      if settings.is_on(OPTION_INLINE_SOURCE_MAP) {
+        push_all(&mut out, &bytes_of("data:application/json;base64,"));
+        push_base64(&mut out, &map);
+      } else {
+        push_all(&mut out, &map_address(plan, &path, &paths.script, &paths.script_map));
+      }
       if !paths.script_map.is_empty() {
         self.write(files, copy_bytes(&paths.script_map), &map, &paths.script);
       }
     }
     self.write(files, copy_bytes(&paths.script), &out, &paths.script);
   }
+
+  /// Writes the declarations of the file with the path `path`, and their source map.
+  fn write_declarations(
+    self: &mut Emitted,
+    files: &Files,
+    plan: &Plan,
+    path: &Vec<u8>,
+    made: &DeclarationText,
+    paths: &OutputPaths
+  ) -> void {
+    let mut out = start_of_output(&plan.settings, &made.text);
+    if !paths.declaration_map.is_empty() {
+      let header = header_of(plan, path, &paths.declaration, false);
+      let map = map_text(&header, &made.mappings, &Vec<u8>::new());
+      push_all(&mut out, &bytes_of("//# sourceMappingURL="));
+      push_all(&mut out, &map_address(plan, path, &paths.declaration, &paths.declaration_map));
+      self.write(files, copy_bytes(&paths.declaration_map), &map, &paths.declaration);
+    }
+    self.write(files, copy_bytes(&paths.declaration), &out, &paths.declaration);
+  }
+}
+
+/// The text of an output file, with the end of the last line.
+fn start_of_output(settings: &Settings, text: &Vec<u8>) -> Vec<u8> {
+  let mut out = if settings.is_on(OPTION_EMIT_BOM) { byte_order_mark() } else { Vec<u8>::new() };
+  push_all(&mut out, text);
+  if text.len() > 0 && code_at(text, text.len() - 1) != LINE_FEED {
+    let is_windows = settings.number(OPTION_NEW_LINE) == NEW_LINE_CRLF;
+    let line_end = if is_windows { bytes_of("\r\n") } else { bytes_of("\n") };
+    push_all(&mut out, &line_end);
+  }
+  return out;
 }
 
 /// The bytes that say that a file is UTF-8.
@@ -237,8 +271,14 @@ fn byte_order_mark() -> Vec<u8> {
   return mark;
 }
 
-/// Writes the output of all files of a program, except to the paths that are blocked.
-pub fn emit_program(files: &Files, program: Program, blocked: &Vec<Vec<u8>>) -> Emitted {
+/// Writes the output of all files of a program, except to the paths that are blocked. `declarations` has one entry
+/// for each file if the program has declaration files.
+pub fn emit_program(
+  files: &Files,
+  program: Program,
+  declarations: Vec<DeclarationText>,
+  blocked: &Vec<Vec<u8>>
+) -> Emitted {
   let mut result = Emitted {
     written: Vec<Vec<u8>>::new(),
     errors: Vec<Diagnostic>::new(),
@@ -270,13 +310,25 @@ pub fn emit_program(files: &Files, program: Program, blocked: &Vec<Vec<u8>>) -> 
   for i in 0..paths.len() {
     let file = waiting.pop().expect("each file has its paths");
     let place = paths.get_ref(i);
-    if place.script.is_empty() {
+    let path = copy_bytes(&file.path);
+    if !place.script.is_empty() {
+      if has_text(blocked, &place.script) {
+        result.is_skipped = true;
+      } else {
+        result.write_script(files, &plan, file, place);
+      }
+    }
+    if place.declaration.is_empty() || i >= declarations.len() {
       continue;
     }
-    if has_text(blocked, &place.script) {
+    let made = declarations.get_ref(i);
+    for j in 0..made.errors.len() {
+      result.errors.push(made.errors.get_ref(j).copy());
+    }
+    if has_text(blocked, &place.declaration) || !made.errors.is_empty() {
       result.is_skipped = true;
     } else {
-      result.write_script(files, &plan, file, place);
+      result.write_declarations(files, &plan, &path, made, place);
     }
   }
   return result;

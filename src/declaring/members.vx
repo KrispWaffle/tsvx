@@ -2,19 +2,21 @@
 //
 // Most nodes stay as they are. The names in them are checked: what a declaration names must be in the file
 // too.
-import core::option;
+import core::convert;
 import std::vec;
+import tsvx::binding::symbol_flags;
 import tsvx::checking::checker;
 import tsvx::checking::checker_errors;
-import tsvx::checking::declared_to_node;
-import tsvx::checking::expressions;
 import tsvx::checking::global_types;
+import tsvx::checking::identifiers;
 import tsvx::checking::late_members;
 import tsvx::checking::merge_symbols;
+import tsvx::checking::resolve_alias;
 import tsvx::checking::signatures;
 import tsvx::checking::visibility;
 import tsvx::declaring::declared_types;
 import tsvx::declaring::declarer;
+import tsvx::declaring::imports;
 import tsvx::declaring::internal;
 import tsvx::declaring::modifiers;
 import tsvx::declaring::problems;
@@ -29,13 +31,11 @@ import tsvx::output::visit;
 import tsvx::syntax::declarations;
 import tsvx::syntax::fields;
 import tsvx::syntax::kind;
-import tsvx::syntax::known_names;
 import tsvx::syntax::node_flags;
 import tsvx::syntax::node_groups;
 import tsvx::syntax::tree;
 import tsvx::text::bytes;
 import tsvx::text::characters;
-import tsvx::text::names;
 import tsvx::types::checker_flags;
 
 /// Changes a member or a type for the declaration file. Gives the node of the draft, or none if it must not be
@@ -67,7 +67,7 @@ pub fn visit(c: &mut Checker, d: &mut Declarer, node: Node) -> Node {
 }
 
 /// Changes all nodes of a list. `own` is the same list in the draft.
-pub fn visit_list(c: &mut Checker, d: &mut Declarer, list: NodeList, own: NodeList) -> NodeList {
+pub fn visit_nodes(c: &mut Checker, d: &mut Declarer, list: NodeList, own: NodeList) -> NodeList {
   if !list.exists() {
     return own;
   }
@@ -89,7 +89,7 @@ pub fn visit_parts(c: &mut Checker, d: &mut Declarer, node: Node) -> Node {
     let part = c.tree.part(node, i);
     if part.is_list() {
       let own_list = d.w.draft.tree.part(own, i).list();
-      let list = visit_list(c, d, part.list(), own_list);
+      let list = visit_nodes(c, d, part.list(), own_list);
       change.put(&mut d.w.draft, i, Part::of_list(list));
     } else if part.node().exists() {
       let found = visit(c, d, part.node());
@@ -191,7 +191,7 @@ pub fn check_computed_name_of(c: &mut Checker, d: &mut Declarer, node: Node) -> 
   }
   let name = c.tree.name(node);
   d.named = name;
-  check_name(c, d, c.tree.expression(name));
+  check_written_name(c, d, c.tree.expression(name));
   d.subject = old_subject;
   d.named = old_named;
 }
@@ -263,16 +263,16 @@ fn change_node(c: &mut Checker, d: &mut Declarer, node: Node) -> Node {
     },
     SyntaxKind::ExpressionWithTypeArguments => {
       if is_entity_name(&c.tree, c.tree.expression(node)) {
-        check_name(c, d, c.tree.expression(node));
+        check_written_name(c, d, c.tree.expression(node));
       }
       visit_parts(c, d, node)
     },
     SyntaxKind::TypeReference => {
-      check_name(c, d, c.tree.type_name(node));
+      check_written_name(c, d, c.tree.type_name(node));
       visit_parts(c, d, node)
     },
     SyntaxKind::TypeQuery => {
-      check_name(c, d, c.tree.child(node, Field::ExprName));
+      check_written_name(c, d, c.tree.child(node, Field::ExprName));
       visit_parts(c, d, node)
     },
     SyntaxKind::ConditionalType => {
@@ -378,11 +378,11 @@ fn change_function_type(c: &mut Checker, d: &mut Declarer, node: Node) -> Node {
   let own = d.own(node);
   let mut change = Change::of(own);
   if c.tree.is(node, SyntaxKind::ConstructorType) {
-    let words = modifiers_for(c, d, node);
+    let words = declared_modifiers_for(c, d, node);
     change.set_list(&mut d.w.draft, Field::Modifiers, words);
   }
   let own_parameters = d.w.draft.tree.type_parameters(own);
-  let type_parameters = visit_list(c, d, c.tree.type_parameters(node), own_parameters);
+  let type_parameters = visit_nodes(c, d, c.tree.type_parameters(node), own_parameters);
   change.set_list(&mut d.w.draft, Field::TypeParameters, type_parameters);
   let parameters = parameters_for(c, d, node);
   change.set_list(&mut d.w.draft, Field::Parameters, parameters);
@@ -408,7 +408,7 @@ fn change_import_type(c: &mut Checker, d: &mut Declarer, node: Node) -> Node {
   argument_change.set(&mut d.w.draft, Field::Literal, name);
   change.set(&mut d.w.draft, Field::Argument, argument_change.result());
   let own_arguments = d.w.draft.tree.list_at(own, Field::TypeArguments);
-  let arguments = visit_list(c, d, c.tree.list_at(node, Field::TypeArguments), own_arguments);
+  let arguments = visit_nodes(c, d, c.tree.list_at(node, Field::TypeArguments), own_arguments);
   change.set_list(&mut d.w.draft, Field::TypeArguments, arguments);
   return change.result();
 }
@@ -476,7 +476,7 @@ fn change_property(c: &mut Checker, d: &mut Declarer, node: Node) -> Node {
     return Node::none();
   }
   let mut change = Change::of(d.own(node));
-  let words = modifiers_for(c, d, node);
+  let words = declared_modifiers_for(c, d, node);
   change.set_list(&mut d.w.draft, Field::Modifiers, words);
   if c.tree.is(c.tree.child(node, Field::PostfixToken), SyntaxKind::ExclamationToken) && c.tree.is(node, SyntaxKind::PropertyDeclaration) {
     change.set(&mut d.w.draft, Field::PostfixToken, Node::none());
@@ -513,7 +513,7 @@ fn add_description(c: &Checker, d: &mut Declarer, node: Node, original: Node) ->
   }
   description.truncate(end);
   let mut text = bytes_of("*\n * ");
-  push_all(&mut text, &replaced(description, &bytes_of("\n"), &bytes_of("\n * "), true));
+  push_all(&mut text, &replaced(&description, &bytes_of("\n"), &bytes_of("\n * "), true));
   push_all(&mut text, &bytes_of("\n "));
   let name = d.w.draft.names.intern_all(&text);
   d.w.draft.add_comment(AddedComment {
@@ -536,7 +536,7 @@ fn private_method_name(c: &mut Checker, d: &mut Declarer, node: Node) -> Node {
   if symbol.exists() && c.symbols.first_declaration(symbol) != node {
     return Node::none();
   }
-  let words = modifiers_for(c, d, node);
+  let words = declared_modifiers_for(c, d, node);
   let is_signature = c.tree.is(node, SyntaxKind::MethodSignature);
   let name = d.own(c.tree.name(node));
   let made = new_member(d, is_signature, words, name, Node::none(), Node::none());
@@ -570,19 +570,19 @@ fn change_method(c: &mut Checker, d: &mut Declarer, node: Node) -> Node {
     return Node::none();
   }
   let mut change = Change::of(d.own(node));
-  let words = modifiers_for(c, d, node);
+  let words = declared_modifiers_for(c, d, node);
   change.set_list(&mut d.w.draft, Field::Modifiers, words);
   if c.tree.is(node, SyntaxKind::MethodDeclaration) {
     change.set(&mut d.w.draft, Field::AsteriskToken, Node::none());
     change.set(&mut d.w.draft, Field::FullSignature, Node::none());
     change.set(&mut d.w.draft, Field::Body, Node::none());
   }
-  set_signature(c, d, &mut change, node);
+  set_types_of_signature(c, d, &mut change, node);
   return change.result();
 }
 
 /// Changes the type parameters, the parameters and the result of a function or signature.
-pub fn set_signature(c: &mut Checker, d: &mut Declarer, change: &mut Change, node: Node) -> void {
+pub fn set_types_of_signature(c: &mut Checker, d: &mut Declarer, change: &mut Change, node: Node) -> void {
   let type_parameters = type_parameters_for(c, d, node);
   change.set_list(&mut d.w.draft, Field::TypeParameters, type_parameters);
   let parameters = parameters_for(c, d, node);
@@ -593,7 +593,7 @@ pub fn set_signature(c: &mut Checker, d: &mut Declarer, change: &mut Change, nod
 
 fn change_signature(c: &mut Checker, d: &mut Declarer, node: Node) -> Node {
   let mut change = Change::of(d.own(node));
-  set_signature(c, d, &mut change, node);
+  set_types_of_signature(c, d, &mut change, node);
   return change.result();
 }
 
@@ -602,7 +602,7 @@ fn change_index_signature(c: &mut Checker, d: &mut Declarer, node: Node) -> Node
   let written = visit(c, d, c.tree.type_node(node));
   let type_node = if written.exists() { written } else { new_keyword(&mut d.w.draft, SyntaxKind::AnyKeyword) };
   change.set(&mut d.w.draft, Field::Type, type_node);
-  let words = modifiers_for(c, d, node);
+  let words = declared_modifiers_for(c, d, node);
   change.set_list(&mut d.w.draft, Field::Modifiers, words);
   let parameters = parameters_for(c, d, node);
   change.set_list(&mut d.w.draft, Field::Parameters, parameters);
@@ -611,7 +611,7 @@ fn change_index_signature(c: &mut Checker, d: &mut Declarer, node: Node) -> Node
 
 fn change_constructor(c: &mut Checker, d: &mut Declarer, node: Node) -> Node {
   let mut change = Change::of(d.own(node));
-  let words = modifiers_for(c, d, node);
+  let words = declared_modifiers_for(c, d, node);
   change.set_list(&mut d.w.draft, Field::Modifiers, words);
   change.set_list(&mut d.w.draft, Field::TypeParameters, NodeList::none());
   let parameters = parameters_for(c, d, node);
@@ -633,7 +633,7 @@ fn change_accessor(c: &mut Checker, d: &mut Declarer, node: Node) -> Node {
   }
   let is_getter = c.tree.is(node, SyntaxKind::GetAccessor);
   let mut change = Change::of(d.own(node));
-  let words = modifiers_for(c, d, node);
+  let words = declared_modifiers_for(c, d, node);
   change.set_list(&mut d.w.draft, Field::Modifiers, words);
   change.set_list(&mut d.w.draft, Field::TypeParameters, NodeList::none());
   let parameters = accessor_parameters(c, d, node, is_getter);

@@ -4,11 +4,11 @@
 // known at the end. So the statements are visited once, and those that became visible are visited again.
 import core::marker;
 import core::option;
-import std::hash_map;
 import std::vec;
 import tsvx::checking::checker;
 import tsvx::checking::checker_errors;
 import tsvx::checking::constants;
+import tsvx::checking::resolve_alias;
 import tsvx::checking::visibility;
 import tsvx::declaring::added_members;
 import tsvx::declaring::classes;
@@ -20,7 +20,6 @@ import tsvx::declaring::members;
 import tsvx::declaring::modifiers;
 import tsvx::declaring::problems;
 import tsvx::diagnostics::messages;
-import tsvx::output::draft;
 import tsvx::output::enums_and_namespaces;
 import tsvx::output::es_module;
 import tsvx::output::make;
@@ -32,7 +31,6 @@ import tsvx::syntax::fields;
 import tsvx::syntax::kind;
 import tsvx::syntax::modifier_flags;
 import tsvx::syntax::node_flags;
-import tsvx::syntax::node_groups;
 import tsvx::syntax::tree;
 
 /// A statement that is visited. `source` is the statement of the program whose result is found in
@@ -219,7 +217,7 @@ fn change_type_alias(c: &mut Checker, d: &mut Declarer, node: Node) -> Node {
   let written = visit(c, d, c.tree.type_node(node));
   let type_node = if written.exists() { written } else { new_keyword(&mut d.w.draft, SyntaxKind::AnyKeyword) };
   change.set(&mut d.w.draft, Field::Type, type_node);
-  let words = modifiers_for(c, d, node);
+  let words = declared_modifiers_for(c, d, node);
   change.set_list(&mut d.w.draft, Field::Modifiers, words);
   visit_list_of(c, d, &mut change, node, Field::TypeParameters);
   return change.result();
@@ -234,13 +232,13 @@ fn visit_list_of(
   field: Field
 ) -> void {
   let own = d.w.draft.tree.list_at(d.own(node), field);
-  let list = visit_list(c, d, c.tree.list_at(node, field), own);
+  let list = visit_nodes(c, d, c.tree.list_at(node, field), own);
   change.set_list(&mut d.w.draft, field, list);
 }
 
 fn change_interface(c: &mut Checker, d: &mut Declarer, node: Node) -> Node {
   let mut change = Change::of(d.own(node));
-  let words = modifiers_for(c, d, node);
+  let words = declared_modifiers_for(c, d, node);
   change.set_list(&mut d.w.draft, Field::Modifiers, words);
   visit_list_of(c, d, &mut change, node, Field::TypeParameters);
   visit_list_of(c, d, &mut change, node, Field::HeritageClauses);
@@ -252,7 +250,7 @@ fn change_function(c: &mut Checker, d: &mut Declarer, node: Node) -> Node {
   if has_added_members(c, node) {
     report_added_members(c, d, node);
   }
-  let words = modifiers_for(c, d, node);
+  let words = declared_modifiers_for(c, d, node);
   return function_with(c, d, node, words);
 }
 
@@ -261,7 +259,7 @@ pub fn function_with(c: &mut Checker, d: &mut Declarer, node: Node, words: NodeL
   let mut change = Change::of(d.own(node));
   change.set_list(&mut d.w.draft, Field::Modifiers, words);
   change.set(&mut d.w.draft, Field::AsteriskToken, Node::none());
-  set_signature(c, d, &mut change, node);
+  set_types_of_signature(c, d, &mut change, node);
   drop_code(d, &mut change);
   return change.result();
 }
@@ -271,7 +269,7 @@ pub fn function_with(c: &mut Checker, d: &mut Declarer, node: Node, words: NodeL
 fn change_namespace(c: &mut Checker, d: &mut Declarer, node: Node) -> Node {
   let own = d.own(node);
   let mut change = Change::of(own);
-  let words = modifiers_for(c, d, node);
+  let words = declared_modifiers_for(c, d, node);
   change.set_list(&mut d.w.draft, Field::Modifiers, words);
   let attributes = visit(c, d, c.tree.child(node, Field::Attributes));
   change.set(&mut d.w.draft, Field::Attributes, attributes);
@@ -381,7 +379,7 @@ fn change_variables(c: &mut Checker, d: &mut Declarer, node: Node) -> Node {
   if nodes.is_empty() {
     return if imports.is_empty() { Node::none() } else { new_group(&mut d.w.draft, &imports) };
   }
-  let words = modifiers_for(c, d, node);
+  let words = declared_modifiers_for(c, d, node);
   let own_list = d.own(list);
   let mut list_change = Change::of(own_list);
   let new_list = d.w.draft.add_list(&nodes);
@@ -406,7 +404,7 @@ fn change_variables(c: &mut Checker, d: &mut Declarer, node: Node) -> Node {
 
 fn change_enum(c: &mut Checker, d: &mut Declarer, node: Node) -> Node {
   let mut change = Change::of(d.own(node));
-  let words = modifiers_for(c, d, node);
+  let words = declared_modifiers_for(c, d, node);
   change.set_list(&mut d.w.draft, Field::Modifiers, words);
   let mut nodes = Vec<Node>::new();
   for member in c.tree.nodes_of(c.tree.members(node)).iter() {
