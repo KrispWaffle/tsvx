@@ -74,6 +74,8 @@ func readSteps(text string) (*core.CompilerOptions, []transformers.TransformerFa
 		switch name {
 		case "types":
 			steps = append(steps, tstransforms.NewTypeEraserTransformer)
+		case "imports":
+			steps = append(steps, tstransforms.NewImportElisionTransformer)
 		case "enums":
 			steps = append(steps, tstransforms.NewRuntimeSyntaxTransformer)
 		case "strict":

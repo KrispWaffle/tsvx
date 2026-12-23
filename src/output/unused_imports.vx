@@ -1,0 +1,134 @@
+// Leaves out the imports that no code uses when it runs, and the exports of names that only stand for
+// types.
+import core::marker;
+import tsvx::output::answers;
+import tsvx::output::draft;
+import tsvx::output::rewrite;
+import tsvx::output::visit;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::tree;
+
+struct UnusedImports {
+  work: Rewrite,
+  answers: Answers,
+}
+
+/// Removes the unused imports and exports from `file`, and gives the new file.
+pub fn remove_unused_imports(
+  work: Rewrite,
+  answers: Answers,
+  file: Node
+) -> (Rewrite, Answers, Node) {
+  let mut imports = UnusedImports { work: work, answers: answers };
+  let changed = visit_children(&mut imports, file);
+  return (imports.work, imports.answers, changed);
+}
+
+impl Transform for UnusedImports {
+  fn visit(self: &mut UnusedImports, node: Node) -> Node {
+    return match self.work.draft.tree.kind(node) {
+      SyntaxKind::ImportEqualsDeclaration => {
+        self.unless_unused(node)
+      },
+      SyntaxKind::NamespaceImport => {
+        self.unless_unused(node)
+      },
+      SyntaxKind::ImportSpecifier => {
+        self.unless_unused(node)
+      },
+      SyntaxKind::ExportSpecifier => {
+        self.unless_unused(node)
+      },
+      SyntaxKind::ExportAssignment => {
+        self.unless_unused(node)
+      },
+      SyntaxKind::ImportDeclaration => {
+        self.with_part(node, Field::ImportClause)
+      },
+      SyntaxKind::ExportDeclaration => {
+        self.without_modifiers(node)
+      },
+      SyntaxKind::ImportClause => {
+        self.visit_clause(node)
+      },
+      SyntaxKind::NamedImports => {
+        self.with_elements(node)
+      },
+      SyntaxKind::NamedExports => {
+        self.with_elements(node)
+      },
+      SyntaxKind::ModuleDeclaration => {
+        visit_children(self, node)
+      },
+      SyntaxKind::ModuleBlock => {
+        visit_children(self, node)
+      },
+      _ => {
+        node
+      }
+    };
+  }
+}
+
+impl UnusedImports {
+  fn is_unused(self: &UnusedImports, node: Node) -> bool {
+    return self.answers.is_unused(self.work.draft.parsed_node(node));
+  }
+
+  fn unless_unused(self: &UnusedImports, node: Node) -> Node {
+    return if self.is_unused(node) { Node::none() } else { node };
+  }
+
+  /// An import or export goes away with the names in it. `import "a"` and `export * from "a"` have
+  /// none, and stay.
+  fn with_part(self: &mut UnusedImports, node: Node, part: Field) -> Node {
+    let names = self.work.draft.tree.child(node, part);
+    if !names.exists() {
+      return node;
+    }
+    let visited = visit_node(self, names);
+    if !visited.exists() {
+      return visited;
+    }
+    let mut change = Change::of(node);
+    change.set(&mut self.work.draft, part, visited);
+    return change.result();
+  }
+
+  /// The same for an export, which cannot have modifiers. When it has some, that is an error.
+  fn without_modifiers(self: &mut UnusedImports, node: Node) -> Node {
+    let visited = self.with_part(node, Field::ExportClause);
+    if !visited.exists() {
+      return visited;
+    }
+    let mut change = Change::of(visited);
+    change.set_list(&mut self.work.draft, Field::Modifiers, NodeList::none());
+    return change.result();
+  }
+
+  fn visit_clause(self: &mut UnusedImports, node: Node) -> Node {
+    let mut name = self.work.draft.tree.name(node);
+    if self.is_unused(node) {
+      name = Node::none();
+    }
+    let bindings = visit_node(self, self.work.draft.tree.named_bindings(node));
+    if !name.exists() && !bindings.exists() {
+      return Node::none();
+    }
+    let mut change = Change::of(node);
+    change.set(&mut self.work.draft, Field::Name, name);
+    change.set(&mut self.work.draft, Field::NamedBindings, bindings);
+    return change.result();
+  }
+
+  fn with_elements(self: &mut UnusedImports, node: Node) -> Node {
+    let elements = visit_list(self, self.work.draft.tree.elements(node));
+    if self.work.draft.tree.count(elements) == 0 {
+      return Node::none();
+    }
+    let mut change = Change::of(node);
+    change.set_list(&mut self.work.draft, Field::Elements, elements);
+    return change.result();
+  }
+}

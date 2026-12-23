@@ -1,0 +1,105 @@
+// Whether a name in the source is code that gives a value, and not a part of a type or the name of
+// something that is declared.
+import tsvx::syntax::kind;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+
+/// Whether a name is an expression, such as both names in `a + b`. The name in `typeof a` as a type is
+/// not one.
+pub fn is_value_name(tree: &Tree, name: Node) -> bool {
+  return is_tag_name(tree, name) || is_value_in(tree, name, tree.parent(name));
+}
+
+/// Whether the node is `a` in `<a>`, `</a>` or `<a />`.
+pub fn is_tag_name(tree: &Tree, node: Node) -> bool {
+  let parent = tree.parent(node);
+  let kind = tree.kind(parent);
+  let is_tag = kind == SyntaxKind::JsxOpeningElement || kind == SyntaxKind::JsxClosingElement || kind == SyntaxKind::JsxSelfClosingElement;
+  return is_tag && tree.tag_name(parent) == node;
+}
+
+fn is_value_in(tree: &Tree, node: Node, parent: Node) -> bool {
+  let kind = tree.kind(parent);
+  if has_initial_value(kind) {
+    return tree.initializer(parent) == node;
+  }
+  if has_one_expression(kind) {
+    return tree.expression(parent) == node;
+  }
+  return match kind {
+    SyntaxKind::ForStatement => {
+      tree.initializer(parent) == node || tree.condition(parent) == node || tree.incrementor(parent) == node
+    },
+    SyntaxKind::ForInStatement => {
+      tree.initializer(parent) == node || tree.expression(parent) == node
+    },
+    SyntaxKind::ForOfStatement => {
+      tree.initializer(parent) == node || tree.expression(parent) == node
+    },
+    SyntaxKind::Decorator => {
+      true
+    },
+    SyntaxKind::JsxExpression => {
+      true
+    },
+    SyntaxKind::JsxSpreadAttribute => {
+      true
+    },
+    SyntaxKind::SpreadAssignment => {
+      true
+    },
+    SyntaxKind::ExpressionWithTypeArguments => {
+      tree.expression(parent) == node && !is_heritage_type(tree, parent)
+    },
+    SyntaxKind::ShorthandPropertyAssignment => {
+      tree.object_assignment_initializer(parent) == node
+    },
+    SyntaxKind::FunctionExpression => {
+      tree.name(parent) != node
+    },
+    SyntaxKind::ClassExpression => {
+      tree.name(parent) != node
+    },
+    SyntaxKind::MetaProperty => {
+      !is_function_of_import(tree, parent)
+    },
+    _ => {
+      is_expression(kind)
+    }
+  };
+}
+
+/// Whether the node is `import.defer` in `import.defer("a")`.
+fn is_function_of_import(tree: &Tree, node: Node) -> bool {
+  let parent = tree.parent(node);
+  return tree.is(parent, SyntaxKind::CallExpression) && tree.expression(parent) == node && is_import_call(tree, parent);
+}
+
+/// Whether `A<b>` or `A` is only for types: after `implements`, or after the `extends` of an interface.
+pub fn is_heritage_type(tree: &Tree, node: Node) -> bool {
+  let clause = tree.parent(node);
+  if !tree.is(node, SyntaxKind::ExpressionWithTypeArguments) || !tree.is(clause, SyntaxKind::HeritageClause) {
+    return false;
+  }
+  return !is_class(tree.kind(tree.parent(clause))) || tree.token(clause) == SyntaxKind::ImplementsKeyword;
+}
+
+fn has_initial_value(kind: SyntaxKind) -> bool {
+  let is_member = kind == SyntaxKind::PropertyDeclaration || kind == SyntaxKind::PropertySignature || kind == SyntaxKind::EnumMember || kind == SyntaxKind::PropertyAssignment;
+  return is_member || kind == SyntaxKind::VariableDeclaration || kind == SyntaxKind::Parameter || kind == SyntaxKind::BindingElement;
+}
+
+fn has_one_expression(kind: SyntaxKind) -> bool {
+  let is_loop_or_branch = kind == SyntaxKind::IfStatement || kind == SyntaxKind::DoStatement || kind == SyntaxKind::WhileStatement || kind == SyntaxKind::SwitchStatement || kind == SyntaxKind::CaseClause;
+  let is_statement = kind == SyntaxKind::ExpressionStatement || kind == SyntaxKind::ReturnStatement || kind == SyntaxKind::WithStatement || kind == SyntaxKind::ThrowStatement;
+  let is_with_type = kind == SyntaxKind::TypeAssertionExpression || kind == SyntaxKind::AsExpression || kind == SyntaxKind::SatisfiesExpression;
+  return is_loop_or_branch || is_statement || is_with_type || kind == SyntaxKind::TemplateSpan || kind == SyntaxKind::ComputedPropertyName;
+}
+
+fn is_expression(kind: SyntaxKind) -> bool {
+  let is_literal = kind == SyntaxKind::ArrayLiteralExpression || kind == SyntaxKind::ObjectLiteralExpression || kind == SyntaxKind::ArrowFunction || kind == SyntaxKind::TemplateExpression;
+  let is_chain = kind == SyntaxKind::PropertyAccessExpression || kind == SyntaxKind::ElementAccessExpression || kind == SyntaxKind::CallExpression || kind == SyntaxKind::NewExpression || kind == SyntaxKind::TaggedTemplateExpression || kind == SyntaxKind::NonNullExpression || kind == SyntaxKind::ParenthesizedExpression;
+  let is_operator = kind == SyntaxKind::VoidExpression || kind == SyntaxKind::DeleteExpression || kind == SyntaxKind::TypeOfExpression || kind == SyntaxKind::PrefixUnaryExpression || kind == SyntaxKind::PostfixUnaryExpression || kind == SyntaxKind::BinaryExpression || kind == SyntaxKind::ConditionalExpression;
+  let is_jsx = kind == SyntaxKind::JsxElement || kind == SyntaxKind::JsxSelfClosingElement || kind == SyntaxKind::JsxFragment;
+  return is_literal || is_chain || is_operator || is_jsx || kind == SyntaxKind::SpreadElement || kind == SyntaxKind::YieldExpression || kind == SyntaxKind::AwaitExpression;
+}

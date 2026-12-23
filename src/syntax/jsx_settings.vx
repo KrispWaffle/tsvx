@@ -1,0 +1,113 @@
+// What a file says about the code for its JSX, in comments such as `/* @jsx h */`.
+import core::convert;
+import core::marker;
+import std::string;
+import std::vec;
+import tsvx::options::compiler_options;
+import tsvx::syntax::file_comments;
+import tsvx::text::characters;
+import tsvx::text::names;
+
+pub struct JsxSettings {
+  // The object that has the functions when the file does not say where they are.
+  pub namespace: Name,
+  // The function that makes an element, as names with dots between them, such as
+  // `React.createElement`.
+  pub factory: Vec<Name>,
+  // The function that makes a fragment, or empty when the file does not say one.
+  pub fragment_factory: Vec<Name>,
+  // The package from which the functions are imported, or empty when the code uses `factory`.
+  pub import_source: Vec<u8>,
+}
+
+impl JsxSettings {
+  /// The settings of a file with this text and these comments.
+  pub fn of(
+    text: &Vec<u8>,
+    comments: &FileComments,
+    options: CompilerOptions,
+    names: &mut Names
+  ) -> JsxSettings {
+    let mut factory = Vec<Name>::new();
+    let mut fragment_factory = Vec<Name>::new();
+    let mut source = Vec<u8>::new();
+    let mut is_imported = match options.jsx {
+      JsxOutput::ReactJsx => {
+        true
+      },
+      JsxOutput::ReactJsxDev => {
+        true
+      },
+      _ => {
+        false
+      }
+    };
+    let mut is_classic = false;
+    // The last comment for a setting counts.
+    for i in 0..comments.jsx.len() {
+      let comment = comments.jsx[i];
+      match comment.setting {
+        JsxSetting::Factory => {
+          factory = dotted_name(text, comment.start, comment.end, names);
+        },
+        JsxSetting::FragmentFactory => {
+          fragment_factory = dotted_name(text, comment.start, comment.end, names);
+        },
+        JsxSetting::ImportSource => {
+          source = Vec<u8>::new();
+          push_range(&mut source, text, comment.start, comment.end);
+        },
+        JsxSetting::Runtime => {
+          let size = comment.end - comment.start;
+          is_classic = size == 7 && starts_with(text, comment.start, &String::from_literal("classic"));
+          is_imported = is_imported || size == 9 && starts_with(text, comment.start, &String::from_literal("automatic"));
+        }
+      }
+    }
+    let namespace = intern(names, String::from_literal("React"));
+    if factory.is_empty() {
+      factory.push(namespace);
+      factory.push(intern(names, String::from_literal("createElement")));
+    }
+    if is_classic {
+      source.clear();
+    } else if source.is_empty() && is_imported {
+      push_text(&mut source, &String::from_literal("react"));
+    }
+    return JsxSettings {
+      namespace: namespace,
+      factory: factory,
+      fragment_factory: fragment_factory,
+      import_source: source
+    };
+  }
+}
+
+fn intern(names: &mut Names, text: String) -> Name {
+  return names.intern_all(&text.to_bytes());
+}
+
+/// The parts of a name such as `React.createElement`, or nothing when the text is not one.
+fn dotted_name(text: &Vec<u8>, start: i32, end: i32, names: &mut Names) -> Vec<Name> {
+  let mut parts = Vec<Name>::new();
+  let mut at = start;
+  while true {
+    let first = character_at(text, at);
+    if at >= end || !is_identifier_start(first.code) {
+      return Vec<Name>::new();
+    }
+    let part_start = at;
+    while at < end && is_identifier_part(character_at(text, at).code) {
+      at += character_at(text, at).size;
+    }
+    parts.push(names.intern(text, part_start, at));
+    if at == end {
+      break;
+    }
+    if i32::from(text[at]) != DOT {
+      return Vec<Name>::new();
+    }
+    at += 1;
+  }
+  return parts;
+}

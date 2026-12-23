@@ -8,7 +8,7 @@ TypeScript 7.1.2. Work in progress: it does not compile a program yet.
 | Scanner | Done. It gives the same tokens and errors as TypeScript on every test file |
 | Parser | Done for TypeScript, TSX and JSON, with the same trees and errors as TypeScript. JavaScript files still need the types in their JSDoc comments |
 | Binder | Done for the same files, with the same symbols, scopes, code flow and errors as TypeScript |
-| JavaScript output | The printer, the removal of types, the code for enums, namespaces and parameter properties, and the CommonJS and ES module formats are done, with the same text and source maps as TypeScript. Next: unused imports, older versions of JavaScript, JSX and decorators |
+| JavaScript output | The printer, the removal of types, the code for enums, namespaces and parameter properties, the CommonJS and ES module formats, and the removal of unused imports are done, with the same text and source maps as TypeScript. Next: older versions of JavaScript, JSX and decorators |
 | Modules, options, declaration files, checker | Not started |
 
 ## Folders

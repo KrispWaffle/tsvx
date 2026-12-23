@@ -1,0 +1,396 @@
+// What names from other places stand for: `import a from "b"`, `import a = b.c`, `export { a }` and
+// `export default a`. Each of them gives a symbol another name, an alias.
+import core::cmp;
+import core::marker;
+import std::vec;
+import tsvx::binding::node_tables;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::resolve_name;
+import tsvx::syntax::declarations;
+import tsvx::syntax::kind;
+import tsvx::syntax::known_names;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::text::names;
+
+// What `targets` has for an alias that nobody asked for yet.
+const NOT_FOLLOWED : i32 = -1;
+
+/// What is known about the aliases of a program, by the number of their symbol.
+pub struct AliasLinks {
+  targets: Vec<i32>,
+  // The declaration with `type` that makes the alias one for types, or none.
+  type_only: Vec<Node>,
+  // Whether code that runs needs the alias.
+  used: Vec<bool>,
+  // The aliases that are being followed, and whether each one leads back to itself.
+  open: Vec<i32>,
+  is_circular: Vec<bool>,
+}
+
+impl AliasLinks {
+  /// For a program with `count` symbols.
+  pub fn new(count: i32) -> AliasLinks {
+    let mut targets = Vec<i32>::with_capacity(count);
+    let mut type_only = Vec<Node>::with_capacity(count);
+    let mut used = Vec<bool>::with_capacity(count);
+    for _i in 0..count {
+      targets.push(NOT_FOLLOWED);
+      type_only.push(Node::none());
+      used.push(false);
+    }
+    return AliasLinks {
+      targets: targets,
+      type_only: type_only,
+      used: used,
+      open: Vec<i32>::new(),
+      is_circular: Vec<bool>::new()
+    };
+  }
+
+  pub fn is_used(self: &AliasLinks, alias: Symbol) -> bool {
+    return self.used[alias.index()];
+  }
+
+  pub fn set_used(self: &mut AliasLinks, alias: Symbol) -> void {
+    self.used[alias.index()] = true;
+  }
+
+  /// Whether anything needed to know yet what the alias stands for.
+  pub fn is_followed(self: &AliasLinks, alias: Symbol) -> bool {
+    return self.targets[alias.index()] != NOT_FOLLOWED;
+  }
+
+  fn known_target(self: &AliasLinks, alias: Symbol) -> i32 {
+    return self.targets[alias.index()];
+  }
+
+  fn type_word_of(self: &AliasLinks, alias: Symbol) -> Node {
+    return self.type_only[alias.index()];
+  }
+
+  /// Notes the declaration that makes an alias one for types. The first one counts.
+  fn note_type_word(self: &mut AliasLinks, alias: Symbol, declaration: Node) -> void {
+    if !self.type_only[alias.index()].exists() {
+      self.type_only[alias.index()] = declaration;
+    }
+  }
+
+  /// Starts to follow an alias. It gives false when that is already going on, so that the alias leads
+  /// back to itself.
+  fn start(self: &mut AliasLinks, alias: Symbol) -> bool {
+    let mut is_open = false;
+    for i in 0..self.open.len() {
+      is_open = is_open || self.open[i] == alias.index();
+      if is_open {
+        self.is_circular[i] = true;
+      }
+    }
+    if !is_open {
+      self.open.push(alias.index());
+      self.is_circular.push(false);
+    }
+    return !is_open;
+  }
+
+  fn finish(self: &mut AliasLinks, alias: Symbol, target: Symbol) -> Symbol {
+    self.open.pop();
+    let is_circular = self.is_circular[self.is_circular.len() - 1];
+    self.is_circular.pop();
+    let found = if is_circular { Symbol::none() } else { target };
+    self.targets[alias.index()] = found.index();
+    return found;
+  }
+}
+
+/// What it takes to follow aliases besides finding names.
+pub trait Linking {
+  fn links(self: &mut Self) -> &mut AliasLinks;
+  // The module that an import or export takes something from, or none when it is not known.
+  fn module_of(self: &mut Self, declaration: Node, specifier: Node) -> Symbol;
+  // What `alias` takes from a module, or none when the module does not have it.
+  fn member_of_module(self: &mut Self, module: Symbol, alias: Node) -> Symbol;
+  // What the module is as a whole, which can be what `export =` gives.
+  fn module_value(self: &mut Self, module: Symbol) -> Symbol;
+}
+
+/// Whether the node declares an alias.
+pub fn is_alias_declaration(tree: &Tree, node: Node) -> bool {
+  let kind = tree.kind(node);
+  if kind == SyntaxKind::ImportClause {
+    return tree.name(node).exists();
+  }
+  if kind == SyntaxKind::ExportAssignment {
+    let value = tree.expression(node);
+    return is_entity_name(tree, value) || tree.is(value, SyntaxKind::ClassExpression);
+  }
+  let is_import = kind == SyntaxKind::ImportEqualsDeclaration || kind == SyntaxKind::NamespaceImport || kind == SyntaxKind::ImportSpecifier;
+  return is_import || kind == SyntaxKind::NamespaceExportDeclaration || kind == SyntaxKind::NamespaceExport || kind == SyntaxKind::ExportSpecifier;
+}
+
+/// Whether an alias declaration, or the import or export that it is in, has the word `type`.
+pub fn has_type_word(tree: &Tree, node: Node) -> bool {
+  let kind = tree.kind(node);
+  if tree.has_detail(node, TYPE_ONLY) || kind == SyntaxKind::ImportClause && tree.token(node) == SyntaxKind::TypeKeyword {
+    return true;
+  }
+  let is_name = kind == SyntaxKind::ImportSpecifier || kind == SyntaxKind::ExportSpecifier || kind == SyntaxKind::NamedImports || kind == SyntaxKind::NamedExports || kind == SyntaxKind::NamespaceImport || kind == SyntaxKind::NamespaceExport;
+  return is_name && has_type_word(tree, tree.parent(node));
+}
+
+/// The declaration that makes a symbol an alias. The last one counts.
+pub fn alias_declaration<S: Scoping>(s: &S, alias: Symbol) -> Node {
+  let mut last = Node::none();
+  for declaration in s.symbols().declarations(alias) {
+    if is_alias_declaration(s.tree(), declaration) {
+      last = declaration;
+    }
+  }
+  return last;
+}
+
+/// Whether a symbol is an alias and none of what `flags` says.
+pub fn is_only_alias(symbols: &Symbols, symbol: Symbol, flags: i32) -> bool {
+  let is_alias = symbols.has_flag(symbol, SYMBOL_ALIAS);
+  return is_alias && (!symbols.has_flag(symbol, flags) || symbols.has_flag(symbol, SYMBOL_ASSIGNMENT));
+}
+
+/// What a symbol is for code outside of the module or namespace that exports it.
+pub fn exported_symbol(symbols: &Symbols, symbol: Symbol) -> Symbol {
+  if symbols.has_flag(symbol, SYMBOL_EXPORT_VALUE) && symbols.export_symbol(symbol).exists() {
+    return symbols.export_symbol(symbol);
+  }
+  return symbol;
+}
+
+/// What an alias stands for in the end. None means that this is not known, and can be anything.
+pub fn follow_alias<S: Scoping + Linking>(s: &mut S, alias: Symbol) -> Symbol {
+  let known = s.links().known_target(alias);
+  if known != NOT_FOLLOWED {
+    return Symbol::at(known);
+  }
+  if !s.links().start(alias) {
+    return Symbol::none();
+  }
+  let declaration = alias_declaration(s, alias);
+  let mut target = target_of_declaration(s, declaration);
+  if is_only_alias(s.symbols(), target, SYMBOL_ANY_MEANING) {
+    target = follow_through(s, alias, target);
+  }
+  return s.links().finish(alias, target);
+}
+
+/// Follows an alias of another alias. When that one is only for types, both are.
+fn follow_through<S: Scoping + Linking>(s: &mut S, alias: Symbol, next: Symbol) -> Symbol {
+  let target = follow_alias(s, next);
+  let reason = s.links().type_word_of(next);
+  s.links().note_type_word(alias, reason);
+  return target;
+}
+
+/// The declaration with `type` that makes an alias one for types, or none.
+pub fn type_only_declaration<S: Scoping + Linking>(s: &mut S, alias: Symbol) -> Node {
+  if !s.symbols().has_flag(alias, SYMBOL_ALIAS) {
+    return Node::none();
+  }
+  follow_alias(s, alias);
+  return s.links().type_word_of(alias);
+}
+
+fn note_type_word<S: Scoping + Linking>(s: &mut S, declaration: Node) -> void {
+  let alias = s.symbol_of(declaration);
+  if has_type_word(s.tree(), declaration) {
+    s.links().note_type_word(alias, declaration);
+  }
+}
+
+/// The `SYMBOL_..` flags of a symbol and of all that it is an alias of. `skips_type_only` leaves out
+/// what an alias for types stands for, and `skips_own` what the symbol is besides an alias.
+pub fn meanings_of<S: Scoping + Linking>(
+  s: &mut S,
+  symbol: Symbol,
+  skips_type_only: bool,
+  skips_own: bool
+) -> i32 {
+  let mut flags = if skips_own { SYMBOL_NONE } else { s.symbols().flags(symbol) };
+  let mut current = symbol;
+  let mut seen = Vec<i32>::new();
+  while s.symbols().has_flag(current, SYMBOL_ALIAS) {
+    if skips_type_only && type_only_declaration(s, current).exists() {
+      break;
+    }
+    seen.push(current.index());
+    let followed = follow_alias(s, current);
+    let target = exported_symbol(s.symbols(), followed);
+    if !target.exists() {
+      return SYMBOL_ALL;
+    }
+    let mut is_known = false;
+    for i in 0..seen.len() {
+      is_known = is_known || seen[i] == target.index();
+    }
+    if is_known {
+      break;
+    }
+    flags |= s.symbols().flags(target);
+    current = target;
+  }
+  return flags;
+}
+
+/// What an alias declaration names, which can be an alias too.
+fn target_of_declaration<S: Scoping + Linking>(s: &mut S, declaration: Node) -> Symbol {
+  return match s.tree().kind(declaration) {
+    SyntaxKind::ImportEqualsDeclaration => {
+      target_of_import_equals(s, declaration)
+    },
+    SyntaxKind::ImportClause => {
+      member_named(s, declaration, s.tree().module_specifier(s.tree().parent(declaration)))
+    },
+    SyntaxKind::ImportSpecifier => {
+      let import_node = s.tree().parent(s.tree().parent(s.tree().parent(declaration)));
+      let target = member_named(s, declaration, s.tree().module_specifier(import_node));
+      note_type_word(s, declaration);
+      target
+    },
+    SyntaxKind::NamespaceImport => {
+      let import_node = s.tree().parent(s.tree().parent(declaration));
+      whole_module(s, declaration, s.tree().module_specifier(import_node))
+    },
+    SyntaxKind::NamespaceExport => {
+      whole_module(s, declaration, s.tree().module_specifier(s.tree().parent(declaration)))
+    },
+    SyntaxKind::ExportSpecifier => {
+      target_of_export(s, declaration)
+    },
+    SyntaxKind::ExportAssignment => {
+      target_of_export_assignment(s, declaration)
+    },
+    _ => {
+      Symbol::none()
+    }
+  };
+}
+
+fn member_named<S: Scoping + Linking>(s: &mut S, declaration: Node, specifier: Node) -> Symbol {
+  let module = s.module_of(declaration, specifier);
+  if !module.exists() {
+    return module;
+  }
+  let member = s.member_of_module(module, declaration);
+  note_type_word(s, declaration);
+  return member;
+}
+
+fn whole_module<S: Scoping + Linking>(s: &mut S, declaration: Node, specifier: Node) -> Symbol {
+  let module = s.module_of(declaration, specifier);
+  let value = if module.exists() { s.module_value(module) } else { module };
+  note_type_word(s, declaration);
+  return value;
+}
+
+/// `import a = require("b")`, `import a = b` for a namespace, or `import a = b.c` for anything.
+fn target_of_import_equals<S: Scoping + Linking>(s: &mut S, declaration: Node) -> Symbol {
+  let reference = s.tree().module_reference(declaration);
+  if s.tree().is(reference, SyntaxKind::ExternalModuleReference) {
+    return whole_module(s, declaration, s.tree().expression(reference));
+  }
+  let flags = if s.tree().is(reference, SyntaxKind::Identifier) {
+    SYMBOL_NAMESPACE
+  } else {
+    SYMBOL_ANY_MEANING
+  };
+  return find_entity(s, reference, flags, true);
+}
+
+/// `export { a }` or `export { a } from "b"`
+fn target_of_export<S: Scoping + Linking>(s: &mut S, declaration: Node) -> Symbol {
+  let export = s.tree().parent(s.tree().parent(declaration));
+  let specifier = s.tree().module_specifier(export);
+  let mut target = Symbol::none();
+  if specifier.exists() {
+    target = member_named(s, declaration, specifier);
+  } else {
+    let name = name_before_as(s.tree(), declaration);
+    if s.tree().is(name, SyntaxKind::Identifier) {
+      target = find_entity(s, name, SYMBOL_ANY_MEANING, true);
+    }
+  }
+  note_type_word(s, declaration);
+  return target;
+}
+
+/// `export default a` or `export = a`
+fn target_of_export_assignment<S: Scoping + Linking>(s: &mut S, declaration: Node) -> Symbol {
+  let tree = s.tree();
+  let mut around = tree.parent(declaration);
+  if !tree.is(around, SyntaxKind::SourceFile) {
+    around = tree.parent(around);
+  }
+  if tree.is(around, SyntaxKind::ModuleDeclaration) && !is_ambient_module(tree, around) {
+    // This is an error.
+    return Symbol::none();
+  }
+  let value = tree.expression(declaration);
+  if tree.is(value, SyntaxKind::ClassExpression) {
+    return s.symbol_of(value);
+  }
+  return find_entity(s, value, SYMBOL_ANY_MEANING, true);
+}
+
+/// The name that an import or export takes: `a` in `{ a as b }` and in `{ a }`.
+pub fn name_before_as(tree: &Tree, node: Node) -> Node {
+  let name = tree.property_name(node);
+  return if name.exists() { name } else { tree.name(node) };
+}
+
+/// The `Name` of the member that an alias takes from a module.
+pub fn member_name(tree: &Tree, alias: Node) -> Name {
+  if tree.is(alias, SyntaxKind::ImportClause) {
+    return Name::at(NAME_DEFAULT);
+  }
+  return tree.text(name_before_as(tree, alias));
+}
+
+/// What a name, or names with dots between them, stands for: something with one of the `SYMBOL_..`
+/// flags. None when there is no such thing, or when nobody knows. An alias of it is followed to what
+/// has the flag itself, unless `keeps_alias`.
+pub fn find_entity<S: Scoping + Linking>(
+  s: &mut S,
+  node: Node,
+  flags: i32,
+  keeps_alias: bool
+) -> Symbol {
+  if s.tree().is_missing(node) {
+    return Symbol::none();
+  }
+  let mut left = Node::none();
+  let mut right = node;
+  if s.tree().is(node, SyntaxKind::PropertyAccessExpression) {
+    left = s.tree().expression(node);
+    right = s.tree().name(node);
+  } else if s.tree().is(node, SyntaxKind::QualifiedName) {
+    left = s.tree().left(node);
+    right = s.tree().right(node);
+  }
+  let name = s.tree().text(right);
+  let mut symbol = Symbol::none();
+  if left.exists() {
+    let owner = find_entity(s, left, SYMBOL_NAMESPACE, false);
+    if !owner.exists() || s.tree().is_missing(right) {
+      return Symbol::none();
+    }
+    symbol = s.look_up(s.symbols().exports(owner), name, flags);
+    if !symbol.exists() && s.symbols().has_flag(owner, SYMBOL_ALIAS) {
+      let further = follow_alias(s, owner);
+      symbol = s.look_up(s.symbols().exports(further), name, flags);
+    }
+  } else {
+    symbol = resolve_name(s, node, name, flags).symbol;
+  }
+  while !keeps_alias && !s.symbols().has_flag(symbol, flags) && s.symbols().has_flag(symbol, SYMBOL_ALIAS) {
+    symbol = follow_alias(s, symbol);
+  }
+  return symbol;
+}

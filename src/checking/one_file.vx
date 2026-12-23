@@ -11,23 +11,26 @@ import tsvx::binding::bound_file;
 import tsvx::binding::node_tables;
 import tsvx::binding::symbol_flags;
 import tsvx::binding::symbols;
+import tsvx::checking::aliases;
 import tsvx::checking::constants;
 import tsvx::checking::resolve_name;
+import tsvx::checking::used_imports;
 import tsvx::options::compiler_options;
 import tsvx::output::answers;
+import tsvx::syntax::jsx_settings;
 import tsvx::syntax::kind;
 import tsvx::syntax::known_names;
 import tsvx::syntax::node_groups;
 import tsvx::syntax::source_file;
 import tsvx::syntax::tree;
+import tsvx::syntax::value_places;
 import tsvx::text::names;
 
 struct OneFile {
   bound: BoundFile,
   options: CompilerOptions,
   enum_values: EnumValues,
-  // The imports that are being followed, for imports that stand for each other.
-  followed: HashSet<i32>,
+  links: AliasLinks,
 }
 
 impl Scoping for OneFile {
@@ -60,12 +63,8 @@ impl Scoping for OneFile {
     if !symbol.exists() || flags == SYMBOL_NONE || self.bound.symbols.has_flag(symbol, flags) {
       return if flags == SYMBOL_NONE { Symbol::none() } else { symbol };
     }
-    if !self.bound.symbols.has_flag(symbol, SYMBOL_ALIAS) {
-      return Symbol::none();
-    }
-    let target = self.follow_import(symbol);
-    // What is in another file can be anything.
-    let counts = !target.exists() || self.bound.symbols.has_flag(target, flags);
+    // What is in another file can be anything, so that an alias of it always counts.
+    let counts = self.bound.symbols.has_flag(symbol, SYMBOL_ALIAS) && meanings_of(self, symbol, false, false) & flags != 0;
     return if counts { symbol } else { Symbol::none() };
   }
 
@@ -88,7 +87,7 @@ impl Evaluation for OneFile {
   }
 
   fn value_symbol(self: &mut OneFile, expression: Node) -> Symbol {
-    return self.entity(expression, SYMBOL_VALUE);
+    return find_entity(self, expression, SYMBOL_VALUE, false);
   }
 
   fn is_from_library(self: &mut OneFile, _symbol: Symbol, _name: Name) -> bool {
@@ -100,83 +99,82 @@ impl Evaluation for OneFile {
   }
 }
 
-impl OneFile {
-  /// What a name, or names with dots between them, stands for. An import from another file is none.
-  fn entity(self: &mut OneFile, node: Node, flags: i32) -> Symbol {
-    let tree = &self.bound.file.tree;
-    if tree.is_missing(node) {
-      return Symbol::none();
-    }
-    let mut left = Node::none();
-    let mut right = node;
-    if tree.is(node, SyntaxKind::PropertyAccessExpression) {
-      left = tree.expression(node);
-      right = tree.name(node);
-    } else if tree.is(node, SyntaxKind::QualifiedName) {
-      left = tree.left(node);
-      right = tree.right(node);
-    }
-    let name = tree.text(right);
-    let mut symbol = Symbol::none();
-    if left.exists() {
-      let owner = self.entity(left, SYMBOL_NAMESPACE);
-      symbol = self.look_up(self.bound.symbols.exports(owner), name, flags);
-    } else {
-      symbol = resolve_name(self, node, name, flags).symbol;
-    }
-    if symbol.exists() && !self.bound.symbols.has_flag(symbol, flags) {
-      return self.follow_import(symbol);
-    }
-    return symbol;
+impl Linking for OneFile {
+  fn links(self: &mut OneFile) -> &mut AliasLinks {
+    return &mut self.links;
   }
 
-  /// What `import a = b.c` stands for in the end, or none when that is not in this file.
-  fn follow_import(self: &mut OneFile, symbol: Symbol) -> Symbol {
-    let mut reference = Node::none();
-    for declaration in self.bound.symbols.declarations(symbol) {
-      if self.bound.file.tree.is(declaration, SyntaxKind::ImportEqualsDeclaration) {
-        reference = self.bound.file.tree.module_reference(declaration);
-      }
-    }
-    let is_outside = !reference.exists() || self.bound.file.tree.is(reference, SyntaxKind::ExternalModuleReference);
-    if is_outside || self.followed.contains(&symbol.index()) {
+  /// Only a module that the file declares itself is known.
+  fn module_of(self: &mut OneFile, _declaration: Node, specifier: Node) -> Symbol {
+    if !is_string_literal(self.bound.file.tree.kind(specifier)) {
       return Symbol::none();
     }
-    self.followed.insert(symbol.index());
-    let is_name = self.bound.file.tree.is(reference, SyntaxKind::Identifier);
-    let flags = if is_name {
-      SYMBOL_NAMESPACE
+    let mut name = Vec<u8>::new();
+    name.push(DOUBLE_QUOTE as u8);
+    let text = self.bound.file.names.bytes(self.bound.file.tree.text(specifier));
+    push_range(&mut name, &text, 0, text.len());
+    name.push(DOUBLE_QUOTE as u8);
+    let quoted = self.bound.file.names.intern_all(&name);
+    return self.look_up_global(quoted, SYMBOL_VALUE_MODULE);
+  }
+
+  fn member_of_module(self: &mut OneFile, module: Symbol, alias: Node) -> Symbol {
+    let name = member_name(&self.bound.file.tree, alias);
+    let value = self.module_value(module);
+    return self.bound.symbols.find(self.bound.symbols.exports(value), name);
+  }
+
+  fn module_value(self: &mut OneFile, module: Symbol) -> Symbol {
+    let all = self.bound.symbols.find(self.bound.symbols.exports(module), Name::at(NAME_EXPORT_EQUALS));
+    if !all.exists() {
+      return module;
+    }
+    return if is_only_alias(&self.bound.symbols, all, SYMBOL_ANY_MEANING) {
+      follow_alias(self, all)
     } else {
-      SYMBOL_VALUE | SYMBOL_TYPE | SYMBOL_NAMESPACE
+      all
     };
-    let target = self.entity(reference, flags);
-    self.followed.remove(&symbol.index());
-    return target;
+  }
+}
+
+impl Usage for OneFile {
+  fn bytes(self: &OneFile, name: Name) -> Vec<u8> {
+    return self.bound.file.names.bytes(name);
   }
 
-  /// The import that a symbol is from, or none when it has a value in the file. A default import
-  /// counts even with `type`: only what the other file has could tell that it is a type.
-  fn import_of(self: &OneFile, symbol: Symbol) -> Node {
-    let symbols = &self.bound.symbols;
-    let is_only_import = symbols.has_flag(symbol, SYMBOL_ALIAS) && !symbols.has_flag(symbol, SYMBOL_VALUE);
-    if !is_only_import {
+  fn property(self: &mut OneFile, access: Node) -> Symbol {
+    let owner = find_entity(self, self.bound.file.tree.expression(access), SYMBOL_VALUE, false);
+    let name = self.bound.file.tree.text(self.bound.file.tree.name(access));
+    return self.bound.symbols.find(self.bound.symbols.exports(owner), name);
+  }
+
+  fn imports_jsx_functions(self: &mut OneFile) -> bool {
+    // The module that has them is another file.
+    return false;
+  }
+}
+
+impl OneFile {
+  /// The import that a symbol is from. None when it has a value in the file, or when `type` says that
+  /// it has none.
+  fn import_of(self: &mut OneFile, symbol: Symbol) -> Node {
+    if !is_only_alias(&self.bound.symbols, symbol, SYMBOL_VALUE) {
       return Node::none();
     }
-    let tree = &self.bound.file.tree;
-    let mut imported = Node::none();
-    for declaration in symbols.declarations(symbol) {
-      if is_import_or_export_name(tree, declaration) {
-        imported = declaration;
+    let mut next = symbol;
+    while is_only_alias(&self.bound.symbols, next, SYMBOL_VALUE) {
+      if type_only_declaration(self, next).exists() {
+        return Node::none();
       }
+      next = follow_alias(self, next);
     }
-    let is_default = tree.is(imported, SyntaxKind::ImportClause);
-    return if !is_default && is_type_only(tree, imported) { Node::none() } else { imported };
+    return alias_declaration(self, symbol);
   }
 
   /// Adds the answer about where the values of a symbol are from.
-  fn add_source(self: &OneFile, answers: &mut Answers, symbol: Symbol) -> i32 {
-    let symbols = &self.bound.symbols;
+  fn add_source(self: &mut OneFile, answers: &mut Answers, symbol: Symbol) -> i32 {
     let imported = self.import_of(symbol);
+    let symbols = &self.bound.symbols;
     let mut declared = symbol;
     if symbols.has_flag(symbol, SYMBOL_EXPORT_VALUE) && symbols.export_symbol(symbol).exists() {
       declared = symbols.export_symbol(symbol);
@@ -198,7 +196,15 @@ impl OneFile {
 
   /// Where the value of a name is exported.
   fn export_place(self: &mut OneFile, name: Node) -> ExportPlace {
+    let nowhere = ExportPlace {
+      container: Node::none(),
+      has_local: false
+    };
     let tree = &self.bound.file.tree;
+    if tree.is_missing(name) && is_value_name(tree, name) && !self.options.verbatim_module_syntax {
+      // The code has an error here. Such a name stands for nothing.
+      return nowhere;
+    }
     let text = tree.text(name);
     let parent = tree.parent(name);
     let is_own_name = (tree.is(parent, SyntaxKind::ModuleDeclaration) || tree.is(parent, SyntaxKind::EnumDeclaration)) && tree.name(parent) == name;
@@ -213,10 +219,7 @@ impl OneFile {
     }
     let owner = symbols.parent(symbol);
     if !owner.exists() {
-      return ExportPlace {
-        container: Node::none(),
-        has_local: false
-      };
+      return nowhere;
     }
     let root = self.bound.file.root;
     if symbols.has_flag(owner, SYMBOL_VALUE_MODULE) && symbols.value_declaration(owner) == root {
@@ -277,32 +280,6 @@ impl OneFile {
   }
 }
 
-/// Whether the node gives a name to something from another place.
-fn is_import_or_export_name(tree: &Tree, node: Node) -> bool {
-  let kind = tree.kind(node);
-  if kind == SyntaxKind::ImportClause {
-    return tree.name(node).exists();
-  }
-  if kind == SyntaxKind::ExportAssignment {
-    let value = tree.expression(node);
-    return is_entity_name(tree, value) || tree.is(value, SyntaxKind::ClassExpression);
-  }
-  let is_import = kind == SyntaxKind::ImportEqualsDeclaration || kind == SyntaxKind::NamespaceImport || kind == SyntaxKind::ImportSpecifier;
-  return is_import || kind == SyntaxKind::NamespaceExportDeclaration || kind == SyntaxKind::NamespaceExport || kind == SyntaxKind::ExportSpecifier;
-}
-
-/// Whether an import or export, or the statement around it, is only for types.
-fn is_type_only(tree: &Tree, node: Node) -> bool {
-  let mut around = node;
-  while around.exists() {
-    if tree.has_detail(around, TYPE_ONLY) || tree.is(around, SyntaxKind::ImportClause) && tree.token(around) == SyntaxKind::TypeKeyword {
-      return true;
-    }
-    around = tree.parent(around);
-  }
-  return false;
-}
-
 fn can_declare_value(kind: SyntaxKind) -> bool {
   let is_variable = kind == SyntaxKind::VariableDeclaration || kind == SyntaxKind::Parameter || kind == SyntaxKind::BindingElement;
   let is_member = kind == SyntaxKind::PropertyDeclaration || kind == SyntaxKind::PropertyAssignment || kind == SyntaxKind::ShorthandPropertyAssignment || kind == SyntaxKind::EnumMember || is_method_or_accessor(kind);
@@ -310,20 +287,26 @@ fn can_declare_value(kind: SyntaxKind) -> bool {
   return is_variable || is_member || is_scope || kind == SyntaxKind::ObjectLiteralExpression;
 }
 
-/// Answers what the output of a file has to know.
-pub fn answer_one_file(bound: BoundFile, options: CompilerOptions) -> (BoundFile, Answers) {
+/// Answers what the output of a file with this text has to know.
+pub fn answer_one_file(
+  text: &Vec<u8>,
+  bound: BoundFile,
+  options: CompilerOptions
+) -> (BoundFile, Answers) {
   let count = bound.file.tree.len();
+  let nodes = bound.file.tree.nodes_in(bound.file.root);
+  let links = AliasLinks::new(bound.symbols.len());
   let mut one = OneFile {
     bound: bound,
     options: options,
     enum_values: EnumValues::new(),
-    followed: HashSet<i32>::new()
+    links: links
   };
   let mut hidden = Vec<Node>::new();
   let mut has_exports = one.is_module(one.bound.file.root);
   let mut names = Vec<Node>::new();
-  for number in 1..count {
-    let node = Node::at(number);
+  for i in 0..nodes.len() {
+    let node = nodes[i];
     match one.bound.file.tree.kind(node) {
       SyntaxKind::EnumMember => {
         value_of_member(&mut one, node);
@@ -348,6 +331,8 @@ pub fn answer_one_file(bound: BoundFile, options: CompilerOptions) -> (BoundFile
       _ => {},
     }
   }
+  let mut answers = Answers::new(count);
+  note_unused(&mut one, &mut answers, &nodes, text);
   let mut found = Vec<Symbol>::new();
   let mut places = Vec<ExportPlace>::new();
   if has_exports {
@@ -356,7 +341,6 @@ pub fn answer_one_file(bound: BoundFile, options: CompilerOptions) -> (BoundFile
       places.push(one.export_place(names[i]));
     }
   }
-  let mut answers = Answers::new(count);
   let mut sources = HashMap<i32, i32>::new();
   for i in 0..places.len() {
     if places[i].container.exists() {
@@ -383,4 +367,34 @@ pub fn answer_one_file(bound: BoundFile, options: CompilerOptions) -> (BoundFile
   }
   answers.set_enum_values(one.enum_values);
   return (one.bound, answers);
+}
+
+/// Finds the imports and exports that the output does not need.
+fn note_unused(
+  one: &mut OneFile,
+  answers: &mut Answers,
+  nodes: &Vec<Node>,
+  text: &Vec<u8>
+) -> void {
+  let mut aliases = Vec<Node>::new();
+  for i in 0..nodes.len() {
+    let node = nodes[i];
+    let is_name = is_alias_declaration(&one.bound.file.tree, node);
+    if is_name && one.symbol_of(node).exists() {
+      aliases.push(node);
+    }
+  }
+  if aliases.is_empty() || one.options.verbatim_module_syntax {
+    return;
+  }
+  let jsx = JsxSettings::of(text, &one.bound.file.comments, one.options, &mut one.bound.file.names);
+  for i in 0..nodes.len() {
+    note_used_aliases(one, nodes[i], &jsx);
+  }
+  let is_module = one.is_module(one.bound.file.root);
+  for i in 0..aliases.len() {
+    if !keeps_alias(one, aliases[i], is_module) {
+      answers.add_unused(aliases[i]);
+    }
+  }
 }

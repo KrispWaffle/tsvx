@@ -24,21 +24,48 @@ pub fn has_member_decorator(tree: &Tree, class: Node, is_old: bool) -> bool {
 }
 
 fn is_decorated_member(tree: &Tree, class: Node, member: Node, is_old: bool) -> bool {
-  if !has_modifier(tree, member, MODIFIER_DECORATOR) || is_old && tree.is(tree.name(member), SyntaxKind::PrivateIdentifier) {
+  return has_modifier(tree, member, MODIFIER_DECORATOR) && can_decorate_member(tree, class, member, is_old);
+}
+
+fn can_decorate_member(tree: &Tree, class: Node, member: Node, is_old: bool) -> bool {
+  if is_old && tree.is(tree.name(member), SyntaxKind::PrivateIdentifier) {
     return false;
   }
   let kind = tree.kind(member);
-  let is_in_place = !is_old || tree.is(class, SyntaxKind::ClassDeclaration);
+  let is_in_place = is_class(tree.kind(class)) && (!is_old || tree.is(class, SyntaxKind::ClassDeclaration));
   if kind == SyntaxKind::PropertyDeclaration {
     return is_in_place && (is_old || !has_modifier(tree, member, MODIFIER_ABSTRACT | MODIFIER_AMBIENT));
   }
   return is_in_place && is_method_or_accessor(kind) && tree.body(member).exists();
 }
 
-fn has_parameter_decorator(tree: &Tree, class: Node, member: Node) -> bool {
+/// Whether a decorator on the node does something.
+pub fn can_be_decorated(tree: &Tree, node: Node, is_old: bool) -> bool {
+  let around = tree.parent(node);
+  return match tree.kind(node) {
+    SyntaxKind::ClassDeclaration => {
+      true
+    },
+    SyntaxKind::ClassExpression => {
+      !is_old
+    },
+    SyntaxKind::Parameter => {
+      is_old && can_decorate_parameters(tree, tree.parent(around), around) && !is_this_parameter(tree, node)
+    },
+    _ => {
+      can_decorate_member(tree, around, node, is_old)
+    }
+  };
+}
+
+fn can_decorate_parameters(tree: &Tree, class: Node, member: Node) -> bool {
   let kind = tree.kind(member);
   let can_have = kind == SyntaxKind::Constructor || kind == SyntaxKind::MethodDeclaration || kind == SyntaxKind::SetAccessor;
-  if !can_have || !tree.body(member).exists() || !tree.is(class, SyntaxKind::ClassDeclaration) {
+  return can_have && tree.body(member).exists() && tree.is(class, SyntaxKind::ClassDeclaration);
+}
+
+fn has_parameter_decorator(tree: &Tree, class: Node, member: Node) -> bool {
+  if !can_decorate_parameters(tree, class, member) {
     return false;
   }
   for parameter in tree.items(tree.parameters(member)) {
