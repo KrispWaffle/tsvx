@@ -1,0 +1,284 @@
+// A hash map that keeps its entries in the order they came in.
+//
+// The entries lie in one array. A second array holds their numbers, placed by hash, and a map of up
+// to 8 entries does without it. A removed entry stays in the array with `live` false until the next
+// growth, so a loop over a map can remove from it.
+import core::ptr;
+import core::marker;
+import rt::mem;
+import rt::str;
+
+pub trait MapKey {
+  fn key_hash(self : &Self) -> u64;
+  fn key_eq(self : &Self, other : &Self) -> bool;
+}
+
+/// A pointer as a key.
+pub struct PtrKey<T> { pub p : *mut T }
+impl<T> Copy for PtrKey<T> {}
+
+pub fn mix(x : u64) -> u64 {
+  let a = (x ^ (x >> 32u64)) * 0xd6e8feb86659fd93u64;
+  let b = (a ^ (a >> 32u64)) * 0xd6e8feb86659fd93u64;
+  return b ^ (b >> 32u64);
+}
+
+pub fn mix2(h : u64, x : u64) -> u64 { return mix((h * 31u64) ^ x); }
+
+impl<T> MapKey for PtrKey<T> {
+  fn key_hash(self : &PtrKey<T>) -> u64 { return mix(paddr(self.p) as u64); }
+  fn key_eq(self : &PtrKey<T>, other : &PtrKey<T>) -> bool { return peq(self.p, other.p); }
+}
+
+extern impl MapKey for i8 {
+  fn key_hash(self : &i8) -> u64 { return mix(*self as u64); }
+  fn key_eq(self : &i8, other : &i8) -> bool { return *self == *other; }
+}
+
+extern impl MapKey for i16 {
+  fn key_hash(self : &i16) -> u64 { return mix(*self as u64); }
+  fn key_eq(self : &i16, other : &i16) -> bool { return *self == *other; }
+}
+
+extern impl MapKey for i32 {
+  fn key_hash(self : &i32) -> u64 { return mix(*self as u64); }
+  fn key_eq(self : &i32, other : &i32) -> bool { return *self == *other; }
+}
+
+extern impl MapKey for i64 {
+  fn key_hash(self : &i64) -> u64 { return mix(*self as u64); }
+  fn key_eq(self : &i64, other : &i64) -> bool { return *self == *other; }
+}
+
+extern impl MapKey for u8 {
+  fn key_hash(self : &u8) -> u64 { return mix(*self as u64); }
+  fn key_eq(self : &u8, other : &u8) -> bool { return *self == *other; }
+}
+
+extern impl MapKey for u16 {
+  fn key_hash(self : &u16) -> u64 { return mix(*self as u64); }
+  fn key_eq(self : &u16, other : &u16) -> bool { return *self == *other; }
+}
+
+extern impl MapKey for u32 {
+  fn key_hash(self : &u32) -> u64 { return mix(*self as u64); }
+  fn key_eq(self : &u32, other : &u32) -> bool { return *self == *other; }
+}
+
+extern impl MapKey for u64 {
+  fn key_hash(self : &u64) -> u64 { return mix(*self as u64); }
+  fn key_eq(self : &u64, other : &u64) -> bool { return *self == *other; }
+}
+
+extern impl MapKey for bool {
+  fn key_hash(self : &bool) -> u64 { if *self { return 1u64; } return 2u64; }
+  fn key_eq(self : &bool, other : &bool) -> bool { return *self == *other; }
+}
+
+extern impl MapKey for f64 {
+  fn key_hash(self : &f64) -> u64 { if *self == 0.0f64 { return 0u64; } return mix(f64_bits(*self)); }
+  fn key_eq(self : &f64, other : &f64) -> bool { return *self == *other; }
+}
+
+extern impl MapKey for Str {
+  fn key_hash(self : &Str) -> u64 { return str_hash(*self); }
+  fn key_eq(self : &Str, other : &Str) -> bool { return str_eq(*self, *other); }
+}
+
+pub fn str_hash(s : Str) -> u64 {
+  let mut h = (s.n as u64) * 0x9e3779b97f4a7c15u64;
+  let mut i = 0i64;
+  unsafe {
+    while i + 8i64 <= s.n {
+      let w = *pcast<u8, u64>(offset_mut(s.p, i));
+      h = (h ^ w) * 0xff51afd7ed558ccdu64;
+      h = h ^ (h >> 32u64);
+      i = i + 8i64;
+    }
+    let mut w = 0u64;
+    while i < s.n {
+      w = (w << 8u64) | (*offset_mut(s.p, i) as u64);
+      i = i + 1i64;
+    }
+    h = (h ^ w) * 0xff51afd7ed558ccdu64;
+  }
+  return h ^ (h >> 29u64);
+}
+
+pub struct Entry<K, V> { pub key : K, pub value : V, pub hash : u32, pub live : bool }
+impl<K : Copy, V : Copy> Copy for Entry<K, V> {}
+
+pub struct Map<K, V> {
+  pub entries : *mut Entry<K, V>,
+  // The entries in the array, removed ones too.
+  pub used : i64,
+  pub room : i64,
+  // The entries that are live.
+  pub count : i64,
+  // Entry numbers plus 1, by hash. Null while the map is small.
+  pub table : *mut i32,
+  pub mask : i64,
+}
+impl<K : Copy, V : Copy> Copy for Map<K, V> {}
+
+pub fn map_new<K, V>(hint : i64) -> *mut Map<K, V> {
+  let m = new_<Map<K, V>>();
+  if hint > 0i64 { map_resize(m, hint); }
+  return m;
+}
+
+pub fn map_len<K, V>(m : *mut Map<K, V>) -> i64 {
+  if nil(m) { return 0i64; }
+  return unsafe { (*m).count };
+}
+
+/// Moves the live entries to an array with room for `room`, and builds the table again.
+fn map_resize<K, V>(m : *mut Map<K, V>, room : i64) -> void {
+  unsafe {
+    let to = pcast<i8, Entry<K, V>>(alloc_bytes(room * sizeof<Entry<K, V>>()));
+    let from = (*m).entries;
+    let used = (*m).used;
+    let mut n = 0i64;
+    let mut i = 0i64;
+    while i < used {
+      let e = offset_mut(from, i);
+      if (*e).live {
+        *offset_mut(to, n) = *e;
+        n = n + 1i64;
+      }
+      i = i + 1i64;
+    }
+    (*m).entries = to;
+    (*m).used = n;
+    (*m).room = room;
+    if room > 8i64 {
+      let mut size = 16i64;
+      while size * 3i64 < room * 4i64 { size = size * 2i64; }
+      let table = pcast<i8, i32>(alloc_bytes(size * 4i64));
+      let mask = size - 1i64;
+      let mut k = 0i64;
+      while k < n {
+        let mut at = ((*offset_mut(to, k)).hash as i64) & mask;
+        while *offset_mut(table, at) != 0i32 { at = (at + 1i64) & mask; }
+        *offset_mut(table, at) = (k + 1i64) as i32;
+        k = k + 1i64;
+      }
+      (*m).table = table;
+      (*m).mask = mask;
+    }
+  }
+}
+
+/// The entry of `key`, or null.
+pub fn map_find<K, V>(m : *mut Map<K, V>, key : K) -> *mut Entry<K, V> {
+  unsafe {
+    if nil(m) || (*m).count == 0i64 { return null_mut<Entry<K, V>>(); }
+    let h = key.key_hash() as u32;
+    let entries = (*m).entries;
+    if nil((*m).table) {
+      let mut i = 0i64;
+      let used = (*m).used;
+      while i < used {
+        let e = offset_mut(entries, i);
+        if (*e).hash == h && (*e).live && key.key_eq(&(*e).key) { return e; }
+        i = i + 1i64;
+      }
+      return null_mut<Entry<K, V>>();
+    }
+    let mask = (*m).mask;
+    let table = (*m).table;
+    let mut at = (h as i64) & mask;
+    loop {
+      let k = *offset_mut(table, at) as i64;
+      if k == 0i64 { return null_mut<Entry<K, V>>(); }
+      let e = offset_mut(entries, k - 1i64);
+      if (*e).hash == h && (*e).live && key.key_eq(&(*e).key) { return e; }
+      at = (at + 1i64) & mask;
+    }
+    unreachable_()
+  }
+}
+
+pub fn map_get<K, V>(m : *mut Map<K, V>, key : K) -> V {
+  let e = map_find(m, key);
+  if nil(e) { return zero<V>(); }
+  return unsafe { (*e).value };
+}
+
+pub fn map_get2<K, V>(m : *mut Map<K, V>, key : K) -> (V, bool) {
+  let e = map_find(m, key);
+  if nil(e) { return (zero<V>(), false); }
+  return (unsafe { (*e).value }, true);
+}
+
+pub fn map_has<K, V>(m : *mut Map<K, V>, key : K) -> bool { return !nil(map_find(m, key)); }
+
+/// The place of the value of `key`, which is new and zero when the map does not have the key.
+pub fn map_slot<K, V>(m : *mut Map<K, V>, key : K) -> *mut V {
+  unsafe {
+    let found = map_find(m, key);
+    if !nil(found) { return &mut (*found).value as *mut V; }
+    if (*m).used >= (*m).room {
+      let mut room = (*m).room;
+      if (*m).count * 2i64 >= room { room = room * 2i64; }
+      if room < 4i64 { room = 4i64; }
+      map_resize(m, room);
+    }
+    let n = (*m).used;
+    let e = offset_mut((*m).entries, n);
+    let h = key.key_hash() as u32;
+    *e = Entry<K, V> { key : key, value : zero<V>(), hash : h, live : true };
+    (*m).used = n + 1i64;
+    (*m).count = (*m).count + 1i64;
+    if !nil((*m).table) {
+      let mask = (*m).mask;
+      let mut at = (h as i64) & mask;
+      while *offset_mut((*m).table, at) != 0i32 { at = (at + 1i64) & mask; }
+      *offset_mut((*m).table, at) = (n + 1i64) as i32;
+    }
+    return &mut (*e).value as *mut V;
+  }
+}
+
+pub fn map_set<K, V>(m : *mut Map<K, V>, key : K, value : V) -> void {
+  let p = map_slot(m, key);
+  unsafe { *p = value; }
+}
+
+pub fn map_delete<K, V>(m : *mut Map<K, V>, key : K) -> void {
+  let e = map_find(m, key);
+  if nil(e) { return; }
+  unsafe {
+    (*e).live = false;
+    (*m).count = (*m).count - 1i64;
+  }
+}
+
+pub fn map_clear<K, V>(m : *mut Map<K, V>) -> void {
+  if nil(m) { return; }
+  unsafe { *m = zero<Map<K, V>>(); }
+}
+
+/// The number of the first live entry at or after `i`, or -1. A loop over a map starts at 0.
+pub fn map_next<K, V>(m : *mut Map<K, V>, i : i64) -> i64 {
+  if nil(m) { return -1i64; }
+  unsafe {
+    let mut k = i;
+    while k < (*m).used {
+      if (*offset_mut((*m).entries, k)).live { return k; }
+      k = k + 1i64;
+    }
+  }
+  return -1i64;
+}
+
+pub fn map_entry<K, V>(m : *mut Map<K, V>, i : i64) -> *mut Entry<K, V> {
+  return unsafe { offset_mut((*m).entries, i) };
+}
+
+pub fn map_clone<K, V>(m : *mut Map<K, V>) -> *mut Map<K, V> {
+  if nil(m) { return m; }
+  let r = new_<Map<K, V>>();
+  unsafe { *r = *m; map_resize(r, (*m).count + 1i64); }
+  return r;
+}

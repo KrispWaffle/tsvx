@@ -1,0 +1,133 @@
+// A slice is a view of `n` elements at `p`, in a buffer with room for `c`. It copies as three
+// words, and slices of one buffer share its elements.
+import core::ptr;
+import core::marker;
+import core::panic;
+import rt::mem;
+
+pub struct Slice<T> { pub p : *mut T, pub n : i64, pub c : i64 }
+impl<T> Copy for Slice<T> {}
+
+pub fn index_fail(i : i64, n : i64) -> ! {
+  eprintln!("tsvx: index {} is out of range for length {}", i, n);
+  panic("index out of range");
+}
+
+pub fn slice_fail(lo : i64, hi : i64, n : i64) -> ! {
+  eprintln!("tsvx: range {}..{} is out of range for length {}", lo, hi, n);
+  panic("slice out of range");
+}
+
+/// The place of element `i`.
+pub fn atp<T>(s : Slice<T>, i : i64) -> *mut T {
+  if (i as u64) >= (s.n as u64) { index_fail(i, s.n); }
+  return offset_mut(s.p, i);
+}
+
+/// Element `i`.
+pub fn at<T>(s : Slice<T>, i : i64) -> T {
+  if (i as u64) >= (s.n as u64) { index_fail(i, s.n); }
+  return unsafe { *offset_mut(s.p, i) };
+}
+
+/// Element `i`, where a loop already keeps `i` in range.
+pub fn at_in<T>(s : Slice<T>, i : i64) -> T {
+  return unsafe { *offset_mut(s.p, i) };
+}
+
+/// The place of element `i` of an array of `n` values of `T` that `A` holds.
+pub fn arr_at<A, T>(a : *mut A, i : i64, n : i64) -> *mut T {
+  if (i as u64) >= (n as u64) { index_fail(i, n); }
+  return offset_mut(pcast<A, T>(a), i);
+}
+
+pub fn arr_slice<A, T>(a : *mut A, lo : i64, hi : i64, n : i64) -> Slice<T> {
+  return slice_sub(Slice<T> { p : pcast<A, T>(a), n : n, c : n }, lo, hi);
+}
+
+pub fn slice_make<T>(n : i64, c : i64) -> Slice<T> {
+  if n < 0i64 || c < n { slice_fail(0i64, n, c); }
+  // An empty slice is not nil, so it needs an address.
+  return Slice<T> { p : pcast<i8, T>(alloc_bytes(c * sizeof<T>())), n : n, c : c };
+}
+
+pub fn slice_nil<T>(s : Slice<T>) -> bool { return nil(s.p); }
+
+pub fn slice_sub<T>(s : Slice<T>, lo : i64, hi : i64) -> Slice<T> {
+  if lo < 0i64 || hi < lo || hi > s.c { slice_fail(lo, hi, s.c); }
+  return Slice<T> { p : offset_mut(s.p, lo), n : hi - lo, c : s.c - lo };
+}
+
+pub fn slice_sub3<T>(s : Slice<T>, lo : i64, hi : i64, max : i64) -> Slice<T> {
+  if lo < 0i64 || hi < lo || max < hi || max > s.c { slice_fail(lo, hi, s.c); }
+  return Slice<T> { p : offset_mut(s.p, lo), n : hi - lo, c : max - lo };
+}
+
+/// `s` with room for `extra` more elements.
+pub fn slice_grow<T>(s : Slice<T>, extra : i64) -> Slice<T> {
+  let need = s.n + extra;
+  if need <= s.c { return s; }
+  let mut c = s.c * 2i64;
+  if c < 4i64 { c = 4i64; }
+  if s.c > 4096i64 { c = s.c + s.c / 4i64 + 1024i64; }
+  if c < need { c = need; }
+  let size = sizeof<T>();
+  let p = alloc_bytes(c * size);
+  copy_bytes(p, pcast<T, i8>(s.p) as *const i8, s.n * size);
+  return Slice<T> { p : pcast<i8, T>(p), n : s.n, c : c };
+}
+
+pub fn append1<T>(s : Slice<T>, v : T) -> Slice<T> {
+  let mut r = s;
+  if r.n >= r.c { r = slice_grow(r, 1i64); }
+  unsafe { *offset_mut(r.p, r.n) = v; }
+  r.n = r.n + 1i64;
+  return r;
+}
+
+pub fn append_slice<T>(s : Slice<T>, v : Slice<T>) -> Slice<T> {
+  if v.n == 0i64 { return s; }
+  let mut r = slice_grow(s, v.n);
+  let size = sizeof<T>();
+  copy_bytes(pcast<T, i8>(offset_mut(r.p, r.n)), pcast<T, i8>(v.p) as *const i8, v.n * size);
+  r.n = r.n + v.n;
+  return r;
+}
+
+pub fn slice_copy<T>(d : Slice<T>, s : Slice<T>) -> i64 {
+  let mut n = d.n;
+  if s.n < n { n = s.n; }
+  copy_bytes(pcast<T, i8>(d.p), pcast<T, i8>(s.p) as *const i8, n * sizeof<T>());
+  return n;
+}
+
+pub fn slice_clear<T>(s : Slice<T>) -> void {
+  let z = zero<T>();
+  let mut i = 0i64;
+  while i < s.n {
+    unsafe { *offset_mut(s.p, i) = z; }
+    i = i + 1i64;
+  }
+}
+
+pub fn slice1<T>(a : T) -> Slice<T> {
+  return Slice<T> { p : box_(a), n : 1i64, c : 1i64 };
+}
+
+pub fn slice2<T>(a : T, b : T) -> Slice<T> {
+  let s = slice_make<T>(2i64, 2i64);
+  unsafe { *s.p = a; *offset_mut(s.p, 1i64) = b; }
+  return s;
+}
+
+pub fn slice3<T>(a : T, b : T, c : T) -> Slice<T> {
+  let s = slice_make<T>(3i64, 3i64);
+  unsafe { *s.p = a; *offset_mut(s.p, 1i64) = b; *offset_mut(s.p, 2i64) = c; }
+  return s;
+}
+
+pub fn slice4<T>(a : T, b : T, c : T, d : T) -> Slice<T> {
+  let s = slice_make<T>(4i64, 4i64);
+  unsafe { *s.p = a; *offset_mut(s.p, 1i64) = b; *offset_mut(s.p, 2i64) = c; *offset_mut(s.p, 3i64) = d; }
+  return s;
+}

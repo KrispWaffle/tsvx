@@ -1,0 +1,197 @@
+// Strings: `n` bytes of UTF-8 at `p`. They never change, so a part of a string shares its bytes.
+import core::ptr;
+import core::marker;
+import core::panic;
+import rt::mem;
+import rt::slice;
+
+pub struct Str { pub p : *mut u8, pub n : i64 }
+impl Copy for Str {}
+
+extern "C" {
+  fn memcmp(a : *const i8, b : *const i8, n : i64) -> i32;
+}
+
+/// The string of a literal of `n` bytes.
+pub fn lit(p : *const i8, n : i64) -> Str {
+  return Str { p : pcast<i8, u8>(p as *mut i8), n : n };
+}
+
+/// The string of a literal in hex, for bytes that a Vx literal cannot hold.
+pub fn lit_hex(p : *const i8, n : i64) -> Str {
+  let s = lit(p, n * 2i64);
+  let d = alloc_bytes(n);
+  let mut i = 0i64;
+  while i < n {
+    let b = hex_digit(str_at_in(s, i * 2i64)) * 16u8 + hex_digit(str_at_in(s, i * 2i64 + 1i64));
+    unsafe { *offset_mut(pcast<i8, u8>(d), i) = b; }
+    i = i + 1i64;
+  }
+  return Str { p : pcast<i8, u8>(d), n : n };
+}
+
+fn hex_digit(c : u8) -> u8 {
+  if c >= 97u8 { return c - 87u8; }
+  return c - 48u8;
+}
+
+pub fn str_bytes(s : Str) -> *const i8 { return pcast<u8, i8>(s.p) as *const i8; }
+
+pub fn str_at(s : Str, i : i64) -> u8 {
+  if (i as u64) >= (s.n as u64) { index_fail(i, s.n); }
+  return unsafe { *offset_mut(s.p, i) };
+}
+
+pub fn str_at_in(s : Str, i : i64) -> u8 { return unsafe { *offset_mut(s.p, i) }; }
+
+pub fn str_sub(s : Str, lo : i64, hi : i64) -> Str {
+  if lo < 0i64 || hi < lo || hi > s.n { slice_fail(lo, hi, s.n); }
+  return Str { p : offset_mut(s.p, lo), n : hi - lo };
+}
+
+pub fn str_eq(a : Str, b : Str) -> bool {
+  if a.n != b.n { return false; }
+  if peq(a.p, b.p) || a.n == 0i64 { return true; }
+  return unsafe { memcmp(str_bytes(a), str_bytes(b), a.n) } == 0;
+}
+
+/// Below zero, zero or above zero, as `a` comes before, is, or comes after `b`.
+pub fn str_cmp(a : Str, b : Str) -> i64 {
+  let mut n = a.n;
+  if b.n < n { n = b.n; }
+  if n > 0i64 {
+    let r = unsafe { memcmp(str_bytes(a), str_bytes(b), n) };
+    if r != 0 { return r as i64; }
+  }
+  return a.n - b.n;
+}
+
+pub fn str_cat(a : Str, b : Str) -> Str {
+  if a.n == 0i64 { return b; }
+  if b.n == 0i64 { return a; }
+  let p = alloc_bytes(a.n + b.n);
+  copy_bytes(p, str_bytes(a), a.n);
+  copy_bytes(offset_mut(p, a.n), str_bytes(b), b.n);
+  return Str { p : pcast<i8, u8>(p), n : a.n + b.n };
+}
+
+pub fn str_cat3(a : Str, b : Str, c : Str) -> Str {
+  let n = a.n + b.n + c.n;
+  let p = alloc_bytes(n);
+  copy_bytes(p, str_bytes(a), a.n);
+  copy_bytes(offset_mut(p, a.n), str_bytes(b), b.n);
+  copy_bytes(offset_mut(p, a.n + b.n), str_bytes(c), c.n);
+  return Str { p : pcast<i8, u8>(p), n : n };
+}
+
+pub fn str_of_bytes(b : Slice<u8>) -> Str {
+  if b.n == 0i64 { return zero<Str>(); }
+  let p = alloc_bytes(b.n);
+  copy_bytes(p, pcast<u8, i8>(b.p) as *const i8, b.n);
+  return Str { p : pcast<i8, u8>(p), n : b.n };
+}
+
+pub fn bytes_of_str(s : Str) -> Slice<u8> {
+  let r = slice_make<u8>(s.n, s.n);
+  copy_bytes(pcast<u8, i8>(r.p), str_bytes(s), s.n);
+  return r;
+}
+
+pub fn append_str(b : Slice<u8>, s : Str) -> Slice<u8> {
+  return append_slice(b, Slice<u8> { p : s.p, n : s.n, c : s.n });
+}
+
+pub fn copy_str(d : Slice<u8>, s : Str) -> i64 {
+  return slice_copy(d, Slice<u8> { p : s.p, n : s.n, c : s.n });
+}
+
+/// The code point at byte `i` and its length in bytes. A byte that starts no valid sequence is
+/// U+FFFD of length 1.
+pub fn str_decode(s : Str, i : i64) -> (i32, i64) {
+  let bad = (0xFFFDi32, 1i64);
+  let c0 = str_at_in(s, i) as i32;
+  if c0 < 0x80 { return (c0, 1i64); }
+  let left = s.n - i;
+  if c0 < 0xC2 || c0 > 0xF4 || left < 2i64 { return bad; }
+  let c1 = str_at_in(s, i + 1i64) as i32;
+  if (c1 & 0xC0) != 0x80 { return bad; }
+  if c0 < 0xE0 { return (((c0 & 0x1F) << 6) | (c1 & 0x3F), 2i64); }
+  if left < 3i64 { return bad; }
+  let c2 = str_at_in(s, i + 2i64) as i32;
+  if (c2 & 0xC0) != 0x80 { return bad; }
+  if c0 < 0xF0 {
+    let r = ((c0 & 0xF) << 12) | ((c1 & 0x3F) << 6) | (c2 & 0x3F);
+    if r < 0x800 || (r >= 0xD800 && r <= 0xDFFF) { return bad; }
+    return (r, 3i64);
+  }
+  if left < 4i64 { return bad; }
+  let c3 = str_at_in(s, i + 3i64) as i32;
+  if (c3 & 0xC0) != 0x80 { return bad; }
+  let r = ((c0 & 0x7) << 18) | ((c1 & 0x3F) << 12) | ((c2 & 0x3F) << 6) | (c3 & 0x3F);
+  if r < 0x10000 || r > 0x10FFFF { return bad; }
+  return (r, 4i64);
+}
+
+/// Writes the UTF-8 of `r` at `p` and gives its length.
+pub fn put_rune(p : *mut u8, r0 : i32) -> i64 {
+  let mut r = r0;
+  if r < 0 || r > 0x10FFFF || (r >= 0xD800 && r <= 0xDFFF) { r = 0xFFFD; }
+  unsafe {
+    if r < 0x80 { *p = r as u8; return 1i64; }
+    if r < 0x800 {
+      *p = (0xC0 | (r >> 6)) as u8;
+      *offset_mut(p, 1i64) = (0x80 | (r & 0x3F)) as u8;
+      return 2i64;
+    }
+    if r < 0x10000 {
+      *p = (0xE0 | (r >> 12)) as u8;
+      *offset_mut(p, 1i64) = (0x80 | ((r >> 6) & 0x3F)) as u8;
+      *offset_mut(p, 2i64) = (0x80 | (r & 0x3F)) as u8;
+      return 3i64;
+    }
+    *p = (0xF0 | (r >> 18)) as u8;
+    *offset_mut(p, 1i64) = (0x80 | ((r >> 12) & 0x3F)) as u8;
+    *offset_mut(p, 2i64) = (0x80 | ((r >> 6) & 0x3F)) as u8;
+    *offset_mut(p, 3i64) = (0x80 | (r & 0x3F)) as u8;
+    return 4i64;
+  }
+}
+
+pub fn str_of_rune(r : i32) -> Str {
+  let p = pcast<i8, u8>(alloc_bytes(4i64));
+  return Str { p : p, n : put_rune(p, r) };
+}
+
+pub fn str_of_runes(r : Slice<i32>) -> Str {
+  let p = pcast<i8, u8>(alloc_bytes(r.n * 4i64));
+  let mut n = 0i64;
+  let mut i = 0i64;
+  while i < r.n {
+    n = n + put_rune(offset_mut(p, n), at_in(r, i));
+    i = i + 1i64;
+  }
+  return Str { p : p, n : n };
+}
+
+pub fn runes_of_str(s : Str) -> Slice<i32> {
+  let mut r = slice_make<i32>(0i64, s.n);
+  let mut i = 0i64;
+  while i < s.n {
+    let (c, w) = str_decode(s, i);
+    r = append1(r, c);
+    i = i + w;
+  }
+  return r;
+}
+
+/// The index of the first `c` in `s`, or -1.
+pub fn str_index_byte(s : Str, c : u8) -> i64 {
+  if s.n == 0i64 { return -1i64; }
+  unsafe {
+    match find_byte(s.p as *const u8, c, s.n as usize) {
+      Option<usize>::Some(i) => { return i as i64; },
+      Option<usize>::None() => { return -1i64; }
+    }
+    unreachable_()
+  }
+}

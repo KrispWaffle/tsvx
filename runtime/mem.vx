@@ -1,0 +1,149 @@
+// Memory for the compiler: one large address range that is reserved at start and handed out by
+// moving a pointer.
+//
+// A compiler builds trees, symbols and types, keeps nearly all of them until it exits, and then
+// exits. So nothing here is freed, and an allocation is one addition. Fresh pages from the system
+// are zero, which is the initial value of every type the compiler uses.
+//
+// Vx has no global variables. The range starts at a fixed address instead, so its first pages hold
+// the state of the allocator and the package-level tables, and a constant reaches them.
+import core::ptr;
+import core::marker;
+import core::panic;
+
+pub const RT_BASE : i64 = 0x200000000000;
+/// 64 KiB that are never written. `zero` reads from them.
+pub const RT_ZEROS : i64 = 0x200000010000;
+/// The package tables. Each package has 16 MiB.
+pub const RT_TABLES : i64 = 0x200001000000;
+pub const RT_HEAP : i64 = 0x200080000000;
+const RT_RESERVE : i64 = 0x10000000000;
+
+extern "C" {
+  fn mmap(addr : *mut i8, len : i64, prot : i32, flags : i32, fd : i32, off : i64) -> *mut i8;
+  fn abort() -> void;
+  fn memcpy(d : *mut i8, s : *const i8, n : i64) -> *mut i8;
+  fn memmove(d : *mut i8, s : *const i8, n : i64) -> *mut i8;
+  fn setrlimit(resource : i32, limit : *mut i64) -> i32;
+}
+
+/// Reserves the range and keeps the arguments of the program. `main` calls this before anything
+/// else.
+pub fn rt_init(argc : i32, argv : *mut *mut i8) -> void {
+  unsafe {
+    // PROT_READ | PROT_WRITE, and MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE.
+    let want = RT_BASE as *mut i8;
+    let got = mmap(want, RT_RESERVE, 3, 0x104022, -1, 0i64);
+    if paddr(got) != RT_BASE {
+      panic("tsvx: cannot reserve memory");
+    }
+    *rt_cursor() = RT_HEAP;
+    *rt_word(1i64) = argc as i64;
+    *rt_word(2i64) = paddr(argv);
+    // The checker recurses deeply. Linux reads this limit when the stack grows, so raising it here
+    // is enough.
+    let lim = alloc_bytes(16i64);
+    let words = pcast<i8, i64>(lim);
+    *words = 0x40000000i64;
+    *offset_mut(words, 1i64) = 0x40000000i64;
+    let _r = setrlimit(3, words);
+  }
+}
+
+pub fn rt_cursor() -> *mut i64 {
+  return unsafe { RT_BASE as *mut i64 };
+}
+
+/// Word `i` of the state: 0 the cursor, 1 and 2 the arguments of the program.
+pub fn rt_word(i : i64) -> *mut i64 { return offset_mut(rt_cursor(), i); }
+
+/// The bytes in use, for `--diagnostics`.
+pub fn rt_used() -> i64 {
+  return unsafe { *rt_cursor() } - RT_HEAP;
+}
+
+pub fn pcast<T, U>(p : *mut T) -> *mut U {
+  return unsafe { mlir!( inputs : (%p = p : !llvm.ptr), returns : *mut U, dialects : ["llvm"]) {
+      macro.yield %p : !llvm.ptr
+    } };
+}
+
+pub fn paddr<T>(p : *mut T) -> i64 {
+  return unsafe { mlir!( inputs : (%p = p : !llvm.ptr), returns : i64, dialects : ["llvm"]) {
+      %r = llvm.ptrtoint %p : !llvm.ptr to i64
+      macro.yield %r : i64
+    } };
+}
+
+/// `n` zero bytes, aligned to 16.
+pub fn alloc_bytes(n : i64) -> *mut i8 {
+  unsafe {
+    let cur = rt_cursor();
+    let p = *cur;
+    *cur = p + ((n + 15i64) & -16i64);
+    return p as *mut i8;
+  }
+}
+
+/// A pointer to a new zero `T`.
+pub fn new_<T>() -> *mut T {
+  return pcast<i8, T>(alloc_bytes(sizeof<T>()));
+}
+
+/// A pointer to a new copy of `v`.
+pub fn box_<T>(v : T) -> *mut T {
+  let p = new_<T>();
+  unsafe { *p = v; }
+  return p;
+}
+
+/// The zero value of `T`.
+pub fn zero<T>() -> T {
+  return unsafe { *(RT_ZEROS as *mut T) };
+}
+
+pub fn peq<T>(a : *mut T, b : *mut T) -> bool {
+  return paddr(a) == paddr(b);
+}
+
+pub fn nil<T>(p : *mut T) -> bool {
+  return paddr(p) == 0i64;
+}
+
+pub fn copy_bytes(d : *mut i8, s : *const i8, n : i64) -> void {
+  unsafe { let _p = memmove(d, s, n); }
+}
+
+/// Ends the program where control cannot come.
+pub fn unreachable_() -> ! {
+  panic("tsvx: reached unreachable code");
+}
+
+/// Shifts with any count. A count of the width or more gives zero, or the sign.
+pub fn shl_i64(x : i64, n : i64) -> i64 { if n >= 64i64 { return 0i64; } return x << n; }
+pub fn shr_i64(x : i64, n : i64) -> i64 { if n >= 64i64 { return x >> 63i64; } return x >> n; }
+pub fn shl_u64(x : u64, n : i64) -> u64 { if n >= 64i64 { return 0u64; } return x << (n as u64); }
+pub fn shr_u64(x : u64, n : i64) -> u64 { if n >= 64i64 { return 0u64; } return x >> (n as u64); }
+
+/// Float to integer, with the result that x86 gives when the value does not fit.
+pub fn f2i(x : f64) -> i64 {
+  if x >= -9223372036854775808.0f64 && x < 9223372036854775808.0f64 { return x as i64; }
+  return -9223372036854775807i64 - 1i64;
+}
+
+pub fn f2u(x : f64) -> u64 {
+  if x < 9223372036854775808.0f64 { return f2i(x) as u64; }
+  return (f2i(x - 9223372036854775808.0f64) as u64) ^ 0x8000000000000000u64;
+}
+
+pub fn f64_bits(x : f64) -> u64 {
+  let mut v = x;
+  let p = &mut v as *mut f64;
+  return unsafe { *pcast<f64, u64>(p) };
+}
+
+pub fn f64_from_bits(x : u64) -> f64 {
+  let mut v = x;
+  let p = &mut v as *mut u64;
+  return unsafe { *pcast<u64, f64>(p) };
+}
