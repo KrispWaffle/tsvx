@@ -1,0 +1,449 @@
+// The code for `{ ...a }`, from ES2018: `Object.assign({}, a)` in a value, and `__rest(a, ["b"])` in a
+// pattern.
+//
+// A parameter with such a pattern gets a made-up name, and the pattern becomes variables at the start
+// of the body. The code of the parameters after it can use those variables, so it moves there too.
+import core::marker;
+import std::string;
+import std::vec;
+import tsvx::output::draft;
+import tsvx::output::facts;
+import tsvx::output::flatten_pattern;
+import tsvx::output::loops;
+import tsvx::output::make;
+import tsvx::output::parameter_defaults;
+import tsvx::output::patterns;
+import tsvx::output::print_flags;
+import tsvx::output::rewrite;
+import tsvx::output::visit;
+import tsvx::syntax::declarations;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+
+struct RestChange {
+  work: Rewrite,
+  // Whether the variables that come next are exported. Variables for their parts are not.
+  exports_variables: bool,
+  // Whether nothing uses the value of the expression that comes next.
+  is_unused: bool,
+}
+
+/// Replaces `{ ...a }` everywhere in `file`, and gives the new file.
+pub fn replace_object_rests(work: Rewrite, file: Node) -> (Rewrite, Node) {
+  let mut change = RestChange {
+    work: work,
+    exports_variables: false,
+    is_unused: false
+  };
+  let changed = change.visit(file);
+  return (change.work, changed);
+}
+
+impl Transform for RestChange {
+  fn visit(self: &mut RestChange, node: Node) -> Node {
+    if !self.work.has(node, HAS_NESTED_OBJECT_SPREAD) {
+      return node;
+    }
+    let is_unused = self.is_unused;
+    self.is_unused = false;
+    let changed = self.replace(node, is_unused);
+    self.is_unused = is_unused;
+    return changed;
+  }
+}
+
+impl Assigner for RestChange {
+  fn assign(self: &mut RestChange, name: Node, value: Node, place: Place) -> Node {
+    let assignment = new_assignment(&mut self.work.draft, name, value);
+    self.work.draft.tree.set_range(assignment, place.start, place.end);
+    return assignment;
+  }
+}
+
+impl RestChange {
+  fn replace(self: &mut RestChange, node: Node, is_unused: bool) -> Node {
+    let kind = self.work.draft.tree.kind(node);
+    if is_function_declaration(kind) {
+      return self.replace_function(node);
+    }
+    return match kind {
+      SyntaxKind::ObjectLiteralExpression => {
+        self.replace_object(node)
+      },
+      SyntaxKind::BinaryExpression => {
+        self.replace_binary(node, is_unused)
+      },
+      SyntaxKind::ExpressionStatement => {
+        self.is_unused = true;
+        visit_children(self, node)
+      },
+      SyntaxKind::ParenthesizedExpression => {
+        self.is_unused = is_unused;
+        visit_children(self, node)
+      },
+      SyntaxKind::ForOfStatement => {
+        self.replace_for_of(node)
+      },
+      SyntaxKind::VariableStatement => {
+        self.replace_variable_statement(node)
+      },
+      SyntaxKind::VariableDeclaration => {
+        self.replace_variable(node)
+      },
+      SyntaxKind::CatchClause => {
+        self.replace_catch(node)
+      },
+      _ => {
+        visit_children(self, node)
+      }
+    };
+  }
+
+  /// Whether the declaration has a pattern with a `{ ...a }`.
+  fn has_rest_pattern(self: &mut RestChange, declaration: Node) -> bool {
+    let name = self.work.draft.tree.name(declaration);
+    return is_binding_pattern(self.work.draft.tree.kind(name)) && self.work.has(declaration, HAS_OBJECT_SPREAD);
+  }
+
+  fn replace_binary(self: &mut RestChange, node: Node, is_unused: bool) -> Node {
+    let left = self.work.draft.tree.left(node);
+    if is_destructuring_assignment(self.work.tree(), node) && self.work.has_object_spread(left) {
+      return flatten_assignment(self, node, !is_unused, FlattenLevel::ObjectRest);
+    }
+    if binary_operator(self.work.tree(), node) != SyntaxKind::CommaToken {
+      return visit_children(self, node);
+    }
+    let mut change = Change::of(node);
+    self.is_unused = true;
+    visit_field(self, &mut change, Field::Left);
+    self.is_unused = is_unused;
+    visit_field(self, &mut change, Field::Right);
+    return change.result();
+  }
+
+  /// `{ a, ...b, c }` becomes `Object.assign(Object.assign({ a }, b), { c })`. One call for all of
+  /// them would work out `c` before it copies the members of `b`, which can run code.
+  fn replace_object(self: &mut RestChange, node: Node) -> Node {
+    if !self.work.has(node, HAS_OBJECT_SPREAD) {
+      return visit_children(self, node);
+    }
+    let parts = self.split_object(self.work.draft.tree.properties(node));
+    let mut result = parts[0];
+    let mut next = 1;
+    if !self.work.draft.tree.is(result, SyntaxKind::ObjectLiteralExpression) {
+      result = new_object(&mut self.work.draft, &Vec<Node>::new());
+      next = 0;
+    }
+    if next == parts.len() {
+      return new_assign_call(&mut self.work.draft, &one(result));
+    }
+    for i in next..parts.len() {
+      result = new_assign_call(&mut self.work.draft, &two(result, parts[i]));
+    }
+    return result;
+  }
+
+  /// `a` for each `...a`, and objects with the properties between those.
+  fn split_object(self: &mut RestChange, properties: NodeList) -> Vec<Node> {
+    let mut parts = Vec<Node>::new();
+    let mut kept = Vec<Node>::new();
+    for i in 0..self.work.draft.tree.count(properties) {
+      let property = self.work.draft.tree.item(properties, i);
+      if self.work.draft.tree.is(property, SyntaxKind::SpreadAssignment) {
+        if !kept.is_empty() {
+          parts.push(new_object(&mut self.work.draft, &kept));
+          kept.clear();
+        }
+        parts.push(visit_node(self, self.work.draft.tree.expression(property)));
+      } else if self.work.draft.tree.is(property, SyntaxKind::PropertyAssignment) {
+        let name = visit_node(self, self.work.draft.tree.name(property));
+        let value = visit_node(self, self.work.draft.tree.initializer(property));
+        kept.push(new_property(&mut self.work.draft, name, value));
+      } else {
+        kept.push(visit_node(self, property));
+      }
+    }
+    if !kept.is_empty() {
+      parts.push(new_object(&mut self.work.draft, &kept));
+    }
+    return parts;
+  }
+
+  fn replace_variable_statement(self: &mut RestChange, node: Node) -> Node {
+    if !has_modifier(self.work.tree(), node, MODIFIER_EXPORT) {
+      return visit_children(self, node);
+    }
+    let outer = self.exports_variables;
+    self.exports_variables = true;
+    let changed = visit_children(self, node);
+    self.exports_variables = outer;
+    return changed;
+  }
+
+  fn replace_variable(self: &mut RestChange, node: Node) -> Node {
+    let is_exported = self.exports_variables;
+    self.exports_variables = false;
+    let changed = if self.has_rest_pattern(node) {
+      flatten_declaration(self, node, Node::none(), FlattenLevel::ObjectRest, is_exported, false)
+    } else {
+      visit_children(self, node)
+    };
+    self.exports_variables = is_exported;
+    return changed;
+  }
+
+  /// `catch ({ ...a }) {}` becomes `catch (_a) { var a = __rest(_a, []); }`.
+  fn replace_catch(self: &mut RestChange, node: Node) -> Node {
+    let variable = self.work.draft.tree.variable_declaration(node);
+    if !variable.exists() || !self.has_rest_pattern(variable) {
+      return visit_children(self, node);
+    }
+    let pattern = self.work.draft.tree.name(variable);
+    let name = new_name_of(&mut self.work.draft, pattern);
+    let mut change = Change::of(variable);
+    change.set(&mut self.work.draft, Field::Initializer, name);
+    let whole = change.result();
+    let variables = flatten_declaration(self, whole, Node::none(), FlattenLevel::ObjectRest, false, false);
+    let mut block = visit_node(self, self.work.draft.tree.block(node));
+    if variables.exists() {
+      let mut statements = one(self.new_variables(variables));
+      let old = self.work.draft.tree.statements(block);
+      for statement in self.work.draft.tree.items(old) {
+        statements.push(statement);
+      }
+      let list = self.work.draft.add_list_at(&statements, old);
+      let mut block_change = Change::of(block);
+      block_change.set_list(&mut self.work.draft, Field::Statements, list);
+      block = block_change.result();
+    }
+    let mut variable_change = Change::of(variable);
+    variable_change.set(&mut self.work.draft, Field::Name, name);
+    let mut clause = Change::of(node);
+    clause.set(&mut self.work.draft, Field::VariableDeclaration, variable_change.result());
+    clause.set(&mut self.work.draft, Field::Block, block);
+    return clause.result();
+  }
+
+  /// `var a, b`, for the result of `flatten_declaration`.
+  fn new_variables(self: &mut RestChange, variables: Node) -> Node {
+    let mut all = Vec<Node>::new();
+    push_visited(self.work.tree(), &mut all, variables);
+    return new_variable_statement(&mut self.work.draft, &all, NODE_NONE);
+  }
+
+  /// `for (let { ...a } of b) c` becomes `for (let _a of b) { let a = __rest(_a, []); c }`.
+  fn replace_for_of(self: &mut RestChange, node: Node) -> Node {
+    let first = self.work.draft.tree.initializer(node);
+    let kind = self.work.draft.tree.kind(first);
+    let is_pattern = is_assignment_pattern(kind) && self.work.has_object_spread(first);
+    if !is_pattern && !self.work.has(first, HAS_OBJECT_SPREAD) {
+      return visit_children(self, node);
+    }
+    let target = skip_parentheses(self.work.tree(), first);
+    let target_kind = self.work.draft.tree.kind(target);
+    if target_kind != SyntaxKind::VariableDeclarationList && !is_assignment_pattern(target_kind) {
+      return visit_children(self, node);
+    }
+    let name = new_short_name(&mut self.work.draft);
+    let mut statements = Vec<Node>::new();
+    let start = visit_node(self, new_loop_start(&mut self.work.draft, target, name));
+    push_visited(self.work.tree(), &mut statements, start);
+    let body = self.work.draft.tree.statement(node);
+    let mut place = self.work.draft.place(body);
+    if self.work.draft.tree.is(body, SyntaxKind::Block) {
+      let old = self.work.draft.tree.statements(body);
+      place = Place {
+        start: self.work.draft.tree.list_start(old),
+        end: self.work.draft.tree.list_end(old)
+      };
+      for i in 0..self.work.draft.tree.count(old) {
+        let visited = self.visit_loop_statement(self.work.draft.tree.item(old, i));
+        push_visited(self.work.tree(), &mut statements, visited);
+      }
+    } else {
+      let visited = self.visit_loop_statement(body);
+      push_visited(self.work.tree(), &mut statements, visited);
+    }
+    let variable = new_variable(&mut self.work.draft, name, Node::none());
+    let variables = new_variable_list(&mut self.work.draft, &one(variable), NODE_LET);
+    self.work.draft.put_at(variables, first);
+    let values = visit_node(self, self.work.draft.tree.expression(node));
+    let list = self.work.draft.tree.add_list(place.start, place.end, &statements, 0);
+    let block = new_block(&mut self.work.draft, list, true);
+    self.work.draft.put_at(block, body);
+    let mut change = Change::of(node);
+    change.set(&mut self.work.draft, Field::Initializer, variables);
+    change.set(&mut self.work.draft, Field::Expression, values);
+    change.set(&mut self.work.draft, Field::Statement, block);
+    return change.result();
+  }
+
+  /// Visits a statement of the body of a loop. As in TypeScript, an assignment keeps its value there.
+  fn visit_loop_statement(self: &mut RestChange, statement: Node) -> Node {
+    if self.work.draft.tree.is(statement, SyntaxKind::ExpressionStatement) {
+      return visit_children(self, statement);
+    }
+    return visit_node(self, statement);
+  }
+
+  fn replace_function(self: &mut RestChange, node: Node) -> Node {
+    let mut change = Change::of(node);
+    let old = self.work.draft.tree.parameters(node);
+    for number in 0..self.work.draft.tree.part_count(node) {
+      let part = self.work.draft.tree.part(node, number);
+      if number == self.work.draft.tree.part_number(node, Field::Parameters) {
+        let parameters = self.replace_parameters(old);
+        change.put(&mut self.work.draft, number, Part::of_list(parameters));
+      } else if number == self.work.draft.tree.part_number(node, Field::Body) {
+        let body = self.replace_body(part.node(), old);
+        change.put(&mut self.work.draft, number, Part::of_node(body));
+      } else {
+        visit_numbered(self, &mut change, number);
+      }
+    }
+    return change.result();
+  }
+
+  fn replace_parameters(self: &mut RestChange, parameters: NodeList) -> NodeList {
+    let mut changed = Vec<Node>::new();
+    let mut is_after_rest = false;
+    let mut is_same = true;
+    for i in 0..self.work.draft.tree.count(parameters) {
+      let parameter = self.work.draft.tree.item(parameters, i);
+      let has_rest = self.work.has(parameter, HAS_OBJECT_SPREAD);
+      let mut new = parameter;
+      if has_rest || is_after_rest {
+        let mut change = Change::of(parameter);
+        if has_rest && !is_after_rest || is_binding_pattern(self.work.draft.tree.kind(self.work.draft.tree.name(parameter))) {
+          let name = new_name_of(&mut self.work.draft, parameter);
+          change.set(&mut self.work.draft, Field::Name, name);
+        }
+        if is_after_rest {
+          change.set(&mut self.work.draft, Field::Initializer, Node::none());
+        } else {
+          visit_field(self, &mut change, Field::Initializer);
+        }
+        new = change.result();
+      } else {
+        new = visit_node(self, parameter);
+      }
+      is_after_rest = is_after_rest || has_rest;
+      is_same = is_same && new == parameter;
+      changed.push(new);
+    }
+    return if is_same { parameters } else { self.work.draft.add_list_at(&changed, parameters) };
+  }
+
+  fn replace_body(self: &mut RestChange, old: Node, parameters: NodeList) -> Node {
+    self.work.open_function();
+    let body = visit_node(self, old);
+    let from_body = self.work.close_function();
+    self.work.open_function();
+    let moved = self.move_parameters(parameters);
+    let from_parameters = self.work.close_function();
+    let mut start = self.work.with_start(&from_body, &from_parameters);
+    push_nodes(&mut start, &moved, 0, moved.len());
+    if start.is_empty() {
+      return body;
+    }
+    if !body.exists() {
+      let list = self.work.draft.add_list(&start);
+      return new_block(&mut self.work.draft, list, true);
+    }
+    if !self.work.draft.tree.is(body, SyntaxKind::Block) {
+      let result = new_around(&mut self.work.draft, SyntaxKind::ReturnStatement, body);
+      self.work.draft.put_at(result, body);
+      start.push(result);
+      let place = self.work.draft.place(body);
+      let list = self.work.draft.tree.add_list(place.start, place.end, &start, 0);
+      return new_block(&mut self.work.draft, list, true);
+    }
+    let list = self.work.draft.tree.statements(body);
+    let statements = nodes_of(self.work.tree(), list);
+    let mut first = count_directives(self.work.tree(), &statements);
+    while first < statements.len() && self.work.draft.has_print_flag(statements[first], ADDED_AT_START) {
+      first += 1;
+    }
+    let mut all = Vec<Node>::new();
+    push_nodes(&mut all, &statements, 0, first);
+    push_nodes(&mut all, &start, 0, start.len());
+    push_nodes(&mut all, &statements, first, statements.len());
+    let new_list = self.work.draft.add_list_at(&all, list);
+    let mut change = Change::of(body);
+    change.set_list(&mut self.work.draft, Field::Statements, new_list);
+    return change.result();
+  }
+
+  /// The statements at the start of the body that take the first pattern with a `{ ...a }` apart, and
+  /// that do the work of the parameters after it.
+  fn move_parameters(self: &mut RestChange, parameters: NodeList) -> Vec<Node> {
+    let mut statements = Vec<Node>::new();
+    let mut is_after_rest = false;
+    for i in 0..self.work.draft.tree.count(parameters) {
+      let parameter = self.work.draft.tree.item(parameters, i);
+      let statement = if is_after_rest {
+        self.move_later_parameter(parameter)
+      } else if self.work.has(parameter, HAS_OBJECT_SPREAD) {
+        is_after_rest = true;
+        self.move_pattern(parameter, FlattenLevel::ObjectRest, true)
+      } else {
+        Node::none()
+      };
+      if statement.exists() {
+        self.work.draft.add_print_flags(statement, ADDED_AT_START);
+        statements.push(statement);
+      }
+    }
+    return statements;
+  }
+
+  fn move_pattern(
+    self: &mut RestChange,
+    parameter: Node,
+    level: FlattenLevel,
+    ignores_default: bool
+  ) -> Node {
+    let name = new_name_of(&mut self.work.draft, parameter);
+    let variables = flatten_declaration(self, parameter, name, level, false, ignores_default);
+    return if variables.exists() { self.new_variables(variables) } else { variables };
+  }
+
+  fn move_later_parameter(self: &mut RestChange, parameter: Node) -> Node {
+    let name = self.work.draft.tree.name(parameter);
+    let is_pattern = is_binding_pattern(self.work.draft.tree.kind(name));
+    if is_pattern && self.work.draft.tree.count(self.work.draft.tree.elements(name)) != 0 {
+      return self.move_pattern(parameter, FlattenLevel::All, false);
+    }
+    let old_value = self.work.draft.tree.initializer(parameter);
+    if !old_value.exists() {
+      return old_value;
+    }
+    if is_pattern {
+      // The pattern has no names, but its value must still be worked out.
+      let target = new_name_of(&mut self.work.draft, parameter);
+      let value = visit_node(self, old_value);
+      let assignment = new_assignment(&mut self.work.draft, target, value);
+      return new_around(&mut self.work.draft, SyntaxKind::ExpressionStatement, assignment);
+    }
+    let value = visit_node(self, old_value);
+    let d = &mut self.work.draft;
+    let block = new_default_block(d, parameter, value);
+    let again = new_copy(d, name);
+    d.add_print_flags(again, NOT_IN_MAP);
+    let check = new_if(d, new_is_undefined(d, again), block);
+    d.put_at(check, parameter);
+    d.add_print_flags(check, TOKENS_NOT_IN_MAP | NO_END_IN_MAP | NO_COMMENTS | PRINT_ON_NEW_LINE);
+    return check;
+  }
+}
+
+/// `Object.assign(..arguments)`
+fn new_assign_call(d: &mut Draft, arguments: &Vec<Node>) -> Node {
+  let object = new_identifier_of(d, String::from_literal("Object"));
+  let function = new_member_of(d, object, String::from_literal("assign"));
+  return new_call(d, function, arguments);
+}

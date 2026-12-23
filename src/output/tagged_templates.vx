@@ -1,0 +1,173 @@
+// The code for templates with a tag whose text is not valid by itself, as in `` tag`\unicode` ``. The
+// tag gets `undefined` for such a text since ES2018. Before that it was an error.
+import core::convert;
+import core::marker;
+import std::string;
+import std::vec;
+import tsvx::output::draft;
+import tsvx::output::facts;
+import tsvx::output::file_format;
+import tsvx::output::helper_imports;
+import tsvx::output::helpers;
+import tsvx::output::make;
+import tsvx::output::rewrite;
+import tsvx::output::visit;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::token_flags;
+import tsvx::syntax::tree;
+import tsvx::syntax::trivia;
+import tsvx::text::characters;
+
+struct TemplateChange {
+  work: Rewrite,
+  // The text of the file.
+  text: Vec<u8>,
+  is_module: bool,
+  // The variables that keep the texts for the next time that the code runs.
+  variables: Vec<Node>,
+}
+
+/// Replaces the templates of `file` that need it, and gives the new file. `text` is the source.
+pub fn replace_tagged_templates(
+  work: Rewrite,
+  text: &Vec<u8>,
+  format: FileFormat,
+  file: Node
+) -> (Rewrite, Node) {
+  let mut work = work;
+  if !work.has(file, HAS_BAD_TEMPLATE_ESCAPE) {
+    return (work, file);
+  }
+  let mut source = Vec<u8>::with_capacity(text.len());
+  push_range(&mut source, text, 0, text.len());
+  let mut change = TemplateChange {
+    work: work,
+    text: source,
+    is_module: format.is_module,
+    variables: Vec<Node>::new()
+  };
+  let mut changed = visit_children(&mut change, file);
+  if !change.variables.is_empty() {
+    let mut statements = nodes_of(change.work.tree(), change.work.draft.tree.statements(changed));
+    statements.push(new_variable_statement(&mut change.work.draft, &change.variables, NODE_NONE));
+    changed = with_file_statements(&mut change.work.draft, changed, &statements);
+  }
+  return (change.work, changed);
+}
+
+impl Transform for TemplateChange {
+  fn visit(self: &mut TemplateChange, node: Node) -> Node {
+    if !self.work.has(node, HAS_BAD_TEMPLATE_ESCAPE) {
+      return node;
+    }
+    let is_tagged = self.work.draft.tree.is(node, SyntaxKind::TaggedTemplateExpression);
+    if is_tagged && has_bad_escape(self.work.tree(), self.work.draft.tree.template(node)) {
+      return self.replace(node);
+    }
+    return visit_children(self, node);
+  }
+}
+
+/// Whether one of the texts of the template itself is not valid.
+fn has_bad_escape(tree: &Tree, template: Node) -> bool {
+  for text in texts_of(tree, template) {
+    if tree.has_detail(text, CONTAINS_INVALID_ESCAPE) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// The nodes with the texts between the values of a template.
+fn texts_of(tree: &Tree, template: Node) -> Vec<Node> {
+  if tree.is(template, SyntaxKind::NoSubstitutionTemplateLiteral) {
+    return one(template);
+  }
+  let mut texts = one(tree.head(template));
+  for span in tree.items(tree.template_spans(template)) {
+    texts.push(tree.literal(span));
+  }
+  return texts;
+}
+
+impl TemplateChange {
+  /// The template becomes a call: `` tag`\u${a}` `` is
+  /// `tag(__makeTemplateObject([void 0, ""], ["\\u", ""]), a)`.
+  fn replace(self: &mut TemplateChange, node: Node) -> Node {
+    let tag = visit_node(self, self.work.draft.tree.tag(node));
+    let template = self.work.draft.tree.template(node);
+    let texts = texts_of(self.work.tree(), template);
+    let mut values = Vec<Node>::new();
+    let mut sources = Vec<Node>::new();
+    for i in 0..texts.len() {
+      values.push(self.new_value(texts[i]));
+      sources.push(self.new_source(texts[i]));
+    }
+    let spans = self.work.draft.tree.template_spans(template);
+    let mut parts = Vec<Node>::new();
+    let count = if texts.len() == 1 { 0 } else { self.work.draft.tree.count(spans) };
+    for i in 0..count {
+      let span = self.work.draft.tree.item(spans, i);
+      parts.push(visit_node(self, self.work.draft.tree.expression(span)));
+    }
+    let value_list = new_array(&mut self.work.draft, &values);
+    let source_list = new_array(&mut self.work.draft, &sources);
+    let made = self.work.new_helper_call(Helper::MakeTemplateObject, &two(value_list, source_list));
+    let mut arguments = one(self.keep(made));
+    for i in 0..parts.len() {
+      arguments.push(parts[i]);
+    }
+    let call = new_call(&mut self.work.draft, tag, &arguments);
+    self.work.draft.put_at(call, node);
+    return call;
+  }
+
+  /// `templateObject_1 || (templateObject_1 = made)`. A script shares its variables with others, so
+  /// it gets none.
+  fn keep(self: &mut TemplateChange, made: Node) -> Node {
+    if !self.is_module {
+      return made;
+    }
+    let text = self.work.draft.names.intern_all(&String::from_literal("templateObject").to_bytes());
+    let name = new_numbered_name(&mut self.work.draft, text);
+    let variable = new_variable(&mut self.work.draft, name, Node::none());
+    self.variables.push(variable);
+    let assignment = new_assignment(&mut self.work.draft, name, made);
+    return new_binary(&mut self.work.draft, name, SyntaxKind::BarBarToken, assignment);
+  }
+
+  fn new_value(self: &mut TemplateChange, text: Node) -> Node {
+    if self.work.draft.tree.has_detail(text, INVALID_TOKEN) {
+      return new_void_zero(&mut self.work.draft);
+    }
+    let value = self.work.draft.tree.text(text);
+    return new_string(&mut self.work.draft, value);
+  }
+
+  /// What is written in the source, with every line break as `\n`.
+  fn new_source(self: &mut TemplateChange, text: Node) -> Node {
+    let start = skip_trivia(&self.text, self.work.draft.tree.start(text)) + 1;
+    let kind = self.work.draft.tree.kind(text);
+    let is_last = kind == SyntaxKind::NoSubstitutionTemplateLiteral || kind == SyntaxKind::TemplateTail;
+    let end = self.work.draft.tree.end(text) - if is_last {
+      1
+    } else {
+      2
+    };
+    let mut written = Vec<u8>::new();
+    for at in start..end {
+      let code = i32::from(self.text[at]);
+      if code != CARRIAGE_RETURN {
+        written.push(self.text[at]);
+      } else if at + 1 == end || i32::from(self.text[at + 1]) != LINE_FEED {
+        written.push(LINE_FEED as u8);
+      }
+    }
+    let value = self.work.draft.names.intern_all(&written);
+    let node = new_string(&mut self.work.draft, value);
+    self.work.draft.put_at(node, text);
+    return node;
+  }
+}

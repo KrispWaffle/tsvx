@@ -78,6 +78,30 @@ func readSteps(text string) (*core.CompilerOptions, []transformers.TransformerFa
 			steps = append(steps, tstransforms.NewImportElisionTransformer)
 		case "enums":
 			steps = append(steps, tstransforms.NewRuntimeSyntaxTransformer)
+		case "using":
+			steps = append(steps, estransforms.OnlyUsing)
+		case "decorators":
+			steps = append(steps, estransforms.OnlyDecorators)
+		case "class-fields":
+			steps = append(steps, estransforms.OnlyClassFields)
+		case "logical-assignment":
+			steps = append(steps, estransforms.OnlyLogicalAssignment)
+		case "nullish":
+			steps = append(steps, estransforms.OnlyNullish)
+		case "optional-chain":
+			steps = append(steps, estransforms.OnlyOptionalChain)
+		case "optional-catch":
+			steps = append(steps, estransforms.OnlyOptionalCatch)
+		case "rest-spread":
+			steps = append(steps, estransforms.OnlyRestSpread)
+		case "for-await":
+			steps = append(steps, estransforms.OnlyForAwait)
+		case "tagged-template":
+			steps = append(steps, estransforms.OnlyTaggedTemplate)
+		case "async":
+			steps = append(steps, estransforms.OnlyAsync)
+		case "power":
+			steps = append(steps, estransforms.OnlyPower)
 		case "strict":
 			steps = append(steps, estransforms.NewUseStrictTransformer)
 		case "modules":

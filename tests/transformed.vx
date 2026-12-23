@@ -24,10 +24,14 @@ import tsvx::output::erase_types;
 import tsvx::output::es_module;
 import tsvx::output::file_format;
 import tsvx::options::compiler_options;
+import tsvx::output::object_rests;
+import tsvx::output::old_operators;
+import tsvx::output::optional_chain_code;
 import tsvx::output::print_modules;
 import tsvx::output::printer;
 import tsvx::output::rewrite;
 import tsvx::output::runtime_syntax;
+import tsvx::output::tagged_templates;
 import tsvx::output::unused_imports;
 import tsvx::output::use_strict;
 import tsvx::syntax::source_file;
@@ -40,6 +44,13 @@ struct Steps {
   erases_types: bool,
   removes_imports: bool,
   replaces_enums: bool,
+  replaces_logical_assignment: bool,
+  replaces_nullish: bool,
+  replaces_optional_chain: bool,
+  replaces_optional_catch: bool,
+  replaces_rest_spread: bool,
+  replaces_tagged_template: bool,
+  replaces_power: bool,
   makes_strict: bool,
   changes_module: bool,
 }
@@ -92,12 +103,20 @@ fn read_steps(text: &String) -> Steps {
     erases_types: has_step(text, String::from_literal("types")),
     removes_imports: has_step(text, String::from_literal("imports")),
     replaces_enums: has_step(text, String::from_literal("enums")),
+    replaces_logical_assignment: has_step(text, String::from_literal("logical-assignment")),
+    replaces_nullish: has_step(text, String::from_literal("nullish")),
+    replaces_optional_chain: has_step(text, String::from_literal("optional-chain")),
+    replaces_optional_catch: has_step(text, String::from_literal("optional-catch")),
+    replaces_rest_spread: has_step(text, String::from_literal("rest-spread")),
+    replaces_tagged_template: has_step(text, String::from_literal("tagged-template")),
+    replaces_power: has_step(text, String::from_literal("power")),
     makes_strict: has_step(text, String::from_literal("strict")),
     changes_module: has_step(text, String::from_literal("modules"))
   };
 }
 
 fn transform(
+  text: &Vec<u8>,
   file: &SourceFile,
   first_answers: Answers,
   format: FileFormat,
@@ -120,6 +139,34 @@ fn transform(
     let (new_work, same_answers, new_root) = replace_runtime_syntax(work, steps.options, answers, root);
     answers = same_answers;
     state = (new_work, new_root);
+  }
+  if steps.replaces_logical_assignment {
+    let (work, root) = state;
+    state = replace_operator(work, OldOperator::LogicalAssignment, root);
+  }
+  if steps.replaces_nullish {
+    let (work, root) = state;
+    state = replace_operator(work, OldOperator::Nullish, root);
+  }
+  if steps.replaces_optional_chain {
+    let (work, root) = state;
+    state = replace_optional_chains(work, root);
+  }
+  if steps.replaces_optional_catch {
+    let (work, root) = state;
+    state = replace_operator(work, OldOperator::BareCatch, root);
+  }
+  if steps.replaces_rest_spread {
+    let (work, root) = state;
+    state = replace_object_rests(work, root);
+  }
+  if steps.replaces_tagged_template {
+    let (work, root) = state;
+    state = replace_tagged_templates(work, text, format, root);
+  }
+  if steps.replaces_power {
+    let (work, root) = state;
+    state = replace_operator(work, OldOperator::Power, root);
   }
   if steps.makes_strict {
     let (work, root) = state;
@@ -152,7 +199,7 @@ fn print_transformed(
   options.makes_map = true;
   let (bound, answers) = answer_one_file(&source, bind_source_file(text, path, parsed), steps.options);
   let format = FileFormat::of(&bound.file, path, steps.options, PackageType::Unknown);
-  let (work, root) = transform(&bound.file, answers, format, steps);
+  let (work, root) = transform(&source, &bound.file, answers, format, steps);
   let mut printer = Printer::for_file(source, &bound.file, work.draft, options);
   print_file(&mut printer, root);
   let printed = printer.text();

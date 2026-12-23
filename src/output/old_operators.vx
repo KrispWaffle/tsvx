@@ -1,0 +1,258 @@
+// The code for operators, and for `catch` without a variable, that the target does not have. Each of
+// them is replaced by itself, because one can become another: `a ??= b` becomes `a ?? (a = b)`.
+import core::marker;
+import std::string;
+import std::vec;
+import tsvx::output::draft;
+import tsvx::output::facts;
+import tsvx::output::make;
+import tsvx::output::patterns;
+import tsvx::output::rewrite;
+import tsvx::output::visit;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+
+/// What is replaced.
+pub enum OldOperator {
+  // `a ** b` and `a **= b`, from ES2016.
+  Power,
+  // `catch {}`, from ES2019.
+  BareCatch,
+  // `a ?? b`, from ES2020.
+  Nullish,
+  // `a &&= b`, `a ||= b` and `a ??= b`, from ES2021.
+  LogicalAssignment,
+}
+
+impl Copy for OldOperator {}
+
+struct OperatorChange {
+  work: Rewrite,
+  what: OldOperator,
+  // The fact that a node with the operator in it has.
+  fact: i32,
+}
+
+/// Replaces an operator everywhere in `file`, and gives the new file.
+pub fn replace_operator(work: Rewrite, what: OldOperator, file: Node) -> (Rewrite, Node) {
+  let fact = match what {
+    OldOperator::Power => {
+      HAS_POWER
+    },
+    OldOperator::BareCatch => {
+      HAS_BARE_CATCH
+    },
+    OldOperator::Nullish => {
+      HAS_NULLISH
+    },
+    OldOperator::LogicalAssignment => {
+      HAS_LOGICAL_ASSIGNMENT
+    }
+  };
+  let mut change = OperatorChange { work: work, what: what, fact: fact };
+  let changed = change.visit(file);
+  return (change.work, changed);
+}
+
+impl Transform for OperatorChange {
+  fn visit(self: &mut OperatorChange, node: Node) -> Node {
+    if !self.work.has(node, self.fact) {
+      return node;
+    }
+    let operator = binary_operator(self.work.tree(), node);
+    return match self.what {
+      OldOperator::Power => {
+        if operator == SyntaxKind::AsteriskAsteriskToken {
+          replace_power(self, node)
+        } else if operator == SyntaxKind::AsteriskAsteriskEqualsToken {
+          replace_power_assignment(self, node)
+        } else {
+          visit_children(self, node)
+        }
+      },
+      OldOperator::BareCatch => {
+        if self.work.draft.tree.is(node, SyntaxKind::CatchClause) {
+          add_catch_variable(self, node)
+        } else {
+          visit_children(self, node)
+        }
+      },
+      OldOperator::Nullish => {
+        if operator == SyntaxKind::QuestionQuestionToken {
+          replace_nullish(self, node)
+        } else {
+          visit_children(self, node)
+        }
+      },
+      OldOperator::LogicalAssignment => {
+        if is_logical_assignment(operator) {
+          replace_logical_assignment(self, node)
+        } else {
+          visit_children(self, node)
+        }
+      }
+    };
+  }
+}
+
+/// `a ** b` becomes `Math.pow(a, b)`.
+fn replace_power(c: &mut OperatorChange, node: Node) -> Node {
+  let left = visit_node(c, c.work.draft.tree.left(node));
+  let right = visit_node(c, c.work.draft.tree.right(node));
+  return new_power(&mut c.work.draft, node, left, right);
+}
+
+fn new_power(d: &mut Draft, node: Node, left: Node, right: Node) -> Node {
+  let math = new_identifier_of(d, String::from_literal("Math"));
+  let function = new_member_of(d, math, String::from_literal("pow"));
+  let call = new_call(d, function, &two(left, right));
+  d.put_at(call, node);
+  return call;
+}
+
+/// `a **= b` becomes `a = Math.pow(a, b)`, and `a[b] **= c` becomes
+/// `(_a = a)[_b = b] = Math.pow(_a[_b], c)`.
+fn replace_power_assignment(c: &mut OperatorChange, node: Node) -> Node {
+  let visited = visit_node(c, c.work.draft.tree.left(node));
+  let left = skip_groups(c.work.tree(), visited);
+  let right = visit_node(c, c.work.draft.tree.right(node));
+  let mut target = left;
+  let mut value = left;
+  if is_access(c.work.draft.tree.kind(left)) {
+    let old_object = c.work.draft.tree.expression(left);
+    let mut object = old_object;
+    let mut again = old_object;
+    if !c.work.draft.tree.is(old_object, SyntaxKind::SuperKeyword) {
+      again = c.work.declare_short_name();
+      object = new_assignment_at(&mut c.work.draft, again, old_object);
+    }
+    if c.work.draft.tree.is(left, SyntaxKind::ElementAccessExpression) {
+      let key_again = c.work.declare_short_name();
+      let old_key = c.work.draft.tree.argument_expression(left);
+      let key = new_assignment_at(&mut c.work.draft, key_again, old_key);
+      target = new_element_access(&mut c.work.draft, object, key);
+      value = new_element_access(&mut c.work.draft, again, key_again);
+    } else {
+      let name = c.work.draft.tree.name(left);
+      target = new_access(&mut c.work.draft, object, name);
+      c.work.draft.put_at(target, left);
+      value = new_access(&mut c.work.draft, again, name);
+    }
+    c.work.draft.put_at(value, left);
+  }
+  let power = new_power(&mut c.work.draft, node, value, right);
+  let assignment = new_assignment(&mut c.work.draft, target, power);
+  c.work.draft.put_at(assignment, node);
+  return assignment;
+}
+
+/// `name = value` at the place of the value.
+fn new_assignment_at(d: &mut Draft, name: Node, value: Node) -> Node {
+  let assignment = new_assignment(d, name, value);
+  d.put_at(assignment, value);
+  return assignment;
+}
+
+/// The expression in `(a)`, also when its type was taken away.
+fn skip_groups(tree: &Tree, node: Node) -> Node {
+  let mut inner = node;
+  while tree.is(inner, SyntaxKind::ParenthesizedExpression) || tree.is(inner, SyntaxKind::PartiallyEmittedExpression) {
+    inner = tree.expression(inner);
+  }
+  return inner;
+}
+
+/// `catch {}` becomes `catch (_a) {}`.
+fn add_catch_variable(c: &mut OperatorChange, node: Node) -> Node {
+  if c.work.draft.tree.variable_declaration(node).exists() {
+    return visit_children(c, node);
+  }
+  let clause = c.work.draft.add(SyntaxKind::CatchClause);
+  let name = new_short_name(&mut c.work.draft);
+  let variable = new_variable(&mut c.work.draft, name, Node::none());
+  let block = visit_node(c, c.work.draft.tree.block(node));
+  c.work.draft.tree.attach(clause, Field::VariableDeclaration, variable);
+  c.work.draft.tree.attach(clause, Field::Block, block);
+  return clause;
+}
+
+/// An expression that is needed twice: once where it is worked out, and once for its value.
+struct Twice {
+  first: Node,
+  again: Node,
+}
+
+/// `(_a = expression)` and `_a`, or the expression itself when it is as short as that.
+fn use_twice(work: &mut Rewrite, expression: Node) -> Twice {
+  if can_be_repeated(work.tree(), expression) {
+    return Twice { first: expression, again: expression };
+  }
+  let name = work.declare_short_name();
+  let first = new_assignment(&mut work.draft, name, expression);
+  return Twice { first: first, again: name };
+}
+
+/// `a ?? b` becomes `a !== null && a !== void 0 ? a : b`.
+fn replace_nullish(c: &mut OperatorChange, node: Node) -> Node {
+  let left = visit_node(c, c.work.draft.tree.left(node));
+  let value = use_twice(&mut c.work, left);
+  let condition = new_null_test(&mut c.work.draft, value.first, value.again, false);
+  let other = visit_node(c, c.work.draft.tree.right(node));
+  return new_conditional(&mut c.work.draft, condition, value.again, other);
+}
+
+/// `first === null || again === void 0`, or with `is_null` false the opposite.
+pub fn new_null_test(d: &mut Draft, first: Node, again: Node, is_null: bool) -> Node {
+  let equals = if is_null {
+    SyntaxKind::EqualsEqualsEqualsToken
+  } else {
+    SyntaxKind::ExclamationEqualsEqualsToken
+  };
+  let null = d.add(SyntaxKind::NullKeyword);
+  let left = new_binary(d, first, equals, null);
+  let nothing = new_void_zero(d);
+  let right = new_binary(d, again, equals, nothing);
+  return new_binary(d, left, if is_null {
+    SyntaxKind::BarBarToken
+  } else {
+    SyntaxKind::AmpersandAmpersandToken
+  }, right);
+}
+
+/// `a ||= b` becomes `a || (a = b)`, and the other two in the same way.
+fn replace_logical_assignment(c: &mut OperatorChange, node: Node) -> Node {
+  let operator = match binary_operator(c.work.tree(), node) {
+    SyntaxKind::BarBarEqualsToken => {
+      SyntaxKind::BarBarToken
+    },
+    SyntaxKind::AmpersandAmpersandEqualsToken => {
+      SyntaxKind::AmpersandAmpersandToken
+    },
+    _ => {
+      SyntaxKind::QuestionQuestionToken
+    }
+  };
+  let visited = visit_node(c, c.work.draft.tree.left(node));
+  let mut left = skip_groups(c.work.tree(), visited);
+  let visited_right = visit_node(c, c.work.draft.tree.right(node));
+  let right = skip_parentheses(c.work.tree(), visited_right);
+  let mut target = left;
+  if is_access(c.work.draft.tree.kind(left)) {
+    let is_element = c.work.draft.tree.is(left, SyntaxKind::ElementAccessExpression);
+    let object = use_twice(&mut c.work, c.work.draft.tree.expression(left));
+    if is_element {
+      let key = use_twice(&mut c.work, c.work.draft.tree.argument_expression(left));
+      target = new_element_access(&mut c.work.draft, object.again, key.again);
+      left = new_element_access(&mut c.work.draft, object.first, key.first);
+    } else {
+      let name = c.work.draft.tree.name(left);
+      target = new_access(&mut c.work.draft, object.again, name);
+      left = new_access(&mut c.work.draft, object.first, name);
+    }
+  }
+  let assignment = new_assignment(&mut c.work.draft, target, right);
+  let group = new_around(&mut c.work.draft, SyntaxKind::ParenthesizedExpression, assignment);
+  return new_binary(&mut c.work.draft, left, operator, group);
+}

@@ -1,0 +1,333 @@
+// The code for `a?.b` and `a?.()`, from ES2020: `a === null || a === void 0 ? void 0 : a.b`.
+import core::marker;
+import std::string;
+import std::vec;
+import tsvx::output::draft;
+import tsvx::output::facts;
+import tsvx::output::make;
+import tsvx::output::old_operators;
+import tsvx::output::patterns;
+import tsvx::output::print_flags;
+import tsvx::output::rewrite;
+import tsvx::output::visit;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+
+struct ChainChange {
+  work: Rewrite,
+}
+
+/// An expression, and the value of `this` when it is called: `(_a = a).b` and `_a`.
+struct Reference {
+  value: Node,
+  // None when nobody asked for it, or when there is no such value.
+  this_value: Node,
+}
+
+impl Copy for Reference {}
+
+impl Reference {
+  fn of(value: Node) -> Reference {
+    return Reference { value: value, this_value: Node::none() };
+  }
+}
+
+/// Replaces all optional chains in `file`, and gives the new file.
+pub fn replace_optional_chains(work: Rewrite, file: Node) -> (Rewrite, Node) {
+  let mut change = ChainChange { work: work };
+  let changed = change.visit(file);
+  return (change.work, changed);
+}
+
+impl Transform for ChainChange {
+  fn visit(self: &mut ChainChange, node: Node) -> Node {
+    if !self.work.has(node, HAS_OPTIONAL_CHAIN) {
+      return node;
+    }
+    return match self.work.draft.tree.kind(node) {
+      SyntaxKind::CallExpression => {
+        self.replace_call(node, false).value
+      },
+      SyntaxKind::PropertyAccessExpression => {
+        self.replace_if_optional(node)
+      },
+      SyntaxKind::ElementAccessExpression => {
+        self.replace_if_optional(node)
+      },
+      SyntaxKind::DeleteExpression => {
+        self.replace_delete(node)
+      },
+      _ => {
+        visit_children(self, node)
+      }
+    };
+  }
+}
+
+impl ChainChange {
+  fn is_optional(self: &ChainChange, node: Node) -> bool {
+    return self.work.draft.tree.has_flag(node, NODE_OPTIONAL_CHAIN);
+  }
+
+  fn replace_if_optional(self: &mut ChainChange, node: Node) -> Node {
+    if self.is_optional(node) {
+      return self.replace_chain(node, false, false).value;
+    }
+    return visit_children(self, node);
+  }
+
+  /// `delete a?.b` becomes `a === null || a === void 0 ? true : delete a.b`.
+  fn replace_delete(self: &mut ChainChange, node: Node) -> Node {
+    let expression = self.work.draft.tree.expression(node);
+    if self.is_optional(skip_parentheses(self.work.tree(), expression)) {
+      return self.replace_part(expression, false, true).value;
+    }
+    return visit_children(self, node);
+  }
+
+  /// Replaces what comes before `?.`, or what is deleted. `needs_this` asks for the value of `this`.
+  fn replace_part(
+    self: &mut ChainChange,
+    node: Node,
+    needs_this: bool,
+    is_delete: bool
+  ) -> Reference {
+    return match self.work.draft.tree.kind(node) {
+      SyntaxKind::ParenthesizedExpression => {
+        self.replace_group(node, needs_this, is_delete)
+      },
+      SyntaxKind::PropertyAccessExpression => {
+        self.replace_access(node, needs_this, is_delete)
+      },
+      SyntaxKind::ElementAccessExpression => {
+        self.replace_access(node, needs_this, is_delete)
+      },
+      SyntaxKind::CallExpression => {
+        self.replace_call(node, needs_this)
+      },
+      _ => {
+        Reference::of(visit_node(self, node))
+      }
+    };
+  }
+
+  fn replace_group(
+    self: &mut ChainChange,
+    node: Node,
+    needs_this: bool,
+    is_delete: bool
+  ) -> Reference {
+    let inner = self.replace_part(self.work.draft.tree.expression(node), needs_this, is_delete);
+    let mut change = Change::of(node);
+    change.set(&mut self.work.draft, Field::Expression, inner.value);
+    return Reference {
+      value: change.result(),
+      this_value: inner.this_value
+    };
+  }
+
+  fn replace_call(self: &mut ChainChange, node: Node, needs_this: bool) -> Reference {
+    if self.is_optional(node) {
+      return self.replace_chain(node, needs_this, false);
+    }
+    let function = self.work.draft.tree.expression(node);
+    let is_group = self.work.draft.tree.is(function, SyntaxKind::ParenthesizedExpression);
+    if !is_group || !self.is_optional(skip_parentheses(self.work.tree(), function)) {
+      return Reference::of(visit_children(self, node));
+    }
+    // `(a?.b)()` calls the function with `a` as `this`.
+    let reference = self.replace_group(function, true, false);
+    let arguments = visit_list(self, self.work.draft.tree.arguments(node));
+    if !reference.this_value.exists() {
+      let mut change = Change::of(node);
+      change.set(&mut self.work.draft, Field::Expression, reference.value);
+      change.set_list(&mut self.work.draft, Field::Arguments, arguments);
+      return Reference::of(change.result());
+    }
+    let call = new_call_with_this(&mut self.work.draft, reference.value, reference.this_value, arguments);
+    self.work.draft.put_at(call, node);
+    self.work.draft.set_original(call, node);
+    return Reference::of(call);
+  }
+
+  /// `(_a = expression)`, or the expression itself when it is short. Then `_a` is the value of `this`.
+  fn keep_this(self: &mut ChainChange, expression: Node) -> Reference {
+    if can_be_repeated(self.work.tree(), expression) {
+      return Reference {
+        value: expression,
+        this_value: expression
+      };
+    }
+    let name = self.work.declare_short_name();
+    let assignment = new_assignment(&mut self.work.draft, name, expression);
+    return Reference { value: assignment, this_value: name };
+  }
+
+  fn replace_access(
+    self: &mut ChainChange,
+    node: Node,
+    needs_this: bool,
+    is_delete: bool
+  ) -> Reference {
+    if self.is_optional(node) {
+      return self.replace_chain(node, needs_this, is_delete);
+    }
+    let mut object = Reference::of(visit_node(self, self.work.draft.tree.expression(node)));
+    if needs_this {
+      object = self.keep_this(object.value);
+    }
+    let mut change = Change::of(node);
+    change.set(&mut self.work.draft, Field::Expression, object.value);
+    let is_name = self.work.draft.tree.is(node, SyntaxKind::PropertyAccessExpression);
+    visit_field(self, &mut change, if is_name { Field::Name } else { Field::ArgumentExpression });
+    return Reference {
+      value: change.result(),
+      this_value: object.this_value
+    };
+  }
+
+  /// Replaces a chain with `?.` at its start and everything after that.
+  fn replace_chain(
+    self: &mut ChainChange,
+    node: Node,
+    needs_this: bool,
+    is_delete: bool
+  ) -> Reference {
+    let links = links_of_chain(self.work.tree(), node);
+    let start = self.work.draft.tree.expression(links[0]);
+    let starts_with_call = self.work.draft.tree.is(links[0], SyntaxKind::CallExpression);
+    let left = self.replace_part(skip_partial(self.work.tree(), start), starts_with_call, false);
+    let mut test = with_outer(&mut self.work.draft, start, left.value, false);
+    let mut object = left.value;
+    if !can_be_repeated(self.work.tree(), object) {
+      object = self.work.declare_short_name();
+      test = new_assignment(&mut self.work.draft, object, test);
+    }
+    let mut result = Reference::of(object);
+    for i in 0..links.len() {
+      let link = links[i];
+      if self.work.draft.tree.is(link, SyntaxKind::CallExpression) {
+        let arguments = visit_list(self, self.work.draft.tree.arguments(link));
+        let call = if i == 0 && left.this_value.exists() {
+          self.new_first_call(result.value, left.this_value, arguments)
+        } else {
+          new_call_of_list(&mut self.work.draft, result.value, arguments)
+        };
+        result = Reference::of(call);
+      } else {
+        if needs_this && i == links.len() - 1 {
+          result = self.keep_this(result.value);
+        }
+        let access = self.new_link(link, result.value);
+        result.value = access;
+      }
+      self.work.draft.set_original(result.value, link);
+    }
+    let condition = new_null_test(&mut self.work.draft, test, object, true);
+    let code = if is_delete {
+      let nothing = self.work.draft.add(SyntaxKind::TrueKeyword);
+      let deleted = new_around(&mut self.work.draft, SyntaxKind::DeleteExpression, result.value);
+      new_conditional(&mut self.work.draft, condition, nothing, deleted)
+    } else {
+      let nothing = new_void_zero(&mut self.work.draft);
+      new_conditional(&mut self.work.draft, condition, nothing, result.value)
+    };
+    self.work.draft.put_at(code, node);
+    self.work.draft.set_original(code, node);
+    return Reference {
+      value: code,
+      this_value: result.this_value
+    };
+  }
+
+  /// `.b` or `[b]` after an object.
+  fn new_link(self: &mut ChainChange, link: Node, object: Node) -> Node {
+    if self.work.draft.tree.is(link, SyntaxKind::ElementAccessExpression) {
+      let key = visit_node(self, self.work.draft.tree.argument_expression(link));
+      return new_element_access(&mut self.work.draft, object, key);
+    }
+    let name = visit_node(self, self.work.draft.tree.name(link));
+    return new_access(&mut self.work.draft, object, name);
+  }
+
+  /// The call in `a.b?.()`, which is `_a.call(a)`.
+  fn new_first_call(
+    self: &mut ChainChange,
+    function: Node,
+    this_value: Node,
+    arguments: NodeList
+  ) -> Node {
+    let mut value = this_value;
+    if self.work.draft.tree.is(value, SyntaxKind::SuperKeyword) {
+      value = self.work.draft.add(SyntaxKind::ThisKeyword);
+    } else if !self.work.draft.has_made_up_name(value) {
+      value = new_copy(&mut self.work.draft, value);
+      self.work.draft.add_print_flags(value, NO_COMMENTS);
+    }
+    return new_call_with_this(&mut self.work.draft, function, value, arguments);
+  }
+}
+
+/// The parts of a chain, from the one with `?.` to `node`.
+fn links_of_chain(tree: &Tree, node: Node) -> Vec<Node> {
+  let mut backwards = Vec<Node>::new();
+  let mut link = node;
+  backwards.push(link);
+  while !tree.question_dot_token(link).exists() {
+    link = skip_partial(tree, tree.expression(link));
+    backwards.push(link);
+  }
+  let mut links = Vec<Node>::with_capacity(backwards.len());
+  while !backwards.is_empty() {
+    links.push(backwards[backwards.len() - 1]);
+    backwards.pop();
+  }
+  return links;
+}
+
+/// The expression inside of those that lost their type.
+fn skip_partial(tree: &Tree, node: Node) -> Node {
+  let mut inner = node;
+  while tree.is(inner, SyntaxKind::PartiallyEmittedExpression) {
+    inner = tree.expression(inner);
+  }
+  return inner;
+}
+
+/// `function.call(this_value, ..arguments)`
+fn new_call_with_this(
+  d: &mut Draft,
+  function: Node,
+  this_value: Node,
+  arguments: NodeList
+) -> Node {
+  let mut all = one(this_value);
+  for argument in d.tree.items(arguments) {
+    all.push(argument);
+  }
+  let callee = new_member_of(d, function, String::from_literal("call"));
+  return new_call(d, callee, &all);
+}
+
+fn new_call_of_list(d: &mut Draft, function: Node, arguments: NodeList) -> Node {
+  let call = d.add(SyntaxKind::CallExpression);
+  d.tree.attach(call, Field::Expression, function);
+  d.tree.attach_list(call, Field::Arguments, arguments);
+  return call;
+}
+
+/// Puts `inner` into what is around the expression in `outer`: what is left of a type, and inside of
+/// that also parentheses.
+fn with_outer(d: &mut Draft, outer: Node, inner: Node, is_inside: bool) -> Node {
+  let is_group = is_inside && d.tree.is(outer, SyntaxKind::ParenthesizedExpression) && !d.is_nowhere(outer);
+  if !is_group && !d.tree.is(outer, SyntaxKind::PartiallyEmittedExpression) {
+    return inner;
+  }
+  let expression = with_outer(d, d.tree.expression(outer), inner, true);
+  let mut change = Change::of(outer);
+  change.set(d, Field::Expression, expression);
+  return change.result();
+}
