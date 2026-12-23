@@ -1,0 +1,426 @@
+// Works out expressions whose value the compiler can know, such as `1 << 3` or `"a" + E.B`.
+//
+// The members of an enum have such values. The compiler writes them into the output, and the types of
+// the members are made from them.
+import core::marker;
+import core::option;
+import std::hash_map;
+import std::hash_set;
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::declared_before_use;
+import tsvx::checking::resolve_name;
+import tsvx::options::compiler_options;
+import tsvx::syntax::declarations;
+import tsvx::syntax::kind;
+import tsvx::syntax::known_names;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::text::characters;
+import tsvx::text::names;
+import tsvx::text::number;
+import tsvx::text::number_operators;
+
+pub enum ConstantValue {
+  Unknown,
+  Number(f64),
+  Text(Name),
+}
+
+impl Copy for ConstantValue {}
+
+pub struct Constant {
+  pub value: ConstantValue,
+  // Whether the expression is a text for everyone who only sees its syntax.
+  pub is_text_syntax: bool,
+  // Whether the value comes from another file.
+  pub is_from_other_file: bool,
+  // Whether the expression uses something from outside of its enum.
+  pub uses_others: bool,
+}
+
+impl Copy for Constant {}
+
+impl Constant {
+  pub fn unknown() -> Constant {
+    return Constant::of(ConstantValue::Unknown);
+  }
+
+  pub fn of(value: ConstantValue) -> Constant {
+    return Constant {
+      value: value,
+      is_text_syntax: false,
+      is_from_other_file: false,
+      uses_others: false
+    };
+  }
+
+  pub fn is_known(self: &Constant) -> bool {
+    return match self.value {
+      ConstantValue::Unknown => {
+        false
+      },
+      _ => {
+        true
+      }
+    };
+  }
+
+  fn with_value(self: &Constant, value: ConstantValue) -> Constant {
+    let mut constant = *self;
+    constant.value = value;
+    return constant;
+  }
+}
+
+/// The values of the enum members that were asked for.
+pub struct EnumValues {
+  // The enums whose members have their values. One is here from the start of the work on it, so that
+  // members that need each other come to an end.
+  done: HashSet<i32>,
+  values: HashMap<i32, Constant>,
+}
+
+impl EnumValues {
+  pub fn new() -> EnumValues {
+    return EnumValues {
+      done: HashSet<i32>::new(),
+      values: HashMap<i32, Constant>::new()
+    };
+  }
+
+  /// The value of a member of an enum that was asked for.
+  pub fn value_of(self: &EnumValues, member: Node) -> Constant {
+    return match self.values.get(&member.index()) {
+      Option::Some(constant) => {
+        *constant
+      },
+      Option::None => {
+        Constant::unknown()
+      }
+    };
+  }
+}
+
+/// What it takes to work out constants besides finding names.
+pub trait Evaluation {
+  fn names(self: &mut Self) -> &mut Names;
+  fn enum_values(self: &mut Self) -> &mut EnumValues;
+  // What `a` or `a.b.c` stands for as a value. An import gives what it imports.
+  fn value_symbol(self: &mut Self, expression: Node) -> Symbol;
+  // Whether the symbol is the one with this name from the library of JavaScript.
+  fn is_from_library(self: &mut Self, symbol: Symbol, name: Name) -> bool;
+  fn is_same_file(self: &Self, a: Node, b: Node) -> bool;
+}
+
+/// The value of an expression. `user` is the enum member or variable that it is for, or none.
+pub fn evaluate<E: Scoping + Evaluation>(e: &mut E, expression: Node, user: Node) -> Constant {
+  let node = skip_parentheses(e.tree(), expression);
+  return match e.tree().kind(node) {
+    SyntaxKind::PrefixUnaryExpression => {
+      evaluate_prefix(e, node, user)
+    },
+    SyntaxKind::BinaryExpression => {
+      evaluate_binary(e, node, user)
+    },
+    SyntaxKind::StringLiteral => {
+      text_constant(e.tree().text(node))
+    },
+    SyntaxKind::NoSubstitutionTemplateLiteral => {
+      text_constant(e.tree().text(node))
+    },
+    SyntaxKind::TemplateExpression => {
+      evaluate_template(e, node, user)
+    },
+    SyntaxKind::NumericLiteral => {
+      let text = e.tree().text(node);
+      let bytes = e.names().bytes(text);
+      Constant::of(ConstantValue::Number(number_from_text(&bytes, 0, bytes.len())))
+    },
+    SyntaxKind::Identifier => {
+      evaluate_name(e, node, user)
+    },
+    SyntaxKind::PropertyAccessExpression => {
+      if is_entity_name(e.tree(), e.tree().expression(node)) {
+        evaluate_name(e, node, user)
+      } else {
+        Constant::unknown()
+      }
+    },
+    SyntaxKind::ElementAccessExpression => {
+      if is_entity_name(e.tree(), e.tree().expression(node)) {
+        evaluate_element(e, node, user)
+      } else {
+        Constant::unknown()
+      }
+    },
+    _ => {
+      Constant::unknown()
+    }
+  };
+}
+
+fn text_constant(text: Name) -> Constant {
+  let mut constant = Constant::of(ConstantValue::Text(text));
+  constant.is_text_syntax = true;
+  return constant;
+}
+
+fn evaluate_prefix<E: Scoping + Evaluation>(e: &mut E, node: Node, user: Node) -> Constant {
+  let operand = evaluate(e, e.tree().operand(node), user);
+  let mut constant = operand.with_value(ConstantValue::Unknown);
+  constant.is_text_syntax = false;
+  match operand.value {
+    ConstantValue::Number(value) => {
+      match e.tree().token(node) {
+        SyntaxKind::PlusToken => {
+          constant.value = ConstantValue::Number(value);
+        },
+        SyntaxKind::MinusToken => {
+          constant.value = ConstantValue::Number(-value);
+        },
+        SyntaxKind::TildeToken => {
+          constant.value = ConstantValue::Number(bit_not(value));
+        },
+        _ => {},
+      }
+    },
+    _ => {},
+  }
+  return constant;
+}
+
+fn evaluate_binary<E: Scoping + Evaluation>(e: &mut E, node: Node, user: Node) -> Constant {
+  let left = evaluate(e, e.tree().left(node), user);
+  let right = evaluate(e, e.tree().right(node), user);
+  let operator = binary_operator(e.tree(), node);
+  let is_sum = operator == SyntaxKind::PlusToken;
+  let mut constant = Constant::unknown();
+  constant.is_text_syntax = (left.is_text_syntax || right.is_text_syntax) && is_sum;
+  constant.is_from_other_file = left.is_from_other_file || right.is_from_other_file;
+  constant.uses_others = left.uses_others || right.uses_others;
+  match left.value {
+    ConstantValue::Number(a) => {
+      match right.value {
+        ConstantValue::Number(b) => {
+          constant.value = calculate(operator, a, b);
+          return constant;
+        },
+        _ => {},
+      }
+    },
+    _ => {},
+  }
+  if is_sum && left.is_known() && right.is_known() {
+    let mut text = Vec<u8>::new();
+    push_value(e, &mut text, left.value);
+    push_value(e, &mut text, right.value);
+    constant.value = ConstantValue::Text(e.names().intern_all(&text));
+  }
+  return constant;
+}
+
+fn calculate(operator: SyntaxKind, a: f64, b: f64) -> ConstantValue {
+  return match operator {
+    SyntaxKind::BarToken => {
+      ConstantValue::Number(bit_or(a, b))
+    },
+    SyntaxKind::AmpersandToken => {
+      ConstantValue::Number(bit_and(a, b))
+    },
+    SyntaxKind::CaretToken => {
+      ConstantValue::Number(bit_xor(a, b))
+    },
+    SyntaxKind::GreaterThanGreaterThanToken => {
+      ConstantValue::Number(shift_right(a, b))
+    },
+    SyntaxKind::GreaterThanGreaterThanGreaterThanToken => {
+      ConstantValue::Number(shift_right_unsigned(a, b))
+    },
+    SyntaxKind::LessThanLessThanToken => {
+      ConstantValue::Number(shift_left(a, b))
+    },
+    SyntaxKind::AsteriskToken => {
+      ConstantValue::Number(a * b)
+    },
+    SyntaxKind::SlashToken => {
+      ConstantValue::Number(a / b)
+    },
+    SyntaxKind::PlusToken => {
+      ConstantValue::Number(a + b)
+    },
+    SyntaxKind::MinusToken => {
+      ConstantValue::Number(a - b)
+    },
+    SyntaxKind::PercentToken => {
+      ConstantValue::Number(a % b)
+    },
+    SyntaxKind::AsteriskAsteriskToken => {
+      ConstantValue::Number(power(a, b))
+    },
+    _ => {
+      ConstantValue::Unknown
+    }
+  };
+}
+
+fn push_value<E: Scoping + Evaluation>(
+  e: &mut E,
+  text: &mut Vec<u8>,
+  value: ConstantValue
+) -> void {
+  match value {
+    ConstantValue::Number(number) => {
+      push_number(text, number);
+    },
+    ConstantValue::Text(name) => {
+      let bytes = e.names().bytes(name);
+      push_range(text, &bytes, 0, bytes.len());
+    },
+    ConstantValue::Unknown => {},
+  }
+}
+
+fn evaluate_template<E: Scoping + Evaluation>(e: &mut E, node: Node, user: Node) -> Constant {
+  let mut constant = text_constant(Name::empty());
+  let mut text = Vec<u8>::new();
+  let head = e.tree().text(e.tree().head(node));
+  push_value(e, &mut text, ConstantValue::Text(head));
+  let spans = e.tree().template_spans(node);
+  for i in 0..e.tree().count(spans) {
+    let span = e.tree().item(spans, i);
+    let part = evaluate(e, e.tree().expression(span), user);
+    if !part.is_known() {
+      return text_constant(Name::empty()).with_value(ConstantValue::Unknown);
+    }
+    push_value(e, &mut text, part.value);
+    let after = e.tree().text(e.tree().literal(span));
+    push_value(e, &mut text, ConstantValue::Text(after));
+    constant.is_from_other_file = constant.is_from_other_file || part.is_from_other_file;
+    constant.uses_others = constant.uses_others || part.uses_others;
+  }
+  constant.value = ConstantValue::Text(e.names().intern_all(&text));
+  return constant;
+}
+
+/// The value of `a` or `a.b`: a member of an enum, or a `const` variable with such a value.
+fn evaluate_name<E: Scoping + Evaluation>(e: &mut E, node: Node, user: Node) -> Constant {
+  let symbol = e.value_symbol(node);
+  if !symbol.exists() {
+    return Constant::unknown();
+  }
+  if e.tree().is(node, SyntaxKind::Identifier) {
+    let name = e.tree().text(node);
+    if name.is(NAME_INFINITY) && e.is_from_library(symbol, name) {
+      return Constant::of(ConstantValue::Number(1.0 / 0.0));
+    }
+    if name.is(NAME_NAN) && e.is_from_library(symbol, name) {
+      return Constant::of(ConstantValue::Number(0.0 / 0.0));
+    }
+  }
+  if e.symbols().has_flag(symbol, SYMBOL_ENUM_MEMBER) {
+    return evaluate_member(e, symbol, user);
+  }
+  let declaration = e.symbols().value_declaration(symbol);
+  if !e.symbols().has_flag(symbol, SYMBOL_VARIABLE) || !is_plain_constant(e.tree(), declaration) {
+    return Constant::unknown();
+  }
+  if !user.exists() {
+    let mut constant = evaluate(e, e.tree().initializer(declaration), declaration);
+    constant.uses_others = true;
+    return constant;
+  }
+  let options = e.options();
+  if declaration == user || e.is_same_file(declaration, user) && !is_declared_before_use(e.tree(), &options, declaration, user) {
+    return Constant::unknown();
+  }
+  let mut constant = evaluate(e, e.tree().initializer(declaration), declaration);
+  constant.uses_others = true;
+  if !e.is_same_file(declaration, user) {
+    constant.is_text_syntax = false;
+    constant.is_from_other_file = true;
+  }
+  return constant;
+}
+
+/// `const name = value` without a type.
+fn is_plain_constant(tree: &Tree, declaration: Node) -> bool {
+  let is_constant = all_flags_of(tree, declaration) & NODE_CONSTANT != 0;
+  return is_constant && tree.is(declaration, SyntaxKind::VariableDeclaration) && !tree.type_node(declaration).exists() && tree.initializer(declaration).exists();
+}
+
+/// The value of `E["a"]`.
+fn evaluate_element<E: Scoping + Evaluation>(e: &mut E, node: Node, user: Node) -> Constant {
+  let key = e.tree().argument_expression(node);
+  if !is_string_literal(e.tree().kind(key)) {
+    return Constant::unknown();
+  }
+  let owner = e.value_symbol(e.tree().expression(node));
+  if !e.symbols().has_flag(owner, SYMBOL_ENUM) {
+    return Constant::unknown();
+  }
+  let member = e.symbols().find(e.symbols().exports(owner), e.tree().text(key));
+  if !e.symbols().has_flag(member, SYMBOL_ENUM_MEMBER) {
+    return Constant::unknown();
+  }
+  return evaluate_member(e, member, user);
+}
+
+fn evaluate_member<E: Scoping + Evaluation>(e: &mut E, symbol: Symbol, user: Node) -> Constant {
+  let member = e.symbols().value_declaration(symbol);
+  if !user.exists() {
+    return value_of_member(e, member);
+  }
+  if !member.exists() || member == user {
+    return Constant::unknown();
+  }
+  let options = e.options();
+  if e.is_same_file(member, user) && !is_declared_before_use(e.tree(), &options, member, user) {
+    return Constant::of(ConstantValue::Number(0.0));
+  }
+  let mut constant = value_of_member(e, member);
+  if e.tree().parent(member) != e.tree().parent(user) {
+    constant.uses_others = true;
+  }
+  return constant;
+}
+
+/// The value of a member of an enum.
+pub fn value_of_member<E: Scoping + Evaluation>(e: &mut E, member: Node) -> Constant {
+  let declaration = e.tree().parent(member);
+  if !e.enum_values().done.contains(&declaration.index()) {
+    e.enum_values().done.insert(declaration.index());
+    evaluate_members(e, declaration);
+  }
+  return e.enum_values().value_of(member);
+}
+
+fn evaluate_members<E: Scoping + Evaluation>(e: &mut E, declaration: Node) -> void {
+  // The value of a member without one of its own.
+  let mut next = ConstantValue::Number(0.0);
+  // The members of an enum that is declared only are not counted, because their values are elsewhere.
+  let is_counted = !e.tree().has_flag(declaration, NODE_AMBIENT) || is_const_enum(e.tree(), declaration);
+  let members = e.tree().members(declaration);
+  for i in 0..e.tree().count(members) {
+    let member = e.tree().item(members, i);
+    let initializer = e.tree().initializer(member);
+    let constant = if initializer.exists() {
+      evaluate(e, initializer, member)
+    } else if is_counted {
+      Constant::of(next)
+    } else {
+      Constant::unknown()
+    };
+    e.enum_values().values.insert(member.index(), constant);
+    next = match constant.value {
+      ConstantValue::Number(value) => {
+        ConstantValue::Number(value + 1.0)
+      },
+      _ => {
+        ConstantValue::Unknown
+      }
+    };
+  }
+}

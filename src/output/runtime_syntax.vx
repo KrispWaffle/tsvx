@@ -1,0 +1,469 @@
+// Writes the JavaScript for the parts of TypeScript that are there when the program runs: enums,
+// namespaces, parameter properties and `import a = b.c`.
+//
+// Inside of a namespace or enum, a name that it exports becomes a member: `a` in the source is `N.a`
+// in the output.
+import core::marker;
+import std::hash_map;
+import std::vec;
+import tsvx::options::compiler_options;
+import tsvx::output::answers;
+import tsvx::output::declared_names;
+import tsvx::output::draft;
+import tsvx::output::enums_and_namespaces;
+import tsvx::output::facts;
+import tsvx::output::flatten_pattern;
+import tsvx::output::make;
+import tsvx::output::parameter_properties;
+import tsvx::output::print_flags;
+import tsvx::output::references;
+import tsvx::output::rewrite;
+import tsvx::output::visit;
+import tsvx::syntax::declarations;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::kind_groups;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::text::names;
+
+/// The block, namespace or file whose statements are being visited.
+pub struct OpenScope {
+  pkg node: Node,
+  // Stands for the names that were declared in it so far.
+  pkg number: i32,
+}
+
+impl Copy for OpenScope {}
+
+pub struct RuntimeSyntax {
+  pkg work: Rewrite,
+  pkg options: CompilerOptions,
+  pkg answers: Answers,
+  // The node that is being visited, and the one around it.
+  pkg current: Node,
+  pkg parent: Node,
+  file: Node,
+  pkg scope: OpenScope,
+  scope_count: i32,
+  // The first declaration of each name in a scope, by the number of the scope and of the name.
+  first_declarations: HashMap<i64, Node>,
+  // The namespace and the enum around this place, or none.
+  pkg namespace: Node,
+  pkg enumeration: Node,
+}
+
+/// Replaces the enums, namespaces and parameter properties of `file`, and gives the new file.
+pub fn replace_runtime_syntax(
+  work: Rewrite,
+  options: CompilerOptions,
+  answers: Answers,
+  file: Node
+) -> (Rewrite, Answers, Node) {
+  let mut r = RuntimeSyntax {
+    work: work,
+    options: options,
+    answers: answers,
+    current: Node::none(),
+    parent: Node::none(),
+    file: file,
+    scope: OpenScope { node: Node::none(), number: 0 },
+    scope_count: 0,
+    first_declarations: HashMap<i64, Node>::new(),
+    namespace: Node::none(),
+    enumeration: Node::none()
+  };
+  let replaced = visit_node(&mut r, file);
+  return (r.work, r.answers, replaced);
+}
+
+impl Transform for RuntimeSyntax {
+  fn visit(self: &mut RuntimeSyntax, node: Node) -> Node {
+    let outer = self.enter(node);
+    let scope = self.open_scope(node);
+    let is_inside = self.namespace.exists() || self.enumeration.exists();
+    let changes = self.work.has(node, HAS_TYPESCRIPT) || is_inside && self.work.has(node, HAS_IDENTIFIER);
+    let replaced = if changes { self.replace(node) } else { node };
+    self.close_scope(scope);
+    self.leave(outer);
+    return replaced;
+  }
+}
+
+impl Assigner for RuntimeSyntax {
+  /// `N.name = value`
+  fn assign(self: &mut RuntimeSyntax, name: Node, value: Node, place: Place) -> Node {
+    let owner = self.new_inner_name(self.namespace);
+    let member = new_exported_member(&mut self.work.draft, owner, name, NO_COMMENTS);
+    let assignment = new_assignment(&mut self.work.draft, member, value);
+    self.work.draft.tree.set_range(assignment, place.start, place.end);
+    return assignment;
+  }
+}
+
+impl RuntimeSyntax {
+  /// Goes into a node, and gives what `leave` needs.
+  pkg fn enter(self: &mut RuntimeSyntax, node: Node) -> Node {
+    let outer = self.parent;
+    let around = self.current;
+    self.parent = around;
+    self.current = node;
+    return outer;
+  }
+
+  pkg fn leave(self: &mut RuntimeSyntax, outer: Node) -> void {
+    let around = self.parent;
+    self.current = around;
+    self.parent = outer;
+  }
+
+  /// Starts the scope of a node that has one, or notes the names that a statement declares. Gives
+  /// what `close_scope` needs.
+  pkg fn open_scope(self: &mut RuntimeSyntax, node: Node) -> OpenScope {
+    let scope = self.scope;
+    match self.work.draft.tree.kind(node) {
+      SyntaxKind::SourceFile => {
+        self.start_scope(node);
+      },
+      SyntaxKind::CaseBlock => {
+        self.start_scope(node);
+      },
+      SyntaxKind::ModuleBlock => {
+        self.start_scope(node);
+      },
+      SyntaxKind::Block => {
+        self.start_scope(node);
+      },
+      SyntaxKind::FunctionDeclaration => {
+        self.note_declaration(node);
+      },
+      SyntaxKind::ClassDeclaration => {
+        self.note_declaration(node);
+      },
+      SyntaxKind::VariableStatement => {
+        let list = self.work.draft.tree.declarations(self.work.draft.tree.declaration_list(node));
+        self.note_declarations(list);
+      },
+      _ => {},
+    }
+    return scope;
+  }
+
+  /// Starts a scope without any names in it.
+  pkg fn start_scope(self: &mut RuntimeSyntax, node: Node) -> void {
+    self.scope_count += 1;
+    let scope = OpenScope { node: node, number: self.scope_count };
+    self.scope = scope;
+  }
+
+  pkg fn close_scope(self: &mut RuntimeSyntax, outer: OpenScope) -> void {
+    // The names of a statement stay for the statements after it.
+    if self.scope.node != outer.node {
+      self.scope = outer;
+    }
+  }
+
+  fn note_declarations(self: &mut RuntimeSyntax, list: NodeList) -> void {
+    for i in 0..self.work.draft.tree.count(list) {
+      let declaration = self.work.draft.tree.item(list, i);
+      self.note_declaration(declaration);
+    }
+  }
+
+  /// Notes that this declares its name, if no other declaration of the scope did.
+  pkg fn note_declaration(self: &mut RuntimeSyntax, node: Node) -> void {
+    let name = self.work.draft.tree.name(node);
+    if is_binding_pattern(self.work.draft.tree.kind(name)) {
+      let elements = self.work.draft.tree.elements(name);
+      self.note_declarations(elements);
+    } else if self.work.draft.tree.is(name, SyntaxKind::Identifier) {
+      let key = self.key_of(name);
+      if !self.first_declarations.contains_key(&key) {
+        self.first_declarations.insert(key, node);
+      }
+    }
+  }
+
+  fn key_of(self: &RuntimeSyntax, name: Node) -> i64 {
+    return self.scope.number as i64 * 4294967296 + self.work.draft.tree.text(name).index() as i64;
+  }
+
+  /// Whether no declaration before this one in the scope has the same name.
+  pkg fn is_first_declaration(self: &RuntimeSyntax, node: Node) -> bool {
+    let name = self.work.draft.tree.name(node);
+    if !self.work.draft.tree.is(name, SyntaxKind::Identifier) {
+      return false;
+    }
+    return match self.first_declarations.get(&self.key_of(name)) {
+      Option::Some(first) => {
+        *first == node
+      },
+      Option::None => {
+        false
+      }
+    };
+  }
+
+  pkg fn is_at_file_level(self: &RuntimeSyntax) -> bool {
+    return self.scope.node == self.file;
+  }
+
+  fn is_in_block(self: &RuntimeSyntax) -> bool {
+    return self.work.draft.tree.is(self.scope.node, SyntaxKind::Block);
+  }
+
+  /// Whether the namespace around the declaration exports it.
+  pkg fn is_exported_by_namespace(self: &RuntimeSyntax, node: Node) -> bool {
+    return self.namespace.exists() && !self.is_in_block() && has_modifier(self.work.tree(), node, MODIFIER_EXPORT);
+  }
+
+  /// The name of a namespace or enum for the code in it. That is the name of the parameter of its
+  /// function.
+  pkg fn new_inner_name(self: &mut RuntimeSyntax, declaration: Node) -> Node {
+    let mut name = MadeUpName::new(NameStyle::OfNode);
+    name.node = declaration;
+    name.keeps_name = self.answers.has_name_inside(self.work.draft.first_original(declaration));
+    return new_made_up_name(&mut self.work.draft, name);
+  }
+
+  /// The modifiers of a declaration without some of them.
+  pkg fn modifiers_without(self: &mut RuntimeSyntax, node: Node, removed: i32) -> NodeList {
+    let old = self.work.draft.tree.modifiers(node);
+    let mut kept = Vec<Node>::new();
+    for modifier in self.work.draft.tree.items(old) {
+      if modifier_flag(self.work.draft.tree.kind(modifier)) & removed == 0 {
+        kept.push(modifier);
+      }
+    }
+    if kept.len() == self.work.draft.tree.count(old) {
+      return old;
+    }
+    return self.work.draft.add_list_at(&kept, old);
+  }
+
+  fn replace(self: &mut RuntimeSyntax, node: Node) -> Node {
+    let kind = self.work.draft.tree.kind(node);
+    return match kind {
+      SyntaxKind::EnumDeclaration => {
+        replace_enum(self, node)
+      },
+      SyntaxKind::ModuleDeclaration => {
+        replace_namespace(self, node)
+      },
+      SyntaxKind::ClassDeclaration => {
+        replace_class(self, node)
+      },
+      SyntaxKind::ClassExpression => {
+        replace_class(self, node)
+      },
+      SyntaxKind::Constructor => {
+        replace_constructor(self, node)
+      },
+      SyntaxKind::FunctionDeclaration => {
+        self.replace_function(node)
+      },
+      SyntaxKind::VariableStatement => {
+        self.replace_variables(node)
+      },
+      SyntaxKind::ExportDeclaration => {
+        self.replace_import(node)
+      },
+      SyntaxKind::ImportDeclaration => {
+        self.replace_import(node)
+      },
+      SyntaxKind::ImportClause => {
+        self.replace_import(node)
+      },
+      SyntaxKind::ImportEqualsDeclaration => {
+        self.replace_import_equals(node)
+      },
+      SyntaxKind::Identifier => {
+        if is_reference(self.work.tree(), node, self.parent) {
+          self.replace_name(node)
+        } else {
+          node
+        }
+      },
+      SyntaxKind::ShorthandPropertyAssignment => {
+        self.replace_shorthand(node)
+      },
+      _ => {
+        if modifier_flag(kind) & MODIFIER_PARAMETER_PROPERTY != 0 {
+          Node::none()
+        } else {
+          visit_children(self, node)
+        }
+      }
+    };
+  }
+
+  // A namespace cannot have imports and exports of modules.
+  fn replace_import(self: &mut RuntimeSyntax, node: Node) -> Node {
+    if self.namespace.exists() && !self.is_in_block() {
+      return Node::none();
+    }
+    return visit_children(self, node);
+  }
+
+  fn replace_import_equals(self: &mut RuntimeSyntax, node: Node) -> Node {
+    let reference = self.work.draft.tree.module_reference(node);
+    let is_module = self.work.draft.tree.is(reference, SyntaxKind::ExternalModuleReference);
+    if self.namespace.exists() && is_module != self.is_in_block() {
+      return Node::none();
+    }
+    if is_module {
+      return visit_children(self, node);
+    }
+    let mut value = new_expression_of(&mut self.work.draft, reference);
+    value = if self.work.draft.tree.is(value, SyntaxKind::Identifier) {
+      self.replace_name(value)
+    } else {
+      visit_node(self, value)
+    };
+    self.work.draft.set_print_flags(value, NO_COMMENTS | NO_COMMENTS_INSIDE);
+    let name = self.work.draft.tree.name(node);
+    if self.is_exported_by_namespace(node) {
+      // `N.name = value;`
+      let place = self.work.draft.place(node);
+      let owner = self.new_inner_name(self.namespace);
+      let member = new_exported_member(&mut self.work.draft, owner, name, NO_COMMENTS);
+      let assignment = new_assignment(&mut self.work.draft, member, value);
+      self.work.draft.set_original(assignment, node);
+      self.work.draft.set_map_place(assignment, place);
+      let statement = new_around(&mut self.work.draft, SyntaxKind::ExpressionStatement, assignment);
+      self.work.draft.set_original(statement, node);
+      self.work.draft.set_map_place(statement, place);
+      self.work.draft.put_at(statement, node);
+      return statement;
+    }
+    let variable = new_variable(&mut self.work.draft, name, value);
+    self.work.draft.set_original(variable, node);
+    let modifiers = self.modifiers_without(node, MODIFIER_ALL ^ MODIFIER_EXPORT);
+    let statement = new_variable_statement(&mut self.work.draft, &one(variable), NODE_NONE);
+    self.work.draft.tree.attach_list(statement, Field::Modifiers, modifiers);
+    self.work.draft.set_original(statement, node);
+    self.work.draft.take_places(statement, node);
+    return statement;
+  }
+
+  /// `export let a = 1;` in a namespace becomes `N.a = 1;`.
+  fn replace_variables(self: &mut RuntimeSyntax, node: Node) -> Node {
+    if !self.is_exported_by_namespace(node) {
+      return visit_children(self, node);
+    }
+    let mut assignments = Vec<Node>::new();
+    let variables = self.work.draft.tree.declarations(self.work.draft.tree.declaration_list(node));
+    for i in 0..self.work.draft.tree.count(variables) {
+      let variable = self.work.draft.tree.item(variables, i);
+      let value = self.work.draft.tree.initializer(variable);
+      if !value.exists() {
+        continue;
+      }
+      let name = self.work.draft.tree.name(variable);
+      if is_binding_pattern(self.work.draft.tree.kind(name)) {
+        let visited = visit_node(self, variable);
+        assignments.push(flatten_assignment(self, visited, false, FlattenLevel::All));
+      } else {
+        let assignment = new_assignment(&mut self.work.draft, name, value);
+        self.work.draft.set_original(assignment, variable);
+        self.work.draft.take_places(assignment, variable);
+        assignments.push(assignment);
+      }
+    }
+    if assignments.is_empty() {
+      return Node::none();
+    }
+    let all = new_sequence(&mut self.work.draft, &assignments);
+    let statement = new_around(&mut self.work.draft, SyntaxKind::ExpressionStatement, all);
+    self.work.draft.set_original(statement, node);
+    self.work.draft.take_places(statement, node);
+    // The names in it are values now, and the namespace has them.
+    self.current = statement;
+    let replaced = visit_children(self, statement);
+    self.current = node;
+    return replaced;
+  }
+
+  fn replace_function(self: &mut RuntimeSyntax, node: Node) -> Node {
+    if !self.is_exported_by_namespace(node) {
+      return visit_children(self, node);
+    }
+    let mut change = Change::of(node);
+    let modifiers = self.modifiers_without(node, MODIFIER_EXPORT);
+    let kept = visit_list(self, modifiers);
+    change.set_list(&mut self.work.draft, Field::Modifiers, kept);
+    visit_field(self, &mut change, Field::Name);
+    change.set_list(&mut self.work.draft, Field::TypeParameters, NodeList::none());
+    visit_field(self, &mut change, Field::Parameters);
+    change.set(&mut self.work.draft, Field::Type, Node::none());
+    change.set(&mut self.work.draft, Field::FullSignature, Node::none());
+    visit_field(self, &mut change, Field::Body);
+    let export = self.new_export_statement(node);
+    return new_group(&mut self.work.draft, &two(change.result(), export));
+  }
+
+  /// `N.name = name;` after a declaration that the namespace exports.
+  pkg fn new_export_statement(self: &mut RuntimeSyntax, declaration: Node) -> Node {
+    let owner = self.new_inner_name(self.namespace);
+    let d = &mut self.work.draft;
+    let name = new_declared_name(d, declaration, NO_COMMENTS);
+    let member = new_exported_member(d, owner, name, NO_COMMENTS);
+    let local = new_declared_name(d, declaration, LOCAL_NAME | NO_COMMENTS | NOT_IN_MAP);
+    let assignment = new_assignment(d, member, local);
+    let end = d.tree.end(declaration);
+    let own_name = d.tree.name(declaration);
+    let start = d.tree.start(if own_name.exists() { own_name } else { declaration });
+    d.set_map_place(assignment, Place { start: start, end: end });
+    let statement = new_around(d, SyntaxKind::ExpressionStatement, assignment);
+    d.set_map_place(statement, Place { start: NOWHERE, end: end });
+    return statement;
+  }
+
+  /// The name of a value, or `N.name` when a namespace or enum around this place exports the value.
+  fn replace_name(self: &mut RuntimeSyntax, name: Node) -> Node {
+    let is_inside = self.namespace.exists() || self.enumeration.exists();
+    if !is_inside || self.work.draft.has_made_up_name(name) || self.work.draft.has_print_flag(name, LOCAL_NAME) {
+      return name;
+    }
+    let place = self.answers.export_place(self.work.draft.first_original(name));
+    let kind = self.work.draft.tree.kind(place.container);
+    if place.has_local || kind != SyntaxKind::EnumDeclaration && kind != SyntaxKind::ModuleDeclaration {
+      return name;
+    }
+    let owner = self.new_inner_name(place.container);
+    let d = &mut self.work.draft;
+    let own = new_copy(d, name);
+    d.set_print_flags(own, NO_COMMENTS | NOT_IN_MAP);
+    let member = new_exported_member(d, owner, own, NO_COMMENTS);
+    d.take_places(member, name);
+    return member;
+  }
+
+  /// `{ a }` becomes `{ a: N.a }`.
+  fn replace_shorthand(self: &mut RuntimeSyntax, node: Node) -> Node {
+    let name = self.work.draft.tree.name(node);
+    let mut value = self.replace_name(name);
+    let default_value = visit_node(self, self.work.draft.tree.object_assignment_initializer(node));
+    if value == name {
+      let mut change = Change::of(node);
+      change.set_list(&mut self.work.draft, Field::Modifiers, NodeList::none());
+      change.set(&mut self.work.draft, Field::PostfixToken, Node::none());
+      change.set(&mut self.work.draft, Field::ObjectAssignmentInitializer, default_value);
+      return change.result();
+    }
+    if default_value.exists() {
+      value = new_assignment(&mut self.work.draft, value, default_value);
+      let equals = self.work.draft.tree.equals_token(node);
+      if equals.exists() {
+        self.work.draft.tree.attach(value, Field::OperatorToken, equals);
+      }
+    }
+    let property = new_property(&mut self.work.draft, name, value);
+    self.work.draft.put_at(property, node);
+    self.work.draft.set_original(property, node);
+    self.work.draft.take_places(property, node);
+    return property;
+  }
+}

@@ -1,0 +1,299 @@
+// The code for enums and namespaces:
+//
+//   enum E { A }                  var E;
+//                                 (function (E) {
+//                                     E[E["A"] = 0] = "A";
+//                                 })(E || (E = {}));
+//
+//   namespace N {                 var N;
+//     export function f() {}      (function (N) {
+//   }                                 function f() { }
+//                                     N.f = f;
+//                                 })(N || (N = {}));
+import core::marker;
+import core::option;
+import std::vec;
+import tsvx::checking::constants;
+import tsvx::output::declared_names;
+import tsvx::output::draft;
+import tsvx::output::make;
+import tsvx::output::print_flags;
+import tsvx::output::rewrite;
+import tsvx::output::runtime_syntax;
+import tsvx::output::visit;
+import tsvx::syntax::declarations;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::known_names;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::namespace_contents;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::tree;
+import tsvx::text::names;
+import tsvx::text::number;
+
+pkg fn replace_enum(r: &mut RuntimeSyntax, node: Node) -> Node {
+  if is_const_enum(r.work.tree(), node) && !r.options.keeps_const_enums() {
+    return new_removed_statement(&mut r.work.draft, node);
+  }
+  let variable = declare_variable(r, node);
+  let body = new_enum_body(r, node);
+  return new_statements(r, node, variable, body);
+}
+
+pkg fn replace_namespace(r: &mut RuntimeSyntax, node: Node) -> Node {
+  if !has_code(r, r.work.draft.parsed_node(node)) {
+    return new_removed_statement(&mut r.work.draft, node);
+  }
+  let variable = declare_variable(r, node);
+  let body = new_namespace_body(r, node);
+  return new_statements(r, node, variable, body);
+}
+
+fn has_code(r: &RuntimeSyntax, namespace: Node) -> bool {
+  if !namespace.exists() {
+    return true;
+  }
+  return match contents_of_namespace(r.work.tree(), namespace) {
+    NamespaceContents::Types => {
+      false
+    },
+    NamespaceContents::ConstEnums => {
+      r.options.keeps_const_enums()
+    },
+    NamespaceContents::Values => {
+      true
+    }
+  };
+}
+
+/// `var E;`, or none when something before it in the scope declares the name.
+fn declare_variable(r: &mut RuntimeSyntax, node: Node) -> Node {
+  r.note_declaration(node);
+  if !r.is_first_declaration(node) {
+    return Node::none();
+  }
+  let flags = if r.is_at_file_level() { NODE_NONE } else { NODE_LET };
+  let mut removed = MODIFIER_TYPESCRIPT | MODIFIER_DECORATOR;
+  if r.namespace.exists() {
+    removed |= MODIFIER_EXPORT;
+  }
+  let modifiers = r.modifiers_without(node, removed);
+  let d = &mut r.work.draft;
+  let name = new_declared_name(d, node, LOCAL_NAME | NO_COMMENTS);
+  let variable = new_variable(d, name, Node::none());
+  let list = new_variable_list(d, &one(variable), flags);
+  let statement = d.add(SyntaxKind::VariableStatement);
+  d.tree.attach_list(statement, Field::Modifiers, modifiers);
+  d.tree.attach(statement, Field::DeclarationList, list);
+  d.set_original(variable, node);
+  d.set_original(statement, node);
+  let place = d.place(node);
+  d.set_map_place(if d.tree.is(node, SyntaxKind::EnumDeclaration) {
+    list
+  } else {
+    statement
+  }, place);
+  d.set_comment_place(statement, place);
+  // The comments after the enum go after the call of the function.
+  d.add_print_flags(statement, NO_COMMENTS_AFTER);
+  return statement;
+}
+
+/// The name of the enum or namespace, for code around it.
+fn new_outer_name(r: &mut RuntimeSyntax, node: Node) -> Node {
+  let name = new_declared_name(&mut r.work.draft, node, NO_COMMENTS);
+  if !r.is_exported_by_namespace(node) {
+    return name;
+  }
+  let owner = r.new_inner_name(r.namespace);
+  return new_exported_member(&mut r.work.draft, owner, name, NO_COMMENTS);
+}
+
+/// The variable, and `(function (E) { .. })(E || (E = {}));`.
+fn new_statements(r: &mut RuntimeSyntax, node: Node, variable: Node, body: Node) -> Node {
+  let nothing = Vec<Node>::new();
+  let empty = new_object(&mut r.work.draft, &nothing);
+  let target = new_outer_name(r, node);
+  let start = new_assignment(&mut r.work.draft, target, empty);
+  let old = new_outer_name(r, node);
+  let mut argument = new_binary(&mut r.work.draft, old, SyntaxKind::BarBarToken, start);
+  if r.is_exported_by_namespace(node) {
+    let local = new_declared_name(&mut r.work.draft, node, LOCAL_NAME | NO_COMMENTS);
+    argument = new_assignment(&mut r.work.draft, local, argument);
+  }
+  let name = r.new_inner_name(node);
+  let d = &mut r.work.draft;
+  d.set_map_place(name, d.place(d.tree.name(node)));
+  let parameter = d.add(SyntaxKind::Parameter);
+  d.tree.attach(parameter, Field::Name, name);
+  let function = d.add(SyntaxKind::FunctionExpression);
+  let parameters = d.add_list(&one(parameter));
+  d.tree.attach_list(function, Field::Parameters, parameters);
+  d.tree.attach(function, Field::Body, body);
+  let callee = new_around(d, SyntaxKind::ParenthesizedExpression, function);
+  let call = new_call(d, callee, &one(argument));
+  let statement = new_around(d, SyntaxKind::ExpressionStatement, call);
+  d.set_original(statement, node);
+  d.take_places(statement, node);
+  if !variable.exists() {
+    return new_group(d, &one(statement));
+  }
+  d.add_print_flags(statement, NO_COMMENTS_BEFORE);
+  return new_group(d, &two(variable, statement));
+}
+
+fn new_enum_body(r: &mut RuntimeSyntax, node: Node) -> Node {
+  let outer = r.enumeration;
+  r.enumeration = node;
+  let visited = visit_children(r, node);
+  let members = r.work.draft.tree.members(visited);
+  let mut statements = Vec<Node>::new();
+  for i in 0..r.work.draft.tree.count(members) {
+    let member = r.work.draft.tree.item(members, i);
+    let around = r.enter(member);
+    statements.push(new_member_statement(r, visited, member));
+    r.leave(around);
+  }
+  r.enumeration = outer;
+  let list = r.work.draft.add_list_at(&statements, members);
+  return new_block(&mut r.work.draft, list, true);
+}
+
+/// `E[E["A"] = 0] = "A";`, or `E["A"] = "text";`.
+fn new_member_statement(r: &mut RuntimeSyntax, enumeration: Node, member: Node) -> Node {
+  let constant = r.answers.enum_value(r.work.draft.parsed_node(member));
+  let mut value = r.work.draft.tree.initializer(member);
+  let mut has_name_for_value = true;
+  match constant.value {
+    ConstantValue::Number(number) => {
+      value = new_number_expression(&mut r.work.draft, number);
+    },
+    ConstantValue::Text(text) => {
+      value = new_string(&mut r.work.draft, text);
+      has_name_for_value = false;
+    },
+    ConstantValue::Unknown => {
+      if !value.exists() {
+        value = new_void_zero(&mut r.work.draft);
+      }
+      has_name_for_value = !constant.is_text_syntax;
+    },
+  }
+  let owner = r.new_inner_name(enumeration);
+  let key = new_member_key(r, member);
+  let target = new_element_access(&mut r.work.draft, owner, key);
+  r.work.draft.take_places(target, key);
+  r.work.draft.add_print_flags(target, NO_COMMENTS | NO_COMMENTS_INSIDE | NOT_IN_MAP | NO_PARTS_IN_MAP);
+  let mut expression = new_assignment(&mut r.work.draft, target, value);
+  if has_name_for_value {
+    let object = r.new_inner_name(enumeration);
+    let by_value = new_element_access(&mut r.work.draft, object, expression);
+    let name = new_member_key(r, member);
+    expression = new_assignment(&mut r.work.draft, by_value, name);
+  }
+  let statement = new_around(&mut r.work.draft, SyntaxKind::ExpressionStatement, expression);
+  r.work.draft.take_places(expression, member);
+  r.work.draft.take_places(statement, member);
+  return statement;
+}
+
+/// The name of a member as a value: `"A"` for `A`.
+fn new_member_key(r: &mut RuntimeSyntax, member: Node) -> Node {
+  let name = r.work.draft.tree.name(member);
+  let text = r.work.draft.tree.text(name);
+  return match r.work.draft.tree.kind(name) {
+    SyntaxKind::PrivateIdentifier => {
+      new_identifier(&mut r.work.draft, Name::empty())
+    },
+    SyntaxKind::ComputedPropertyName => {
+      visit_node(r, r.work.draft.tree.expression(name))
+    },
+    SyntaxKind::Identifier => {
+      new_string(&mut r.work.draft, text)
+    },
+    SyntaxKind::StringLiteral => {
+      new_string(&mut r.work.draft, text)
+    },
+    SyntaxKind::NumericLiteral => {
+      let number = r.work.draft.add(SyntaxKind::NumericLiteral);
+      r.work.draft.tree.set_text(number, text);
+      number
+    },
+    _ => {
+      name
+    }
+  };
+}
+
+/// A number as an expression, such as `-1`.
+pkg fn new_number_expression(d: &mut Draft, value: f64) -> Node {
+  if value != value {
+    return new_identifier(d, Name::at(NAME_NAN));
+  }
+  if value < 0.0 {
+    let size = new_number_expression(d, -value);
+    let node = d.add(SyntaxKind::PrefixUnaryExpression);
+    d.tree.set_token(node, SyntaxKind::MinusToken);
+    d.tree.attach(node, Field::Operand, size);
+    return node;
+  }
+  if value == 1.0 / 0.0 {
+    return new_identifier(d, Name::at(NAME_INFINITY));
+  }
+  let mut text = Vec<u8>::new();
+  push_number(&mut text, value);
+  let node = d.add(SyntaxKind::NumericLiteral);
+  let name = d.names.intern_all(&text);
+  d.tree.set_text(node, name);
+  return node;
+}
+
+/// The block with the statements of a namespace. `namespace A.B {}` has a namespace in it.
+fn new_namespace_body(r: &mut RuntimeSyntax, node: Node) -> Node {
+  let outer = r.namespace;
+  let scope = r.scope;
+  r.namespace = node;
+  r.start_scope(scope.node);
+  r.work.open_function();
+  let body = r.work.draft.tree.body(node);
+  let is_block = r.work.draft.tree.is(body, SyntaxKind::ModuleBlock);
+  let mut statements = Vec<Node>::new();
+  let mut place = Place { start: 0, end: 0 };
+  let mut block_place = Place { start: 0, end: 0 };
+  if is_block {
+    let visited = visit_children(r, node);
+    let new_body = r.work.draft.tree.body(visited);
+    let list = r.work.draft.tree.statements(new_body);
+    statements = nodes_of(r.work.tree(), list);
+    place = Place {
+      start: r.work.draft.tree.list_start(list),
+      end: r.work.draft.tree.list_end(list)
+    };
+    block_place = r.work.draft.place(new_body);
+  } else if body.exists() {
+    let visited = r.visit(body);
+    push_visited(r.work.tree(), &mut statements, visited);
+    let mut inner = body;
+    while r.work.draft.tree.is(r.work.draft.tree.body(inner), SyntaxKind::ModuleDeclaration) {
+      inner = r.work.draft.tree.body(inner);
+    }
+    let list = r.work.draft.tree.statements(r.work.draft.tree.body(inner));
+    place = Place {
+      start: NOWHERE,
+      end: r.work.draft.tree.list_end(list)
+    };
+  }
+  r.namespace = outer;
+  r.scope = scope;
+  let start = r.work.close_function();
+  let all = r.work.with_start(&statements, &start);
+  let list = r.work.draft.tree.add_list(place.start, place.end, &all, 0);
+  let block = new_block(&mut r.work.draft, list, true);
+  r.work.draft.tree.set_range(block, block_place.start, block_place.end);
+  if !is_block {
+    // The comments of the statements belong to the innermost namespace.
+    r.work.draft.add_print_flags(block, NO_COMMENTS);
+  }
+  return block;
+}

@@ -13,22 +13,27 @@ import std::io;
 import std::root;
 import std::string;
 import std::vec;
+import tsvx::binding::bound_file;
+import tsvx::checking::one_file;
 import tsvx::files::kinds;
 import tsvx::files::read;
+import tsvx::output::answers;
 import tsvx::output::draft;
 import tsvx::output::erase_types;
-import tsvx::output::options;
+import tsvx::options::compiler_options;
 import tsvx::output::print_modules;
 import tsvx::output::printer;
 import tsvx::output::rewrite;
+import tsvx::output::runtime_syntax;
 import tsvx::syntax::source_file;
+import tsvx::syntax::tree;
 import tsvx::text::characters;
 import tsvx::text::number;
 
-import tsvx::syntax::tree;
 struct Steps {
-  options: OutputOptions,
+  options: CompilerOptions,
   erases_types: bool,
+  replaces_enums: bool,
 }
 
 fn has_step(steps: &String, name: String) -> bool {
@@ -52,32 +57,45 @@ fn has_step(steps: &String, name: String) -> bool {
 }
 
 fn read_steps(text: &String) -> Steps {
-  let mut options = OutputOptions::new();
-  options.keeps_const_enums = has_step(text, String::from_literal("keep-const-enums"));
-  options.has_old_decorators = has_step(text, String::from_literal("old-decorators"));
-  options.keeps_imports = has_step(text, String::from_literal("keep-imports"));
+  let mut options = CompilerOptions::new();
+  options.preserve_const_enums = has_step(text, String::from_literal("keep-const-enums"));
+  options.experimental_decorators = has_step(text, String::from_literal("old-decorators"));
+  options.verbatim_module_syntax = has_step(text, String::from_literal("keep-imports"));
   return Steps {
     options: options,
-    erases_types: has_step(text, String::from_literal("types"))
+    erases_types: has_step(text, String::from_literal("types")),
+    replaces_enums: has_step(text, String::from_literal("enums"))
   };
 }
 
-fn transform(file: &SourceFile, steps: &Steps) -> (Rewrite, Node) {
+fn transform(file: &SourceFile, answers: Answers, steps: &Steps) -> (Rewrite, Node) {
   let mut state = (Rewrite::new(Draft::of_file(file)), file.root);
   if steps.erases_types {
     let (work, root) = state;
     state = erase_types(work, steps.options, root);
   }
+  if steps.replaces_enums {
+    let (work, root) = state;
+    let (new_work, _answers, new_root) = replace_runtime_syntax(work, steps.options, answers, root);
+    state = (new_work, new_root);
+  }
   return state;
 }
 
-fn print_transformed(text: &Vec<u8>, file: &SourceFile, steps: &Steps, out: &mut Vec<u8>) -> void {
+fn print_transformed(
+  text: &Vec<u8>,
+  path: &Vec<u8>,
+  parsed: SourceFile,
+  steps: &Steps,
+  out: &mut Vec<u8>
+) -> void {
   let mut source = Vec<u8>::new();
   push_range(&mut source, text, 0, text.len());
   let mut options = PrintOptions::new();
   options.makes_map = true;
-  let (work, root) = transform(file, steps);
-  let mut printer = Printer::for_file(source, file, work.draft, options);
+  let (bound, answers) = answer_one_file(bind_source_file(text, path, parsed), steps.options);
+  let (work, root) = transform(&bound.file, answers, steps);
+  let mut printer = Printer::for_file(source, &bound.file, work.draft, options);
   print_file(&mut printer, root);
   let printed = printer.text();
   push_range(out, printed, 0, printed.len());
@@ -124,7 +142,7 @@ fn main(root: Root, args: Vec<String>) -> i32 {
       }
     );
     let mut printed = Vec<u8>::new();
-    print_transformed(&text, &file, &steps, &mut printed);
+    print_transformed(&text, &path, file, &steps, &mut printed);
     let mut out = Vec<u8>::new();
     push_decimal(&mut out, u64::from(hash_of(&printed)), 1);
     out.push(SPACE as u8);

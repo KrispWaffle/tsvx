@@ -6,6 +6,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"os"
 	"runtime"
@@ -14,14 +15,55 @@ import (
 
 	"github.com/microsoft/TypeScript/tsc/internal/ast"
 	"github.com/microsoft/TypeScript/tsc/internal/binder"
+	"github.com/microsoft/TypeScript/tsc/internal/compiler"
 	"github.com/microsoft/TypeScript/tsc/internal/core"
 	"github.com/microsoft/TypeScript/tsc/internal/parser"
 	"github.com/microsoft/TypeScript/tsc/internal/printer"
 	"github.com/microsoft/TypeScript/tsc/internal/sourcemap"
 	"github.com/microsoft/TypeScript/tsc/internal/transformers"
 	"github.com/microsoft/TypeScript/tsc/internal/transformers/tstransforms"
+	"github.com/microsoft/TypeScript/tsc/internal/tsoptions"
 	"github.com/microsoft/TypeScript/tsc/internal/tspath"
+	"github.com/microsoft/TypeScript/tsc/internal/vfs"
 )
+
+// oneFile is a file system with only one file in it.
+type oneFile struct {
+	vfs.FS
+	path tspath.RootedFilePath
+	text string
+}
+
+func (fs *oneFile) CaseSensitivity() tspath.CaseSensitivity { return tspath.CaseSensitive }
+
+func (fs *oneFile) FileExists(path tspath.RootedFilePath) bool { return path == fs.path }
+
+func (fs *oneFile) ReadFile(path tspath.RootedFilePath) (string, bool) {
+	return fs.text, path == fs.path
+}
+
+// load makes a program of one file, which sees neither its imports nor the library.
+func load(path string, text string, options *core.CompilerOptions, context_ *printer.EmitContext) (*ast.SourceFile, printer.EmitResolver) {
+	options.AllowNonTsExtensions = core.TSTrue
+	options.NoResolve = core.TSTrue
+	options.NoLib = core.TSTrue
+	options.NoCheck = core.TSTrue
+	name := tspath.RootedFilePath(path)
+	directory := tspath.RootedDirectoryPath("/")
+	fs := &oneFile{path: name, text: text}
+	program, err := compiler.NewProgram(context.Background(), compiler.ProgramOptions{
+		Config:               tsoptions.NewParsedCommandLine(options, []tspath.RootedFilePath{name}, nil, directory, tspath.CaseSensitive),
+		Host:                 compiler.NewCompilerHost(fs, directory, nil, nil, nil),
+		SingleThreaded:       core.TSTrue,
+		SkipModuleResolution: true,
+	})
+	if err != nil {
+		panic(err)
+	}
+	file := program.GetSourceFile(name)
+	checker, _ := program.GetTypeCheckerForFile(context.Background(), file)
+	return file, checker.NewEmitResolver(context_)
+}
 
 func readSteps(text string) (*core.CompilerOptions, []transformers.TransformerFactory) {
 	options := &core.CompilerOptions{Target: core.ScriptTargetESNext}
@@ -30,6 +72,8 @@ func readSteps(text string) (*core.CompilerOptions, []transformers.TransformerFa
 		switch name {
 		case "types":
 			steps = append(steps, tstransforms.NewTypeEraserTransformer)
+		case "enums":
+			steps = append(steps, tstransforms.NewRuntimeSyntaxTransformer)
 		case "keep-const-enums":
 			options.PreserveConstEnums = core.TSTrue
 		case "old-decorators":
@@ -62,13 +106,20 @@ func dump(path string, stepNames string) (result []byte) {
 			result = []byte(fmt.Sprintf("panic %v\n", e))
 		}
 	}()
-	file := parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: tspath.RootedFilePath(path)}, string(text), kind)
 	options, steps := readSteps(stepNames)
-	binder.BindSourceFile(file)
 	context := printer.NewEmitContext()
+	var file *ast.SourceFile
+	var resolver printer.EmitResolver
+	if kind == core.ScriptKindJSON || stepNames == "types" {
+		file = parser.ParseSourceFile(ast.SourceFileParseOptions{FileName: tspath.RootedFilePath(path)}, string(text), kind)
+		binder.BindSourceFile(file)
+	} else {
+		file, resolver = load(path, string(text), options, context)
+	}
 	transformOptions := &transformers.TransformOptions{
 		Context:         context,
 		CompilerOptions: options,
+		EmitResolver:    resolver,
 		Resolver:        binder.NewReferenceResolver(options, binder.ReferenceResolverHooks{}),
 	}
 	changed := file

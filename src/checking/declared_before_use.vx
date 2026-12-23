@@ -1,0 +1,264 @@
+// Whether a `let`, `const`, class, enum or member has its value at the place where its name is used.
+//
+// The order of the text decides, but code in a function runs later than the code around it.
+import core::marker;
+import tsvx::options::compiler_options;
+import tsvx::syntax::declarations;
+import tsvx::syntax::kind;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+
+/// Whether `declaration` has run when the program gets to `usage` in the same file. A `static` field
+/// that a `static` block gives its value counts as one without a value.
+pub fn is_declared_before_use(
+  tree: &Tree,
+  options: &CompilerOptions,
+  declaration: Node,
+  usage: Node
+) -> bool {
+  if tree.has_flag(usage, NODE_JSDOC) || is_in_type(tree, usage) {
+    return true;
+  }
+  let parent = tree.parent(usage);
+  let is_empty_field = tree.is(declaration, SyntaxKind::PropertyDeclaration) && !tree.initializer(declaration).exists() && !tree.is(tree.postfix_token(declaration), SyntaxKind::ExclamationToken);
+  if tree.start(declaration) <= tree.start(usage) && !(is_empty_field && is_member_of_this(tree, parent)) {
+    return is_ready_after(tree, options, declaration, usage);
+  }
+  // `export { a }` and `export = a` move to the end of the output.
+  if tree.is(parent, SyntaxKind::ExportSpecifier) || is_export_equals(tree, parent) || is_export_equals(tree, usage) {
+    return true;
+  }
+  if !is_used_later(tree, declaration, usage) {
+    return false;
+  }
+  let is_field = tree.is(declaration, SyntaxKind::PropertyDeclaration) || is_parameter_property(tree, declaration);
+  if options.has_class_fields() && is_field && class_around(tree, declaration).exists() {
+    return !is_used_in_declaration(tree, declaration, usage, true);
+  }
+  return true;
+}
+
+/// The same when the declaration starts before the usage.
+fn is_ready_after(tree: &Tree, options: &CompilerOptions, declaration: Node, usage: Node) -> bool {
+  let kind = tree.kind(declaration);
+  if kind == SyntaxKind::BindingElement {
+    let element = nearest(tree, usage, SyntaxKind::BindingElement);
+    if element.exists() {
+      // `[a = b, b = b]`
+      return element != declaration || tree.start(declaration) < tree.start(element);
+    }
+    return is_declared_before_use(tree, options, nearest(tree, declaration, SyntaxKind::VariableDeclaration), usage);
+  }
+  if kind == SyntaxKind::VariableDeclaration {
+    return !is_used_in_own_value(tree, declaration, usage);
+  }
+  if is_class(kind) {
+    return !is_used_before_class(tree, options, declaration, usage);
+  }
+  if kind == SyntaxKind::PropertyDeclaration {
+    return !is_used_in_declaration(tree, declaration, usage, false);
+  }
+  if is_parameter_property(tree, declaration) {
+    // Fields of JavaScript get their values before the constructor gives this one its value.
+    let is_same_class = class_around(tree, declaration) == class_around(tree, usage);
+    return !(options.has_class_fields() && is_same_class && is_used_later(tree, declaration, usage));
+  }
+  return true;
+}
+
+fn is_in_type(tree: &Tree, node: Node) -> bool {
+  if tree.has_flag(node, NODE_AMBIENT) {
+    return true;
+  }
+  let mut inner = node;
+  while tree.is(inner, SyntaxKind::Identifier) || tree.is(inner, SyntaxKind::QualifiedName) {
+    inner = tree.parent(inner);
+  }
+  if tree.is(inner, SyntaxKind::TypeQuery) {
+    return true;
+  }
+  let mut outer = node;
+  while outer.exists() {
+    let kind = tree.kind(outer);
+    if kind == SyntaxKind::InterfaceDeclaration || kind == SyntaxKind::TypeAliasDeclaration || kind == SyntaxKind::JSTypeAliasDeclaration || kind == SyntaxKind::TypeLiteral {
+      return true;
+    }
+    outer = tree.parent(outer);
+  }
+  return false;
+}
+
+/// `this.a` or `this["a"]`
+fn is_member_of_this(tree: &Tree, node: Node) -> bool {
+  return is_access(tree.kind(node)) && tree.is(tree.expression(node), SyntaxKind::ThisKeyword);
+}
+
+fn is_export_equals(tree: &Tree, node: Node) -> bool {
+  return tree.is(node, SyntaxKind::ExportAssignment) && tree.has_detail(node, EXPORT_EQUALS);
+}
+
+/// The innermost node around a declaration in which a `let` with its name would count.
+fn block_around(tree: &Tree, node: Node) -> Node {
+  let mut outer = tree.parent(node);
+  while outer.exists() && !is_block_scope(tree, outer) {
+    outer = tree.parent(outer);
+  }
+  return outer;
+}
+
+fn is_block_scope(tree: &Tree, node: Node) -> bool {
+  let kind = tree.kind(node);
+  if kind == SyntaxKind::Block {
+    let parent = tree.kind(tree.parent(node));
+    return !is_function_like(parent) && parent != SyntaxKind::ClassStaticBlockDeclaration;
+  }
+  let is_statement = kind == SyntaxKind::CaseBlock || kind == SyntaxKind::CatchClause || kind == SyntaxKind::ForStatement || is_for_in_or_of(kind);
+  let is_member = kind == SyntaxKind::PropertyDeclaration || kind == SyntaxKind::ClassStaticBlockDeclaration;
+  return is_statement || is_member || is_function_declaration(kind) || kind == SyntaxKind::SourceFile || kind == SyntaxKind::ModuleDeclaration;
+}
+
+/// Whether the usage is in code that runs later than the code around the declaration.
+fn is_used_later(tree: &Tree, declaration: Node, usage: Node) -> bool {
+  return is_later(tree, declaration, usage, block_around(tree, declaration));
+}
+
+fn is_later(tree: &Tree, declaration: Node, usage: Node, block: Node) -> bool {
+  let mut current = usage;
+  while current.exists() && current != block {
+    let kind = tree.kind(current);
+    if is_function_like(kind) {
+      if !immediate_call(tree, current).exists() {
+        return true;
+      }
+    } else if kind == SyntaxKind::ClassStaticBlockDeclaration {
+      if tree.start(declaration) < tree.start(usage) {
+        return true;
+      }
+    } else {
+      let parent = tree.parent(current);
+      if tree.is(parent, SyntaxKind::PropertyDeclaration) && tree.initializer(parent) == current && is_field_later(tree, declaration, usage, parent) {
+        return true;
+      }
+      if tree.is(parent, SyntaxKind::Decorator) {
+        // The decorators of a method run with those of the class.
+        let owner = tree.parent(parent);
+        if tree.is(owner, SyntaxKind::Parameter) {
+          return is_later(tree, declaration, tree.parent(tree.parent(owner)), block);
+        }
+        if tree.is(owner, SyntaxKind::MethodDeclaration) {
+          return is_later(tree, declaration, tree.parent(owner), block);
+        }
+      }
+    }
+    current = tree.parent(current);
+  }
+  return false;
+}
+
+/// Whether the declaration has run when the field with the usage in its value gets that value.
+fn is_field_later(tree: &Tree, declaration: Node, usage: Node, field: Node) -> bool {
+  if is_static(tree, field) {
+    return tree.is(declaration, SyntaxKind::MethodDeclaration);
+  }
+  let is_field_too = tree.is(declaration, SyntaxKind::PropertyDeclaration) && !is_static(tree, declaration);
+  return !is_field_too || class_around(tree, usage) != class_around(tree, declaration);
+}
+
+/// Whether the usage is in the value of the variable itself, or in what a `for` goes through.
+fn is_used_in_own_value(tree: &Tree, declaration: Node, usage: Node) -> bool {
+  let block = block_around(tree, declaration);
+  let statement = tree.parent(tree.parent(declaration));
+  let kind = tree.kind(statement);
+  let has_value = kind == SyntaxKind::VariableStatement || kind == SyntaxKind::ForStatement || kind == SyntaxKind::ForOfStatement;
+  if has_value && runs_within(tree, usage, declaration, block) {
+    return true;
+  }
+  return is_for_in_or_of(kind) && runs_within(tree, usage, tree.expression(statement), block);
+}
+
+/// Whether `node` is in `outer`, and not in a function that runs later.
+fn runs_within(tree: &Tree, node: Node, outer: Node, stop: Node) -> bool {
+  let mut current = node;
+  while current.exists() {
+    if current == outer {
+      return true;
+    }
+    if current == stop || is_function_like(tree.kind(current)) && !runs_at_once(tree, current) {
+      return false;
+    }
+    current = tree.parent(current);
+  }
+  return false;
+}
+
+/// `(() => {})()`, and not a generator or an `async` function.
+fn runs_at_once(tree: &Tree, function: Node) -> bool {
+  return immediate_call(tree, function).exists() && !tree.asterisk_token(function).exists() && !has_modifier(tree, function, MODIFIER_ASYNC);
+}
+
+/// Whether the usage is in a name in brackets or in a decorator of the class, which run before the
+/// class is there.
+fn is_used_before_class(tree: &Tree, options: &CompilerOptions, class: Node, usage: Node) -> bool {
+  let mut current = usage;
+  while current.exists() && current != class {
+    if tree.is(current, SyntaxKind::ComputedPropertyName) && tree.parent(tree.parent(current)) == class {
+      return true;
+    }
+    if !options.experimental_decorators && tree.is(current, SyntaxKind::Decorator) && is_decorator_of(tree, current, class) {
+      return !is_in_function(tree, usage, current);
+    }
+    current = tree.parent(current);
+  }
+  return false;
+}
+
+fn is_decorator_of(tree: &Tree, decorator: Node, class: Node) -> bool {
+  let owner = tree.parent(decorator);
+  if owner == class {
+    return true;
+  }
+  let kind = tree.kind(owner);
+  if kind == SyntaxKind::Parameter {
+    return tree.parent(tree.parent(owner)) == class;
+  }
+  return (is_method_or_accessor(kind) || kind == SyntaxKind::PropertyDeclaration) && tree.parent(owner) == class;
+}
+
+fn is_in_function(tree: &Tree, node: Node, stop: Node) -> bool {
+  let mut current = node;
+  while current.exists() && current != stop {
+    if is_function_like(tree.kind(current)) && !immediate_call(tree, current).exists() {
+      return true;
+    }
+    current = tree.parent(current);
+  }
+  return false;
+}
+
+/// Whether a field is used in the value of itself. With `in_any_field` the usage can also be in the
+/// value of another field of the class.
+fn is_used_in_declaration(tree: &Tree, declaration: Node, usage: Node, in_any_field: bool) -> bool {
+  if tree.end(usage) > tree.end(declaration) {
+    return false;
+  }
+  let mut current = usage;
+  while current.exists() && current != declaration {
+    let kind = tree.kind(current);
+    let parent = tree.parent(current);
+    if kind == SyntaxKind::ArrowFunction {
+      return false;
+    }
+    if kind == SyntaxKind::PropertyDeclaration {
+      let owner = tree.parent(declaration);
+      let is_of_same_class = tree.is(declaration, SyntaxKind::PropertyDeclaration) && parent == owner || is_parameter_property(tree, declaration) && parent == tree.parent(owner);
+      return in_any_field && is_of_same_class;
+    }
+    if kind == SyntaxKind::Block && is_method_or_accessor(tree.kind(parent)) {
+      return false;
+    }
+    current = parent;
+  }
+  return true;
+}

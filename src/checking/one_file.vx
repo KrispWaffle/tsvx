@@ -1,0 +1,291 @@
+// Answers the questions of the output about a file from the file alone, without its imports and
+// without the library of JavaScript.
+import core::cmp;
+import core::hash;
+import core::marker;
+import core::option;
+import std::hash_set;
+import std::vec;
+import tsvx::binding::bound_file;
+import tsvx::binding::node_tables;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::constants;
+import tsvx::checking::resolve_name;
+import tsvx::options::compiler_options;
+import tsvx::output::answers;
+import tsvx::syntax::kind;
+import tsvx::syntax::known_names;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::source_file;
+import tsvx::syntax::tree;
+import tsvx::text::names;
+
+struct OneFile {
+  bound: BoundFile,
+  options: CompilerOptions,
+  enum_values: EnumValues,
+  // The imports that are being followed, for imports that stand for each other.
+  followed: HashSet<i32>,
+}
+
+impl Scoping for OneFile {
+  fn tree(self: &OneFile) -> &Tree {
+    return &self.bound.file.tree;
+  }
+
+  fn symbols(self: &OneFile) -> &Symbols {
+    return &self.bound.symbols;
+  }
+
+  fn nodes(self: &OneFile) -> &NodeTables {
+    return &self.bound.nodes;
+  }
+
+  fn options(self: &OneFile) -> CompilerOptions {
+    return self.options;
+  }
+
+  fn is_module(self: &OneFile, _file: Node) -> bool {
+    return self.bound.file.module_mark.exists() || self.bound.file.commonjs_mark.exists();
+  }
+
+  fn symbol_of(self: &OneFile, declaration: Node) -> Symbol {
+    return self.bound.nodes.symbol(declaration);
+  }
+
+  fn look_up(self: &mut OneFile, scope: Scope, name: Name, flags: i32) -> Symbol {
+    let symbol = self.bound.symbols.find(scope, name);
+    if !symbol.exists() || flags == SYMBOL_NONE || self.bound.symbols.has_flag(symbol, flags) {
+      return if flags == SYMBOL_NONE { Symbol::none() } else { symbol };
+    }
+    if !self.bound.symbols.has_flag(symbol, SYMBOL_ALIAS) {
+      return Symbol::none();
+    }
+    let target = self.follow_import(symbol);
+    // What is in another file can be anything.
+    let counts = !target.exists() || self.bound.symbols.has_flag(target, flags);
+    return if counts { symbol } else { Symbol::none() };
+  }
+
+  fn look_up_global(self: &mut OneFile, name: Name, flags: i32) -> Symbol {
+    let root = self.bound.file.root;
+    if self.is_module(root) {
+      return Symbol::none();
+    }
+    return self.look_up(self.bound.nodes.locals(root), name, flags);
+  }
+}
+
+impl Evaluation for OneFile {
+  fn names(self: &mut OneFile) -> &mut Names {
+    return &mut self.bound.file.names;
+  }
+
+  fn enum_values(self: &mut OneFile) -> &mut EnumValues {
+    return &mut self.enum_values;
+  }
+
+  fn value_symbol(self: &mut OneFile, expression: Node) -> Symbol {
+    return self.entity(expression, SYMBOL_VALUE);
+  }
+
+  fn is_from_library(self: &mut OneFile, _symbol: Symbol, _name: Name) -> bool {
+    return false;
+  }
+
+  fn is_same_file(self: &OneFile, _a: Node, _b: Node) -> bool {
+    return true;
+  }
+}
+
+impl OneFile {
+  /// What a name, or names with dots between them, stands for. An import from another file is none.
+  fn entity(self: &mut OneFile, node: Node, flags: i32) -> Symbol {
+    let tree = &self.bound.file.tree;
+    if tree.is_missing(node) {
+      return Symbol::none();
+    }
+    let mut left = Node::none();
+    let mut right = node;
+    if tree.is(node, SyntaxKind::PropertyAccessExpression) {
+      left = tree.expression(node);
+      right = tree.name(node);
+    } else if tree.is(node, SyntaxKind::QualifiedName) {
+      left = tree.left(node);
+      right = tree.right(node);
+    }
+    let name = tree.text(right);
+    let mut symbol = Symbol::none();
+    if left.exists() {
+      let owner = self.entity(left, SYMBOL_NAMESPACE);
+      symbol = self.look_up(self.bound.symbols.exports(owner), name, flags);
+    } else {
+      symbol = resolve_name(self, node, name, flags).symbol;
+    }
+    if symbol.exists() && !self.bound.symbols.has_flag(symbol, flags) {
+      return self.follow_import(symbol);
+    }
+    return symbol;
+  }
+
+  /// What `import a = b.c` stands for in the end, or none when that is not in this file.
+  fn follow_import(self: &mut OneFile, symbol: Symbol) -> Symbol {
+    let mut reference = Node::none();
+    for declaration in self.bound.symbols.declarations(symbol) {
+      if self.bound.file.tree.is(declaration, SyntaxKind::ImportEqualsDeclaration) {
+        reference = self.bound.file.tree.module_reference(declaration);
+      }
+    }
+    let is_outside = !reference.exists() || self.bound.file.tree.is(reference, SyntaxKind::ExternalModuleReference);
+    if is_outside || self.followed.contains(&symbol.index()) {
+      return Symbol::none();
+    }
+    self.followed.insert(symbol.index());
+    let is_name = self.bound.file.tree.is(reference, SyntaxKind::Identifier);
+    let flags = if is_name {
+      SYMBOL_NAMESPACE
+    } else {
+      SYMBOL_VALUE | SYMBOL_TYPE | SYMBOL_NAMESPACE
+    };
+    let target = self.entity(reference, flags);
+    self.followed.remove(&symbol.index());
+    return target;
+  }
+
+  /// Where the value of a name is exported.
+  fn export_place(self: &mut OneFile, name: Node) -> ExportPlace {
+    let tree = &self.bound.file.tree;
+    let text = tree.text(name);
+    let parent = tree.parent(name);
+    let is_own_name = (tree.is(parent, SyntaxKind::ModuleDeclaration) || tree.is(parent, SyntaxKind::EnumDeclaration)) && tree.name(parent) == name;
+    // What a namespace has in it does not count for its own name.
+    let place = if is_own_name { tree.parent(parent) } else { name };
+    let mut symbol = resolve_name(self, place, text, SYMBOL_EXPORT_VALUE | SYMBOL_VALUE | SYMBOL_ALIAS).symbol;
+    let symbols = &self.bound.symbols;
+    let mut has_local = false;
+    if symbols.has_flag(symbol, SYMBOL_EXPORT_VALUE) {
+      symbol = symbols.export_symbol(symbol);
+      has_local = symbols.has_flag(symbol, SYMBOL_EXPORT_HAS_LOCAL) && !symbols.has_flag(symbol, SYMBOL_VARIABLE);
+    }
+    let owner = symbols.parent(symbol);
+    if !owner.exists() {
+      return ExportPlace {
+        container: Node::none(),
+        has_local: false
+      };
+    }
+    let root = self.bound.file.root;
+    if symbols.has_flag(owner, SYMBOL_VALUE_MODULE) && symbols.value_declaration(owner) == root {
+      return ExportPlace { container: root, has_local: has_local };
+    }
+    let mut container = parent;
+    while container.exists() && !self.is_container(container, owner) {
+      container = self.bound.file.tree.parent(container);
+    }
+    return ExportPlace {
+      container: container,
+      has_local: has_local
+    };
+  }
+
+  fn is_container(self: &OneFile, node: Node, owner: Symbol) -> bool {
+    let tree = &self.bound.file.tree;
+    let can_export = tree.is(node, SyntaxKind::ModuleDeclaration) || tree.is(node, SyntaxKind::EnumDeclaration);
+    return can_export && self.bound.nodes.symbol(node) == owner;
+  }
+
+  /// Whether something in a namespace or enum has the same name as the namespace or enum.
+  fn hides_name(self: &OneFile, declaration: Node) -> bool {
+    let tree = &self.bound.file.tree;
+    let name = tree.text(tree.name(declaration));
+    let mut node = declaration;
+    // The nodes with names of their own follow each other in the order of the text.
+    while node.exists() && tree.start(node) >= tree.start(declaration) && tree.end(node) <= tree.end(declaration) {
+      let symbol = self.bound.symbols.find(self.bound.nodes.locals(node), name);
+      if self.bound.symbols.has_flag(symbol, SYMBOL_VALUE | SYMBOL_EXPORT_VALUE | SYMBOL_ALIAS) {
+        return true;
+      }
+      node = self.bound.nodes.next_scope(node);
+    }
+    return false;
+  }
+
+  /// Whether the name can stand for a value in the output.
+  fn can_be_value(self: &OneFile, name: Node) -> bool {
+    let tree = &self.bound.file.tree;
+    let parent = tree.parent(name);
+    let kind = tree.kind(parent);
+    if kind == SyntaxKind::QualifiedName {
+      // `import a = b.c` becomes a variable with the value `b.c`.
+      let mut outer = parent;
+      let mut inner = name;
+      while tree.is(outer, SyntaxKind::QualifiedName) && tree.left(outer) == inner {
+        inner = outer;
+        outer = tree.parent(outer);
+      }
+      return tree.is(outer, SyntaxKind::ImportEqualsDeclaration);
+    }
+    if is_type(kind) || kind == SyntaxKind::TypeParameter {
+      return false;
+    }
+    let is_member_name = kind == SyntaxKind::PropertyAccessExpression || kind == SyntaxKind::PropertyAssignment || kind == SyntaxKind::EnumMember || kind == SyntaxKind::JsxAttribute || kind == SyntaxKind::PropertyDeclaration || kind == SyntaxKind::PropertySignature || is_method_or_accessor(kind) || kind == SyntaxKind::MethodSignature;
+    return !(is_member_name && tree.name(parent) == name);
+  }
+}
+
+/// Answers what the output of a file has to know.
+pub fn answer_one_file(bound: BoundFile, options: CompilerOptions) -> (BoundFile, Answers) {
+  let count = bound.file.tree.len();
+  let mut one = OneFile {
+    bound: bound,
+    options: options,
+    enum_values: EnumValues::new(),
+    followed: HashSet<i32>::new()
+  };
+  let mut hidden = Vec<Node>::new();
+  let mut has_exports = one.is_module(one.bound.file.root);
+  let mut names = Vec<Node>::new();
+  for number in 1..count {
+    let node = Node::at(number);
+    match one.bound.file.tree.kind(node) {
+      SyntaxKind::EnumMember => {
+        value_of_member(&mut one, node);
+      },
+      SyntaxKind::EnumDeclaration => {
+        has_exports = true;
+        if one.hides_name(node) {
+          hidden.push(node);
+        }
+      },
+      SyntaxKind::ModuleDeclaration => {
+        has_exports = true;
+        if one.hides_name(node) {
+          hidden.push(node);
+        }
+      },
+      SyntaxKind::Identifier => {
+        if one.can_be_value(node) {
+          names.push(node);
+        }
+      },
+      _ => {},
+    }
+  }
+  let mut places = Vec<ExportPlace>::new();
+  if has_exports {
+    for i in 0..names.len() {
+      places.push(one.export_place(names[i]));
+    }
+  }
+  let mut answers = Answers::new(count, one.enum_values);
+  for i in 0..places.len() {
+    if places[i].container.exists() {
+      answers.set_export_place(names[i], places[i]);
+    }
+  }
+  for i in 0..hidden.len() {
+    answers.add_hidden_name(hidden[i]);
+  }
+  return (one.bound, answers);
+}

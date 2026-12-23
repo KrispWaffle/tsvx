@@ -1,0 +1,259 @@
+// The code for `constructor(private name)`: a field, and `this.name = name;` in the constructor.
+import core::marker;
+import core::option;
+import std::vec;
+import tsvx::output::declared_names;
+import tsvx::output::draft;
+import tsvx::output::make;
+import tsvx::output::print_flags;
+import tsvx::output::rewrite;
+import tsvx::output::runtime_syntax;
+import tsvx::output::visit;
+import tsvx::syntax::declarations;
+import tsvx::syntax::decorators;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+
+/// The names of the parameters of a constructor that are properties too.
+fn properties_of(tree: &Tree, constructor: Node) -> Vec<Node> {
+  let mut properties = Vec<Node>::new();
+  for parameter in tree.items(tree.parameters(constructor)) {
+    let is_name = tree.is(tree.name(parameter), SyntaxKind::Identifier);
+    if is_name && has_modifier(tree, parameter, MODIFIER_PARAMETER_PROPERTY) {
+      properties.push(parameter);
+    }
+  }
+  return properties;
+}
+
+fn first_constructor(tree: &Tree, class: Node) -> Node {
+  for member in tree.items(tree.members(class)) {
+    if tree.is(member, SyntaxKind::Constructor) {
+      return member;
+    }
+  }
+  return Node::none();
+}
+
+pkg fn replace_class(r: &mut RuntimeSyntax, node: Node) -> Node {
+  let is_expression = r.work.draft.tree.is(node, SyntaxKind::ClassExpression);
+  let is_exported = !is_expression && r.is_exported_by_namespace(node);
+  let mut change = Change::of(node);
+  let removed = if is_expression || is_exported { MODIFIER_EXPORT_DEFAULT } else { MODIFIER_NONE };
+  let modifiers = r.modifiers_without(node, removed);
+  let kept = visit_list(r, modifiers);
+  change.set_list(&mut r.work.draft, Field::Modifiers, kept);
+  visit_field(r, &mut change, Field::Name);
+  if !is_expression && !r.work.draft.tree.name(node).exists() && needs_name(r, node, is_exported) {
+    let name = new_name_of(&mut r.work.draft, node);
+    change.set(&mut r.work.draft, Field::Name, name);
+  }
+  change.set_list(&mut r.work.draft, Field::TypeParameters, NodeList::none());
+  visit_field(r, &mut change, Field::HeritageClauses);
+  let visited = visit_list(r, r.work.draft.tree.members(node));
+  let members = with_fields(r, node, visited);
+  change.set_list(&mut r.work.draft, Field::Members, members);
+  if !is_exported {
+    return change.result();
+  }
+  let export = r.new_export_statement(node);
+  return new_group(&mut r.work.draft, &two(change.result(), export));
+}
+
+/// Whether the code for the class uses its name.
+fn needs_name(r: &RuntimeSyntax, class: Node, is_exported: bool) -> bool {
+  let tree = r.work.tree();
+  let is_old = r.options.experimental_decorators;
+  let is_default = modifiers_of(tree, class) & MODIFIER_EXPORT_DEFAULT == MODIFIER_EXPORT_DEFAULT;
+  return is_exported || has_member_decorator(tree, class, is_old) || !is_default && has_class_decorator(tree, class, is_old);
+}
+
+/// Puts a field for each parameter property before the other members.
+fn with_fields(r: &mut RuntimeSyntax, class: Node, members: NodeList) -> NodeList {
+  let properties = properties_of(r.work.tree(), first_constructor(r.work.tree(), class));
+  if properties.is_empty() {
+    return members;
+  }
+  let mut all = Vec<Node>::new();
+  for i in 0..properties.len() {
+    let d = &mut r.work.draft;
+    let name = new_copy(d, d.tree.name(properties[i]));
+    let field = d.add(SyntaxKind::PropertyDeclaration);
+    d.tree.attach(field, Field::Name, name);
+    d.set_original(field, properties[i]);
+    all.push(field);
+  }
+  for member in r.work.draft.tree.items(members) {
+    all.push(member);
+  }
+  return r.work.draft.add_list_at(&all, r.work.draft.tree.members(class));
+}
+
+pkg fn replace_constructor(r: &mut RuntimeSyntax, node: Node) -> Node {
+  let mut change = Change::of(node);
+  visit_field(r, &mut change, Field::Modifiers);
+  change.set_list(&mut r.work.draft, Field::TypeParameters, NodeList::none());
+  let parameters = visit_parameters(r, r.work.draft.tree.parameters(node));
+  change.set_list(&mut r.work.draft, Field::Parameters, parameters);
+  change.set(&mut r.work.draft, Field::Type, Node::none());
+  change.set(&mut r.work.draft, Field::FullSignature, Node::none());
+  let old = r.work.draft.tree.body(node);
+  let body = if has_parameter_property(r.work.tree(), node) {
+    new_body(r, node, old)
+  } else {
+    visit_function_body(r, old)
+  };
+  change.set(&mut r.work.draft, Field::Body, body);
+  return change.result();
+}
+
+/// Whether there is a parameter with `private` or a word like it, even one without a name.
+fn has_parameter_property(tree: &Tree, constructor: Node) -> bool {
+  for parameter in tree.items(tree.parameters(constructor)) {
+    if has_modifier(tree, parameter, MODIFIER_PARAMETER_PROPERTY) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// The body with the assignments, which go after `super()` when there is one.
+fn new_body(r: &mut RuntimeSyntax, constructor: Node, body: Node) -> Node {
+  let outer = r.enter(body);
+  let scope = r.open_scope(body);
+  let old = r.work.draft.tree.statements(body);
+  let mut statements = Vec<Node>::new();
+  let mut rest = Vec<Node>::new();
+  for statement in r.work.draft.tree.items(old) {
+    if rest.is_empty() && is_directive(r.work.tree(), statement) {
+      statements.push(statement);
+    } else {
+      rest.push(statement);
+    }
+  }
+  let mut assignments = Vec<Node>::new();
+  let properties = properties_of(r.work.tree(), constructor);
+  for i in 0..properties.len() {
+    assignments.push(new_property_assignment(&mut r.work.draft, properties[i]));
+  }
+  let path = path_to_super(r.work.tree(), &rest);
+  if path.is_empty() {
+    push_nodes(&mut statements, &assignments, 0, assignments.len());
+    visit_statements(r, &mut statements, &rest, 0, rest.len());
+  } else {
+    visit_with_assignments(r, &mut statements, &rest, &path, 0, &assignments);
+  }
+  let start = r.work.close_function();
+  let all = r.work.with_start(&statements, &start);
+  let list = r.work.draft.add_list_at(&all, old);
+  r.close_scope(scope);
+  r.leave(outer);
+  let block = new_block(&mut r.work.draft, list, true);
+  r.work.draft.set_original(block, body);
+  r.work.draft.put_at(block, body);
+  return block;
+}
+
+/// `this.name = name;`
+fn new_property_assignment(d: &mut Draft, parameter: Node) -> Node {
+  let name = copy_in_place(d, d.tree.name(parameter));
+  d.add_print_flags(name, NO_COMMENTS | NOT_IN_MAP);
+  let value = copy_in_place(d, d.tree.name(parameter));
+  d.add_print_flags(value, NO_COMMENTS);
+  let object = d.add(SyntaxKind::ThisKeyword);
+  let member = new_access(d, object, name);
+  let assignment = new_assignment(d, member, value);
+  let statement = new_around(d, SyntaxKind::ExpressionStatement, assignment);
+  d.set_original(statement, parameter);
+  d.add_print_flags(statement, PRINT_ON_NEW_LINE);
+  return statement;
+}
+
+fn visit_statements(
+  r: &mut RuntimeSyntax,
+  out: &mut Vec<Node>,
+  statements: &Vec<Node>,
+  from: i32,
+  to: i32
+) -> void {
+  for i in from..to {
+    let visited = r.visit(statements[i]);
+    push_visited(r.work.tree(), out, visited);
+  }
+}
+
+/// Visits the statements, and adds the assignments after the one with `super()`. The path has the
+/// number of that statement, or of the `try` around it and of the statement in that.
+fn visit_with_assignments(
+  r: &mut RuntimeSyntax,
+  out: &mut Vec<Node>,
+  statements: &Vec<Node>,
+  path: &Vec<i32>,
+  depth: i32,
+  assignments: &Vec<Node>
+) -> void {
+  let at = path[depth];
+  let statement = statements[at];
+  visit_statements(r, out, statements, 0, at);
+  if r.work.draft.tree.is(statement, SyntaxKind::TryStatement) {
+    let around = r.enter(statement);
+    let block = r.work.draft.tree.try_block(statement);
+    let outer = r.enter(block);
+    let scope = r.open_scope(block);
+    let old = r.work.draft.tree.statements(block);
+    let mut inner = Vec<Node>::new();
+    visit_with_assignments(r, &mut inner, &nodes_of(r.work.tree(), old), path, depth + 1, assignments);
+    r.close_scope(scope);
+    r.leave(outer);
+    let mut new_try_block = Change::of(block);
+    let list = r.work.draft.add_list_at(&inner, old);
+    new_try_block.set_list(&mut r.work.draft, Field::Statements, list);
+    let mut change = Change::of(statement);
+    change.set(&mut r.work.draft, Field::TryBlock, new_try_block.result());
+    visit_field(r, &mut change, Field::CatchClause);
+    visit_field(r, &mut change, Field::FinallyBlock);
+    out.push(change.result());
+    r.leave(around);
+  } else {
+    visit_statements(r, out, statements, at, at + 1);
+    push_nodes(out, assignments, 0, assignments.len());
+  }
+  visit_statements(r, out, statements, at + 1, statements.len());
+}
+
+/// Where the first `super();` of a constructor is, also inside of `try`.
+pkg fn path_to_super(tree: &Tree, statements: &Vec<Node>) -> Vec<i32> {
+  let mut path = Vec<i32>::new();
+  push_path_to_super(tree, statements, &mut path);
+  return path;
+}
+
+fn push_path_to_super(tree: &Tree, statements: &Vec<Node>, path: &mut Vec<i32>) -> bool {
+  for i in 0..statements.len() {
+    path.push(i);
+    if super_call_of(tree, statements[i]).exists() {
+      return true;
+    }
+    if tree.is(statements[i], SyntaxKind::TryStatement) {
+      let inner = nodes_of(tree, tree.statements(tree.try_block(statements[i])));
+      if push_path_to_super(tree, &inner, path) {
+        return true;
+      }
+    }
+    path.pop();
+  }
+  return false;
+}
+
+/// The call in a statement that is only `super(..)`, or none.
+pkg fn super_call_of(tree: &Tree, statement: Node) -> Node {
+  if !tree.is(statement, SyntaxKind::ExpressionStatement) {
+    return Node::none();
+  }
+  let call = skip_parentheses(tree, tree.expression(statement));
+  let is_super = tree.is(call, SyntaxKind::CallExpression) && tree.is(tree.expression(call), SyntaxKind::SuperKeyword);
+  return if is_super { call } else { Node::none() };
+}

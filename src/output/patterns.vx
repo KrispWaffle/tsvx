@@ -6,8 +6,10 @@
 import core::option;
 import std::vec;
 import tsvx::syntax::kind;
+import tsvx::syntax::kind_groups;
 import tsvx::syntax::node_groups;
 import tsvx::syntax::tree;
+import tsvx::text::names;
 
 /// `{ a }` or `[a]` as an expression.
 pub fn is_assignment_pattern(kind: SyntaxKind) -> bool {
@@ -71,4 +73,130 @@ pub fn pattern_target(tree: &Tree, element: Node) -> Node {
       element
     }
   };
+}
+
+/// The name of the member that a part of an object pattern takes, or none.
+pub fn pattern_property_name(tree: &Tree, element: Node) -> Node {
+  let kind = tree.kind(element);
+  let mut name = Node::none();
+  if kind == SyntaxKind::BindingElement {
+    name = tree.property_name(element);
+  } else if kind == SyntaxKind::PropertyAssignment {
+    name = tree.name(element);
+  }
+  if name.exists() {
+    let is_known = tree.is(name, SyntaxKind::ComputedPropertyName) && is_string_or_number(tree.kind(tree.expression(name)));
+    return if is_known { tree.expression(name) } else { name };
+  }
+  if kind == SyntaxKind::SpreadAssignment {
+    return Node::none();
+  }
+  let target = pattern_target(tree, element);
+  let target_kind = tree.kind(target);
+  let is_name = target_kind == SyntaxKind::Identifier || target_kind == SyntaxKind::PrivateIdentifier || target_kind == SyntaxKind::StringLiteral || target_kind == SyntaxKind::NumericLiteral || target_kind == SyntaxKind::ComputedPropertyName;
+  return if is_name { target } else { Node::none() };
+}
+
+/// The value that the target gets when there is none for it, or for a variable, its value.
+pub fn pattern_default(tree: &Tree, element: Node) -> Node {
+  let kind = tree.kind(element);
+  if kind == SyntaxKind::VariableDeclaration || kind == SyntaxKind::Parameter || kind == SyntaxKind::BindingElement {
+    return tree.initializer(element);
+  }
+  if kind == SyntaxKind::PropertyAssignment {
+    return assigned_value(tree, tree.initializer(element));
+  }
+  if kind == SyntaxKind::ShorthandPropertyAssignment {
+    return tree.object_assignment_initializer(element);
+  }
+  if kind == SyntaxKind::SpreadElement {
+    return pattern_default(tree, tree.expression(element));
+  }
+  return assigned_value(tree, element);
+}
+
+fn assigned_value(tree: &Tree, node: Node) -> Node {
+  let is_assignment = binary_operator(tree, node) == SyntaxKind::EqualsToken && is_left_hand_side(tree.kind(tree.left(node)));
+  return if is_assignment { tree.right(node) } else { Node::none() };
+}
+
+/// `...a`, which takes all that is left.
+pub fn is_rest(tree: &Tree, element: Node) -> bool {
+  let kind = tree.kind(element);
+  if kind == SyntaxKind::Parameter || kind == SyntaxKind::BindingElement {
+    return tree.dot_dot_dot_token(element).exists();
+  }
+  return kind == SyntaxKind::SpreadElement || kind == SyntaxKind::SpreadAssignment;
+}
+
+fn is_pattern(tree: &Tree, node: Node) -> bool {
+  let kind = tree.kind(node);
+  return is_binding_pattern(kind) || is_assignment_pattern(kind);
+}
+
+/// Whether the element, or a part of its pattern, gives a value to a name.
+pub fn assigns_to(tree: &Tree, element: Node, name: Name) -> bool {
+  let target = pattern_target(tree, element);
+  if is_pattern(tree, target) {
+    for part in tree.items(pattern_elements(tree, target)) {
+      if assigns_to(tree, part, name) {
+        return true;
+      }
+    }
+    return false;
+  }
+  return tree.is(target, SyntaxKind::Identifier) && tree.text(target) == name;
+}
+
+/// Whether the element, or a part of its pattern, has a name that must be computed.
+pub fn has_computed_part(tree: &Tree, element: Node) -> bool {
+  let name = pattern_property_name(tree, element);
+  if tree.is(name, SyntaxKind::ComputedPropertyName) && !is_literal(tree.kind(tree.expression(name))) {
+    return true;
+  }
+  let target = pattern_target(tree, element);
+  if is_pattern(tree, target) {
+    for part in tree.items(pattern_elements(tree, target)) {
+      if has_computed_part(tree, part) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/// Whether the order in which this element and others get their values does not matter.
+pub fn is_simple_element(tree: &Tree, element: Node) -> bool {
+  let target = pattern_target(tree, element);
+  if !target.exists() || tree.is(target, SyntaxKind::OmittedExpression) {
+    return true;
+  }
+  let name = pattern_property_name(tree, element);
+  if name.exists() && !tree.is(name, SyntaxKind::Identifier) && !is_string_or_number(tree.kind(name)) {
+    return false;
+  }
+  let value = pattern_default(tree, element);
+  if value.exists() && !is_constant_expression(tree, value) {
+    return false;
+  }
+  if is_pattern(tree, target) {
+    for part in tree.items(pattern_elements(tree, target)) {
+      if !is_simple_element(tree, part) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return tree.is(target, SyntaxKind::Identifier);
+}
+
+/// Whether the expression is so short, and does so little, that the output can have it twice.
+pub fn can_be_repeated(tree: &Tree, node: Node) -> bool {
+  let kind = tree.kind(node);
+  return is_string_or_number(kind) || is_keyword(kind) || kind == SyntaxKind::Identifier;
+}
+
+/// The same for an expression that has the same value wherever it is.
+pub fn is_constant_expression(tree: &Tree, node: Node) -> bool {
+  return can_be_repeated(tree, node) && !tree.is(node, SyntaxKind::Identifier);
 }

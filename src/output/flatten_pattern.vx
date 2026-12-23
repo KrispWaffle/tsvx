@@ -1,0 +1,557 @@
+// Takes patterns apart, for code that cannot have them.
+//
+// `{ a, b: [c] } = d` becomes `a = d.a, c = d.b[0]`, or the variables `a = d.a, c = d.b[0]`. A part
+// that is needed more than once gets a variable.
+import core::marker;
+import core::option;
+import std::string;
+import std::vec;
+import tsvx::output::draft;
+import tsvx::output::facts;
+import tsvx::output::helpers;
+import tsvx::output::make;
+import tsvx::output::patterns;
+import tsvx::output::rewrite;
+import tsvx::output::visit;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+
+/// How much of a pattern goes away.
+pub enum FlattenLevel {
+  All,
+  // Only what is around a `{ ...rest }`.
+  ObjectRest,
+}
+
+impl Copy for FlattenLevel {}
+
+/// How a transform that takes patterns apart gives a value to a name.
+pub trait Assigner {
+  fn assign(self: &mut Self, name: Node, value: Node, place: Place) -> Node;
+}
+
+/// A variable that comes from the pattern of a declaration.
+struct NewVariable {
+  name: Node,
+  value: Node,
+  // What has to run before the value.
+  before: Vec<Node>,
+  place: Place,
+  original: Node,
+}
+
+struct Flattener {
+  keeps_patterns: bool,
+  // Whether the parts become variables of their own, and not assignments.
+  declares: bool,
+  // Whether variables for parts are declared at the start of the function.
+  hoists: bool,
+  // Whether an element before this one had to be taken apart.
+  has_moved_element: bool,
+  expressions: Vec<Node>,
+  variables: Vec<NewVariable>,
+}
+
+impl Flattener {
+  fn new(level: FlattenLevel, declares: bool, hoists: bool) -> Flattener {
+    let keeps_patterns = match level {
+      FlattenLevel::All => {
+        false
+      },
+      FlattenLevel::ObjectRest => {
+        true
+      }
+    };
+    return Flattener {
+      keeps_patterns: keeps_patterns,
+      declares: declares,
+      hoists: hoists,
+      has_moved_element: false,
+      expressions: Vec<Node>::new(),
+      variables: Vec<NewVariable>::new()
+    };
+  }
+
+  /// All expressions so far as one, which are gone then.
+  fn take_expressions(self: &mut Flattener, d: &mut Draft) -> Node {
+    let all = new_sequence(d, &self.expressions);
+    self.expressions.clear();
+    return all;
+  }
+}
+
+/// The assignments for an assignment to a pattern, or for a variable with one. With `needs_value` the
+/// last one is the value on the right.
+pub fn flatten_assignment<T: Transform + Assigner>(
+  t: &mut T,
+  assignment: Node,
+  needs_value: bool,
+  level: FlattenLevel
+) -> Node {
+  let mut f = Flattener::new(level, false, true);
+  let mut node = assignment;
+  let mut place = t.work.draft.place(node);
+  let mut value = Node::none();
+  let is_assignment = is_destructuring_assignment(&t.work.draft.tree, node);
+  if is_assignment {
+    value = t.work.draft.tree.right(node);
+    while is_empty_pattern(&t.work.draft.tree, t.work.draft.tree.left(node)) {
+      if !is_destructuring_assignment(&t.work.draft.tree, value) {
+        return visit_node(t, value);
+      }
+      node = value;
+      place = t.work.draft.place(node);
+      value = t.work.draft.tree.right(node);
+    }
+    value = visit_node(t, value);
+    if changes_value(&t.work.draft.tree, node, value) {
+      value = name_for(t, &mut f, value, false, place);
+    } else if needs_value {
+      value = name_for(t, &mut f, value, true, place);
+    } else if t.work.draft.is_nowhere(node) {
+      place = t.work.draft.place(value);
+    }
+  }
+  flatten_element(t, &mut f, node, value, place, is_assignment);
+  if value.exists() && needs_value {
+    if f.expressions.is_empty() {
+      return value;
+    }
+    f.expressions.push(value);
+  }
+  let result = f.take_expressions(&mut t.work.draft);
+  return if result.exists() { result } else { t.work.draft.add(SyntaxKind::OmittedExpression) };
+}
+
+/// The variables for a variable or parameter with a pattern: none, one, or a group of them. `value` is
+/// what the pattern takes apart, or none when the declaration has its own value. With `hoists`,
+/// variables for parts are declared at the start of the function. `ignores_default` says that the
+/// default value of the declaration was dealt with.
+pub fn flatten_declaration<T: Transform + Assigner>(
+  t: &mut T,
+  declaration: Node,
+  value: Node,
+  level: FlattenLevel,
+  hoists: bool,
+  ignores_default: bool
+) -> Node {
+  let mut f = Flattener::new(level, true, hoists);
+  let mut node = declaration;
+  let own_value = t.work.draft.tree.initializer(node);
+  if t.work.draft.tree.is(node, SyntaxKind::VariableDeclaration) && own_value.exists() && changes_value(&t.work.draft.tree, node, own_value) {
+    let place = t.work.draft.place(own_value);
+    let visited = visit_node(t, own_value);
+    let name = name_for(t, &mut f, visited, false, place);
+    let mut change = Change::of(node);
+    change.set(&mut t.work.draft, Field::ExclamationToken, Node::none());
+    change.set(&mut t.work.draft, Field::Type, Node::none());
+    change.set(&mut t.work.draft, Field::Initializer, name);
+    node = change.result();
+  }
+  flatten_element(t, &mut f, node, value, t.work.draft.place(node), ignores_default);
+  if !f.expressions.is_empty() {
+    let name = new_short_name(&mut t.work.draft);
+    if f.hoists {
+      let rest = f.take_expressions(&mut t.work.draft);
+      push_variable(t, &mut f, name, rest, Place { start: NOWHERE, end: NOWHERE }, Node::none());
+    } else {
+      t.work.declare(name);
+      let last = f.variables.len() - 1;
+      let first = new_assignment(&mut t.work.draft, name, f.variables[last].value);
+      f.variables[last].before.push(first);
+      for i in 0..f.expressions.len() {
+        f.variables[last].before.push(f.expressions[i]);
+      }
+      f.variables[last].value = name;
+    }
+  }
+  let mut variables = Vec<Node>::with_capacity(f.variables.len());
+  for i in 0..f.variables.len() {
+    variables.push(finish_variable(&mut t.work.draft, f.variables.get_ref(i)));
+  }
+  if variables.len() == 1 {
+    return variables[0];
+  }
+  return if variables.is_empty() { Node::none() } else { new_group(&mut t.work.draft, &variables) };
+}
+
+fn finish_variable(d: &mut Draft, new: &NewVariable) -> Node {
+  let mut value = new.value;
+  if !new.before.is_empty() {
+    let mut all = Vec<Node>::with_capacity(new.before.len() + 1);
+    push_nodes(&mut all, &new.before, 0, new.before.len());
+    all.push(value);
+    value = new_sequence(d, &all);
+  }
+  let variable = new_variable(d, new.name, value);
+  d.tree.set_range(variable, new.place.start, new.place.end);
+  if new.original.exists() {
+    d.set_original(variable, new.original);
+  }
+  return variable;
+}
+
+fn is_empty_pattern(tree: &Tree, pattern: Node) -> bool {
+  return is_assignment_pattern(tree.kind(pattern)) && tree.count(pattern_elements(tree, pattern)) == 0;
+}
+
+/// Whether taking `node` apart can change what it is taken from, so that this needs a variable.
+fn changes_value(tree: &Tree, node: Node, value: Node) -> bool {
+  let is_name = tree.is(value, SyntaxKind::Identifier);
+  return is_name && assigns_to(tree, node, tree.text(value)) || has_computed_part(tree, node);
+}
+
+/// Gives a value to the target of an element.
+fn give<T: Transform + Assigner>(
+  t: &mut T,
+  f: &mut Flattener,
+  target: Node,
+  value: Node,
+  place: Place,
+  original: Node
+) -> void {
+  if f.declares {
+    push_variable(t, f, target, value, place, original);
+    return;
+  }
+  let expression = if t.work.draft.tree.is(target, SyntaxKind::Identifier) {
+    t.assign(target, value, place)
+  } else {
+    let visited = visit_node(t, target);
+    let assignment = new_assignment(&mut t.work.draft, visited, value);
+    t.work.draft.tree.set_range(assignment, place.start, place.end);
+    assignment
+  };
+  if original.exists() {
+    t.work.draft.set_original(expression, original);
+  }
+  f.expressions.push(expression);
+}
+
+fn push_variable<T: Transform>(
+  t: &mut T,
+  f: &mut Flattener,
+  name: Node,
+  value: Node,
+  place: Place,
+  original: Node
+) -> void {
+  let mut whole = value;
+  if !f.expressions.is_empty() {
+    f.expressions.push(value);
+    whole = f.take_expressions(&mut t.work.draft);
+  }
+  f.variables.push(NewVariable {
+    name: name,
+    value: whole,
+    before: Vec<Node>::new(),
+    place: place,
+    original: original
+  });
+}
+
+/// A name for a value that is needed more than once. With `keeps_names` a value that is a name is its
+/// own.
+fn name_for<T: Transform + Assigner>(
+  t: &mut T,
+  f: &mut Flattener,
+  value: Node,
+  keeps_names: bool,
+  place: Place
+) -> Node {
+  if keeps_names && t.work.draft.tree.is(value, SyntaxKind::Identifier) {
+    return value;
+  }
+  let name = new_short_name(&mut t.work.draft);
+  if f.hoists {
+    t.work.declare(name);
+    let assignment = new_assignment(&mut t.work.draft, name, value);
+    t.work.draft.tree.set_range(assignment, place.start, place.end);
+    f.expressions.push(assignment);
+  } else {
+    give(t, f, name, value, place, Node::none());
+  }
+  return name;
+}
+
+fn flatten_element<T: Transform + Assigner>(
+  t: &mut T,
+  f: &mut Flattener,
+  element: Node,
+  given: Node,
+  place: Place,
+  ignores_default: bool
+) -> void {
+  let target = pattern_target(&t.work.draft.tree, element);
+  if !target.exists() {
+    return;
+  }
+  let kind = t.work.draft.tree.kind(target);
+  let is_pattern = is_binding_pattern(kind) || is_assignment_pattern(kind);
+  let mut value = given;
+  if !ignores_default {
+    let default_value = visit_node(t, pattern_default(&t.work.draft.tree, element));
+    if default_value.exists() && value.exists() {
+      // `a === void 0 ? default_value : a`
+      let name = name_for(t, f, value, true, place);
+      let is_missing = new_is_undefined(&mut t.work.draft, name);
+      value = new_conditional(&mut t.work.draft, is_missing, default_value, name);
+      if is_pattern && !can_be_repeated(&t.work.draft.tree, default_value) {
+        value = name_for(t, f, value, true, place);
+      }
+    } else if default_value.exists() {
+      value = default_value;
+    } else if !value.exists() {
+      value = new_void_zero(&mut t.work.draft);
+    }
+  }
+  if kind == SyntaxKind::ObjectBindingPattern || kind == SyntaxKind::ObjectLiteralExpression {
+    flatten_object(t, f, element, target, value, place);
+  } else if is_pattern {
+    flatten_array(t, f, element, target, value, place);
+  } else {
+    give(t, f, target, value, place, element);
+  }
+}
+
+/// Whether an empty pattern must still have a variable, so that its value is worked out.
+fn is_empty_declaration(tree: &Tree, element: Node, count: i32) -> bool {
+  let kind = tree.kind(element);
+  return count == 0 && (kind == SyntaxKind::VariableDeclaration || kind == SyntaxKind::Parameter || kind == SyntaxKind::BindingElement);
+}
+
+fn flatten_object<T: Transform + Assigner>(
+  t: &mut T,
+  f: &mut Flattener,
+  owner: Node,
+  pattern: Node,
+  given: Node,
+  place: Place
+) -> void {
+  let elements = pattern_elements(&t.work.draft.tree, pattern);
+  let count = t.work.draft.tree.count(elements);
+  let mut value = given;
+  if count != 1 {
+    let keeps_names = !is_empty_declaration(&t.work.draft.tree, owner, count);
+    value = name_for(t, f, value, keeps_names, place);
+  }
+  let mut kept = Vec<Node>::new();
+  // What the names in brackets are, for the call that takes all other members.
+  let mut keys = Vec<Node>::new();
+  for i in 0..count {
+    let element = t.work.draft.tree.item(elements, i);
+    let element_place = t.work.draft.place(element);
+    if is_rest(&t.work.draft.tree, element) {
+      if i == count - 1 {
+        give_kept(t, f, &mut kept, pattern, value, place);
+        let rest = new_rest(&mut t.work, value, elements, &keys, pattern);
+        flatten_element(t, f, element, rest, element_place, false);
+      }
+      continue;
+    }
+    let name = pattern_property_name(&t.work.draft.tree, element);
+    let is_computed = t.work.draft.tree.is(name, SyntaxKind::ComputedPropertyName);
+    if f.keeps_patterns && !is_computed && !has_rest(&mut t.work, element) {
+      kept.push(visit_node(t, element));
+      continue;
+    }
+    give_kept(t, f, &mut kept, pattern, value, place);
+    let member = new_member(t, f, value, name);
+    if is_computed {
+      keys.push(t.work.draft.tree.argument_expression(member));
+    }
+    flatten_element(t, f, element, member, element_place, false);
+  }
+  give_kept(t, f, &mut kept, pattern, value, place);
+}
+
+fn has_rest(work: &mut Rewrite, element: Node) -> bool {
+  let rest = HAS_SPREAD | HAS_OBJECT_SPREAD;
+  return work.has(element, rest) || work.has(pattern_target(&work.draft.tree, element), rest);
+}
+
+/// Gives the value to a pattern with the elements that can stay in one.
+fn give_kept<T: Transform + Assigner>(
+  t: &mut T,
+  f: &mut Flattener,
+  kept: &mut Vec<Node>,
+  original: Node,
+  value: Node,
+  place: Place
+) -> void {
+  if kept.is_empty() {
+    return;
+  }
+  let kind = t.work.draft.tree.kind(original);
+  let is_object = kind == SyntaxKind::ObjectBindingPattern || kind == SyntaxKind::ObjectLiteralExpression;
+  let d = &mut t.work.draft;
+  let pattern = if f.declares {
+    let node = d.add(if is_object {
+      SyntaxKind::ObjectBindingPattern
+    } else {
+      SyntaxKind::ArrayBindingPattern
+    });
+    let list = d.add_list(kept);
+    d.tree.attach_list(node, Field::Elements, list);
+    node
+  } else if is_object {
+    new_object(d, kept)
+  } else {
+    new_array(d, kept)
+  };
+  give(t, f, pattern, value, place, original);
+  kept.clear();
+}
+
+/// `value.name` or `value[name]`
+fn new_member<T: Transform + Assigner>(
+  t: &mut T,
+  f: &mut Flattener,
+  value: Node,
+  name: Node
+) -> Node {
+  let kind = t.work.draft.tree.kind(name);
+  if kind == SyntaxKind::ComputedPropertyName {
+    let key = visit_node(t, t.work.draft.tree.expression(name));
+    let key_name = name_for(t, f, key, false, t.work.draft.place(name));
+    return new_element_access(&mut t.work.draft, value, key_name);
+  }
+  if is_string_or_number(kind) || kind == SyntaxKind::BigIntLiteral {
+    let key = new_copy(&mut t.work.draft, name);
+    return new_element_access(&mut t.work.draft, value, key);
+  }
+  let member = new_identifier(&mut t.work.draft, t.work.draft.tree.text(name));
+  return new_access(&mut t.work.draft, value, member);
+}
+
+/// `__rest(value, ["a", "b"])`, which has all members of the value but those.
+fn new_rest(
+  work: &mut Rewrite,
+  value: Node,
+  elements: NodeList,
+  keys: &Vec<Node>,
+  pattern: Node
+) -> Node {
+  let mut names = Vec<Node>::new();
+  let mut next_key = 0;
+  for i in 0..work.draft.tree.count(elements) - 1 {
+    let name = pattern_property_name(&work.draft.tree, work.draft.tree.item(elements, i));
+    if work.draft.tree.is(name, SyntaxKind::ComputedPropertyName) {
+      names.push(new_property_key(&mut work.draft, keys[next_key]));
+      next_key += 1;
+    } else if name.exists() {
+      names.push(new_string_from(&mut work.draft, name));
+    }
+  }
+  let array = new_array(&mut work.draft, &names);
+  work.draft.put_at(array, pattern);
+  return work.new_helper_call(Helper::Rest, &two(value, array));
+}
+
+/// `typeof key === "symbol" ? key : key + ""`
+fn new_property_key(d: &mut Draft, key: Node) -> Node {
+  let is_symbol = new_is_of_type(d, key, String::from_literal("symbol"));
+  let nothing = new_string_of(d, String::from_literal(""));
+  let text = new_binary(d, key, SyntaxKind::PlusToken, nothing);
+  return new_conditional(d, is_symbol, key, text);
+}
+
+fn flatten_array<T: Transform + Assigner>(
+  t: &mut T,
+  f: &mut Flattener,
+  owner: Node,
+  pattern: Node,
+  given: Node,
+  place: Place
+) -> void {
+  let elements = pattern_elements(&t.work.draft.tree, pattern);
+  let count = t.work.draft.tree.count(elements);
+  let mut value = given;
+  if count != 1 && (!f.keeps_patterns || count == 0) || has_only_gaps(&t.work.draft.tree, elements) {
+    let keeps_names = !is_empty_declaration(&t.work.draft.tree, owner, count);
+    value = name_for(t, f, value, keeps_names, place);
+  }
+  if f.keeps_patterns {
+    flatten_array_rests(t, f, pattern, value, place);
+    return;
+  }
+  for i in 0..count {
+    let element = t.work.draft.tree.item(elements, i);
+    if t.work.draft.tree.is(element, SyntaxKind::OmittedExpression) {
+      continue;
+    }
+    let is_last = is_rest(&t.work.draft.tree, element);
+    if is_last && i != count - 1 {
+      continue;
+    }
+    let part = if is_last {
+      new_slice(&mut t.work.draft, value, i)
+    } else {
+      let index = new_number(&mut t.work.draft, i);
+      new_element_access(&mut t.work.draft, value, index)
+    };
+    flatten_element(t, f, element, part, t.work.draft.place(element), false);
+  }
+}
+
+fn has_only_gaps(tree: &Tree, elements: NodeList) -> bool {
+  for element in tree.items(elements) {
+    if !tree.is(element, SyntaxKind::OmittedExpression) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/// Keeps the array pattern, with variables in it for the elements that have a `{ ...rest }`. Those are
+/// taken apart after it.
+fn flatten_array_rests<T: Transform + Assigner>(
+  t: &mut T,
+  f: &mut Flattener,
+  pattern: Node,
+  value: Node,
+  place: Place
+) -> void {
+  let elements = pattern_elements(&t.work.draft.tree, pattern);
+  let mut kept = Vec<Node>::new();
+  let mut moved = Vec<Node>::new();
+  let mut names = Vec<Node>::new();
+  for i in 0..t.work.draft.tree.count(elements) {
+    let element = t.work.draft.tree.item(elements, i);
+    if !t.work.has(element, HAS_OBJECT_SPREAD) && !(f.has_moved_element && !is_simple_element(&t.work.draft.tree, element)) {
+      kept.push(element);
+      continue;
+    }
+    f.has_moved_element = true;
+    let name = new_short_name(&mut t.work.draft);
+    if f.hoists {
+      t.work.declare(name);
+    }
+    moved.push(element);
+    names.push(name);
+    kept.push(if f.declares { new_binding_element(&mut t.work.draft, name) } else { name });
+  }
+  give_kept(t, f, &mut kept, pattern, value, place);
+  for i in 0..moved.len() {
+    flatten_element(t, f, moved[i], names[i], t.work.draft.place(moved[i]), false);
+  }
+}
+
+fn new_binding_element(d: &mut Draft, name: Node) -> Node {
+  let node = d.add(SyntaxKind::BindingElement);
+  d.tree.attach(node, Field::Name, name);
+  return node;
+}
+
+/// `value.slice(start)`
+fn new_slice(d: &mut Draft, value: Node, start: i32) -> Node {
+  let mut arguments = Vec<Node>::new();
+  if start != 0 {
+    arguments.push(new_number(d, start));
+  }
+  let name = new_identifier_of(d, String::from_literal("slice"));
+  let method = new_access(d, value, name);
+  return new_call(d, method, &arguments);
+}

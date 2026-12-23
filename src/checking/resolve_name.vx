@@ -1,0 +1,549 @@
+// Finds what a name in the source stands for, from the place where it is written outwards.
+//
+// The rules about where a name counts are the same for one file and for a whole program. What differs
+// is what a symbol is there: declarations in several files can share one, and an import can stand for
+// a symbol of another file. So the search asks a `Scoping` for that.
+import core::marker;
+import core::option;
+import tsvx::binding::node_tables;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::options::compiler_options;
+import tsvx::syntax::declarations;
+import tsvx::syntax::kind;
+import tsvx::syntax::known_names;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::optional_chains;
+import tsvx::syntax::tree;
+import tsvx::text::names;
+
+/// What the search for a name needs to know.
+pub trait Scoping {
+  fn tree(self: &Self) -> &Tree;
+  fn symbols(self: &Self) -> &Symbols;
+  fn nodes(self: &Self) -> &NodeTables;
+  fn options(self: &Self) -> CompilerOptions;
+  // Whether what the file declares is only seen in the file.
+  fn is_module(self: &Self, file: Node) -> bool;
+  // What a declaration declares, together with all others of the same thing.
+  fn symbol_of(self: &Self, declaration: Node) -> Symbol;
+  // What the name is in the scope if it has one of the `SYMBOL_..` flags, or none.
+  fn look_up(self: &mut Self, scope: Scope, name: Name, flags: i32) -> Symbol;
+  // The same for the names that all files can see.
+  fn look_up_global(self: &mut Self, name: Name, flags: i32) -> Symbol;
+}
+
+/// Why a name that is there cannot be used. All are about the type parameters of a class.
+pub enum NameProblem {
+  None,
+  InStaticMember,
+  InBaseClass,
+  InComputedName,
+}
+
+impl Copy for NameProblem {}
+
+pub struct FoundName {
+  pub symbol: Symbol,
+  // The name is `arguments` of a function, which has no declaration.
+  pub is_arguments: bool,
+  pub problem: NameProblem,
+  // The enum whose member the name is without the enum before it, or none.
+  pub enum_around: Node,
+  // The node in which the search ended, or the file.
+  pub last: Node,
+  // The parameter, or the part of its pattern, whose default value has the name in it.
+  pub parameter: Node,
+  // Whether the code with the name runs later than the code around it, as in a function.
+  pub is_deferred: bool,
+  // Whether the name is in the declaration of what it stands for.
+  pub is_in_itself: bool,
+  // The field in whose value the name is, when the constructor has the same name.
+  pub field: Node,
+}
+
+struct Search {
+  name: Name,
+  flags: i32,
+  at: Node,
+  // The node from which the search came to `at`, or none.
+  last: Node,
+  // The last declaration that it went through.
+  declaration: Node,
+  is_over: bool,
+  // What will be in the `FoundName`.
+  symbol: Symbol,
+  is_arguments: bool,
+  problem: NameProblem,
+  enum_around: Node,
+  parameter: Node,
+  is_deferred: bool,
+  field: Node,
+}
+
+/// Finds what `name` stands for at `place`, among what has one of the `SYMBOL_..` flags.
+pub fn resolve_name<S: Scoping>(s: &mut S, place: Node, name: Name, flags: i32) -> FoundName {
+  let mut search = Search {
+    name: name,
+    flags: flags,
+    at: place,
+    last: Node::none(),
+    declaration: Node::none(),
+    is_over: false,
+    symbol: Symbol::none(),
+    is_arguments: false,
+    problem: NameProblem::None,
+    enum_around: Node::none(),
+    parameter: Node::none(),
+    is_deferred: false,
+    field: Node::none()
+  };
+  while search.at.exists() {
+    look_in(s, &mut search);
+    if search.is_over {
+      break;
+    }
+    let at = search.at;
+    if is_own_declaration(s.tree(), at, search.last) {
+      search.declaration = at;
+    }
+    search.last = at;
+    search.at = s.tree().parent(at);
+  }
+  let is_in_itself = search.symbol.exists() && search.declaration.exists() && s.symbol_of(search.declaration) == search.symbol;
+  if !search.is_over {
+    search.symbol = s.look_up_global(name, flags);
+  }
+  return FoundName {
+    symbol: search.symbol,
+    is_arguments: search.is_arguments,
+    problem: search.problem,
+    enum_around: search.enum_around,
+    last: search.last,
+    parameter: search.parameter,
+    is_deferred: search.is_deferred,
+    is_in_itself: is_in_itself,
+    field: search.field
+  };
+}
+
+impl Search {
+  fn end_with(self: &mut Search, symbol: Symbol) -> void {
+    self.symbol = symbol;
+    self.is_over = true;
+  }
+
+  fn end_with_problem(self: &mut Search, problem: NameProblem) -> void {
+    self.problem = problem;
+    self.is_over = true;
+  }
+
+  fn end_with_arguments(self: &mut Search) -> void {
+    self.is_arguments = true;
+    self.is_over = true;
+  }
+}
+
+fn look_in<S: Scoping>(s: &mut S, search: &mut Search) -> void {
+  if search.name.is(NAME_CONST) && is_const_assertion(s.tree(), search.at) {
+    // `as const` is not about a type with that name.
+    search.is_over = true;
+    return;
+  }
+  if is_name_of_namespace_or_enum(s.tree(), search.at, search.last) {
+    // What is in the declaration does not count for its name.
+    let around = search.at;
+    search.last = around;
+    search.at = s.tree().parent(around);
+  }
+  let at = search.at;
+  let kind = s.tree().kind(at);
+  let is_in_attributes = kind == SyntaxKind::ModuleDeclaration && search.last.exists() && s.tree().attributes(at) == search.last;
+  let locals = s.nodes().locals(at);
+  // The names of a script are those of the whole program.
+  if locals.exists() && (kind != SyntaxKind::SourceFile || s.is_module(at)) {
+    let symbol = s.look_up(locals, search.name, search.flags);
+    if symbol.exists() && !is_in_attributes && counts_here(s, search, symbol) {
+      search.end_with(symbol);
+      return;
+    }
+  }
+  if !search.is_deferred {
+    search.is_deferred = is_deferred(s.tree(), at, search.last);
+  }
+  match kind {
+    SyntaxKind::SourceFile => {
+      if s.is_module(at) {
+        look_in_module(s, search);
+      }
+    },
+    SyntaxKind::ModuleDeclaration => {
+      if !is_in_attributes {
+        look_in_module(s, search);
+      }
+    },
+    SyntaxKind::EnumDeclaration => {
+      let exports = s.symbols().exports(s.symbol_of(at));
+      let member = s.look_up(exports, search.name, search.flags & SYMBOL_ENUM_MEMBER);
+      if member.exists() {
+        search.enum_around = at;
+        search.end_with(member);
+      }
+    },
+    SyntaxKind::PropertyDeclaration => {
+      if !is_static(s.tree(), at) {
+        let constructor = constructor_of(s.tree(), s.tree().parent(at));
+        let names = s.nodes().locals(constructor);
+        if s.look_up(names, search.name, search.flags & SYMBOL_VALUE).exists() {
+          search.field = at;
+        }
+      }
+    },
+    SyntaxKind::ClassDeclaration => {
+      look_in_type_parameters(s, search);
+    },
+    SyntaxKind::ClassExpression => {
+      look_in_type_parameters(s, search);
+      if !search.is_over && search.flags & SYMBOL_CLASS != 0 && is_named(s.tree(), at, search.name) {
+        search.end_with(s.nodes().symbol(at));
+      }
+    },
+    SyntaxKind::InterfaceDeclaration => {
+      look_in_type_parameters(s, search);
+    },
+    SyntaxKind::ExpressionWithTypeArguments => {
+      let clause = s.tree().parent(at);
+      let class = s.tree().parent(clause);
+      let is_base = search.last == s.tree().expression(at) && s.tree().is(clause, SyntaxKind::HeritageClause) && s.tree().token(clause) == SyntaxKind::ExtendsKeyword;
+      if is_base && is_class(s.tree().kind(class)) && has_type_member(s, search, class) {
+        search.end_with_problem(NameProblem::InBaseClass);
+      }
+    },
+    SyntaxKind::ComputedPropertyName => {
+      let owner = s.tree().parent(s.tree().parent(at));
+      let has_parameters = is_class(s.tree().kind(owner)) || s.tree().is(owner, SyntaxKind::InterfaceDeclaration);
+      if has_parameters && has_type_member(s, search, owner) {
+        search.end_with_problem(NameProblem::InComputedName);
+      }
+    },
+    SyntaxKind::Decorator => {
+      search.at = place_of_decorator(s.tree(), at);
+    },
+    SyntaxKind::Parameter => {
+      note_parameter(s.tree(), search);
+    },
+    SyntaxKind::BindingElement => {
+      if s.tree().is(root_declaration(s.tree(), at), SyntaxKind::Parameter) {
+        note_parameter(s.tree(), search);
+      }
+    },
+    SyntaxKind::InferType => {
+      let parameter = s.tree().type_parameter(at);
+      if search.flags & SYMBOL_TYPE_PARAMETER != 0 && is_named(s.tree(), parameter, search.name) {
+        search.end_with(s.nodes().symbol(parameter));
+      }
+    },
+    SyntaxKind::ExportSpecifier => {
+      // The names of `export { a } from "b"` are those of the other module.
+      let declaration = s.tree().parent(s.tree().parent(at));
+      if search.last.exists() && search.last == s.tree().property_name(at) && s.tree().module_specifier(declaration).exists() {
+        search.at = s.tree().parent(declaration);
+      }
+    },
+    _ => {
+      look_in_function(s, search, kind);
+    }
+  }
+}
+
+fn look_in_function<S: Scoping>(s: &mut S, search: &mut Search, kind: SyntaxKind) -> void {
+  let has_arguments = is_function_declaration(kind) && kind != SyntaxKind::ArrowFunction;
+  if has_arguments && search.flags & SYMBOL_VARIABLE != 0 && search.name.is(NAME_ARGUMENTS) {
+    search.end_with_arguments();
+    return;
+  }
+  if kind == SyntaxKind::FunctionExpression && search.flags & SYMBOL_FUNCTION != 0 && is_named(s.tree(), search.at, search.name) {
+    search.end_with(s.nodes().symbol(search.at));
+  }
+}
+
+fn look_in_module<S: Scoping>(s: &mut S, search: &mut Search) -> void {
+  let at = search.at;
+  let exports = s.symbols().exports(s.symbol_of(at));
+  let is_file = s.tree().is(at, SyntaxKind::SourceFile);
+  if is_file || s.tree().has_flag(at, NODE_AMBIENT) && !is_global_augmentation(s.tree(), at) {
+    // `export default class C` can be used as `C` in the module.
+    let exported = s.symbols().find(exports, Name::at(NAME_DEFAULT));
+    let local = local_of_default(s, exported);
+    if local.exists() && s.symbols().has_flag(exported, search.flags) && s.symbols().name(local) == search.name {
+      search.end_with(exported);
+      return;
+    }
+    // `export { a }` does not make `a` a name in the module.
+    if is_only_exported(s, s.symbols().find(exports, search.name)) {
+      return;
+    }
+  }
+  if search.name.is(NAME_DEFAULT) {
+    return;
+  }
+  let symbol = s.look_up(exports, search.name, search.flags & SYMBOL_MODULE_MEMBER);
+  if symbol.exists() {
+    search.end_with(symbol);
+  }
+}
+
+/// The symbol that code in a module uses for what the module exports as `default`, or none.
+fn local_of_default<S: Scoping>(s: &S, exported: Symbol) -> Symbol {
+  if !has_modifier(s.tree(), s.symbols().first_declaration(exported), MODIFIER_DEFAULT) {
+    return Symbol::none();
+  }
+  for declaration in s.symbols().declarations(exported) {
+    let local = s.nodes().local_symbol(declaration);
+    if local.exists() {
+      return local;
+    }
+  }
+  return Symbol::none();
+}
+
+fn is_only_exported<S: Scoping>(s: &S, symbol: Symbol) -> bool {
+  if !symbol.exists() || s.symbols().flags(symbol) != SYMBOL_ALIAS {
+    return false;
+  }
+  for declaration in s.symbols().declarations(symbol) {
+    let kind = s.tree().kind(declaration);
+    if kind == SyntaxKind::ExportSpecifier || kind == SyntaxKind::NamespaceExport {
+      return true;
+    }
+  }
+  return false;
+}
+
+fn has_type_member<S: Scoping>(s: &mut S, search: &Search, owner: Node) -> bool {
+  let members = s.symbols().members(s.symbol_of(owner));
+  return s.look_up(members, search.name, search.flags & SYMBOL_TYPE).exists();
+}
+
+/// Looks among the type parameters of a class or interface.
+fn look_in_type_parameters<S: Scoping>(s: &mut S, search: &mut Search) -> void {
+  let at = search.at;
+  let members = s.symbols().members(s.symbol_of(at));
+  let symbol = s.look_up(members, search.name, search.flags & SYMBOL_TYPE);
+  if !symbol.exists() {
+    return;
+  }
+  let mut is_from_here = false;
+  for declaration in s.symbols().declarations(symbol) {
+    if s.tree().is(declaration, SyntaxKind::TypeParameter) && s.tree().parent(declaration) == at {
+      is_from_here = true;
+    }
+  }
+  if !is_from_here {
+    return;
+  }
+  if search.last.exists() && is_static(s.tree(), search.last) {
+    search.end_with_problem(NameProblem::InStaticMember);
+  } else {
+    search.end_with(symbol);
+  }
+}
+
+/// Whether a name that is declared in the node counts at the place where the search comes from.
+fn counts_here<S: Scoping>(s: &S, search: &Search, symbol: Symbol) -> bool {
+  let tree = s.tree();
+  let at = search.at;
+  let last = search.last;
+  let kind = tree.kind(at);
+  if kind == SyntaxKind::ConditionalType {
+    // `infer T` is there for the first result only.
+    return last == tree.true_type(at);
+  }
+  if !is_function_like(kind) || !last.exists() || last == tree.body(at) {
+    return true;
+  }
+  let mut counts = true;
+  let flags = s.symbols().flags(symbol);
+  let is_made_up = tree.has_flag(last, NODE_SYNTHESIZED);
+  let is_in_result = last == tree.type_node(at);
+  if search.flags & flags & SYMBOL_TYPE != 0 {
+    // Type parameters count in the whole function, and other types in the body only.
+    let is_in_signature = is_made_up || is_in_result || tree.is(last, SyntaxKind::Parameter) || tree.is(last, SyntaxKind::TypeParameter);
+    counts = flags & SYMBOL_TYPE_PARAMETER != 0 && is_in_signature;
+  }
+  if search.flags & flags & (SYMBOL_VARIABLE | SYMBOL_FUNCTION) != 0 {
+    if is_from_body_for_parameter(s, symbol, at, last) {
+      counts = false;
+    } else if flags & SYMBOL_FUNCTION_SCOPED_VARIABLE != 0 {
+      // Parameters count in the other parameters and in the type of the result too.
+      let declaration = s.symbols().value_declaration(symbol);
+      let is_for_result = is_in_result && nearest(tree, declaration, SyntaxKind::Parameter).exists();
+      counts = tree.is(last, SyntaxKind::Parameter) || is_made_up || is_for_result;
+    }
+  }
+  return counts;
+}
+
+/// Whether the name is a variable of the body, and the search comes from a parameter. Parameters do
+/// not see the variables of the body, unless their code has to move into the body in the output.
+fn is_from_body_for_parameter<S: Scoping>(
+  s: &S,
+  symbol: Symbol,
+  function: Node,
+  last: Node
+) -> bool {
+  let tree = s.tree();
+  let body = tree.body(function);
+  let declaration = s.symbols().value_declaration(symbol);
+  if !tree.is(last, SyntaxKind::Parameter) || !body.exists() || !declaration.exists() {
+    return false;
+  }
+  if tree.start(declaration) < tree.start(body) || tree.end(declaration) > tree.end(body) {
+    return false;
+  }
+  let options = s.options();
+  for parameter in tree.items(tree.parameters(function)) {
+    if moves_into_body(tree, &options, tree.name(parameter)) || moves_into_body(tree, &options, tree.initializer(parameter)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/// Whether a part of a parameter needs code in the output that only a body can have.
+fn moves_into_body(tree: &Tree, options: &CompilerOptions, node: Node) -> bool {
+  let kind = tree.kind(node);
+  if is_function_value(kind) || kind == SyntaxKind::FunctionDeclaration || kind == SyntaxKind::Constructor {
+    return false;
+  }
+  if is_method_or_accessor(kind) || kind == SyntaxKind::PropertyAssignment {
+    return moves_into_body(tree, options, tree.name(node));
+  }
+  if kind == SyntaxKind::PropertyDeclaration {
+    if has_modifier(tree, node, MODIFIER_STATIC) {
+      return !options.has_class_fields();
+    }
+    return moves_into_body(tree, options, tree.name(node));
+  }
+  if binary_operator(tree, node) == SyntaxKind::QuestionQuestionToken || is_optional_chain(tree, node) {
+    return options.target < TARGET_ES2020;
+  }
+  if kind == SyntaxKind::BindingElement && tree.dot_dot_dot_token(node).exists() && tree.is(tree.parent(node), SyntaxKind::ObjectBindingPattern) {
+    return options.target < TARGET_ES2017;
+  }
+  if is_type(kind) {
+    return false;
+  }
+  for child in tree.children(node) {
+    if moves_into_body(tree, options, child) {
+      return true;
+    }
+  }
+  return false;
+}
+
+fn is_const_assertion(tree: &Tree, node: Node) -> bool {
+  if !tree.is(node, SyntaxKind::AsExpression) && !tree.is(node, SyntaxKind::TypeAssertionExpression) {
+    return false;
+  }
+  let type_node = tree.type_node(node);
+  let name = tree.type_name(type_node);
+  return tree.is(type_node, SyntaxKind::TypeReference) && tree.count(tree.type_arguments(type_node)) == 0 && tree.is(name, SyntaxKind::Identifier) && tree.text(name).is(NAME_CONST);
+}
+
+fn is_name_of_namespace_or_enum(tree: &Tree, node: Node, last: Node) -> bool {
+  let kind = tree.kind(node);
+  return last.exists() && (kind == SyntaxKind::ModuleDeclaration || kind == SyntaxKind::EnumDeclaration) && tree.name(node) == last;
+}
+
+fn is_named(tree: &Tree, node: Node, name: Name) -> bool {
+  let own = tree.name(node);
+  return own.exists() && tree.text(own) == name;
+}
+
+/// The constructor with a body of a class, or none.
+fn constructor_of(tree: &Tree, class: Node) -> Node {
+  for member in tree.items(tree.members(class)) {
+    if tree.is(member, SyntaxKind::Constructor) && tree.body(member).exists() && !tree.is_missing(tree.body(member)) {
+      return member;
+    }
+  }
+  return Node::none();
+}
+
+/// Where a decorator looks for names: outside of the class, or of the method, that it is on.
+fn place_of_decorator(tree: &Tree, decorator: Node) -> Node {
+  let mut place = decorator;
+  if tree.is(tree.parent(place), SyntaxKind::Parameter) {
+    place = tree.parent(place);
+  }
+  let outer = tree.parent(place);
+  if is_class_member(tree.kind(outer)) || tree.is(outer, SyntaxKind::ClassDeclaration) {
+    place = outer;
+  }
+  return place;
+}
+
+/// Notes the parameter when the search comes from its default value or its pattern.
+fn note_parameter(tree: &Tree, search: &mut Search) -> void {
+  let at = search.at;
+  let last = search.last;
+  if search.parameter.exists() || !last.exists() {
+    return;
+  }
+  if last == tree.initializer(at) || last == tree.name(at) && is_binding_pattern(tree.kind(last)) {
+    search.parameter = at;
+  }
+}
+
+/// Whether the code at `last` runs later than what is around `node`.
+fn is_deferred(tree: &Tree, node: Node, last: Node) -> bool {
+  let kind = tree.kind(node);
+  let is_from_name = last.exists() && last == tree.name(node);
+  if !is_function_value(kind) {
+    let is_field = kind == SyntaxKind::PropertyDeclaration && !is_static(tree, node);
+    return kind == SyntaxKind::TypeQuery || (is_function_declaration(kind) || is_field) && !is_from_name;
+  }
+  if is_from_name {
+    return false;
+  }
+  if tree.asterisk_token(node).exists() || has_modifier(tree, node, MODIFIER_ASYNC) {
+    return true;
+  }
+  return !immediate_call(tree, node).exists();
+}
+
+/// Whether a name at `last` that stands for the declaration is a use of it in itself.
+fn is_own_declaration(tree: &Tree, node: Node, last: Node) -> bool {
+  return match tree.kind(node) {
+    SyntaxKind::Parameter => {
+      last.exists() && last == tree.name(node)
+    },
+    SyntaxKind::FunctionDeclaration => {
+      true
+    },
+    SyntaxKind::ClassDeclaration => {
+      true
+    },
+    SyntaxKind::InterfaceDeclaration => {
+      true
+    },
+    SyntaxKind::EnumDeclaration => {
+      true
+    },
+    SyntaxKind::TypeAliasDeclaration => {
+      true
+    },
+    SyntaxKind::JSTypeAliasDeclaration => {
+      true
+    },
+    SyntaxKind::ModuleDeclaration => {
+      true
+    },
+    _ => {
+      false
+    }
+  };
+}
