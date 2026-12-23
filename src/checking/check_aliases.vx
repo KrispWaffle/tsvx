@@ -1,0 +1,173 @@
+// Checks the names that imports and exports give to things in other modules.
+import core::option;
+import std::vec;
+
+/// Checks what the import or export at `node` stands for.
+pub fn check_alias(c: &mut Checker, node: Node) -> void {
+  let own = symbol_of(c, node);
+  let target = resolve_alias(c, own);
+  if target == c.unknown_symbol {
+    return;
+  }
+  let exported = c.symbols.export_symbol(own);
+  let symbol = merged_symbol(c, if exported.exists() { exported } else { own });
+  let flags = symbol_flags(c, target);
+  let is_type_only = is_type_only_declaration(&c.tree, node);
+  if c.tree.has_flag(node, NODE_JAVASCRIPT_FILE) && flags & SYMBOL_VALUE == 0 && !is_type_only {
+    report_type_in_javascript(c, node, symbol, target);
+    return;
+  }
+  check_conflict(c, node, symbol, flags);
+  if c.options.has_isolated_modules() && !is_type_only && !c.tree.has_flag(node, NODE_AMBIENT) {
+    check_isolated_alias(c, node, symbol, target, flags);
+  }
+}
+
+// Checks that the file does not declare the same name with the same meaning itself.
+fn check_conflict(c: &mut Checker, node: Node, symbol: Symbol, target_flags: i32) -> void {
+  let own = c.symbols.flags(symbol);
+  let is_value = own & (SYMBOL_VALUE | SYMBOL_EXPORT_VALUE) != 0;
+  let excluded = (if is_value { SYMBOL_VALUE } else { 0 }) | (if own & SYMBOL_TYPE != 0 { SYMBOL_TYPE } else { 0 }) | if own & SYMBOL_NAMESPACE != 0 { SYMBOL_NAMESPACE } else { 0 };
+  let is_export = c.tree.is(node, SyntaxKind::ExportSpecifier);
+  if target_flags & excluded != 0 {
+    let message = if is_export {
+      Message::Export_declaration_conflicts_with_exported_declaration_of_0
+    } else {
+      Message::Import_declaration_conflicts_with_local_declaration_of_0
+    };
+    let text = symbol_text(c, symbol);
+    error1(c, node, message, text);
+  } else if !is_export && is_value && c.isolated_modules && !is_in_type_only(&c.tree, node) {
+    let text = symbol_text(c, symbol);
+    let option = name_of_isolation(c);
+    error2(c, node, Message::Import_0_conflicts_with_local_value_so_must_be_declared_with_a_type_only_import_when_isolatedModules_is_enabled, text, option);
+  }
+}
+
+fn is_in_type_only(tree: &Tree, node: Node) -> bool {
+  let mut at = node;
+  while at.exists() {
+    if is_type_only_declaration(tree, at) {
+      return true;
+    }
+    at = tree.parent(at);
+  }
+  return false;
+}
+
+// JavaScript has no names for types.
+fn report_type_in_javascript(c: &mut Checker, node: Node, symbol: Symbol, target: Symbol) -> void {
+  let kind = c.tree.kind(node);
+  let is_specifier = kind == SyntaxKind::ImportSpecifier || kind == SyntaxKind::ExportSpecifier;
+  let name = if is_specifier { property_name_or_name(&c.tree, node) } else { c.tree.name(node) };
+  let place = if name.exists() { name } else { node };
+  if kind == SyntaxKind::ExportSpecifier {
+    let number = error(c, place, Message::Types_cannot_appear_in_export_declarations_in_JavaScript_files);
+    relate_automatic_export(c, number, node, c.tree.text(name), target);
+    return;
+  }
+  let word = if c.tree.is(place, SyntaxKind::Identifier) { c.tree.text(place) } else { c.symbols.name(symbol) };
+  let text = text_of(c, word);
+  let mut import_text = bytes_of("import(\"");
+  push_all(&mut import_text, &text_of_module_name(c, node));
+  push_all(&mut import_text, &bytes_of("\")"));
+  if kind == SyntaxKind::ImportSpecifier {
+    import_text.push(DOT as u8);
+    push_all(&mut import_text, &text);
+  }
+  error2(c, place, Message::X_0_is_a_type_and_cannot_be_imported_in_JavaScript_files_Use_1_in_a_JSDoc_type_annotation, text, import_text);
+}
+
+fn relate_automatic_export(c: &mut Checker, number: ErrorNumber, node: Node, name: Name, target: Symbol) -> void {
+  let module = c.nodes.symbol(c.files.get_ref(file_of(c, node)).root);
+  if !module.exists() || c.symbols.find(c.symbols.exports(module), name) != target {
+    return;
+  }
+  let declaration = declaration_of_kind(c, target, SyntaxKind::JSTypeAliasDeclaration);
+  if declaration.exists() {
+    let text = text_of(c, c.symbols.name(target));
+    relate1(c, number, declaration, Message::X_0_is_automatically_exported_here, text);
+  }
+}
+
+fn text_of_module_name(c: &Checker, node: Node) -> Vec<u8> {
+  let mut at = node;
+  while at.exists() {
+    let kind = c.tree.kind(at);
+    let is_import = kind == SyntaxKind::ImportDeclaration || kind == SyntaxKind::JSImportDeclaration || kind == SyntaxKind::ImportEqualsDeclaration;
+    if is_import || kind == SyntaxKind::VariableDeclaration {
+      break;
+    }
+    at = c.tree.parent(at);
+  }
+  let name = if at.exists() { string_with_mode(&c.tree, at) } else { Node::none() };
+  return if is_string_literal(c.tree.kind(name)) { c.names.bytes(c.tree.text(name)) } else { bytes_of("...") };
+}
+
+// When each file is compiled alone, the word `type` has to say which names have no value.
+fn check_isolated_alias(c: &mut Checker, node: Node, symbol: Symbol, target: Symbol, flags: i32) -> void {
+  let kind = c.tree.kind(node);
+  let alias = type_only_alias(c, symbol);
+  let is_type = flags & SYMBOL_VALUE == 0;
+  if is_type || alias.exists() {
+    if kind == SyntaxKind::ExportSpecifier {
+      report_exported_type(c, node, is_type, alias);
+    } else if kind == SyntaxKind::ImportClause || kind == SyntaxKind::ImportSpecifier || kind == SyntaxKind::ImportEqualsDeclaration {
+      report_imported_type(c, node, is_type, alias);
+    }
+  }
+  let is_commonjs = format_of_file(c, file_of(c, node)) == MODULE_COMMONJS;
+  let is_equals = kind == SyntaxKind::ImportEqualsDeclaration;
+  if c.options.verbatim_module_syntax && !is_equals && !c.tree.has_flag(node, NODE_JAVASCRIPT_FILE) && is_commonjs {
+    error(c, node, message_for_module_syntax(c, node));
+  } else if c.module_kind == MODULE_PRESERVE && !is_equals && kind != SyntaxKind::VariableDeclaration && kind != SyntaxKind::BindingElement && is_commonjs {
+    error(c, node, Message::ECMAScript_module_syntax_is_not_allowed_in_a_CommonJS_module_when_module_is_set_to_preserve);
+  }
+  if c.options.verbatim_module_syntax && flags & SYMBOL_CONST_ENUM != 0 {
+    let declaration = c.symbols.value_declaration(target);
+    if declaration.exists() && c.tree.has_flag(declaration, NODE_AMBIENT) {
+      let option = name_of_isolation(c);
+      error1(c, node, Message::Cannot_access_ambient_const_enums_when_0_is_enabled, option);
+    }
+  }
+}
+
+fn report_imported_type(c: &mut Checker, node: Node, is_type: bool, alias: Node) -> void {
+  let is_equals = c.tree.is(node, SyntaxKind::ImportEqualsDeclaration);
+  if c.options.verbatim_module_syntax {
+    let is_internal = is_equals && !c.tree.is(c.tree.module_reference(node), SyntaxKind::ExternalModuleReference);
+    let message = if is_internal {
+      Message::An_import_alias_cannot_resolve_to_a_type_or_type_only_declaration_when_verbatimModuleSyntax_is_enabled
+    } else if is_type {
+      Message::X_0_is_a_type_and_must_be_imported_using_a_type_only_import_when_verbatimModuleSyntax_is_enabled
+    } else {
+      Message::X_0_resolves_to_a_type_only_declaration_and_must_be_imported_using_a_type_only_import_when_verbatimModuleSyntax_is_enabled
+    };
+    let is_specifier = c.tree.is(node, SyntaxKind::ImportSpecifier);
+    let name = if is_specifier { property_name_or_name(&c.tree, node) } else { c.tree.name(node) };
+    let text = text_of(c, c.tree.text(name));
+    let number = error1(c, node, message, copy_bytes(&text));
+    if !is_type {
+      relate_type_only(c, number, alias, text);
+    }
+  }
+  if is_type && is_equals && has_modifier(&c.tree, node, MODIFIER_EXPORT) {
+    let option = name_of_isolation(c);
+    error1(c, node, Message::Cannot_use_export_import_on_a_type_or_type_only_namespace_when_0_is_enabled, option);
+  }
+}
+
+fn report_exported_type(c: &mut Checker, node: Node, is_type: bool, alias: Node) -> void {
+  let is_from_here = alias.exists() && file_of(c, alias) == file_of(c, node);
+  if is_from_here && !c.options.verbatim_module_syntax {
+    return;
+  }
+  let option = name_of_isolation(c);
+  if is_type {
+    error1(c, node, Message::Re_exporting_a_type_when_0_is_enabled_requires_using_export_type, option);
+    return;
+  }
+  let text = text_of(c, c.tree.text(property_name_or_name(&c.tree, node)));
+  let number = error2(c, node, Message::X_0_resolves_to_a_type_only_declaration_and_must_be_re_exported_using_a_type_only_re_export_when_1_is_enabled, copy_bytes(&text), option);
+  relate_type_only(c, number, alias, text);
+}

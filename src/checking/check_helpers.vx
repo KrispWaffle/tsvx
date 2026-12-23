@@ -1,0 +1,132 @@
+// Checks that the module `tslib` has the helper functions that the output takes from it.
+import std::vec;
+
+/// Checks the helper functions with these names, if the output of the code at `node` needs them and does
+/// not have its own.
+pub fn check_helpers(c: &mut Checker, node: Node, helpers: *const i8) -> void {
+  if !c.options.import_helpers || c.tree.has_flag(node, NODE_AMBIENT) {
+    return;
+  }
+  let file = file_of(c, node);
+  if !c.files.get_ref(file).is_module() {
+    return;
+  }
+  let module = module_of_helpers(c, node, file);
+  if !module.exists() {
+    return;
+  }
+  let words = bytes_of(helpers);
+  let space = bytes_of(" ");
+  let mut start = 0;
+  while start < words.len() {
+    let found = find_text(&words, &space, start);
+    let end = if found < 0 { words.len() } else { found };
+    check_helper(c, node, module, file, part_of(&words, start, end));
+    start = end + 1;
+  }
+}
+
+fn module_of_helpers(c: &mut Checker, node: Node, file: i32) -> Symbol {
+  let key = key1(CACHED_HELPER_MODULE, file);
+  if c.cache.has(key) {
+    return Symbol::at(c.cache.number(key));
+  }
+  let message = Message::This_syntax_requires_an_imported_helper_but_module_0_cannot_be_found;
+  let module = module_with_name(c, node, bytes_of("tslib"), message);
+  c.cache.put_number(key, module.index());
+  return module;
+}
+
+fn check_helper(c: &mut Checker, node: Node, module: Symbol, file: i32, word: Vec<u8>) -> void {
+  let name = c.names.intern_all(&word);
+  if !c.cache.is_first(key2(CHECKED_HELPER, file, name.index())) {
+    return;
+  }
+  let exports = exports_of_module(c, module);
+  let symbol = symbol_in(c, exports, name, SYMBOL_VALUE);
+  let library = bytes_of("tslib");
+  if !symbol.exists() {
+    error2(c, node, Message::This_syntax_requires_an_imported_helper_named_1_which_does_not_exist_in_0_Consider_upgrading_your_version_of_0, library, word);
+    return;
+  }
+  let count = if is_text(&word, "__classPrivateFieldGet") {
+    4
+  } else if is_text(&word, "__classPrivateFieldSet") {
+    5
+  } else {
+    0
+  };
+  if count > 0 && !has_signature_with(c, symbol, count) {
+    let mut number = Vec<u8>::new();
+    push_decimal(&mut number, count as u64, 1);
+    error3(c, node, Message::This_syntax_requires_an_imported_helper_named_1_with_2_parameters_which_is_not_compatible_with_the_one_in_0_Consider_upgrading_your_version_of_0, library, word, number);
+  }
+}
+
+// Older versions of the module have functions with fewer parameters.
+fn has_signature_with(c: &mut Checker, function: Symbol, count: i32) -> bool {
+  let signatures = signatures_of_symbol(c, function);
+  for signature in c.signature_lists.elements(signatures).iter() {
+    if parameter_count(c, *signature) >= count {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// Checks the helpers for a private name in a class, as in `a.#b`.
+pub fn check_private_name_helpers(c: &mut Checker, node: Node, helpers: *const i8) -> void {
+  if c.target < TARGET_NEXT || !c.options.defines_class_fields() {
+    check_helpers(c, node, helpers);
+  }
+}
+
+/// Checks the helpers for a class without a name that gets one from where it is: `let A = class {}`.
+pub fn check_class_name_helpers(c: &mut Checker, node: Node) -> void {
+  if !c.options.import_helpers || c.tree.name(node).exists() {
+    return;
+  }
+  let mut value = node;
+  while is_outer(c.tree.kind(c.tree.parent(value))) {
+    value = c.tree.parent(value);
+  }
+  let parent = c.tree.parent(value);
+  if !named_value(&c.tree, parent).exists() {
+    return;
+  }
+  let decorators = decorators_of(&c.tree, node);
+  let place = if !c.legacy_decorators && c.target < TARGET_NEXT && has_class_decorator(&c.tree, node, false) {
+    if decorators.is_empty() { node } else { decorators[0] }
+  } else {
+    first_changed_static_member(c, node)
+  };
+  if !place.exists() {
+    return;
+  }
+  check_helpers(c, place, "__setFunctionName");
+  let kind = c.tree.kind(parent);
+  let has_member_name = kind == SyntaxKind::PropertyAssignment || kind == SyntaxKind::PropertyDeclaration || kind == SyntaxKind::BindingElement;
+  if has_member_name && is_computed_name(&c.tree, c.tree.name(parent)) {
+    check_helpers(c, place, "__propKey");
+  }
+}
+
+/// The first static member of the class that the output has outside of the class, or none.
+pub fn first_changed_static_member(c: &Checker, class: Node) -> Node {
+  if c.target >= TARGET_NEXT {
+    return Node::none();
+  }
+  let has_decorators = !c.legacy_decorators && has_class_decorator(&c.tree, class, false);
+  for member in c.tree.items(c.tree.members(class)) {
+    if has_decorators && is_decorated_member(&c.tree, class, member, false) {
+      let decorators = decorators_of(&c.tree, class);
+      return if decorators.is_empty() { class } else { decorators[0] };
+    }
+    let is_block = c.tree.is(member, SyntaxKind::ClassStaticBlockDeclaration);
+    let has_value = c.tree.is(member, SyntaxKind::PropertyDeclaration) && c.tree.initializer(member).exists();
+    if is_block || is_static(&c.tree, member) && (is_private_member(&c.tree, member) || has_value && !c.emit_standard_class_fields) {
+      return member;
+    }
+  }
+  return Node::none();
+}

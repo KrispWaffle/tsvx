@@ -1,0 +1,252 @@
+// Checks decorators: that each can be where it is, and that it fits to what it decorates.
+import core::option;
+import std::vec;
+
+/// Checks the decorators of a class, a member or a parameter.
+pub fn check_decorators(c: &mut Checker, node: Node) -> void {
+  let decorators = decorators_of(&c.tree, node);
+  if decorators.is_empty() || !can_have_decorators(c.tree.kind(node)) || !can_be_decorated(&c.tree, node, c.legacy_decorators) {
+    return;
+  }
+  let first = decorators[0];
+  if c.legacy_decorators {
+    check_helpers(c, first, "__decorate");
+    if c.tree.is(node, SyntaxKind::Parameter) {
+      check_helpers(c, first, "__param");
+    }
+  } else if c.target < TARGET_NEXT {
+    check_helpers(c, first, "__esDecorate __runInitializers");
+    check_name_helpers(c, node, first);
+  }
+  if c.options.emit_decorator_metadata {
+    check_helpers(c, first, "__metadata");
+    check_types_in_metadata(c, node);
+  }
+  for decorator in decorators.iter() {
+    check_decorator(c, *decorator);
+  }
+}
+
+fn check_name_helpers(c: &mut Checker, node: Node, first: Node) -> void {
+  let kind = c.tree.kind(node);
+  if kind == SyntaxKind::ClassExpression {
+    return;
+  }
+  let name = c.tree.name(node);
+  if kind == SyntaxKind::ClassDeclaration {
+    if !name.exists() || first_changed_static_member(c, node).exists() {
+      check_helpers(c, first, "__setFunctionName");
+    }
+    return;
+  }
+  let has_function = is_method_or_accessor(kind) || has_modifier(&c.tree, node, MODIFIER_ACCESSOR);
+  if c.tree.is(name, SyntaxKind::PrivateIdentifier) && has_function {
+    check_helpers(c, first, "__setFunctionName");
+  }
+  if is_computed_name(&c.tree, name) {
+    check_helpers(c, first, "__propKey");
+  }
+}
+
+fn check_decorator(c: &mut Checker, node: Node) -> void {
+  let value = c.tree.expression(node);
+  check_decorator_grammar(c, value);
+  let signature = resolved_signature(c, node);
+  let result = return_type_of(c, signature);
+  if c.types.is(result, TYPE_ANY) {
+    return;
+  }
+  let wanted_signature = signature_of_decorator(c, node);
+  if !wanted_signature.exists() {
+    return;
+  }
+  let wanted = c.types.signature(wanted_signature).result;
+  if !wanted.exists() {
+    return;
+  }
+  let kind = c.tree.kind(c.tree.parent(node));
+  let returns_nothing = kind == SyntaxKind::Parameter || kind == SyntaxKind::PropertyDeclaration && c.legacy_decorators;
+  let message = if returns_nothing {
+    Message::Decorator_function_return_type_is_0_but_is_expected_to_be_void_or_any
+  } else {
+    Message::Decorator_function_return_type_0_is_not_assignable_to_type_1
+  };
+  check_assignable_with(c, result, wanted, value, message);
+}
+
+// A decorator without parentheses can only be a name with properties, and a call of it at the end.
+fn check_decorator_grammar(c: &mut Checker, value: Node) -> void {
+  if has_syntax_errors(c, value) || c.tree.is(value, SyntaxKind::ParenthesizedExpression) {
+    return;
+  }
+  let mut can_be_call = true;
+  let mut wrong = Node::none();
+  let mut at = value;
+  loop {
+    let kind = c.tree.kind(at);
+    if kind == SyntaxKind::ExpressionWithTypeArguments || kind == SyntaxKind::NonNullExpression {
+      at = c.tree.expression(at);
+      continue;
+    }
+    let is_call = kind == SyntaxKind::CallExpression;
+    if !is_call && kind != SyntaxKind::PropertyAccessExpression {
+      if kind != SyntaxKind::Identifier {
+        wrong = at;
+      }
+      break;
+    }
+    if is_call && !can_be_call {
+      wrong = at;
+    }
+    let question = c.tree.question_dot_token(at);
+    if question.exists() {
+      wrong = question;
+    }
+    can_be_call = false;
+    at = c.tree.expression(at);
+  }
+  if wrong.exists() {
+    let number = error(c, value, Message::Expression_must_be_enclosed_in_parentheses_to_be_used_as_a_decorator);
+    relate(c, number, wrong, Message::Invalid_syntax_in_decorator, Vec<Vec<u8>>::new());
+  }
+}
+
+// Types in the metadata of decorators.
+
+// The output uses the names of types of decorated members as values. When each file is compiled alone,
+// the compiler has to know from the file which of the imported names are only types.
+fn check_types_in_metadata(c: &mut Checker, node: Node) -> void {
+  if !c.options.has_isolated_modules() || c.module_kind < MODULE_ES2015 {
+    return;
+  }
+  let kind = c.tree.kind(node);
+  if kind == SyntaxKind::ClassDeclaration {
+    check_types_of_parameters(c, constructor_with_body(&c.tree, node));
+  } else if is_accessor(kind) {
+    let own = annotation_of_accessor(&c.tree, node);
+    let other_kind = if kind == SyntaxKind::GetAccessor { SyntaxKind::SetAccessor } else { SyntaxKind::GetAccessor };
+    let other = declaration_of_kind(c, symbol_of(c, node), other_kind);
+    check_type_in_metadata(c, if own.exists() || !other.exists() { own } else { annotation_of_accessor(&c.tree, other) });
+  } else if kind == SyntaxKind::MethodDeclaration {
+    check_types_of_parameters(c, node);
+    check_type_in_metadata(c, c.tree.type_node(node));
+  } else if kind == SyntaxKind::PropertyDeclaration {
+    check_type_in_metadata(c, c.tree.type_node(node));
+  } else if kind == SyntaxKind::Parameter {
+    let function = c.tree.parent(node);
+    check_types_of_parameters(c, function);
+    check_type_in_metadata(c, c.tree.type_node(function));
+  }
+}
+
+fn annotation_of_accessor(tree: &Tree, node: Node) -> Node {
+  if tree.is(node, SyntaxKind::GetAccessor) {
+    return tree.type_node(node);
+  }
+  let parameter = value_parameter_of_setter(tree, node);
+  return if parameter.exists() { tree.type_node(parameter) } else { Node::none() };
+}
+
+fn check_types_of_parameters(c: &mut Checker, function: Node) -> void {
+  if !function.exists() {
+    return;
+  }
+  for parameter in c.tree.nodes_of(c.tree.parameters(function)) {
+    let written = c.tree.type_node(parameter);
+    let is_rest = c.tree.dot_dot_dot_token(parameter).exists();
+    check_type_in_metadata(c, if is_rest { element_of_rest_type(&c.tree, written) } else { written });
+  }
+}
+
+// The type of each argument for a parameter `...a: T[]` or `...a: Array<T>`, or none.
+fn element_of_rest_type(tree: &Tree, written: Node) -> Node {
+  if tree.is(written, SyntaxKind::ArrayType) {
+    return tree.element_type(written);
+  }
+  let is_reference = tree.is(written, SyntaxKind::TypeReference) && tree.count(tree.type_arguments(written)) == 1;
+  return if is_reference { tree.first(tree.type_arguments(written)) } else { Node::none() };
+}
+
+fn check_type_in_metadata(c: &mut Checker, node: Node) -> void {
+  let name = name_in_metadata(c, node);
+  if !name.exists() || !is_entity_name(&c.tree, name) {
+    return;
+  }
+  let first = first_name(&c.tree, name);
+  let meaning = if c.tree.is(name, SyntaxKind::Identifier) { SYMBOL_TYPE } else { SYMBOL_NAMESPACE };
+  let word = c.tree.text(first);
+  let symbol = find_name(c, first, word, meaning | SYMBOL_ALIAS);
+  if !symbol.exists() || !c.symbols.has_flag(symbol, SYMBOL_ALIAS) || symbol_flags(c, symbol) & SYMBOL_VALUE != 0 {
+    return;
+  }
+  let nodes = c.symbols.all_declarations(symbol);
+  let mut import_node = Node::none();
+  for declaration in nodes.iter() {
+    if is_type_only_declaration(&c.tree, *declaration) {
+      return;
+    }
+    let kind = c.tree.kind(*declaration);
+    let is_import = kind == SyntaxKind::ImportSpecifier || kind == SyntaxKind::ImportClause || kind == SyntaxKind::NamespaceImport || kind == SyntaxKind::ImportEqualsDeclaration;
+    if is_import && !import_node.exists() {
+      import_node = *declaration;
+    }
+  }
+  let number = error(c, name, Message::A_type_referenced_in_a_decorated_signature_must_be_imported_with_import_type_or_a_namespace_import_when_isolatedModules_and_emitDecoratorMetadata_are_enabled);
+  if import_node.exists() {
+    relate1(c, number, import_node, Message::X_0_was_imported_here, text_of(c, word));
+  }
+}
+
+// The name that stands for the type in the metadata, or none when that is something else.
+fn name_in_metadata(c: &Checker, node: Node) -> Node {
+  return match c.tree.kind(node) {
+    SyntaxKind::IntersectionType => {
+      common_name_in_metadata(c, &c.tree.nodes_of(c.tree.types(node)))
+    },
+    SyntaxKind::UnionType => {
+      common_name_in_metadata(c, &c.tree.nodes_of(c.tree.types(node)))
+    },
+    SyntaxKind::ConditionalType => {
+      let mut parts = Vec<Node>::new();
+      parts.push(c.tree.true_type(node));
+      parts.push(c.tree.false_type(node));
+      common_name_in_metadata(c, &parts)
+    },
+    SyntaxKind::ParenthesizedType => {
+      name_in_metadata(c, c.tree.type_node(node))
+    },
+    SyntaxKind::NamedTupleMember => {
+      name_in_metadata(c, c.tree.type_node(node))
+    },
+    SyntaxKind::TypeReference => {
+      c.tree.type_name(node)
+    },
+    _ => {
+      Node::none()
+    }
+  };
+}
+
+fn common_name_in_metadata(c: &Checker, nodes: &Vec<Node>) -> Node {
+  let mut common = Node::none();
+  for node in nodes.iter() {
+    let kind = c.tree.kind(*node);
+    let is_null = kind == SyntaxKind::LiteralType && c.tree.is(c.tree.literal(*node), SyntaxKind::NullKeyword);
+    if kind == SyntaxKind::NeverKeyword || !c.strict_null_checks && (is_null || kind == SyntaxKind::UndefinedKeyword) {
+      continue;
+    }
+    let own = name_in_metadata(c, *node);
+    if !own.exists() {
+      return own;
+    }
+    if !common.exists() {
+      common = own;
+      continue;
+    }
+    let are_words = c.tree.is(common, SyntaxKind::Identifier) && c.tree.is(own, SyntaxKind::Identifier);
+    if !are_words || c.tree.text(common) != c.tree.text(own) {
+      return Node::none();
+    }
+  }
+  return common;
+}

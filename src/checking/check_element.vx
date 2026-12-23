@@ -1,0 +1,412 @@
+// Checks a whole file: each statement, and then what had to wait until the types around it are known.
+import std::vec;
+
+/// Checks everything in the file and adds what is wrong to the errors of `c`.
+pub fn check_file(c: &mut Checker, file: i32) -> void {
+  let root = c.files.get_ref(file).root;
+  check_file_grammar(c, root);
+  look_up_names_in_comments(c, file);
+  check_elements(c, c.tree.statements(root));
+  check_waiting(c, file);
+  if c.files.get_ref(file).is_module() {
+    check_module_exports(c, root);
+    note_names_to_check(c, root);
+  }
+  let is_declaration = c.files.get_ref(file).is_declaration;
+  if !is_declaration {
+    check_unused_renames(c);
+  }
+  check_names_of_helpers(c);
+  if !is_declaration {
+    check_unused_names(c, file);
+  }
+}
+
+/// Checks each of the statements, members or types.
+pub fn check_elements(c: &mut Checker, list: NodeList) -> void {
+  for node in c.tree.nodes_of(list) {
+    check_element(c, node);
+  }
+}
+
+/// Checks a statement, a member or a type, and what is in it.
+pub fn check_element(c: &mut Checker, node: Node) -> void {
+  if !node.exists() {
+    return;
+  }
+  let around = c.current_node;
+  let was_unreachable = c.is_in_unreachable;
+  c.current_node = node;
+  c.instantiation_count = 0;
+  if !was_unreachable && !c.program.settings.is_on(OPTION_ALLOW_UNREACHABLE_CODE) && is_unreachable(c, node) {
+    report_unreachable(c, node);
+    c.is_in_unreachable = true;
+  }
+  if !check_statement(c, node) && !check_member(c, node) {
+    check_type_node(c, node);
+  }
+  c.current_node = around;
+  c.is_in_unreachable = was_unreachable;
+}
+
+fn check_statement(c: &mut Checker, node: Node) -> bool {
+  match c.tree.kind(node) {
+    SyntaxKind::Block => {
+      check_block(c, node);
+    },
+    SyntaxKind::ModuleBlock => {
+      check_block(c, node);
+    },
+    SyntaxKind::VariableStatement => {
+      check_variable_statement(c, node);
+    },
+    SyntaxKind::ExpressionStatement => {
+      check_ambient_statement(c, node);
+      check_expression(c, c.tree.expression(node));
+    },
+    SyntaxKind::IfStatement => {
+      check_if(c, node);
+    },
+    SyntaxKind::DoStatement => {
+      check_do(c, node);
+    },
+    SyntaxKind::WhileStatement => {
+      check_while(c, node);
+    },
+    SyntaxKind::ForStatement => {
+      check_for(c, node);
+    },
+    SyntaxKind::ForInStatement => {
+      check_for_in(c, node);
+    },
+    SyntaxKind::ForOfStatement => {
+      check_for_of(c, node);
+    },
+    SyntaxKind::ContinueStatement => {
+      check_jump(c, node);
+    },
+    SyntaxKind::BreakStatement => {
+      check_jump(c, node);
+    },
+    SyntaxKind::ReturnStatement => {
+      check_return(c, node);
+    },
+    SyntaxKind::WithStatement => {
+      check_with(c, node);
+    },
+    SyntaxKind::SwitchStatement => {
+      check_switch(c, node);
+    },
+    SyntaxKind::LabeledStatement => {
+      check_labeled(c, node);
+    },
+    SyntaxKind::ThrowStatement => {
+      check_throw(c, node);
+    },
+    SyntaxKind::TryStatement => {
+      check_try(c, node);
+    },
+    SyntaxKind::EmptyStatement => {
+      check_ambient_statement(c, node);
+    },
+    SyntaxKind::DebuggerStatement => {
+      check_ambient_statement(c, node);
+    },
+    SyntaxKind::FunctionDeclaration => {
+      check_function_declaration(c, node);
+    },
+    SyntaxKind::ClassDeclaration => {
+      check_class_declaration(c, node);
+    },
+    SyntaxKind::InterfaceDeclaration => {
+      check_interface(c, node);
+    },
+    SyntaxKind::TypeAliasDeclaration => {
+      check_type_alias(c, node);
+    },
+    SyntaxKind::JSTypeAliasDeclaration => {
+      check_type_alias(c, node);
+    },
+    SyntaxKind::EnumDeclaration => {
+      check_enum(c, node);
+    },
+    SyntaxKind::ModuleDeclaration => {
+      check_module(c, node);
+    },
+    SyntaxKind::ImportDeclaration => {
+      check_import(c, node);
+    },
+    SyntaxKind::JSImportDeclaration => {
+      check_import(c, node);
+    },
+    SyntaxKind::ImportEqualsDeclaration => {
+      check_import_equals(c, node);
+    },
+    SyntaxKind::ExportDeclaration => {
+      check_export(c, node);
+    },
+    SyntaxKind::ExportAssignment => {
+      check_export_assignment(c, node);
+    },
+    SyntaxKind::MissingDeclaration => {
+      check_decorators(c, node);
+    },
+    _ => {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn check_member(c: &mut Checker, node: Node) -> bool {
+  match c.tree.kind(node) {
+    SyntaxKind::TypeParameter => {
+      check_type_parameter(c, node);
+    },
+    SyntaxKind::Parameter => {
+      check_parameter(c, node);
+    },
+    SyntaxKind::VariableDeclaration => {
+      check_variable_grammar(c, node);
+      check_variable(c, node);
+    },
+    SyntaxKind::BindingElement => {
+      check_binding_grammar(c, node);
+      check_variable(c, node);
+    },
+    SyntaxKind::PropertyDeclaration => {
+      check_property(c, node);
+    },
+    SyntaxKind::PropertySignature => {
+      check_property(c, node);
+    },
+    SyntaxKind::ConstructorType => {
+      check_signature(c, node);
+    },
+    SyntaxKind::FunctionType => {
+      check_signature(c, node);
+    },
+    SyntaxKind::CallSignature => {
+      check_signature(c, node);
+    },
+    SyntaxKind::ConstructSignature => {
+      check_signature(c, node);
+    },
+    SyntaxKind::IndexSignature => {
+      check_signature(c, node);
+    },
+    SyntaxKind::MethodDeclaration => {
+      check_method(c, node);
+    },
+    SyntaxKind::MethodSignature => {
+      check_method(c, node);
+    },
+    SyntaxKind::ClassStaticBlockDeclaration => {
+      check_static_block(c, node);
+    },
+    SyntaxKind::Constructor => {
+      check_constructor(c, node);
+    },
+    SyntaxKind::GetAccessor => {
+      check_accessor(c, node);
+    },
+    SyntaxKind::SetAccessor => {
+      check_accessor(c, node);
+    },
+    SyntaxKind::EnumMember => {
+      check_enum_member(c, node);
+    },
+    _ => {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn check_function_declaration(c: &mut Checker, node: Node) -> void {
+  check_whole_function(c, node);
+  check_generator_grammar(c, node);
+  check_name_collisions(c, node, c.tree.name(node));
+}
+
+// What waits until the statements of the file are checked.
+
+/// Checks the inside of `node` when all statements of the file are checked.
+pub fn check_later(c: &mut Checker, node: Node) -> void {
+  if c.cache.is_first(key1(CHECKED_LATER, node.index())) {
+    let file = file_of(c, node);
+    c.waiting[file].push(node);
+  }
+}
+
+/// Reports later which of the names that `node` declares are not used.
+pub fn note_names_to_check(c: &mut Checker, node: Node) -> void {
+  let file = file_of(c, node);
+  c.names_to_check[file].push(node);
+}
+
+fn check_waiting(c: &mut Checker, file: i32) -> void {
+  let mut i = 0;
+  // The nodes that are checked here can add more of them.
+  while i < c.waiting[file].len() {
+    let node = c.waiting[file][i];
+    let around = c.current_node;
+    c.current_node = node;
+    c.instantiation_count = 0;
+    check_inside(c, node);
+    c.current_node = around;
+    i += 1;
+  }
+}
+
+fn check_inside(c: &mut Checker, node: Node) -> void {
+  match c.tree.kind(node) {
+    SyntaxKind::FunctionExpression => {
+      check_function_body(c, node);
+    },
+    SyntaxKind::ArrowFunction => {
+      check_function_body(c, node);
+    },
+    SyntaxKind::MethodDeclaration => {
+      check_function_body(c, node);
+    },
+    SyntaxKind::GetAccessor => {
+      check_accessor(c, node);
+    },
+    SyntaxKind::SetAccessor => {
+      check_accessor(c, node);
+    },
+    SyntaxKind::ClassExpression => {
+      check_class_members(c, node);
+    },
+    SyntaxKind::TypeParameter => {
+      check_variance_words(c, node);
+    },
+    SyntaxKind::JsxSelfClosingElement => {
+      check_jsx_inside(c, node);
+    },
+    SyntaxKind::JsxElement => {
+      check_jsx_inside(c, node);
+    },
+    SyntaxKind::TypeAssertionExpression => {
+      check_asserted_value(c, node);
+    },
+    SyntaxKind::AsExpression => {
+      check_asserted_value(c, node);
+    },
+    SyntaxKind::VoidExpression => {
+      check_expression(c, c.tree.expression(node));
+    },
+    SyntaxKind::ObjectLiteralExpression => {
+    },
+    _ => {
+      resolve_untyped(c, node);
+    }
+  }
+}
+
+// Code that never runs.
+
+fn is_unreachable(c: &mut Checker, node: Node) -> bool {
+  if !can_run(&c.tree, node) {
+    return false;
+  }
+  if c.tree.has_flag(node, NODE_UNREACHABLE) {
+    let kind = c.tree.kind(node);
+    if kind == SyntaxKind::EnumDeclaration {
+      return !is_const_enum(&c.tree, node) || c.options.keeps_const_enums();
+    }
+    return kind != SyntaxKind::ModuleDeclaration || has_output(c, node);
+  }
+  let flow = c.nodes.flow(node);
+  return flow.exists() && !is_reachable(c, flow);
+}
+
+// Reports all statements from `node` on that never run at once.
+fn report_unreachable(c: &mut Checker, node: Node) -> void {
+  if !c.cache.is_first(key1(CHECKED_UNREACHABLE, node.index())) {
+    return;
+  }
+  let parent = c.tree.parent(node);
+  let mut last = node;
+  let mut is_after = false;
+  for statement in c.tree.nodes_of(statements_of(&c.tree, parent)) {
+    if statement == node {
+      is_after = true;
+    } else if is_after {
+      if !is_unreachable(c, statement) {
+        break;
+      }
+      c.cache.is_first(key1(CHECKED_UNREACHABLE, statement.index()));
+      last = statement;
+    }
+  }
+  if c.program.settings.is_off(OPTION_ALLOW_UNREACHABLE_CODE) {
+    let text = &c.program.files.get_ref(file_of(c, node)).text;
+    let start = skip_trivia(text, c.tree.start(node));
+    let end = c.tree.end(last);
+    let none = Vec<Vec<u8>>::new();
+    add_error(c, message_in(c, node, start, end, Message::Unreachable_code_detected, none));
+  }
+}
+
+// The statements that the node holds itself.
+fn statements_of(tree: &Tree, node: Node) -> NodeList {
+  let kind = tree.kind(node);
+  let has_statements = kind == SyntaxKind::Block || kind == SyntaxKind::ModuleBlock || kind == SyntaxKind::SourceFile || kind == SyntaxKind::CaseClause || kind == SyntaxKind::DefaultClause;
+  return if has_statements { tree.statements(node) } else { NodeList::none() };
+}
+
+// Names in comments.
+
+/// The JSDoc comments about the node that the parser has read.
+pub fn comments_about(c: &Checker, node: Node) -> Vec<Node> {
+  let mut found = Vec<Node>::new();
+  for about in c.files.get_ref(file_of(c, node)).comments.iter() {
+    if about.node == node {
+      found.push(about.comment);
+    }
+  }
+  return found;
+}
+
+// Marks what `{@link a.b}` in comments about statements and members names as used.
+fn look_up_names_in_comments(c: &mut Checker, file: i32) -> void {
+  let count = c.files.get_ref(file).comments.len();
+  for i in 0..count {
+    let about = c.files.get_ref(file).comments[i];
+    let node = about.node;
+    if !can_have_links(&c.tree, node) {
+      continue;
+    }
+    let comment = about.comment;
+    look_up_links(c, node, c.tree.comment(comment));
+    for tag in c.tree.nodes_of(c.tree.tags(comment)) {
+      look_up_links(c, node, c.tree.comment(tag));
+    }
+  }
+}
+
+// Whether the node is one that `check_element` gets.
+fn can_have_links(tree: &Tree, node: Node) -> bool {
+  let kind = tree.kind(node);
+  let is_value = kind == SyntaxKind::PropertyAssignment || kind == SyntaxKind::ShorthandPropertyAssignment || kind == SyntaxKind::EndOfFile;
+  return !is_value && !is_expression_node(tree, node) && !tree.is(tree.parent(node), SyntaxKind::ObjectLiteralExpression);
+}
+
+fn look_up_links(c: &mut Checker, about: Node, list: NodeList) -> void {
+  let place = if is_function_like(c.tree.kind(about)) { about } else { Node::none() };
+  for part in c.tree.nodes_of(list) {
+    let kind = c.tree.kind(part);
+    if kind != SyntaxKind::JSDocLink && kind != SyntaxKind::JSDocLinkCode && kind != SyntaxKind::JSDocLinkPlain {
+      continue;
+    }
+    let mut name = c.tree.name(part);
+    while name.exists() && is_entity_name(&c.tree, name) {
+      if look_up_entity(c, name, SYMBOL_TYPE | SYMBOL_NAMESPACE | SYMBOL_VALUE, true, place).exists() {
+        break;
+      }
+      name = if c.tree.is(name, SyntaxKind::QualifiedName) { c.tree.left(name) } else { Node::none() };
+    }
+  }
+}
