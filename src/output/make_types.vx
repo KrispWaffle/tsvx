@@ -1,0 +1,281 @@
+// Makes nodes for types. Everything here takes the draft that the node goes into. Lists and nodes that
+// can be left out are none then.
+import std::vec;
+import tsvx::output::draft;
+import tsvx::output::make;
+import tsvx::output::print_flags;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::tree;
+
+/// A type that is one keyword, such as `string`.
+pub fn new_keyword(d: &mut Draft, kind: SyntaxKind) -> Node {
+  return d.add(kind);
+}
+
+/// `name<arguments>`
+pub fn new_reference(d: &mut Draft, name: Node, arguments: NodeList) -> Node {
+  let node = d.add(SyntaxKind::TypeReference);
+  d.tree.attach(node, Field::TypeName, name);
+  d.tree.attach_list(node, Field::TypeArguments, arguments);
+  return node;
+}
+
+/// A type with a name that is only for messages, such as `...`.
+pub fn new_reference_of(d: &mut Draft, text: &Vec<u8>) -> Node {
+  let name = new_name_of_text(d, text);
+  return new_reference(d, name, NodeList::none());
+}
+
+/// An identifier with this text, which can have characters outside ASCII.
+pub fn new_name_of_text(d: &mut Draft, text: &Vec<u8>) -> Node {
+  let name = d.names.intern_all(text);
+  let node = new_identifier(d, name);
+  d.add_print_flags(node, KEEP_NON_ASCII);
+  return node;
+}
+
+/// `typeof name<arguments>`
+pub fn new_type_query(d: &mut Draft, name: Node, arguments: NodeList) -> Node {
+  let node = d.add(SyntaxKind::TypeQuery);
+  d.tree.attach(node, Field::ExprName, name);
+  d.tree.attach_list(node, Field::TypeArguments, arguments);
+  return node;
+}
+
+/// `left.right`
+pub fn new_qualified_name(d: &mut Draft, left: Node, right: Node) -> Node {
+  let node = d.add(SyntaxKind::QualifiedName);
+  d.tree.attach(node, Field::Left, left);
+  d.tree.attach(node, Field::Right, right);
+  return node;
+}
+
+/// A literal as a type.
+pub fn new_literal_type(d: &mut Draft, literal: Node) -> Node {
+  let node = d.add(SyntaxKind::LiteralType);
+  d.tree.attach(node, Field::Literal, literal);
+  return node;
+}
+
+/// `"text"` as a type.
+pub fn new_string_type(d: &mut Draft, text: &Vec<u8>) -> Node {
+  let literal = new_text_literal(d, SyntaxKind::StringLiteral, text);
+  return new_literal_type(d, literal);
+}
+
+/// A literal, or a part of a template, with this text.
+pub fn new_text_literal(d: &mut Draft, kind: SyntaxKind, text: &Vec<u8>) -> Node {
+  let node = d.add(kind);
+  let name = d.names.intern_all(text);
+  d.tree.set_text(node, name);
+  return node;
+}
+
+/// `object[index]`
+pub fn new_indexed_type(d: &mut Draft, object: Node, index: Node) -> Node {
+  let node = d.add(SyntaxKind::IndexedAccessType);
+  d.tree.attach(node, Field::ObjectType, object);
+  d.tree.attach(node, Field::IndexType, index);
+  return node;
+}
+
+/// `keyof T`, `unique symbol` or `readonly T[]`.
+pub fn new_type_operator(d: &mut Draft, operator: SyntaxKind, operand: Node) -> Node {
+  let node = d.add(SyntaxKind::TypeOperator);
+  d.tree.set_token(node, operator);
+  d.tree.attach(node, Field::Type, operand);
+  return node;
+}
+
+/// A type with one other type in it: `(T)`, `T?` or `...T`.
+pub fn new_type_around(d: &mut Draft, kind: SyntaxKind, inner: Node) -> Node {
+  let node = d.add(kind);
+  d.tree.attach(node, Field::Type, inner);
+  return node;
+}
+
+/// `element[]`
+pub fn new_array_type(d: &mut Draft, element: Node) -> Node {
+  let node = d.add(SyntaxKind::ArrayType);
+  d.tree.attach(node, Field::ElementType, element);
+  return node;
+}
+
+/// `[elements]`
+pub fn new_tuple_type(d: &mut Draft, elements: NodeList) -> Node {
+  let node = d.add(SyntaxKind::TupleType);
+  d.tree.attach_list(node, Field::Elements, elements);
+  d.add_print_flags(node, PRINT_ON_ONE_LINE);
+  return node;
+}
+
+/// `...name?: element`
+pub fn new_tuple_member(
+  d: &mut Draft,
+  is_rest: bool,
+  name: Node,
+  is_optional: bool,
+  element: Node
+) -> Node {
+  let node = d.add(SyntaxKind::NamedTupleMember);
+  let dots = new_token_if(d, is_rest, SyntaxKind::DotDotDotToken);
+  let question = new_token_if(d, is_optional, SyntaxKind::QuestionToken);
+  d.tree.attach(node, Field::DotDotDotToken, dots);
+  d.tree.attach(node, Field::Name, name);
+  d.tree.attach(node, Field::QuestionToken, question);
+  d.tree.attach(node, Field::Type, element);
+  return node;
+}
+
+/// The token if the condition holds, or none.
+pub fn new_token_if(d: &mut Draft, condition: bool, kind: SyntaxKind) -> Node {
+  return if condition { d.add(kind) } else { Node::none() };
+}
+
+/// A union or intersection.
+pub fn new_combined_type(d: &mut Draft, kind: SyntaxKind, types: NodeList) -> Node {
+  let node = d.add(kind);
+  d.tree.attach_list(node, Field::Types, types);
+  return node;
+}
+
+/// `check extends extended ? when_true : when_false`
+pub fn new_conditional_type(
+  d: &mut Draft,
+  check: Node,
+  extended: Node,
+  when_true: Node,
+  when_false: Node
+) -> Node {
+  let node = d.add(SyntaxKind::ConditionalType);
+  d.tree.attach(node, Field::CheckType, check);
+  d.tree.attach(node, Field::ExtendsType, extended);
+  d.tree.attach(node, Field::TrueType, when_true);
+  d.tree.attach(node, Field::FalseType, when_false);
+  return node;
+}
+
+/// `infer T`
+pub fn new_infer_type(d: &mut Draft, parameter: Node) -> Node {
+  let node = d.add(SyntaxKind::InferType);
+  d.tree.attach(node, Field::TypeParameter, parameter);
+  return node;
+}
+
+/// `name extends constraint = default_type`
+pub fn new_type_parameter(
+  d: &mut Draft,
+  modifiers: NodeList,
+  name: Node,
+  constraint: Node,
+  default_type: Node
+) -> Node {
+  let node = d.add(SyntaxKind::TypeParameter);
+  d.tree.attach_list(node, Field::Modifiers, modifiers);
+  d.tree.attach(node, Field::Name, name);
+  d.tree.attach(node, Field::Constraint, constraint);
+  d.tree.attach(node, Field::DefaultType, default_type);
+  return node;
+}
+
+/// `{ members }`
+pub fn new_type_literal(d: &mut Draft, members: NodeList) -> Node {
+  let node = d.add(SyntaxKind::TypeLiteral);
+  d.tree.attach_list(node, Field::Members, members);
+  d.add_print_flags(node, PRINT_ON_ONE_LINE);
+  return node;
+}
+
+/// `readonly name?: type_node`
+pub fn new_property_signature(
+  d: &mut Draft,
+  is_readonly: bool,
+  name: Node,
+  is_optional: bool,
+  type_node: Node
+) -> Node {
+  let node = d.add(SyntaxKind::PropertySignature);
+  let modifiers = new_readonly_if(d, is_readonly);
+  let question = new_token_if(d, is_optional, SyntaxKind::QuestionToken);
+  d.tree.attach_list(node, Field::Modifiers, modifiers);
+  d.tree.attach(node, Field::Name, name);
+  d.tree.attach(node, Field::PostfixToken, question);
+  d.tree.attach(node, Field::Type, type_node);
+  return node;
+}
+
+fn new_readonly_if(d: &mut Draft, condition: bool) -> NodeList {
+  if !condition {
+    return NodeList::none();
+  }
+  let word = d.add(SyntaxKind::ReadonlyKeyword);
+  return d.add_list(&one(word));
+}
+
+/// `readonly [name: key]: value`
+pub fn new_index_signature(
+  d: &mut Draft,
+  is_readonly: bool,
+  name: Node,
+  key: Node,
+  value: Node
+) -> Node {
+  let parameter = new_parameter(d, NodeList::none(), false, name, false, key);
+  let parameters = d.add_list(&one(parameter));
+  let modifiers = new_readonly_if(d, is_readonly);
+  let node = d.add(SyntaxKind::IndexSignature);
+  d.tree.attach_list(node, Field::Modifiers, modifiers);
+  d.tree.attach_list(node, Field::Parameters, parameters);
+  d.tree.attach(node, Field::Type, value);
+  return node;
+}
+
+/// `modifiers ...name?: type_node`
+pub fn new_parameter(
+  d: &mut Draft,
+  modifiers: NodeList,
+  is_rest: bool,
+  name: Node,
+  is_optional: bool,
+  type_node: Node
+) -> Node {
+  let node = d.add(SyntaxKind::Parameter);
+  let dots = new_token_if(d, is_rest, SyntaxKind::DotDotDotToken);
+  let question = new_token_if(d, is_optional, SyntaxKind::QuestionToken);
+  d.tree.attach_list(node, Field::Modifiers, modifiers);
+  d.tree.attach(node, Field::DotDotDotToken, dots);
+  d.tree.attach(node, Field::Name, name);
+  d.tree.attach(node, Field::QuestionToken, question);
+  d.tree.attach(node, Field::Type, type_node);
+  return node;
+}
+
+/// `asserts name is type_node`
+pub fn new_type_predicate(d: &mut Draft, is_assertion: bool, name: Node, type_node: Node) -> Node {
+  let node = d.add(SyntaxKind::TypePredicate);
+  let asserts = new_token_if(d, is_assertion, SyntaxKind::AssertsKeyword);
+  d.tree.attach(node, Field::AssertsModifier, asserts);
+  d.tree.attach(node, Field::ParameterName, name);
+  d.tree.attach(node, Field::Type, type_node);
+  return node;
+}
+
+/// `import("specifier").name<arguments>`, with `typeof` before it for a value.
+pub fn new_import_type(
+  d: &mut Draft,
+  is_value: bool,
+  specifier: &Vec<u8>,
+  name: Node,
+  arguments: NodeList
+) -> Node {
+  let argument = new_string_type(d, specifier);
+  let node = d.add(SyntaxKind::ImportType);
+  if is_value {
+    d.tree.set_details(node, IMPORT_TYPEOF);
+  }
+  d.tree.attach(node, Field::Argument, argument);
+  d.tree.attach(node, Field::Qualifier, name);
+  d.tree.attach_list(node, Field::TypeArguments, arguments);
+  return node;
+}

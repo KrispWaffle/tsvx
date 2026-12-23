@@ -1,0 +1,564 @@
+// Makes the nodes that name a symbol: `a.b.C<D>` as a type, `a.b["c"]` as an expression.
+import core::convert;
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::accessible;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::compare_types;
+import tsvx::checking::late_members;
+import tsvx::checking::merge_symbols;
+import tsvx::checking::module_exports;
+import tsvx::checking::module_formats;
+import tsvx::checking::properties;
+import tsvx::checking::resolve_alias;
+import tsvx::checking::type_writer;
+import tsvx::output::literal_text;
+import tsvx::output::make;
+import tsvx::output::make_types;
+import tsvx::output::print_flags;
+import tsvx::syntax::declarations;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::known_names;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::numbered;
+import tsvx::syntax::token_flags;
+import tsvx::syntax::tree;
+import tsvx::text::bytes;
+import tsvx::text::characters;
+import tsvx::text::names;
+import tsvx::text::number;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+
+// Which names lead to a symbol.
+
+/// The symbols whose names together name `symbol`, the outermost first. `takes_module` says that the first can
+/// be a module without a name in the code.
+pub fn chain_of_symbol(
+  c: &mut Checker,
+  w: &TypeWriter,
+  symbol: Symbol,
+  meaning: i32,
+  takes_module: bool
+) -> Vec<Symbol> {
+  let is_parameter = c.symbols.has_flag(symbol, SYMBOL_TYPE_PARAMETER);
+  let is_alone = w.has_flag(WRITE_ONLY_OWN_NAME) || !w.place.exists() && !w.has_flag(WRITE_FULL_NAMES);
+  if is_parameter || is_alone {
+    let mut chain = Vec<Symbol>::new();
+    chain.push(symbol);
+    return chain;
+  }
+  return full_chain(c, w, symbol, meaning, true, takes_module);
+}
+
+/// The chain that code at the place can use. If there is none, it starts with something that the symbol is in.
+/// It is only empty if `is_whole` is false: then the caller goes on with another container.
+fn full_chain(
+  c: &mut Checker,
+  w: &TypeWriter,
+  symbol: Symbol,
+  meaning: i32,
+  is_whole: bool,
+  takes_module: bool
+) -> Vec<Symbol> {
+  let mut chain = accessible_chain(c, symbol, w.place, meaning, false);
+  let before = if chain.len() > 1 { meaning_before_dot(meaning) } else { meaning };
+  if chain.is_empty() || needs_qualification(c, chain[0], w.place, before) {
+    let first = if chain.is_empty() { symbol } else { chain[0] };
+    let mut containers = containers_of_symbol(c, first, w.place, meaning);
+    sort_containers(c, &mut containers);
+    for i in 0..containers.len() {
+      let start = full_chain(c, w, containers[i], meaning_before_dot(meaning), false, takes_module);
+      if start.is_empty() {
+        continue;
+      }
+      chain = joined_chain(c, containers[i], start, chain, symbol);
+      break;
+    }
+  }
+  if !chain.is_empty() {
+    return chain;
+  }
+  let has_no_name = c.symbols.has_flag(symbol, SYMBOL_TYPE_LITERAL | SYMBOL_OBJECT_LITERAL);
+  let is_unwanted = has_no_name || !takes_module && is_named_module(c, symbol);
+  if is_whole || !is_unwanted {
+    chain.push(symbol);
+  }
+  return chain;
+}
+
+/// The chain for a container, and after it the one for the symbol in it.
+fn joined_chain(
+  c: &mut Checker,
+  container: Symbol,
+  start: Vec<Symbol>,
+  chain: Vec<Symbol>,
+  symbol: Symbol
+) -> Vec<Symbol> {
+  let assigned = own_export(c, container, NAME_EXPORT_EQUALS);
+  if assigned.exists() && is_same_reference(c, assigned, symbol) {
+    return start;
+  }
+  let mut joined = start;
+  if chain.is_empty() {
+    let alias = alias_in_container(c, container, symbol);
+    joined.push(if alias.exists() { alias } else { symbol });
+    return joined;
+  }
+  for i in 0..chain.len() {
+    joined.push(chain[i]);
+  }
+  return joined;
+}
+
+/// Puts the containers in order: modules with the shortest names first, others by their declarations.
+fn sort_containers(c: &Checker, containers: &mut Vec<Symbol>) -> void {
+  for i in 1..containers.len() {
+    let mut at = i;
+    while at > 0 && compare_containers(c, containers[at - 1], containers[at]) > 0 {
+      containers.swap(at - 1, at);
+      at -= 1;
+    }
+  }
+}
+
+fn compare_containers(c: &Checker, a: Symbol, b: Symbol) -> i32 {
+  if is_named_module(c, a) && is_named_module(c, b) {
+    let first = module_specifier_of(c, a);
+    let second = module_specifier_of(c, b);
+    let is_relative = starts_with_code(&second, DOT);
+    if starts_with_code(&first, DOT) == is_relative {
+      return count_code(&first, SLASH) - count_code(&second, SLASH);
+    }
+    return if is_relative { -1 } else { 1 };
+  }
+  return compare_symbols(c, a, b);
+}
+
+fn starts_with_code(text: &Vec<u8>, code: i32) -> bool {
+  return !text.is_empty() && i32::from(text[0]) == code;
+}
+
+fn count_code(text: &Vec<u8>, code: i32) -> i32 {
+  let mut count = 0;
+  for i in 0..text.len() {
+    if i32::from(text[i]) == code {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+/// The name of a module in `import("..")`: what `declare module` calls it, or the name of its file.
+pub fn module_specifier_of(c: &Checker, module: Symbol) -> Vec<u8> {
+  if !file_of_module(c, module).exists() {
+    for node in c.symbols.declarations(module) {
+      if c.tree.is(node, SyntaxKind::ModuleDeclaration) && c.tree.is(c.tree.name(node), SyntaxKind::StringLiteral) {
+        return c.names.bytes(c.tree.text(c.tree.name(node)));
+      }
+    }
+  }
+  let name = c.names.bytes(c.symbols.name(module));
+  let is_quoted = starts_with_code(&name, DOUBLE_QUOTE) && name.len() > 1;
+  return if is_quoted { part_of(&name, 1, name.len() - 1) } else { name };
+}
+
+// The text of a name.
+
+/// The name of a symbol for people to read: as it is written in its declaration, with the quotes if it is a
+/// string. It is not what can be written after a dot.
+pub fn name_as_written(c: &mut Checker, w: &TypeWriter, symbol: Symbol) -> Vec<u8> {
+  let nodes = c.symbols.all_declarations(symbol);
+  if c.symbols.name(symbol).is(NAME_DEFAULT) && !w.has_flag(WRITE_HIDDEN_ALIASES) {
+    let is_far = nodes.is_empty() || w.place.exists() && scope_of_default(c, nodes[0]) != scope_of_default(c, w.place);
+    if !w.has_flag(WRITING_FIRST_NAME) || is_far {
+      return bytes_of("default");
+    }
+  }
+  for i in 0..nodes.len() {
+    let name = name_of_declaration(&c.tree, nodes[i]);
+    if name.exists() {
+      let is_computed = c.tree.is(name, SyntaxKind::ComputedPropertyName) && made_flags(c, symbol) & MADE_LATE == 0;
+      if is_computed && c.types.is(c.values.get(symbol).name, TYPE_STRING_OR_NUMBER_LITERAL) {
+        let text = name_from_type(c, w, symbol);
+        if !text.is_empty() {
+          return text;
+        }
+      }
+      return written_name(c, name);
+    }
+  }
+  if !nodes.is_empty() {
+    let parent = c.tree.parent(nodes[0]);
+    if c.tree.is(parent, SyntaxKind::VariableDeclaration) {
+      return written_name(c, c.tree.name(parent));
+    }
+    let kind = c.tree.kind(nodes[0]);
+    if kind == SyntaxKind::ClassExpression {
+      return bytes_of("(Anonymous class)");
+    }
+    if is_function_value(kind) {
+      return bytes_of("(Anonymous function)");
+    }
+  }
+  let text = name_from_type(c, w, symbol);
+  return if text.is_empty() { visible_name(c, c.symbols.name(symbol)) } else { text };
+}
+
+/// The file or module in which `default` has one meaning.
+fn scope_of_default(c: &Checker, node: Node) -> Node {
+  let mut at = node;
+  while at.exists() && !c.tree.is(at, SyntaxKind::SourceFile) && !is_ambient_module(&c.tree, at) {
+    at = c.tree.parent(at);
+  }
+  return at;
+}
+
+/// A name that the binder made up gets `__` instead of the mark that such names have.
+pub fn visible_name(c: &Checker, name: Name) -> Vec<u8> {
+  let text = c.names.bytes(name);
+  if text.is_empty() || i32::from(text[0]) != MADE_UP_NAME_MARK {
+    return text;
+  }
+  let mut visible = bytes_of("__");
+  push_range(&mut visible, &text, 1, text.len());
+  return visible;
+}
+
+/// The name of a property that has one because of the type of its name, or an empty text.
+fn name_from_type(c: &mut Checker, w: &TypeWriter, symbol: Symbol) -> Vec<u8> {
+  let nothing = Vec<u8>::new();
+  let t = c.values.get(symbol).name;
+  if !t.exists() {
+    return nothing;
+  }
+  if c.types.is(t, TYPE_STRING_OR_NUMBER_LITERAL) {
+    let text = text_of_literal_type(c, t);
+    if !is_identifier_text(&text) && !is_number_name(&text) {
+      return quoted_text(&text);
+    }
+    return if starts_with_code(&text, MINUS) && is_number_name(&text) { in_brackets(&text) } else { text };
+  }
+  if c.types.is(t, TYPE_UNIQUE_SYMBOL) {
+    return in_brackets(&name_as_written(c, w, c.types.symbol(t)));
+  }
+  return nothing;
+}
+
+fn in_brackets(text: &Vec<u8>) -> Vec<u8> {
+  let mut out = bytes_of("[");
+  push_all(&mut out, text);
+  out.push(CLOSE_BRACKET as u8);
+  return out;
+}
+
+/// The value of a string, number or bigint literal type, without quotes.
+pub fn text_of_literal_type(c: &Checker, t: Type) -> Vec<u8> {
+  let value = c.types.literal(t).value;
+  if c.types.is(t, TYPE_NUMBER_LITERAL) {
+    let mut text = Vec<u8>::new();
+    push_number(&mut text, value.number());
+    return text;
+  }
+  return c.names.bytes(value.name());
+}
+
+/// The text in double quotes, as code can have it.
+pub fn quoted_text(text: &Vec<u8>) -> Vec<u8> {
+  let mut out = bytes_of("\"");
+  push_escaped(&mut out, text, DOUBLE_QUOTE, true);
+  out.push(DOUBLE_QUOTE as u8);
+  return out;
+}
+
+// Names in types.
+
+/// `a.b.C<arguments>`, or `typeof a.b` if the meaning is `SYMBOL_VALUE`. The arguments can be none.
+pub fn symbol_to_type(
+  c: &mut Checker,
+  w: &mut TypeWriter,
+  symbol: Symbol,
+  meaning: i32,
+  arguments: NodeList
+) -> Node {
+  let chain = chain_of_symbol(c, w, symbol, meaning, !w.has_flag(WRITE_HIDDEN_ALIASES));
+  let is_value = meaning == SYMBOL_VALUE;
+  if is_named_module(c, chain[0]) {
+    return import_type(c, w, &chain, is_value, arguments);
+  }
+  let name = name_in_chain(c, w, &chain, chain.len() - 1, 0);
+  if w.draft.tree.is(name, SyntaxKind::IndexedAccessType) {
+    return name;
+  }
+  if is_value {
+    return new_type_query(&mut w.draft, name, arguments);
+  }
+  return new_reference(&mut w.draft, name, arguments);
+}
+
+/// `import("module").a.b<arguments>`
+fn import_type(
+  c: &mut Checker,
+  w: &mut TypeWriter,
+  chain: &Vec<Symbol>,
+  is_value: bool,
+  arguments: NodeList
+) -> Node {
+  let rest = if chain.len() > 1 {
+    name_in_chain(c, w, chain, chain.len() - 1, 1)
+  } else {
+    Node::none()
+  };
+  let specifier = module_specifier_of(c, chain[0]);
+  w.length += specifier.len() + 10;
+  if !w.draft.tree.is(rest, SyntaxKind::IndexedAccessType) {
+    return new_import_type(&mut w.draft, is_value, &specifier, rest, arguments);
+  }
+  // In `A["B"]["C"]`, the import goes before the innermost type.
+  let mut innermost = rest;
+  while w.draft.tree.is(w.draft.tree.object_type(innermost), SyntaxKind::IndexedAccessType) {
+    innermost = w.draft.tree.object_type(innermost);
+  }
+  let object = w.draft.tree.object_type(innermost);
+  let is_query = w.draft.tree.is(object, SyntaxKind::ParenthesizedType);
+  let name = if is_query {
+    w.draft.tree.expr_name(w.draft.tree.type_node(object))
+  } else {
+    w.draft.tree.type_name(object)
+  };
+  let root = new_import_type(&mut w.draft, is_value || is_query, &specifier, name, arguments);
+  w.draft.tree.attach(innermost, Field::ObjectType, root);
+  return rest;
+}
+
+/// The names of the chain from `first` to `last`, with dots between them. A name that cannot come after a dot
+/// makes it `A["b"]`.
+fn name_in_chain(
+  c: &mut Checker,
+  w: &mut TypeWriter,
+  chain: &Vec<Symbol>,
+  last: i32,
+  first: i32
+) -> Node {
+  let symbol = chain[last];
+  let parent = if last > 0 { chain[last - 1] } else { Symbol::none() };
+  let mut text = Vec<u8>::new();
+  if last == 0 {
+    w.flags |= WRITING_FIRST_NAME;
+    text = name_as_written(c, w, symbol);
+    w.flags &= !WRITING_FIRST_NAME;
+    w.length += text.len() + 1;
+  } else {
+    text = exported_name(c, parent, symbol);
+  }
+  let mut exported = copy_bytes(&text);
+  if text.is_empty() {
+    let name = first_name(c, symbol);
+    let is_computed = c.tree.is(name, SyntaxKind::ComputedPropertyName);
+    if is_computed && is_entity_name(&c.tree, c.tree.expression(name)) {
+      let left = name_in_chain(c, w, chain, last - 1, first);
+      if w.draft.tree.is(left, SyntaxKind::IndexedAccessType) {
+        return left;
+      }
+      let key = copied_name(c, w, c.tree.expression(name));
+      let object = query_in_parentheses(w, left);
+      let index = new_type_query(&mut w.draft, key, NodeList::none());
+      return new_indexed_type(&mut w.draft, object, index);
+    }
+    text = name_as_written(c, w, symbol);
+    exported = c.names.bytes(c.symbols.name(symbol));
+  }
+  w.length += text.len() + 1;
+  if parent.exists() && !w.has_flag(WRITE_NO_INDEXED_NAMES) && is_member_type(c, parent, symbol) {
+    let left = name_in_chain(c, w, chain, last - 1, first);
+    let is_indexed = w.draft.tree.is(left, SyntaxKind::IndexedAccessType);
+    let object = if is_indexed { left } else { new_reference(&mut w.draft, left, NodeList::none()) };
+    let index = new_string_type(&mut w.draft, &text);
+    return new_indexed_type(&mut w.draft, object, index);
+  }
+  if last <= first {
+    return new_name_of_text(&mut w.draft, &text);
+  }
+  let left = name_in_chain(c, w, chain, last - 1, first);
+  let is_indexed = w.draft.tree.is(left, SyntaxKind::IndexedAccessType);
+  if is_indexed || !is_identifier_text(&exported) {
+    let object = if is_indexed { left } else { query_in_parentheses(w, left) };
+    let index = new_string_type(&mut w.draft, &exported);
+    return new_indexed_type(&mut w.draft, object, index);
+  }
+  let right = new_name_of_text(&mut w.draft, &text);
+  return new_qualified_name(&mut w.draft, left, right);
+}
+
+/// `(typeof name)`
+fn query_in_parentheses(w: &mut TypeWriter, name: Node) -> Node {
+  let query = new_type_query(&mut w.draft, name, NodeList::none());
+  return new_type_around(&mut w.draft, SyntaxKind::ParenthesizedType, query);
+}
+
+fn first_name(c: &Checker, symbol: Symbol) -> Node {
+  for node in c.symbols.declarations(symbol) {
+    let name = name_of_declaration(&c.tree, node);
+    if name.exists() {
+      return name;
+    }
+  }
+  return Node::none();
+}
+
+/// Whether the symbol is a member of a class or interface, and not something that it exports.
+fn is_member_type(c: &mut Checker, parent: Symbol, symbol: Symbol) -> bool {
+  let members = members_of_symbol(c, parent);
+  let member = c.symbols.find(members, c.symbols.name(symbol));
+  return member.exists() && is_same_reference(c, member, symbol);
+}
+
+/// The name under which `parent` exports the symbol, or an empty text.
+fn exported_name(c: &mut Checker, parent: Symbol, symbol: Symbol) -> Vec<u8> {
+  let exports = exports_of_symbol(c, parent);
+  let own = c.symbols.name(symbol);
+  let quick = c.symbols.find(exports, own);
+  if quick.exists() && is_plain_export(c, own) && is_same_reference(c, quick, symbol) {
+    return c.names.bytes(own);
+  }
+  let mut best = Symbol::none();
+  let mut name = Name::empty();
+  let bindings = c.symbols.bindings(exports);
+  for i in 0..bindings.len() {
+    let exported = bindings[i].symbol;
+    if !is_plain_export(c, bindings[i].name) || !is_same_reference(c, exported, symbol) {
+      continue;
+    }
+    if !best.exists() || compare_symbols(c, exported, best) < 0 {
+      best = exported;
+      name = bindings[i].name;
+    }
+  }
+  return c.names.bytes(name);
+}
+
+fn is_plain_export(c: &Checker, name: Name) -> bool {
+  return !name.is(NAME_EXPORT_EQUALS) && !is_unique_name(c, name);
+}
+
+/// The dotted name of the program as a node of the draft.
+pub fn copied_name(c: &Checker, w: &mut TypeWriter, name: Node) -> Node {
+  if c.tree.is(name, SyntaxKind::Identifier) {
+    return new_name_of_text(&mut w.draft, &c.names.bytes(c.tree.text(name)));
+  }
+  if c.tree.is(name, SyntaxKind::QualifiedName) {
+    let left = copied_name(c, w, c.tree.left(name));
+    let right = copied_name(c, w, c.tree.right(name));
+    return new_qualified_name(&mut w.draft, left, right);
+  }
+  if c.tree.is(name, SyntaxKind::PropertyAccessExpression) {
+    let object = copied_name(c, w, c.tree.expression(name));
+    let member = copied_name(c, w, c.tree.name(name));
+    return new_access(&mut w.draft, object, member);
+  }
+  return new_name_of_text(&mut w.draft, &text_of_node(c, name));
+}
+
+/// `A.B` from the symbols that a symbol is in, whatever code can see.
+pub fn symbol_to_full_name(c: &Checker, w: &mut TypeWriter, symbol: Symbol) -> Node {
+  let own = new_name_of_text(&mut w.draft, &c.names.bytes(c.symbols.name(symbol)));
+  let parent = c.symbols.parent(symbol);
+  if !parent.exists() {
+    return own;
+  }
+  let left = symbol_to_full_name(c, w, parent);
+  return new_qualified_name(&mut w.draft, left, own);
+}
+
+// Names in expressions.
+
+/// `a.b["c"]`
+pub fn symbol_to_expression(
+  c: &mut Checker,
+  w: &mut TypeWriter,
+  symbol: Symbol,
+  meaning: i32
+) -> Node {
+  let chain = chain_of_symbol(c, w, symbol, meaning, false);
+  return expression_of_chain(c, w, &chain, chain.len() - 1);
+}
+
+fn expression_of_chain(
+  c: &mut Checker,
+  w: &mut TypeWriter,
+  chain: &Vec<Symbol>,
+  last: i32
+) -> Node {
+  let symbol = chain[last];
+  if last == 0 {
+    w.flags |= WRITING_FIRST_NAME;
+  }
+  let mut text = name_as_written(c, w, symbol);
+  if last == 0 {
+    w.flags &= !WRITING_FIRST_NAME;
+  }
+  let is_quoted = starts_with_code(&text, DOUBLE_QUOTE) || starts_with_code(&text, SINGLE_QUOTE);
+  if is_quoted && is_named_module(c, symbol) {
+    let specifier = module_specifier_of(c, symbol);
+    w.length += specifier.len() + 2;
+    return new_text_literal(&mut w.draft, SyntaxKind::StringLiteral, &specifier);
+  }
+  if last == 0 || can_come_after_dot(&text) {
+    let name = new_name_of_text(&mut w.draft, &text);
+    w.length += text.len() + 1;
+    if last == 0 {
+      return name;
+    }
+    let object = expression_of_chain(c, w, chain, last - 1);
+    let access = new_access(&mut w.draft, object, name);
+    w.draft.add_print_flags(access, PRINT_NOT_INDENTED);
+    return access;
+  }
+  if starts_with_code(&text, OPEN_BRACKET) {
+    text = part_of(&text, 1, text.len() - 1);
+  }
+  let first = if text.is_empty() { 0 } else { i32::from(text[0]) };
+  let mut key = Node::none();
+  if (first == DOUBLE_QUOTE || first == SINGLE_QUOTE) && !c.symbols.has_flag(symbol, SYMBOL_ENUM_MEMBER) {
+    let value = unquoted_text(&text);
+    w.length += value.len() + 2;
+    key = new_text_literal(&mut w.draft, SyntaxKind::StringLiteral, &value);
+    if first == SINGLE_QUOTE {
+      w.draft.tree.set_details(key, SINGLE_QUOTED);
+    }
+  } else if is_number_name(&text) {
+    w.length += text.len();
+    key = new_text_literal(&mut w.draft, SyntaxKind::NumericLiteral, &text);
+  } else {
+    w.length += text.len();
+    key = new_name_of_text(&mut w.draft, &text);
+  }
+  w.length += 2;
+  let object = expression_of_chain(c, w, chain, last - 1);
+  return new_element_access(&mut w.draft, object, key);
+}
+
+fn can_come_after_dot(text: &Vec<u8>) -> bool {
+  if starts_with_code(text, HASH) {
+    return is_identifier_text(&part_of(text, 1, text.len()));
+  }
+  return is_identifier_text(text);
+}
+
+/// The text between the quotes of a string. Escapes other than a backslash before a character stay.
+fn unquoted_text(text: &Vec<u8>) -> Vec<u8> {
+  let mut out = Vec<u8>::new();
+  let mut at = 1;
+  while at < text.len() - 1 {
+    if i32::from(text[at]) == BACKSLASH && at + 1 < text.len() - 1 {
+      at += 1;
+    }
+    out.push(text[at]);
+    at += 1;
+  }
+  return out;
+}

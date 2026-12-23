@@ -1,0 +1,853 @@
+// How code at some place can name a symbol: by its own name, by the name of an import, or as a member
+// of a module or namespace that the code can name.
+import core::convert;
+import core::marker;
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::compare_types;
+import tsvx::checking::declared_types;
+import tsvx::checking::import_attributes;
+import tsvx::checking::late_members;
+import tsvx::checking::later;
+import tsvx::checking::members;
+import tsvx::checking::merge_symbols;
+import tsvx::checking::module_exports;
+import tsvx::checking::module_formats;
+import tsvx::checking::module_names;
+import tsvx::checking::module_values;
+import tsvx::checking::properties;
+import tsvx::checking::resolve_alias;
+import tsvx::checking::symbol_types;
+import tsvx::syntax::assigned_members;
+import tsvx::syntax::declarations;
+import tsvx::syntax::kind;
+import tsvx::syntax::known_names;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::numbered;
+import tsvx::syntax::tree;
+import tsvx::text::characters;
+import tsvx::text::names;
+import tsvx::types::cache;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+
+/// A table of names that code can use without a dot.
+struct NameTable {
+  // Tells tables apart. The tables of the same thing have the same number.
+  id: i32,
+  scope: Scope,
+  // The only name in the table, for the own name of a class expression. None for other tables.
+  only: Symbol,
+  // Whether only the types in the table can be named, as for the type parameters among members.
+  has_only_types: bool,
+  // Whether it is for names of declarations, and not for members.
+  is_local: bool,
+  // The node that the table belongs to, or none for the names that all files see.
+  node: Node,
+}
+
+impl Copy for NameTable {}
+
+const LOCALS_TABLE : i32 = 0;
+const EXPORTS_TABLE : i32 = 1;
+const MEMBERS_TABLE : i32 = 2;
+const ALL_EXPORTS_TABLE : i32 = 3;
+const TABLE_KINDS : i32 = 4;
+/// The table with the names that all files see.
+const GLOBAL_TABLE : i32 = -1;
+
+/// What the search for a way to name a symbol goes by.
+struct ChainSearch {
+  place: Node,
+  // Whether only `import a = require("a")` counts as an import.
+  only_external: bool,
+  // The tables in which it is looking for a symbol right now: the symbol, then the table.
+  visiting: Vec<i32>,
+}
+
+/// The ways to write a name for `symbol` at `place`: `a.b.c` is the list of `a`, `b` and `c`. The list is
+/// empty if the code cannot name it. `meaning` has the `SYMBOL_..` flags of what the name must mean.
+pub fn accessible_chain(
+  c: &mut Checker,
+  symbol: Symbol,
+  place: Node,
+  meaning: i32,
+  only_external: bool
+) -> Vec<Symbol> {
+  let mut search = ChainSearch {
+    place: place,
+    only_external: only_external,
+    visiting: Vec<i32>::new()
+  };
+  return chain_of(c, &mut search, symbol, meaning);
+}
+
+/// Whether code at `place` can name the type `symbol`. No place means that everything can be named.
+pub fn is_type_accessible(c: &mut Checker, symbol: Symbol, place: Node) -> bool {
+  return is_accessible(c, symbol, place, SYMBOL_TYPE);
+}
+
+/// Whether code at `place` can name the value `symbol`.
+pub fn is_value_accessible(c: &mut Checker, symbol: Symbol, place: Node) -> bool {
+  return is_accessible(c, symbol, place, SYMBOL_VALUE);
+}
+
+fn is_accessible(c: &mut Checker, symbol: Symbol, place: Node, meaning: i32) -> bool {
+  if !symbol.exists() || !place.exists() {
+    return true;
+  }
+  let mut symbols = Vec<Symbol>::new();
+  symbols.push(symbol);
+  return is_any_accessible(c, &symbols, place, symbol, meaning);
+}
+
+fn is_any_accessible(
+  c: &mut Checker,
+  symbols: &Vec<Symbol>,
+  place: Node,
+  initial: Symbol,
+  meaning: i32
+) -> bool {
+  for i in 0..symbols.len() {
+    let symbol = symbols[i];
+    if !accessible_chain(c, symbol, place, meaning, false).is_empty() || is_named_module(c, symbol) {
+      return true;
+    }
+    let containers = containers_of_symbol(c, symbol, place, meaning);
+    let next = if initial == symbol { meaning_before_dot(meaning) } else { meaning };
+    if is_any_accessible(c, &containers, place, initial, next) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// What the name before a dot must mean when the whole name has this meaning.
+pub fn meaning_before_dot(meaning: i32) -> i32 {
+  return if meaning == SYMBOL_VALUE { SYMBOL_VALUE } else { SYMBOL_NAMESPACE };
+}
+
+/// Whether the symbol is a module that has the name of a file or of a package.
+pub fn is_named_module(c: &Checker, symbol: Symbol) -> bool {
+  for node in c.symbols.declarations(symbol) {
+    if is_named_module_node(c, node) {
+      return true;
+    }
+  }
+  return false;
+}
+
+fn is_named_module_node(c: &Checker, node: Node) -> bool {
+  let has_name = c.tree.is(node, SyntaxKind::ModuleDeclaration) && c.tree.is(c.tree.name(node), SyntaxKind::StringLiteral);
+  return has_name || is_module_file(c, node);
+}
+
+/// Whether the node is the root of a file with imports or exports.
+fn is_module_file(c: &Checker, node: Node) -> bool {
+  return c.tree.is(node, SyntaxKind::SourceFile) && c.files.get_ref(file_of(c, node)).is_module();
+}
+
+// The tables of names that code sees.
+
+/// All tables in which the code at `place` finds names, the nearest first.
+fn tables_in_sight(c: &mut Checker, place: Node) -> Vec<NameTable> {
+  let mut tables = Vec<NameTable>::new();
+  let mut at = place;
+  while at.exists() {
+    add_tables_of(c, at, &mut tables);
+    at = c.tree.parent(at);
+  }
+  tables.push(NameTable {
+    id: GLOBAL_TABLE,
+    scope: c.globals,
+    only: Symbol::none(),
+    has_only_types: false,
+    is_local: true,
+    node: Node::none()
+  });
+  return tables;
+}
+
+fn table_id(kind: i32, number: i32) -> i32 {
+  return number * TABLE_KINDS + kind;
+}
+
+fn add_tables_of(c: &mut Checker, node: Node, tables: &mut Vec<NameTable>) -> void {
+  let kind = c.tree.kind(node);
+  let is_file = kind == SyntaxKind::SourceFile;
+  if is_file && !is_module_file(c, node) {
+    return;
+  }
+  let locals = c.nodes.locals(node);
+  if locals.exists() {
+    tables.push(NameTable {
+      id: table_id(LOCALS_TABLE, node.index()),
+      scope: locals,
+      only: Symbol::none(),
+      has_only_types: false,
+      is_local: true,
+      node: node
+    });
+  }
+  if is_file || kind == SyntaxKind::ModuleDeclaration {
+    let module = symbol_of(c, node);
+    tables.push(NameTable {
+      id: table_id(EXPORTS_TABLE, module.index()),
+      scope: c.symbols.exports(module),
+      only: Symbol::none(),
+      has_only_types: false,
+      is_local: true,
+      node: node
+    });
+  }
+  if is_class(kind) || kind == SyntaxKind::InterfaceDeclaration {
+    let symbol = symbol_of(c, node);
+    let table = NameTable {
+      id: table_id(MEMBERS_TABLE, symbol.index()),
+      scope: c.symbols.members(symbol),
+      only: Symbol::none(),
+      has_only_types: true,
+      is_local: false,
+      node: node
+    };
+    if !is_empty_table(c, table) {
+      tables.push(table);
+    }
+    if kind == SyntaxKind::ClassExpression && c.tree.name(node).exists() {
+      tables.push(NameTable {
+        id: table_id(LOCALS_TABLE, node.index()),
+        scope: Scope::none(),
+        only: symbol,
+        has_only_types: false,
+        is_local: true,
+        node: node
+      });
+    }
+  }
+}
+
+fn is_empty_table(c: &Checker, table: NameTable) -> bool {
+  for binding in c.symbols.entries(table.scope) {
+    if is_type_member(c, binding.symbol) {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn is_type_member(c: &Checker, symbol: Symbol) -> bool {
+  return c.symbols.has_flag(symbol, SYMBOL_TYPE & !SYMBOL_ASSIGNMENT);
+}
+
+/// What the name stands for in the table, or none.
+fn find_in_table(c: &Checker, table: NameTable, name: Name) -> Symbol {
+  if table.only.exists() {
+    let own = c.tree.text(c.tree.name(table.node));
+    return if own == name { table.only } else { Symbol::none() };
+  }
+  let symbol = c.symbols.find(table.scope, name);
+  let counts = !table.has_only_types || symbol.exists() && is_type_member(c, symbol);
+  return if counts { symbol } else { Symbol::none() };
+}
+
+// The search for a chain of names.
+
+fn chain_of(c: &mut Checker, search: &mut ChainSearch, symbol: Symbol, meaning: i32) -> Vec<Symbol> {
+  let nothing = Vec<Symbol>::new();
+  if !symbol.exists() || is_only_member(c, symbol) {
+    return nothing;
+  }
+  let tables = tables_in_sight(c, search.place);
+  let external = i32::from(search.only_external);
+  let key = key4(CACHED_CHAIN, symbol, tables[0].node, meaning, external);
+  let known = SymbolList::of_number(c.cache.number(key));
+  if known.exists() {
+    return c.symbol_lists.elements(known);
+  }
+  let mut chain = nothing;
+  for i in 0..tables.len() {
+    chain = chain_in_table(c, search, symbol, meaning, tables[i], false);
+    if !chain.is_empty() {
+      break;
+    }
+  }
+  let list = c.symbol_lists.list(&chain);
+  c.cache.put_number(key, list.number());
+  return chain;
+}
+
+/// Whether the symbol is a field, method or accessor, which has a name only after a dot.
+fn is_only_member(c: &Checker, symbol: Symbol) -> bool {
+  let mut is_member = false;
+  for node in c.symbols.declarations(symbol) {
+    let kind = c.tree.kind(node);
+    if kind != SyntaxKind::PropertyDeclaration && !is_method_or_accessor(kind) {
+      return false;
+    }
+    is_member = true;
+  }
+  return is_member;
+}
+
+/// The chain that starts with a name of the table. `is_qualified` says that something else comes before
+/// it, so that it does not matter what the name alone means.
+fn chain_in_table(
+  c: &mut Checker,
+  search: &mut ChainSearch,
+  symbol: Symbol,
+  meaning: i32,
+  table: NameTable,
+  is_qualified: bool
+) -> Vec<Symbol> {
+  let mut i = 0;
+  while i < search.visiting.len() {
+    if search.visiting[i] == symbol.index() && search.visiting[i + 1] == table.id {
+      return Vec<Symbol>::new();
+    }
+    i += 2;
+  }
+  search.visiting.push(symbol.index());
+  search.visiting.push(table.id);
+  let chain = look_in_table(c, search, symbol, meaning, table, is_qualified);
+  search.visiting.pop();
+  search.visiting.pop();
+  return chain;
+}
+
+fn look_in_table(
+  c: &mut Checker,
+  search: &mut ChainSearch,
+  symbol: Symbol,
+  meaning: i32,
+  table: NameTable,
+  is_qualified: bool
+) -> Vec<Symbol> {
+  let mut own = Vec<Symbol>::new();
+  own.push(symbol);
+  let found = find_in_table(c, table, c.symbols.name(symbol));
+  if found.exists() && names_symbol(c, search, symbol, meaning, found, Symbol::none(), is_qualified) {
+    return own;
+  }
+  let mut best = Vec<Symbol>::new();
+  let exported = c.symbols.export_symbol(found);
+  if exported.exists() {
+    let whole = merged_symbol(c, exported);
+    if names_symbol(c, search, symbol, meaning, whole, Symbol::none(), is_qualified) {
+      best = own;
+    }
+  }
+  let bindings = c.symbols.bindings(table.scope);
+  for i in 0..bindings.len() {
+    let alias = bindings[i].symbol;
+    if table.has_only_types || !can_use_alias(c, search, meaning, alias, table.is_local, is_qualified) {
+      continue;
+    }
+    let target = resolve_alias(c, alias);
+    let chain = chain_from(c, search, symbol, meaning, alias, target, is_qualified);
+    if !chain.is_empty() && (best.is_empty() || is_better_chain(c, &chain, &best)) {
+      best = chain;
+    }
+  }
+  if best.is_empty() && table.id == GLOBAL_TABLE {
+    let global = c.global_this_symbol;
+    return chain_from(c, search, symbol, meaning, global, global, is_qualified);
+  }
+  return best;
+}
+
+/// Whether a name for the symbol can start with this name of an import or export.
+fn can_use_alias(
+  c: &mut Checker,
+  search: &ChainSearch,
+  meaning: i32,
+  alias: Symbol,
+  is_local: bool,
+  is_qualified: bool
+) -> bool {
+  let name = c.symbols.name(alias);
+  if !c.symbols.has_flag(alias, SYMBOL_ALIAS) || name.is(NAME_EXPORT_EQUALS) || name.is(NAME_DEFAULT) {
+    return false;
+  }
+  let first = c.symbols.first_declaration(alias);
+  if c.tree.is(first, SyntaxKind::NamespaceExportDeclaration) && search.place.exists() {
+    let file = c.files.get_ref(file_of(c, search.place));
+    if file.module_mark.exists() {
+      return false;
+    }
+  }
+  let mut is_require = false;
+  let mut is_star_export = false;
+  let mut is_export = false;
+  for node in c.symbols.declarations(alias) {
+    let kind = c.tree.kind(node);
+    if kind == SyntaxKind::ImportEqualsDeclaration {
+      is_require = is_require || c.tree.is(c.tree.module_reference(node), SyntaxKind::ExternalModuleReference);
+    } else if kind == SyntaxKind::NamespaceExport {
+      is_star_export = is_star_export || c.tree.module_specifier(c.tree.parent(node)).exists();
+    } else if kind == SyntaxKind::ExportSpecifier {
+      is_export = true;
+    }
+  }
+  if search.only_external && !is_require || is_local && is_star_export || !is_qualified && is_export {
+    return false;
+  }
+  return !is_qualified || meaning & SYMBOL_VALUE == SYMBOL_VALUE || is_identifier_text(&c.names.bytes(name));
+}
+
+/// Shorter chains come first, then those with the first declarations.
+fn is_better_chain(c: &Checker, chain: &Vec<Symbol>, best: &Vec<Symbol>) -> bool {
+  if chain.len() != best.len() {
+    return chain.len() < best.len();
+  }
+  for i in 0..chain.len() {
+    let order = compare_symbols(c, chain[i], best[i]);
+    if order != 0 {
+      return order < 0;
+    }
+  }
+  return false;
+}
+
+/// The chain that starts with `first`, which stands for `target`.
+fn chain_from(
+  c: &mut Checker,
+  search: &mut ChainSearch,
+  symbol: Symbol,
+  meaning: i32,
+  first: Symbol,
+  target: Symbol,
+  is_qualified: bool
+) -> Vec<Symbol> {
+  let mut chain = Vec<Symbol>::new();
+  if names_symbol(c, search, symbol, meaning, first, target, is_qualified) {
+    chain.push(first);
+    return chain;
+  }
+  let exports = exports_of_symbol(c, target);
+  if !exports.exists() {
+    return chain;
+  }
+  let table = NameTable {
+    id: table_id(ALL_EXPORTS_TABLE, target.index()),
+    scope: exports,
+    only: Symbol::none(),
+    has_only_types: false,
+    is_local: false,
+    node: Node::none()
+  };
+  let rest = chain_in_table(c, search, symbol, meaning, table, true);
+  if rest.is_empty() || !can_be_first(c, search, first, meaning_before_dot(meaning)) {
+    return chain;
+  }
+  chain.push(first);
+  for i in 0..rest.len() {
+    chain.push(rest[i]);
+  }
+  return chain;
+}
+
+/// Whether `found`, which is in a table and stands for `target`, is the symbol that the search is for.
+/// The target is none if it does not matter.
+fn names_symbol(
+  c: &mut Checker,
+  search: &mut ChainSearch,
+  symbol: Symbol,
+  meaning: i32,
+  found: Symbol,
+  target: Symbol,
+  is_qualified: bool
+) -> bool {
+  let wanted = merged_symbol(c, symbol);
+  let mut is_same = symbol == target || symbol == found || wanted == merged_symbol(c, found);
+  let mut seen = Vec<i32>::new();
+  let mut current = target;
+  while !is_same && current.exists() {
+    is_same = wanted == merged_symbol(c, current);
+    if !c.symbols.has_flag(current, SYMBOL_ALIAS) || has_number(&seen, current.index()) {
+      break;
+    }
+    seen.push(current.index());
+    let next = resolve_alias(c, current);
+    current = merged_symbol(c, next);
+  }
+  if !is_same || is_named_module(c, found) {
+    return false;
+  }
+  return is_qualified || can_be_first(c, search, merged_symbol(c, found), meaning);
+}
+
+/// Whether the name of `symbol` stands for it where the code is, or the code can write something before it.
+fn can_be_first(c: &mut Checker, search: &mut ChainSearch, symbol: Symbol, meaning: i32) -> bool {
+  if !needs_qualification(c, symbol, search.place, meaning) {
+    return true;
+  }
+  let parent = c.symbols.parent(symbol);
+  return !chain_of(c, search, parent, meaning_before_dot(meaning)).is_empty();
+}
+
+/// Whether the name of `symbol` stands for something else where the code is.
+pub fn needs_qualification(c: &mut Checker, symbol: Symbol, place: Node, meaning: i32) -> bool {
+  let name = c.symbols.name(symbol);
+  let tables = tables_in_sight(c, place);
+  for i in 0..tables.len() {
+    let entry = find_in_table(c, tables[i], name);
+    let found = merged_symbol(c, entry);
+    if !found.exists() {
+      continue;
+    }
+    if found == symbol {
+      return false;
+    }
+    let mut flags = c.symbols.flags(found);
+    if flags & SYMBOL_ALIAS != 0 && !declaration_of_kind(c, found, SyntaxKind::ExportSpecifier).exists() {
+      let target = resolve_alias(c, found);
+      flags = symbol_flags(c, target);
+    }
+    if flags & meaning != 0 {
+      return true;
+    }
+  }
+  return false;
+}
+
+// What a symbol is a member of.
+
+/// The modules, namespaces and other things after which code can write the name of `symbol`. The best comes
+/// first.
+pub fn containers_of_symbol(
+  c: &mut Checker,
+  symbol: Symbol,
+  place: Node,
+  meaning: i32
+) -> Vec<Symbol> {
+  let parent = parent_symbol(c, symbol);
+  if parent.exists() && !c.symbols.has_flag(symbol, SYMBOL_TYPE_PARAMETER) {
+    return with_alternatives(c, parent, symbol, place, meaning);
+  }
+  let candidates = modules_of_local(c, symbol);
+  let mut best = Vec<Symbol>::new();
+  let mut others = Vec<Symbol>::new();
+  for i in 0..candidates.len() {
+    if !alias_in_container(c, candidates[i], symbol).exists() {
+      continue;
+    }
+    let all = with_alternatives(c, candidates[i], symbol, place, meaning);
+    for k in 0..all.len() {
+      if k == 0 {
+        best.push(all[k]);
+      } else {
+        others.push(all[k]);
+      }
+    }
+  }
+  for i in 0..others.len() {
+    best.push(others[i]);
+  }
+  return best;
+}
+
+/// The modules that something without a parent can be an export of, because it is declared in them.
+fn modules_of_local(c: &mut Checker, symbol: Symbol) -> Vec<Symbol> {
+  let mut modules = Vec<Symbol>::new();
+  let nodes = c.symbols.all_declarations(symbol);
+  for i in 0..nodes.len() {
+    let node = nodes[i];
+    let parent = c.tree.parent(node);
+    if !is_ambient_module(&c.tree, node) && parent.exists() {
+      if is_named_module_node(c, parent) {
+        let module = symbol_of(c, parent);
+        add_once(&mut modules, module);
+        continue;
+      }
+      if c.tree.is(parent, SyntaxKind::ModuleBlock) {
+        let module = symbol_of(c, c.tree.parent(parent));
+        if module_value(c, module, false) == symbol {
+          add_once(&mut modules, module);
+          continue;
+        }
+      }
+    }
+    if c.tree.is(node, SyntaxKind::ClassExpression) && c.tree.is(parent, SyntaxKind::BinaryExpression) {
+      let module = module_of_assignment(c, parent);
+      add_once(&mut modules, module);
+    }
+  }
+  return modules;
+}
+
+/// What `a.b = class { }` adds the class to, or none.
+fn module_of_assignment(c: &mut Checker, assignment: Node) -> Symbol {
+  let left = c.tree.left(assignment);
+  let is_member = binary_operator(&c.tree, assignment) == SyntaxKind::EqualsToken && is_access(c.tree.kind(left));
+  if !is_member || !is_dotted_name(&c.tree, c.tree.expression(left)) {
+    return Symbol::none();
+  }
+  let object = c.tree.expression(left);
+  let is_exports = c.tree.is(object, SyntaxKind::Identifier) && c.tree.text(object).is(NAME_EXPORTS);
+  if is_exports || is_module_exports(&c.tree, left) {
+    return symbol_of(c, root_of(c, assignment));
+  }
+  check_expression_cached(c, object);
+  return c.node_links.get(object).symbol;
+}
+
+fn root_of(c: &Checker, node: Node) -> Node {
+  return c.files.get_ref(file_of(c, node)).root;
+}
+
+fn add_once(symbols: &mut Vec<Symbol>, symbol: Symbol) -> void {
+  if !symbol.exists() {
+    return;
+  }
+  for i in 0..symbols.len() {
+    if symbols[i] == symbol {
+      return;
+    }
+  }
+  symbols.push(symbol);
+}
+
+/// The container with the others that give the same: the module that has it as its `export =`, modules that
+/// export it again, and the variable that has it as its value.
+fn with_alternatives(
+  c: &mut Checker,
+  container: Symbol,
+  symbol: Symbol,
+  place: Node,
+  meaning: i32
+) -> Vec<Symbol> {
+  let mut modules = Vec<Symbol>::new();
+  let nodes = c.symbols.all_declarations(container);
+  for i in 0..nodes.len() {
+    let module = module_that_is(c, nodes[i], container);
+    if module.exists() {
+      modules.push(module);
+    }
+  }
+  let mut again = Vec<Symbol>::new();
+  if place.exists() {
+    again = other_modules(c, symbol, place);
+  }
+  let variable = variable_of_literal(c, container, meaning);
+  let before = meaning_before_dot(meaning);
+  let mut all = Vec<Symbol>::new();
+  let is_before = c.symbols.has_flag(container, before);
+  if place.exists() && is_before && !accessible_chain(c, container, place, SYMBOL_NAMESPACE, false).is_empty() {
+    all.push(container);
+    push_symbols(&mut all, &modules);
+    push_symbols(&mut all, &again);
+    if variable.exists() {
+      all.push(variable);
+    }
+    return all;
+  }
+  if meaning == SYMBOL_VALUE && !is_before && c.symbols.has_flag(container, SYMBOL_TYPE) {
+    all = variables_with_type(c, container, place);
+  }
+  push_symbols(&mut all, &modules);
+  all.push(container);
+  if variable.exists() {
+    all.push(variable);
+  }
+  push_symbols(&mut all, &again);
+  return all;
+}
+
+fn push_symbols(symbols: &mut Vec<Symbol>, more: &Vec<Symbol>) -> void {
+  for i in 0..more.len() {
+    symbols.push(more[i]);
+  }
+}
+
+/// The nearest variables that have an instance of the class or interface.
+fn variables_with_type(c: &mut Checker, container: Symbol, place: Node) -> Vec<Symbol> {
+  let mut variables = Vec<Symbol>::new();
+  let declared = declared_type_of_symbol(c, container);
+  if !c.types.is(declared, TYPE_OBJECT) {
+    return variables;
+  }
+  let tables = tables_in_sight(c, place);
+  for i in 0..tables.len() {
+    let bindings = c.symbols.bindings(tables[i].scope);
+    for k in 0..bindings.len() {
+      let symbol = bindings[k].symbol;
+      let counts = c.symbols.has_flag(symbol, SYMBOL_VALUE) && !tables[i].has_only_types;
+      if counts && type_of_symbol(c, symbol) == declared {
+        variables.push(symbol);
+      }
+    }
+    if !variables.is_empty() {
+      break;
+    }
+  }
+  sort_symbols(c, &mut variables);
+  return variables;
+}
+
+/// The variable whose value or type is the object literal or type literal `symbol`, or none.
+fn variable_of_literal(c: &mut Checker, symbol: Symbol, meaning: i32) -> Symbol {
+  let node = c.symbols.first_declaration(symbol);
+  if meaning & SYMBOL_VALUE == 0 || !node.exists() {
+    return Symbol::none();
+  }
+  let parent = c.tree.parent(node);
+  if !c.tree.is(parent, SyntaxKind::VariableDeclaration) {
+    return Symbol::none();
+  }
+  let is_value = c.tree.is(node, SyntaxKind::ObjectLiteralExpression) && node == c.tree.initializer(parent);
+  let is_its_type = c.tree.is(node, SyntaxKind::TypeLiteral) && node == c.tree.type_node(parent);
+  return if is_value || is_its_type { symbol_of(c, parent) } else { Symbol::none() };
+}
+
+/// The module that `node` is in, or none for a file without imports and exports.
+pub fn module_around(c: &mut Checker, node: Node) -> Symbol {
+  let mut at = node;
+  while at.exists() && !is_ambient_module(&c.tree, at) && !is_module_file(c, at) {
+    at = c.tree.parent(at);
+  }
+  return symbol_of(c, at);
+}
+
+/// The module around the declaration if `container` is what it has as its `export =`, or none.
+fn module_that_is(c: &mut Checker, node: Node, container: Symbol) -> Symbol {
+  let module = module_around(c, node);
+  if !module.exists() {
+    return module;
+  }
+  let assigned = own_export(c, module, NAME_EXPORT_EQUALS);
+  let is_it = assigned.exists() && is_same_reference(c, assigned, container);
+  return if is_it { module } else { Symbol::none() };
+}
+
+/// The name under which `container` has the symbol, the container itself if the symbol is all that it
+/// exports, or none.
+pub fn alias_in_container(c: &mut Checker, container: Symbol, symbol: Symbol) -> Symbol {
+  if container == parent_symbol(c, symbol) {
+    return symbol;
+  }
+  let assigned = own_export(c, container, NAME_EXPORT_EQUALS);
+  if assigned.exists() && is_same_reference(c, assigned, symbol) {
+    return container;
+  }
+  let exports = exports_of_symbol(c, container);
+  let quick = c.symbols.find(exports, c.symbols.name(symbol));
+  if quick.exists() && is_export_name(c, c.symbols.name(quick)) && is_same_reference(c, quick, symbol) {
+    return quick;
+  }
+  let mut best = Symbol::none();
+  let bindings = c.symbols.bindings(exports);
+  for i in 0..bindings.len() {
+    let exported = bindings[i].symbol;
+    if is_export_name(c, bindings[i].name) && is_same_reference(c, exported, symbol) && (!best.exists() || compare_symbols(c, exported, best) < 0) {
+      best = exported;
+    }
+  }
+  return best;
+}
+
+fn is_export_name(c: &Checker, name: Name) -> bool {
+  return is_identifier_text(&c.names.bytes(name));
+}
+
+// Modules that export a symbol of another module.
+
+/// One of the module names that the file imports.
+fn import_of(c: &Checker, file: i32, number: i32) -> Node {
+  return c.files.get_ref(file).imports[number];
+}
+
+/// The modules that also export the symbol: those that the file of `place` imports, or else all.
+fn other_modules(c: &mut Checker, symbol: Symbol, place: Node) -> Vec<Symbol> {
+  let file = file_of(c, place);
+  let key = key2(CACHED_IMPORTED_CONTAINERS, symbol, file);
+  let known = SymbolList::of_number(c.cache.number(key));
+  if known.exists() {
+    return c.symbol_lists.elements(known);
+  }
+  let mut modules = Vec<Symbol>::new();
+  let count = c.files.get_ref(file).imports.len();
+  for i in 0..count {
+    let specifier = import_of(c, file, i);
+    let attributes = attributes_of_specifier(c, specifier);
+    let module = module_named(c, place, specifier, true, attributes);
+    if module.exists() && alias_in_container(c, module, symbol).exists() {
+      modules.push(module);
+    }
+  }
+  if modules.is_empty() {
+    modules = modules_that_export(c, symbol);
+  }
+  let list = c.symbol_lists.list(&modules);
+  c.cache.put_number(key, list.number());
+  return modules;
+}
+
+/// All files that export the symbol, in the order of the program.
+fn modules_that_export(c: &mut Checker, symbol: Symbol) -> Vec<Symbol> {
+  if c.cache.number(key1(CACHED_CONTAINERS, 0)) == 0 {
+    c.cache.put_number(key1(CACHED_CONTAINERS, 0), 1);
+    note_exporting_modules(c);
+  }
+  let target = final_symbol(c, symbol);
+  let list = SymbolList::of_number(c.cache.number(key1(CACHED_CONTAINERS, target)));
+  let modules = c.symbol_lists.elements(list);
+  let parent = parent_symbol(c, symbol);
+  let root = file_of_module(c, parent);
+  if !root.exists() || !c.files.get_ref(file_of(c, root)).module_mark.exists() {
+    return modules;
+  }
+  // The module that declares it is one of them, whatever name it has there.
+  let mut all = Vec<Symbol>::new();
+  let mut is_added = false;
+  for i in 0..modules.len() {
+    let place = file_of_module(c, modules[i]).index();
+    if !is_added && place >= root.index() {
+      all.push(parent);
+      is_added = true;
+    }
+    if modules[i] != parent {
+      all.push(modules[i]);
+    }
+  }
+  if !is_added {
+    all.push(parent);
+  }
+  return all;
+}
+
+fn note_exporting_modules(c: &mut Checker) -> void {
+  for i in 0..c.files.len() {
+    let file = c.files.get_ref(i);
+    if !file.module_mark.exists() {
+      continue;
+    }
+    let module = symbol_of(c, file.root);
+    let exports = exports_of_symbol(c, module);
+    let bindings = c.symbols.bindings(exports);
+    for k in 0..bindings.len() {
+      if is_export_name(c, bindings[k].name) {
+        note_exporting_module(c, bindings[k].symbol, module);
+      }
+    }
+    let assigned = own_export(c, module, NAME_EXPORT_EQUALS);
+    if assigned.exists() {
+      note_exporting_module(c, assigned, module);
+    }
+  }
+}
+
+fn note_exporting_module(c: &mut Checker, exported: Symbol, module: Symbol) -> void {
+  let target = final_symbol(c, exported);
+  let key = key1(CACHED_CONTAINERS, target);
+  let list = SymbolList::of_number(c.cache.number(key));
+  if c.symbol_lists.has(list, module) {
+    return;
+  }
+  let mut modules = c.symbol_lists.elements(list);
+  modules.push(module);
+  let longer = c.symbol_lists.list(&modules);
+  c.cache.put_number(key, longer.number());
+}

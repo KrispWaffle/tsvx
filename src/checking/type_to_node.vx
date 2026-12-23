@@ -1,0 +1,762 @@
+// Makes the node of a type, as it can be written in code: `string | A<B>[]`.
+import core::convert;
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::accessible;
+import tsvx::checking::arrays;
+import tsvx::checking::checker;
+import tsvx::checking::conditional_types;
+import tsvx::checking::constraints;
+import tsvx::checking::declared_types;
+import tsvx::checking::generic_types;
+import tsvx::checking::global_types;
+import tsvx::checking::inferred_constraints;
+import tsvx::checking::late_members;
+import tsvx::checking::literals;
+import tsvx::checking::members;
+import tsvx::checking::object_to_node;
+import tsvx::checking::optional_types;
+import tsvx::checking::properties;
+import tsvx::checking::reduced_types;
+import tsvx::checking::relations;
+import tsvx::checking::signature_to_node;
+import tsvx::checking::substitutions;
+import tsvx::checking::symbol_to_node;
+import tsvx::checking::type_references;
+import tsvx::checking::type_writer;
+import tsvx::output::make;
+import tsvx::output::make_types;
+import tsvx::output::print_flags;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::numbered;
+import tsvx::syntax::tree;
+import tsvx::text::bytes;
+import tsvx::text::characters;
+import tsvx::text::names;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+import tsvx::types::types;
+
+/// The node of a type, for the draft of the writer. No type gives `any`.
+pub fn type_to_node(c: &mut Checker, w: &mut TypeWriter, original: Type) -> Node {
+  if !original.exists() {
+    return keyword(w, SyntaxKind::AnyKeyword, 3);
+  }
+  let plain = plain_parameter(c, original);
+  let t = if w.has_flag(WRITE_IMPOSSIBLE_TYPES) { plain } else { reduced_type(c, plain) };
+  let flags = c.types.flags(t);
+  let alias = c.types.alias(t);
+  if flags & TYPE_ANY != 0 {
+    if alias.exists() {
+      let name = symbol_to_full_name(c, w, c.types.alias_symbol(alias));
+      let arguments = nodes_of_arguments(c, w, c.types.alias_arguments(alias));
+      return new_reference(&mut w.draft, name, arguments);
+    }
+    if t == c.unresolved_type {
+      return w.any_with_comment(&bytes_of("unresolved"));
+    }
+    let is_marker = t == c.intrinsic_marker_type;
+    return keyword(w, if is_marker {
+      SyntaxKind::IntrinsicKeyword
+    } else {
+      SyntaxKind::AnyKeyword
+    }, 3);
+  }
+  if flags & TYPE_PRIMITIVE_WORD != 0 && (flags & TYPE_BOOLEAN == 0 || !alias.exists()) {
+    return primitive_to_node(w, flags);
+  }
+  if flags & TYPE_ENUM_LIKE != 0 {
+    return enum_to_node(c, w, t);
+  }
+  if flags & TYPE_LITERAL != 0 {
+    return literal_to_node(c, w, t);
+  }
+  if flags & TYPE_UNIQUE_SYMBOL != 0 {
+    let symbol = c.types.symbol(t);
+    if !w.has_flag(WRITE_UNIQUE_SYMBOLS) && is_value_accessible(c, symbol, w.place) {
+      w.length += 6;
+      return symbol_to_type(c, w, symbol, SYMBOL_VALUE, NodeList::none());
+    }
+    let word = keyword(w, SyntaxKind::SymbolKeyword, 13);
+    return new_type_operator(&mut w.draft, SyntaxKind::UniqueKeyword, word);
+  }
+  if flags & TYPE_TYPE_PARAMETER != 0 && c.types.parameter(t).is_this {
+    return keyword(w, SyntaxKind::ThisType, 4);
+  }
+  if alias.exists() {
+    let symbol = c.types.alias_symbol(alias);
+    if w.has_flag(WRITE_HIDDEN_ALIASES) || is_type_accessible(c, symbol, w.place) {
+      return alias_to_node(c, w, symbol, c.types.alias_arguments(alias));
+    }
+  }
+  return structure_to_node(c, w, t);
+}
+
+/// The types that are a keyword, apart from `any`.
+const TYPE_PRIMITIVE_WORD : i32 = TYPE_UNKNOWN + TYPE_STRING + TYPE_NUMBER + TYPE_BIGINT + TYPE_BOOLEAN + TYPE_VOID + TYPE_UNDEFINED + TYPE_NULL + TYPE_NEVER + TYPE_SYMBOL + TYPE_NON_PRIMITIVE;
+
+/// A keyword as a type, whose text has this length.
+fn keyword(w: &mut TypeWriter, kind: SyntaxKind, length: i32) -> Node {
+  w.length += length;
+  return new_keyword(&mut w.draft, kind);
+}
+
+fn primitive_to_node(w: &mut TypeWriter, flags: i32) -> Node {
+  if flags & TYPE_UNKNOWN != 0 {
+    return keyword(w, SyntaxKind::UnknownKeyword, 0);
+  }
+  if flags & TYPE_STRING != 0 {
+    return keyword(w, SyntaxKind::StringKeyword, 6);
+  }
+  if flags & TYPE_NUMBER != 0 {
+    return keyword(w, SyntaxKind::NumberKeyword, 6);
+  }
+  if flags & TYPE_BIGINT != 0 {
+    return keyword(w, SyntaxKind::BigIntKeyword, 6);
+  }
+  if flags & TYPE_BOOLEAN != 0 {
+    return keyword(w, SyntaxKind::BooleanKeyword, 7);
+  }
+  if flags & TYPE_VOID != 0 {
+    return keyword(w, SyntaxKind::VoidKeyword, 4);
+  }
+  if flags & TYPE_UNDEFINED != 0 {
+    return keyword(w, SyntaxKind::UndefinedKeyword, 9);
+  }
+  if flags & TYPE_NULL != 0 {
+    let word = keyword(w, SyntaxKind::NullKeyword, 4);
+    return new_literal_type(&mut w.draft, word);
+  }
+  if flags & TYPE_NEVER != 0 {
+    return keyword(w, SyntaxKind::NeverKeyword, 5);
+  }
+  if flags & TYPE_SYMBOL != 0 {
+    return keyword(w, SyntaxKind::SymbolKeyword, 6);
+  }
+  return keyword(w, SyntaxKind::ObjectKeyword, 6);
+}
+
+/// `E`, `E.A` or `(typeof E)["a b"]`.
+fn enum_to_node(c: &mut Checker, w: &mut TypeWriter, t: Type) -> Node {
+  let symbol = c.types.symbol(t);
+  if !c.symbols.has_flag(symbol, SYMBOL_ENUM_MEMBER) {
+    return symbol_to_type(c, w, symbol, SYMBOL_TYPE, NodeList::none());
+  }
+  let parent = parent_symbol(c, symbol);
+  let whole = symbol_to_type(c, w, parent, SYMBOL_TYPE, NodeList::none());
+  if declared_type_of_symbol(c, parent) == t {
+    return whole;
+  }
+  let member = c.names.bytes(c.symbols.name(symbol));
+  if is_identifier_text(&member) {
+    let name = new_name_of_text(&mut w.draft, &member);
+    let part = new_reference(&mut w.draft, name, NodeList::none());
+    return append_reference(w, whole, part);
+  }
+  let index = new_string_type(&mut w.draft, &member);
+  if w.draft.tree.is(whole, SyntaxKind::ImportType) {
+    w.draft.tree.set_details(whole, IMPORT_TYPEOF);
+    return new_indexed_type(&mut w.draft, whole, index);
+  }
+  let name = w.draft.tree.type_name(whole);
+  let query = new_type_query(&mut w.draft, name, NodeList::none());
+  return new_indexed_type(&mut w.draft, query, index);
+}
+
+fn literal_to_node(c: &Checker, w: &mut TypeWriter, t: Type) -> Node {
+  if c.types.is(t, TYPE_BOOLEAN_LITERAL) {
+    let is_true = c.types.literal(t).value.is_true();
+    let word = if is_true {
+      keyword(w, SyntaxKind::TrueKeyword, 4)
+    } else {
+      keyword(w, SyntaxKind::FalseKeyword, 5)
+    };
+    return new_literal_type(&mut w.draft, word);
+  }
+  let mut text = text_of_literal_type(c, t);
+  if c.types.is(t, TYPE_STRING_LITERAL) {
+    w.length += text.len() + 2;
+    let literal = new_text_literal(&mut w.draft, SyntaxKind::StringLiteral, &text);
+    w.draft.add_print_flags(literal, KEEP_NON_ASCII);
+    return new_literal_type(&mut w.draft, literal);
+  }
+  if c.types.is(t, TYPE_BIGINT_LITERAL) {
+    w.length += text.len() + 1;
+    text.push(LOWER_N as u8);
+    let literal = new_text_literal(&mut w.draft, SyntaxKind::BigIntLiteral, &text);
+    return new_literal_type(&mut w.draft, literal);
+  }
+  w.length += text.len();
+  let literal = number_to_node(w, &text);
+  return new_literal_type(&mut w.draft, literal);
+}
+
+/// A number, with a minus before it if the text has one.
+pub fn number_to_node(w: &mut TypeWriter, text: &Vec<u8>) -> Node {
+  if i32::from(text[0]) != MINUS {
+    return new_text_literal(&mut w.draft, SyntaxKind::NumericLiteral, text);
+  }
+  let digits = part_of(text, 1, text.len());
+  let number = new_text_literal(&mut w.draft, SyntaxKind::NumericLiteral, &digits);
+  let node = w.draft.add(SyntaxKind::PrefixUnaryExpression);
+  w.draft.tree.set_token(node, SyntaxKind::MinusToken);
+  w.draft.tree.attach(node, Field::Operand, number);
+  return node;
+}
+
+fn alias_to_node(c: &mut Checker, w: &mut TypeWriter, symbol: Symbol, list: TypeList) -> Node {
+  let arguments = nodes_of_arguments(c, w, list);
+  if is_reserved_name(c, c.symbols.name(symbol)) && !c.symbols.has_flag(symbol, SYMBOL_CLASS) {
+    let name = new_name_of_text(&mut w.draft, &Vec<u8>::new());
+    return new_reference(&mut w.draft, name, arguments);
+  }
+  if c.lists.count(list) == 1 && symbol == c.types.symbol(c.global_array_type) {
+    let element = w.draft.tree.first(arguments);
+    return new_array_type(&mut w.draft, element);
+  }
+  return symbol_to_type(c, w, symbol, SYMBOL_TYPE, arguments);
+}
+
+/// The node of a type that is made of other types, or that has a declaration.
+fn structure_to_node(c: &mut Checker, w: &mut TypeWriter, original: Type) -> Node {
+  if c.types.is_object(original, OBJECT_REFERENCE) {
+    if is_array_or_tuple_type(c, original) || c.types.shape(original).node.exists() {
+      return visit_type(c, w, original);
+    }
+    return reference_to_node(c, w, original);
+  }
+  if c.types.is(original, TYPE_TYPE_PARAMETER) || c.types.is_object(original, OBJECT_CLASS_OR_INTERFACE) {
+    return named_type_to_node(c, w, original);
+  }
+  let mut t = original;
+  if c.types.is(t, TYPE_UNION) && c.types.union_of(t).origin.exists() {
+    t = c.types.union_of(t).origin;
+  }
+  if c.types.is(t, TYPE_UNION_OR_INTERSECTION) {
+    return combined_to_node(c, w, t);
+  }
+  if c.types.is_object(t, OBJECT_ANONYMOUS | OBJECT_MAPPED) {
+    return anonymous_to_node(c, w, t);
+  }
+  if c.types.is(t, TYPE_INDEX) {
+    w.length += 6;
+    let target = type_to_node(c, w, c.types.index(t).target);
+    return new_type_operator(&mut w.draft, SyntaxKind::KeyOfKeyword, target);
+  }
+  if c.types.is(t, TYPE_TEMPLATE_LITERAL) {
+    return template_to_node(c, w, t);
+  }
+  if c.types.is(t, TYPE_STRING_MAPPING) {
+    let target = type_to_node(c, w, c.types.target(t));
+    let arguments = w.draft.add_list(&one(target));
+    return symbol_to_type(c, w, c.types.symbol(t), SYMBOL_TYPE, arguments);
+  }
+  if c.types.is(t, TYPE_INDEXED_ACCESS) {
+    let access = c.types.access(t);
+    let object = type_to_node(c, w, access.object);
+    let index = type_to_node(c, w, access.index);
+    w.length += 2;
+    return new_indexed_type(&mut w.draft, object, index);
+  }
+  if c.types.is(t, TYPE_CONDITIONAL) {
+    return visit_type(c, w, t);
+  }
+  let base = type_to_node(c, w, c.types.substitution(t).base);
+  let no_infer = library_alias(c, "NoInfer", 1);
+  if !is_no_infer_type(c, t) || !no_infer.exists() {
+    return base;
+  }
+  let arguments = w.draft.add_list(&one(base));
+  return symbol_to_type(c, w, no_infer, SYMBOL_TYPE, arguments);
+}
+
+/// A type parameter, or a class or interface without type arguments.
+fn named_type_to_node(c: &mut Checker, w: &mut TypeWriter, t: Type) -> Node {
+  let symbol = c.types.symbol(t);
+  if c.types.is(t, TYPE_TYPE_PARAMETER) && c.lists.has(w.infer_parameters, t) {
+    w.length += c.names.bytes(c.symbols.name(symbol)).len() + 6;
+    let constraint = constraint_of_type_parameter(c, t);
+    let mut constraint_node = Node::none();
+    if constraint.exists() {
+      let implied = inferred_constraint(c, t, true);
+      if !implied.exists() || !is_type_identical_to(c, constraint, implied) {
+        w.length += 9;
+        constraint_node = type_to_node(c, w, constraint);
+      }
+    }
+    let parameter = type_parameter_with(c, w, t, constraint_node);
+    return new_infer_type(&mut w.draft, parameter);
+  }
+  if symbol.exists() {
+    return symbol_to_type(c, w, symbol, SYMBOL_TYPE, NodeList::none());
+  }
+  let checked = c.types.symbol(c.variance_type_parameter);
+  if t != c.marker_super_type_for_check && t != c.marker_sub_type_for_check || !checked.exists() {
+    return new_reference_of(&mut w.draft, &bytes_of("?"));
+  }
+  let mut text = bytes_of(if t == c.marker_sub_type_for_check { "sub-" } else { "super-" });
+  push_all(&mut text, &c.names.bytes(c.symbols.name(checked)));
+  return new_reference_of(&mut w.draft, &text);
+}
+
+fn combined_to_node(c: &mut Checker, w: &mut TypeWriter, t: Type) -> Node {
+  let is_union = c.types.is(t, TYPE_UNION);
+  let mut types = c.lists.elements(c.types.types_of(t));
+  if is_union {
+    types = types_to_show(c, &types);
+  }
+  if types.len() == 1 {
+    return type_to_node(c, w, types[0]);
+  }
+  let nodes = nodes_of_types(c, w, &types, true);
+  let list = w.draft.add_list(&nodes);
+  let kind = if is_union { SyntaxKind::UnionType } else { SyntaxKind::IntersectionType };
+  return new_combined_type(&mut w.draft, kind, list);
+}
+
+/// The types of a union as people write them: `boolean` instead of `false | true`, an enum instead of all of
+/// its members, and `null` and `undefined` at the end.
+fn types_to_show(c: &mut Checker, types: &Vec<Type>) -> Vec<Type> {
+  let mut shown = Vec<Type>::new();
+  let mut flags = 0;
+  let mut i = 0;
+  while i < types.len() {
+    let t = types[i];
+    i += 1;
+    flags |= c.types.flags(t);
+    if c.types.is(t, TYPE_NULLABLE) {
+      continue;
+    }
+    if c.types.is(t, TYPE_BOOLEAN_LITERAL | TYPE_ENUM_LIKE) {
+      let whole = if c.types.is(t, TYPE_BOOLEAN_LITERAL) { c.boolean_type } else { enum_of_member(c, t) };
+      if c.types.is(whole, TYPE_UNION) {
+        let parts = c.types.types_of(whole);
+        let last = i + c.lists.count(parts) - 2;
+        if last < types.len() && regular_type(c, types[last]) == regular_type(c, c.lists.last(parts)) {
+          shown.push(whole);
+          i = last + 1;
+          continue;
+        }
+      }
+    }
+    shown.push(t);
+  }
+  if flags & TYPE_NULL != 0 {
+    shown.push(c.null_type);
+  }
+  if flags & TYPE_UNDEFINED != 0 {
+    shown.push(c.undefined_type);
+  }
+  return shown;
+}
+
+fn template_to_node(c: &mut Checker, w: &mut TypeWriter, t: Type) -> Node {
+  let template = c.types.template(t);
+  let texts = c.text_lists.elements(template.texts);
+  let types = c.lists.elements(template.types);
+  let head = template_text(c, w, SyntaxKind::TemplateHead, texts[0]);
+  let mut spans = Vec<Node>::new();
+  for i in 0..types.len() {
+    let is_last = i == types.len() - 1;
+    let kind = if is_last { SyntaxKind::TemplateTail } else { SyntaxKind::TemplateMiddle };
+    let text = template_text(c, w, kind, texts[i + 1]);
+    let part = type_to_node(c, w, types[i]);
+    let span = w.draft.add(SyntaxKind::TemplateLiteralTypeSpan);
+    w.draft.tree.attach(span, Field::Type, part);
+    w.draft.tree.attach(span, Field::Literal, text);
+    spans.push(span);
+  }
+  w.length += 2;
+  let list = w.draft.add_list(&spans);
+  let node = w.draft.add(SyntaxKind::TemplateLiteralType);
+  w.draft.tree.attach(node, Field::Head, head);
+  w.draft.tree.attach_list(node, Field::TemplateSpans, list);
+  return node;
+}
+
+fn template_text(c: &Checker, w: &mut TypeWriter, kind: SyntaxKind, text: Name) -> Node {
+  let node = new_text_literal(&mut w.draft, kind, &c.names.bytes(text));
+  w.draft.add_print_flags(node, KEEP_NON_ASCII);
+  return node;
+}
+
+// Lists of types.
+
+/// The types as a list of nodes, or none for no types.
+pub fn nodes_of_arguments(c: &mut Checker, w: &mut TypeWriter, list: TypeList) -> NodeList {
+  let types = c.lists.elements(list);
+  if types.is_empty() {
+    return NodeList::none();
+  }
+  let nodes = nodes_of_types(c, w, &types, false);
+  return w.draft.add_list(&nodes);
+}
+
+/// The nodes of the types. If the text gets too long, there are fewer. `is_combined` says that it is a union
+/// or intersection, of which at least the first and the last type are written.
+pub fn nodes_of_types(
+  c: &mut Checker,
+  w: &mut TypeWriter,
+  types: &Vec<Type>,
+  is_combined: bool
+) -> Vec<Node> {
+  let mut nodes = Vec<Node>::new();
+  let count = types.len();
+  if count == 0 {
+    return nodes;
+  }
+  if w.is_full() && (!is_combined || count > 2) {
+    if !is_combined {
+      let node = w.left_out();
+      w.length -= 3;
+      nodes.push(node);
+      return nodes;
+    }
+    nodes.push(type_to_node(c, w, types[0]));
+    nodes.push(w.many_left_out(count - 2));
+    nodes.push(type_to_node(c, w, types[count - 1]));
+    return nodes;
+  }
+  for i in 0..count {
+    if w.is_full() && i + 3 < count - 1 {
+      nodes.push(w.many_left_out(count - i - 1));
+      nodes.push(type_to_node(c, w, types[count - 1]));
+      break;
+    }
+    w.length += 2;
+    nodes.push(type_to_node(c, w, types[i]));
+  }
+  if !w.has_flag(WRITE_FULL_NAMES) {
+    write_same_names_in_full(c, w, types, &mut nodes);
+  }
+  return nodes;
+}
+
+/// Types that are not the same but have the same name get what comes before the name: `A.T | B.T`.
+fn write_same_names_in_full(
+  c: &mut Checker,
+  w: &mut TypeWriter,
+  types: &Vec<Type>,
+  nodes: &mut Vec<Node>
+) -> void {
+  let mut names = Vec<Name>::new();
+  for i in 0..nodes.len() {
+    let is_last = i == nodes.len() - 1;
+    // The last node can be for a later type, after others that were left out.
+    let is_own = i < types.len() && (!is_last || nodes.len() == types.len());
+    let name = if is_own { plain_name_of(w, nodes[i]) } else { Name::empty() };
+    names.push(name);
+  }
+  let mut is_different = Vec<bool>::new();
+  for i in 0..names.len() {
+    let mut found = false;
+    for k in 0..names.len() {
+      let is_same_name = names[k] == names[i] && names[i] != Name::empty();
+      found = found || is_same_name && !are_same_reference(c, types[i], types[k]);
+    }
+    is_different.push(found);
+  }
+  let old_flags = w.flags;
+  w.flags |= WRITE_FULL_NAMES;
+  for i in 0..names.len() {
+    if is_different[i] {
+      nodes.set(i, type_to_node(c, w, types[i]));
+    }
+  }
+  w.flags = old_flags;
+}
+
+/// The name in a type such as `A<B>` if there is no dot in it, or the empty name.
+fn plain_name_of(w: &TypeWriter, node: Node) -> Name {
+  let name = if w.draft.tree.is(node, SyntaxKind::TypeReference) {
+    w.draft.tree.type_name(node)
+  } else {
+    Node::none()
+  };
+  return if w.draft.tree.is(name, SyntaxKind::Identifier) { w.draft.tree.text(name) } else { Name::empty() };
+}
+
+fn are_same_reference(c: &Checker, a: Type, b: Type) -> bool {
+  let symbol = c.types.symbol(a);
+  let alias = c.types.alias(a);
+  return a == b || symbol.exists() && symbol == c.types.symbol(b) || alias.exists() && alias == c.types.alias(b);
+}
+
+// Types that can hold themselves.
+
+/// The node of a type that can hold itself. Then the inner one is left out.
+pub fn visit_type(c: &mut Checker, w: &mut TypeWriter, t: Type) -> Node {
+  if w.is_full() {
+    return w.left_out();
+  }
+  let mut same = t;
+  let is_list = is_array_or_tuple_type(c, t);
+  if is_list {
+    let argument_list = type_arguments_of(c, t);
+    let arguments = c.lists.elements(argument_list);
+    same = type_reference(c, c.types.target(t), &arguments);
+  }
+  if w.is_visiting(same) {
+    return w.left_out();
+  }
+  let origin = if is_list && !c.types.shape(t).node.exists() { 0 } else { origin_of(c, t) };
+  let depth = match w.depths.get(&origin) {
+    Option::Some(known) => {
+      *known
+    },
+    Option::None => {
+      0
+    }
+  };
+  if origin != 0 && depth > DEEPEST_NESTING {
+    return w.left_out();
+  }
+  w.depths.insert(origin, depth + 1);
+  w.visited.push(same.number());
+  let node = if is_list {
+    list_to_node(c, w, t)
+  } else if c.types.is_object(t, OBJECT_REFERENCE) {
+    reference_to_node(c, w, t)
+  } else if c.types.is(t, TYPE_CONDITIONAL) {
+    conditional_to_node(c, w, t)
+  } else if c.types.is(t, TYPE_UNION) {
+    type_to_node(c, w, t)
+  } else {
+    object_to_node(c, w, t)
+  };
+  w.visited.pop();
+  w.depths.insert(origin, depth);
+  return node;
+}
+
+/// A number for the declaration that the type comes from, or 0.
+fn origin_of(c: &Checker, t: Type) -> i32 {
+  if c.types.is_object(t, OBJECT_REFERENCE) && c.types.shape(t).node.exists() {
+    return c.types.shape(t).node.index() * 3;
+  }
+  if c.types.is(t, TYPE_CONDITIONAL) {
+    return c.types.root(c.types.conditional(t).root).node.index() * 3;
+  }
+  let symbol = c.types.symbol(t);
+  if !symbol.exists() {
+    return 0;
+  }
+  let is_constructor = c.types.is_object(t, OBJECT_ANONYMOUS) && c.symbols.has_flag(symbol, SYMBOL_CLASS);
+  return symbol.index() * 3 + if is_constructor { 1 } else { 2 };
+}
+
+fn conditional_to_node(c: &mut Checker, w: &mut TypeWriter, t: Type) -> Node {
+  if w.is_full() {
+    return w.left_out();
+  }
+  let conditional = c.types.conditional(t);
+  let check = type_to_node(c, w, conditional.check);
+  w.length += 15;
+  let old_parameters = w.infer_parameters;
+  w.infer_parameters = c.types.root(conditional.root).infer_parameters;
+  let extended = type_to_node(c, w, conditional.extended);
+  w.infer_parameters = old_parameters;
+  let true_type = true_type_of(c, t);
+  let when_true = branch_to_node(c, w, true_type);
+  let false_type = false_type_of(c, t);
+  let when_false = branch_to_node(c, w, false_type);
+  return new_conditional_type(&mut w.draft, check, extended, when_true, when_false);
+}
+
+fn branch_to_node(c: &mut Checker, w: &mut TypeWriter, t: Type) -> Node {
+  if !c.types.is(t, TYPE_UNION) {
+    return type_to_node(c, w, t);
+  }
+  return if w.is_visiting(t) { w.left_out() } else { visit_type(c, w, t) };
+}
+
+/// An array or a tuple.
+fn list_to_node(c: &mut Checker, w: &mut TypeWriter, t: Type) -> Node {
+  let argument_list = type_arguments_of(c, t);
+  if !is_tuple_type(c, t) {
+    let is_readonly = !is_array_type(c, t);
+    let element = type_to_node(c, w, c.lists.at(argument_list, 0));
+    if w.has_flag(WRITE_GENERIC_ARRAYS) {
+      let word = bytes_of(if is_readonly { "ReadonlyArray" } else { "Array" });
+      let name = new_name_of_text(&mut w.draft, &word);
+      let arguments = w.draft.add_list(&one(element));
+      return new_reference(&mut w.draft, name, arguments);
+    }
+    let array = new_array_type(&mut w.draft, element);
+    return readonly_if(w, array, is_readonly);
+  }
+  let elements = tuple_elements_of(c, t);
+  let mut types = Vec<Type>::new();
+  for i in 0..arity_of(c, t) {
+    let is_optional = elements[i].flags & ELEMENT_OPTIONAL != 0;
+    let element = remove_missing_type(c, c.lists.at(argument_list, i), is_optional);
+    types.push(element);
+  }
+  let mut nodes = nodes_of_types(c, w, &types, false);
+  for i in 0..nodes.len() {
+    let element = tuple_element_to_node(c, w, elements[i], nodes[i]);
+    nodes.set(i, element);
+  }
+  let list = w.draft.add_list(&nodes);
+  let tuple = new_tuple_type(&mut w.draft, list);
+  return readonly_if(w, tuple, tuple_of(c, t).is_readonly);
+}
+
+fn readonly_if(w: &mut TypeWriter, node: Node, is_readonly: bool) -> Node {
+  return if is_readonly { new_type_operator(&mut w.draft, SyntaxKind::ReadonlyKeyword, node) } else { node };
+}
+
+/// An element of a tuple whose type is `inner`: `...name: inner[]`, `inner?` or just the type.
+fn tuple_element_to_node(
+  c: &Checker,
+  w: &mut TypeWriter,
+  element: TupleElement,
+  inner: Node
+) -> Node {
+  let is_rest = element.flags & ELEMENT_VARIABLE != 0;
+  let is_optional = element.flags & ELEMENT_OPTIONAL != 0;
+  let whole = if element.flags & ELEMENT_REST != 0 { new_array_type(&mut w.draft, inner) } else { inner };
+  if element.label.exists() {
+    let text = c.names.bytes(c.tree.text(c.tree.name(element.label)));
+    let name = new_name_of_text(&mut w.draft, &text);
+    return new_tuple_member(&mut w.draft, is_rest, name, is_optional, whole);
+  }
+  if is_rest {
+    return new_type_around(&mut w.draft, SyntaxKind::RestType, whole);
+  }
+  return if is_optional { new_type_around(&mut w.draft, SyntaxKind::OptionalType, whole) } else { whole };
+}
+
+// Classes and interfaces with type arguments.
+
+fn reference_to_node(c: &mut Checker, w: &mut TypeWriter, t: Type) -> Node {
+  let target = c.types.target(t);
+  let argument_list = type_arguments_of(c, t);
+  let arguments = c.lists.elements(argument_list);
+  let outer = outer_parameters(c, target);
+  let old_flags = w.flags;
+  let mut result = Node::none();
+  let mut i = 0;
+  // The class can be in a generic function or class, whose type arguments it has too.
+  while i < outer.len() {
+    let start = i;
+    let parent = owner_of_parameter(c, outer[i]);
+    let mut is_same = true;
+    while i < outer.len() && owner_of_parameter(c, outer[i]) == parent {
+      is_same = is_same && outer[i] == arguments[i];
+      i += 1;
+    }
+    if is_same {
+      continue;
+    }
+    let list = argument_nodes(c, w, &arguments, start, i);
+    w.flags |= WRITE_NO_INDEXED_NAMES;
+    let part = symbol_to_type(c, w, parent, SYMBOL_TYPE, list);
+    w.flags = old_flags;
+    result = if result.exists() { append_reference(w, result, part) } else { part };
+  }
+  let parameters = parameters_of(c, target);
+  let mut count = least_of(parameters.len(), arguments.len());
+  if is_iterable_with_defaults(c, t, count) {
+    while count > 0 {
+      let default_type = default_of_type_parameter(c, parameters[count - 1]);
+      if !default_type.exists() || !is_type_identical_to(c, arguments[count - 1], default_type) {
+        break;
+      }
+      count -= 1;
+    }
+  }
+  let list = argument_nodes(c, w, &arguments, i, count);
+  w.flags |= WRITE_NO_INDEXED_NAMES;
+  let last = symbol_to_type(c, w, c.types.symbol(t), SYMBOL_TYPE, list);
+  w.flags = old_flags;
+  return if result.exists() { append_reference(w, result, last) } else { last };
+}
+
+fn least_of(a: i32, b: i32) -> i32 {
+  return if a < b { a } else { b };
+}
+
+/// The nodes for a part of the type arguments, or none if there are no arguments in it.
+fn argument_nodes(
+  c: &mut Checker,
+  w: &mut TypeWriter,
+  arguments: &Vec<Type>,
+  from: i32,
+  to: i32
+) -> NodeList {
+  let mut types = Vec<Type>::new();
+  for i in from..to {
+    types.push(arguments[i]);
+  }
+  if types.is_empty() {
+    return NodeList::none();
+  }
+  let nodes = nodes_of_types(c, w, &types, false);
+  return w.draft.add_list(&nodes);
+}
+
+/// The function, class or type that declares the type parameter.
+fn owner_of_parameter(c: &mut Checker, t: Type) -> Symbol {
+  let node = declaration_of_kind(c, c.types.symbol(t), SyntaxKind::TypeParameter);
+  return symbol_of(c, c.tree.parent(node));
+}
+
+/// Whether the type is `Iterable<T, any, any>` or one like it, and nobody wrote all of the arguments.
+fn is_iterable_with_defaults(c: &mut Checker, t: Type, count: i32) -> bool {
+  let target = c.types.target(t);
+  let mut is_iterable = false;
+  for i in 0..4 {
+    let known = library_generic(c, iterable_name(i), 3);
+    is_iterable = is_iterable || target == known;
+  }
+  if !is_iterable {
+    return false;
+  }
+  let node = c.types.shape(t).node;
+  return !c.tree.is(node, SyntaxKind::TypeReference) || c.tree.count(c.tree.type_arguments(node)) < count;
+}
+
+fn iterable_name(index: i32) -> *const i8 {
+  return match index {
+    0 => {
+      "Iterable"
+    },
+    1 => {
+      "IterableIterator"
+    },
+    2 => {
+      "AsyncIterable"
+    },
+    _ => {
+      "AsyncIterableIterator"
+    }
+  };
+}
+
+/// `root.part`, where both are types with names.
+fn append_reference(w: &mut TypeWriter, root: Node, part: Node) -> Node {
+  let name = w.draft.tree.type_name(part);
+  let arguments = w.draft.tree.type_arguments(part);
+  if w.draft.tree.is(root, SyntaxKind::ImportType) {
+    let first = w.draft.tree.qualifier(root);
+    let whole = if first.exists() { joined_name(w, first, name) } else { name };
+    w.draft.tree.attach(root, Field::Qualifier, whole);
+    w.draft.tree.attach_list(root, Field::TypeArguments, arguments);
+    return root;
+  }
+  let whole = joined_name(w, w.draft.tree.type_name(root), name);
+  return new_reference(&mut w.draft, whole, arguments);
+}
+
+fn joined_name(w: &mut TypeWriter, left: Node, name: Node) -> Node {
+  if !w.draft.tree.is(name, SyntaxKind::QualifiedName) {
+    return new_qualified_name(&mut w.draft, left, name);
+  }
+  let before = joined_name(w, left, w.draft.tree.left(name));
+  let last = w.draft.tree.right(name);
+  return new_qualified_name(&mut w.draft, before, last);
+}

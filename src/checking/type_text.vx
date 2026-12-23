@@ -1,27 +1,101 @@
-// The text of symbols and types for messages.
+// The text of symbols, types and signatures for messages.
 import std::vec;
+import tsvx::binding::symbol_flags;
 import tsvx::binding::symbols;
 import tsvx::checking::checker;
+import tsvx::checking::signature_to_node;
+import tsvx::checking::symbol_to_node;
+import tsvx::checking::type_to_node;
+import tsvx::checking::type_writer;
+import tsvx::options::option_table;
+import tsvx::output::print_alone;
+import tsvx::syntax::kind;
 import tsvx::syntax::tree;
 import tsvx::text::bytes;
+import tsvx::types::checker_flags;
 import tsvx::types::numbers;
 
+/// The longest text of a type in a message.
+const LONGEST_TEXT : i32 = 320;
+const LONGEST_TEXT_OF_ALL : i32 = 2000000;
+/// How many types can be written because of one another.
+const DEEPEST_WRITING : i32 = 2;
+
+/// The name of a symbol, as code can write it: `a`, or `["a b"]`.
 pub fn symbol_text(c: &mut Checker, symbol: Symbol) -> Vec<u8> {
-  return c.names.bytes(c.symbols.name(symbol));
+  return symbol_text_at(c, symbol, Node::none(), SYMBOL_ALL, 0);
 }
 
-pub fn plain_symbol_text(c: &mut Checker, symbol: Symbol, _place: Node) -> Vec<u8> {
-  return c.names.bytes(c.symbols.name(symbol));
+/// Only the name of the symbol, without what it is in.
+pub fn plain_symbol_text(c: &mut Checker, symbol: Symbol, place: Node) -> Vec<u8> {
+  return symbol_text_at(c, symbol, place, SYMBOL_ALL, WRITE_ONLY_OWN_NAME);
 }
 
-pub fn type_text(_c: &mut Checker, _t: Type) -> Vec<u8> {
-  return bytes_of("?");
+/// The name that code at `place` has for the symbol, such as `a.b`.
+pub fn symbol_text_at(
+  c: &mut Checker,
+  symbol: Symbol,
+  place: Node,
+  meaning: i32,
+  flags: i32
+) -> Vec<u8> {
+  let mut writer = TypeWriter::new(flags, place);
+  let node = symbol_to_expression(c, &mut writer, symbol, meaning);
+  return text_of_made_expression(writer.draft, node);
 }
 
+pub fn type_text(c: &mut Checker, t: Type) -> Vec<u8> {
+  return type_text_at(c, t, Node::none(), WRITE_UNIQUE_SYMBOLS | WRITE_HIDDEN_ALIASES);
+}
+
+/// The type with `Array<T>` instead of `T[]`.
 pub fn generic_type_text(c: &mut Checker, t: Type) -> Vec<u8> {
-  return type_text(c, t);
+  return type_text_at(c, t, Node::none(), WRITE_GENERIC_ARRAYS);
 }
 
+/// The type as it is, also if it cannot have a value.
 pub fn unreduced_type_text(c: &mut Checker, t: Type) -> Vec<u8> {
-  return type_text(c, t);
+  return type_text_at(c, t, Node::none(), WRITE_IMPOSSIBLE_TYPES);
+}
+
+/// The type with the namespaces and modules of its names.
+pub fn full_type_text(c: &mut Checker, t: Type) -> Vec<u8> {
+  return type_text_at(c, t, Node::none(), WRITE_FULL_NAMES);
+}
+
+/// The type as code at `place` can write it. `flags` are the `WRITE_..` flags.
+pub fn type_text_at(c: &mut Checker, t: Type, place: Node, flags: i32) -> Vec<u8> {
+  // To write a type, the checker can have to find out its members. An error there has types in it again.
+  if c.writing_depth >= DEEPEST_WRITING {
+    return bytes_of("?");
+  }
+  let is_whole = c.program.settings.is_on(OPTION_NO_ERROR_TRUNCATION);
+  let mut writer = TypeWriter::new(flags | if is_whole { WRITE_ALL } else { 0 }, place);
+  c.writing_depth += 1;
+  let node = type_to_node(c, &mut writer, t);
+  c.writing_depth -= 1;
+  let text = text_of_made_type(writer.draft, node, t == c.unresolved_type);
+  let longest = if is_whole { LONGEST_TEXT_OF_ALL } else { LONGEST_TEXT };
+  if text.len() < longest {
+    return text;
+  }
+  let mut start = part_of(&text, 0, longest - 3);
+  push_all(&mut start, &bytes_of("..."));
+  return start;
+}
+
+/// A signature as a member of a type: `(a: string): number`.
+pub fn signature_text(c: &mut Checker, signature: Signature) -> Vec<u8> {
+  let is_construct = c.types.signature_has(signature, SIGNATURE_CONSTRUCT);
+  let kind = if is_construct { SyntaxKind::ConstructSignature } else { SyntaxKind::CallSignature };
+  let mut writer = TypeWriter::new(0, Node::none());
+  let node = signature_to_node(c, &mut writer, signature, kind, Node::none(), false);
+  return text_of_made_member(writer.draft, node);
+}
+
+/// `a is string`
+pub fn predicate_text(c: &mut Checker, predicate: TypePredicate) -> Vec<u8> {
+  let mut writer = TypeWriter::new(WRITE_HIDDEN_ALIASES, Node::none());
+  let node = predicate_to_node(c, &mut writer, predicate);
+  return text_of_made_type(writer.draft, node, false);
 }

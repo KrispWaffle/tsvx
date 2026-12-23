@@ -1,0 +1,371 @@
+// Makes the nodes of signatures: `(a: A, ...b: B[]) => T`, also as members of types.
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::arrays;
+import tsvx::checking::checker;
+import tsvx::checking::constraints;
+import tsvx::checking::identifiers;
+import tsvx::checking::instantiate;
+import tsvx::checking::literals;
+import tsvx::checking::merge_symbols;
+import tsvx::checking::optional_types;
+import tsvx::checking::parameters;
+import tsvx::checking::properties;
+import tsvx::checking::reused_types;
+import tsvx::checking::signatures;
+import tsvx::checking::symbol_to_node;
+import tsvx::checking::symbol_types;
+import tsvx::checking::type_nodes;
+import tsvx::checking::type_references;
+import tsvx::checking::type_to_node;
+import tsvx::checking::type_writer;
+import tsvx::output::make;
+import tsvx::output::make_types;
+import tsvx::output::print_flags;
+import tsvx::syntax::declarations;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::token_flags;
+import tsvx::syntax::tree;
+import tsvx::text::names;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+import tsvx::types::types;
+
+/// The node of a signature. `kind` says what it looks like, such as `CallSignature` or `FunctionType`. The name
+/// is none for those that have none.
+pub fn signature_to_node(
+  c: &mut Checker,
+  w: &mut TypeWriter,
+  signature: Signature,
+  kind: SyntaxKind,
+  name: Node,
+  is_optional: bool
+) -> Node {
+  let record = c.types.signature(signature);
+  let old_mapper = w.mapper;
+  if record.mapper.exists() {
+    w.mapper = record.mapper;
+  }
+  w.length += 3;
+  let type_parameters = c.lists.elements(record.type_parameters);
+  let mut parameter_nodes = Vec<Node>::new();
+  for i in 0..type_parameters.len() {
+    parameter_nodes.push(type_parameter_to_node(c, w, type_parameters[i]));
+  }
+  let shown = parameters_to_show(c, record);
+  let mut nodes = Vec<Node>::new();
+  if record.this_parameter.exists() {
+    nodes.push(parameter_to_node(c, w, record.this_parameter));
+  }
+  for i in 0..shown.len() {
+    nodes.push(parameter_to_node(c, w, shown[i]));
+  }
+  let returned = if kind == SyntaxKind::SetAccessor {
+    result_to_node(c, w, signature);
+    Node::none()
+  } else {
+    result_to_node(c, w, signature)
+  };
+  w.mapper = old_mapper;
+  let node = w.draft.add(kind);
+  let parameters = w.draft.add_list(&nodes);
+  w.draft.tree.attach_list(node, Field::Parameters, parameters);
+  w.draft.tree.attach(node, Field::Type, returned);
+  if !parameter_nodes.is_empty() {
+    let list = w.draft.add_list(&parameter_nodes);
+    w.draft.tree.attach_list(node, Field::TypeParameters, list);
+  }
+  if name.exists() {
+    w.draft.tree.attach(node, Field::Name, name);
+  }
+  if is_optional && kind == SyntaxKind::MethodSignature {
+    let question = w.draft.add(SyntaxKind::QuestionToken);
+    w.draft.tree.attach(node, Field::PostfixToken, question);
+  }
+  if kind == SyntaxKind::ConstructorType && record.flags & SIGNATURE_ABSTRACT != 0 {
+    let word = w.draft.add(SyntaxKind::AbstractKeyword);
+    let modifiers = w.draft.add_list(&one(word));
+    w.draft.tree.attach_list(node, Field::Modifiers, modifiers);
+  }
+  return node;
+}
+
+// Type parameters.
+
+/// `T extends C = D`
+fn type_parameter_to_node(c: &mut Checker, w: &mut TypeWriter, t: Type) -> Node {
+  let constraint = constraint_of_type_parameter(c, t);
+  let mut constraint_node = Node::none();
+  if constraint.exists() {
+    let written = constraint_declaration(c, t);
+    if written.exists() && reused_type_of(c, w, written) == constraint {
+      constraint_node = reused_type(c, w, written);
+    }
+    if !constraint_node.exists() {
+      constraint_node = type_to_node(c, w, constraint);
+    }
+  }
+  return type_parameter_with(c, w, t, constraint_node);
+}
+
+/// A type parameter with this constraint, which can be none.
+pub fn type_parameter_with(
+  c: &mut Checker,
+  w: &mut TypeWriter,
+  t: Type,
+  constraint: Node
+) -> Node {
+  let symbol = c.types.symbol(t);
+  let mut words = 0;
+  for node in c.symbols.declarations(symbol) {
+    words |= modifiers_of(&c.tree, node);
+  }
+  let mut modifiers = Vec<Node>::new();
+  if words & MODIFIER_CONST != 0 {
+    modifiers.push(w.draft.add(SyntaxKind::ConstKeyword));
+  }
+  if words & MODIFIER_IN != 0 {
+    modifiers.push(w.draft.add(SyntaxKind::InKeyword));
+  }
+  if words & MODIFIER_OUT != 0 {
+    modifiers.push(w.draft.add(SyntaxKind::OutKeyword));
+  }
+  let name = new_name_of_text(&mut w.draft, &name_as_written(c, w, symbol));
+  let default_type = default_of_type_parameter(c, t);
+  let default_node = if default_type.exists() { type_to_node(c, w, default_type) } else { Node::none() };
+  let list = if modifiers.is_empty() { NodeList::none() } else { w.draft.add_list(&modifiers) };
+  return new_type_parameter(&mut w.draft, list, name, constraint, default_node);
+}
+
+// Parameters.
+
+/// The parameters as people write them: one for each element when the last is `...a: [A, B]`.
+fn parameters_to_show(c: &mut Checker, record: SignatureRecord) -> Vec<Symbol> {
+  let parameters = c.symbol_lists.elements(record.parameters);
+  if record.flags & SIGNATURE_HAS_REST_PARAMETER == 0 {
+    return parameters;
+  }
+  let rest = parameters[parameters.len() - 1];
+  let t = type_of_symbol(c, rest);
+  if !is_tuple_type(c, t) {
+    return parameters;
+  }
+  let mut shown = Vec<Symbol>::new();
+  for i in 0..parameters.len() - 1 {
+    shown.push(parameters[i]);
+  }
+  let elements = tuple_elements_of(c, t);
+  let arguments = type_arguments_of(c, t);
+  let types = c.lists.elements(arguments);
+  let names = names_of_elements(c, &elements, rest);
+  let mut is_in_order = true;
+  for i in 0..elements.len() {
+    let flags = elements[i].flags;
+    let is_rest = flags & ELEMENT_VARIABLE != 0;
+    is_in_order = is_in_order && (!is_rest || i == elements.len() - 1);
+    let part = if flags & ELEMENT_REST != 0 { array_type(c, types[i]) } else { types[i] };
+    let made = if is_rest {
+      MADE_REST_PARAMETER
+    } else if flags & ELEMENT_OPTIONAL != 0 {
+      MADE_OPTIONAL_PARAMETER
+    } else {
+      0
+    };
+    let symbol = new_symbol_with(c, SYMBOL_FUNCTION_SCOPED_VARIABLE, names[i], made);
+    c.values.edit(symbol).set_resolved(part);
+    shown.push(symbol);
+  }
+  // Only the last parameter can have `...`, so `...a: [...A[], B]` stays as it is.
+  return if is_in_order { shown } else { parameters };
+}
+
+/// The names for the elements of the tuple. Those that come twice get a number.
+fn names_of_elements(c: &mut Checker, elements: &Vec<TupleElement>, rest: Symbol) -> Vec<Name> {
+  let mut names = Vec<Name>::new();
+  let mut is_repeated = Vec<bool>::new();
+  for i in 0..elements.len() {
+    let name = label_of_element(c, elements[i], rest, i);
+    is_repeated.push(has_name(&names, name));
+    names.push(name);
+  }
+  for i in 0..names.len() {
+    if !is_repeated[i] {
+      continue;
+    }
+    let base = names[i];
+    let mut counter = 1;
+    let mut name = numbered_name(c, base, counter);
+    while has_name(&names, name) {
+      counter += 1;
+      name = numbered_name(c, base, counter);
+    }
+    names.set(i, name);
+  }
+  return names;
+}
+
+fn has_name(names: &Vec<Name>, name: Name) -> bool {
+  for i in 0..names.len() {
+    if names[i] == name {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// `...name?: T`
+fn parameter_to_node(c: &mut Checker, w: &mut TypeWriter, symbol: Symbol) -> Node {
+  let node = declaration_of_kind(c, symbol, SyntaxKind::Parameter);
+  let t = type_of_symbol(c, symbol);
+  let type_node = type_of_declaration_to_node(c, w, symbol, node, t);
+  let made = made_flags(c, symbol);
+  let is_rest = c.tree.dot_dot_dot_token(node).exists() || made & MADE_REST_PARAMETER != 0;
+  let is_optional = is_optional_parameter(c, node) || made & MADE_OPTIONAL_PARAMETER != 0;
+  let written = c.tree.name(node);
+  let name = if written.exists() {
+    parameter_name_to_node(c, w, written)
+  } else {
+    new_text_literal(&mut w.draft, SyntaxKind::Identifier, &c.names.bytes(c.symbols.name(symbol)))
+  };
+  w.length += c.names.bytes(c.symbols.name(symbol)).len() + 3;
+  return new_parameter(&mut w.draft, NodeList::none(), is_rest, name, is_optional, type_node);
+}
+
+/// The name of a parameter. A pattern such as `{ a, b: c = 1 }` loses its default values.
+fn parameter_name_to_node(c: &Checker, w: &mut TypeWriter, name: Node) -> Node {
+  let node = w.draft.add(c.tree.kind(name));
+  let text = w.draft.names.intern_all(&c.names.bytes(c.tree.text(name)));
+  w.draft.tree.set_text(node, text);
+  w.draft.tree.set_token(node, c.tree.token(name));
+  w.draft.add_print_flags(node, KEEP_NON_ASCII | PRINT_ON_ONE_LINE);
+  if c.tree.is(name, SyntaxKind::StringLiteral) && c.tree.has_detail(name, SINGLE_QUOTED) {
+    w.draft.tree.set_details(node, SINGLE_QUOTED);
+  }
+  let left_out = if c.tree.is(name, SyntaxKind::BindingElement) {
+    c.tree.part_number(name, Field::Initializer)
+  } else {
+    -1
+  };
+  for i in 0..c.tree.part_count(name) {
+    let part = c.tree.part(name, i);
+    if i == left_out {
+      continue;
+    }
+    if part.is_list() {
+      let list = part.list();
+      let mut nodes = Vec<Node>::new();
+      for k in 0..c.tree.count(list) {
+        nodes.push(parameter_name_to_node(c, w, c.tree.item(list, k)));
+      }
+      let copy = w.draft.add_list(&nodes);
+      w.draft.tree.attach_part(node, i, Part::of_list(copy));
+    } else if part.node().exists() {
+      let copy = parameter_name_to_node(c, w, part.node());
+      w.draft.tree.attach_part(node, i, Part::of_node(copy));
+    }
+  }
+  return node;
+}
+
+/// Whether callers can leave the parameter out.
+pub fn is_optional_parameter(c: &mut Checker, node: Node) -> bool {
+  if !node.exists() {
+    return false;
+  }
+  if c.tree.question_token(node).exists() {
+    return true;
+  }
+  let function = c.tree.parent(node);
+  let place = place_of_parameter(c, node);
+  if c.tree.initializer(node).exists() {
+    let signature = signature_of_declaration(c, function);
+    return place >= least_arguments_with_void(c, signature, true);
+  }
+  let call = immediate_call(&c.tree, function);
+  let is_plain = !c.tree.type_node(node).exists() && !c.tree.dot_dot_dot_token(node).exists();
+  return call.exists() && is_plain && place >= c.tree.count(c.tree.arguments(call));
+}
+
+fn place_of_parameter(c: &Checker, node: Node) -> i32 {
+  let parameters = c.tree.parameters(c.tree.parent(node));
+  for i in 0..c.tree.count(parameters) {
+    if c.tree.item(parameters, i) == node {
+      return i;
+    }
+  }
+  return 0;
+}
+
+/// The type of a parameter or property. `node` is the declaration of a parameter, or none.
+pub fn type_of_declaration_to_node(
+  c: &mut Checker,
+  w: &mut TypeWriter,
+  symbol: Symbol,
+  node: Node,
+  t: Type
+) -> Node {
+  // A parameter with a default value before one that callers must give can be `undefined`.
+  let shown = if takes_undefined(c, w, node) { optional_type(c, t, false) } else { t };
+  let old_flags = w.flags;
+  if c.types.is(shown, TYPE_UNIQUE_SYMBOL) && c.types.symbol(shown) == symbol {
+    w.flags |= WRITE_UNIQUE_SYMBOLS;
+  }
+  let type_node = type_to_node(c, w, shown);
+  w.flags = old_flags;
+  return type_node;
+}
+
+/// Whether the parameter can be given `undefined` although its type does not say so.
+fn takes_undefined(c: &mut Checker, w: &TypeWriter, node: Node) -> bool {
+  if !node.exists() || !c.strict_null_checks {
+    return false;
+  }
+  let has_value = c.tree.initializer(node).exists();
+  let is_property = is_parameter_property(&c.tree, node);
+  let is_optional = is_optional_parameter(c, node);
+  let mut is_needed = is_optional && !has_value && is_property;
+  if !is_optional && has_value {
+    is_needed = !is_property || w.place.exists() && is_function_declaration(c.tree.kind(w.place));
+  }
+  let written = c.tree.type_node(node);
+  if !is_needed || !written.exists() {
+    return is_needed;
+  }
+  let t = type_from_node(c, written);
+  return !is_error_type(c, t) && !may_be(c, t, TYPE_UNDEFINED);
+}
+
+// Results.
+
+fn result_to_node(c: &mut Checker, w: &mut TypeWriter, signature: Signature) -> Node {
+  let predicate = predicate_of(c, signature);
+  if predicate.exists() {
+    return predicate_to_node(c, w, predicate);
+  }
+  let mut t = return_type_of(c, signature);
+  if c.types.signature(signature).declaration.exists() && w.mapper.exists() {
+    t = instantiate_type(c, t, w.mapper);
+  }
+  return type_to_node(c, w, t);
+}
+
+/// `asserts name is T`
+pub fn predicate_to_node(c: &mut Checker, w: &mut TypeWriter, predicate: TypePredicate) -> Node {
+  let record = c.types.predicate(predicate);
+  let is_named = record.kind == PredicateKind::Identifier || record.kind == PredicateKind::AssertsIdentifier;
+  let name = if is_named {
+    new_name_of_text(&mut w.draft, &c.names.bytes(record.name))
+  } else {
+    w.draft.add(SyntaxKind::ThisType)
+  };
+  let mut type_node = Node::none();
+  if record.is_type.exists() {
+    type_node = type_to_node(c, w, record.is_type);
+  }
+  return new_type_predicate(&mut w.draft, record.kind.is_assertion(), name, type_node);
+}
