@@ -1,0 +1,281 @@
+// The characters of a source text.
+//
+// A text is UTF-8 bytes. A character is an `i32`: its code point, or `END_OF_TEXT` past the end.
+// Vx has no character literals, so the ones that the compiler looks for have a name here.
+import core::convert;
+import core::result;
+import std::string;
+import std::unicode;
+import std::vec;
+import tsvx::text::identifier_tables;
+
+/// What a read past the end of a text gives.
+pub const END_OF_TEXT : i32 = -1;
+/// What stands for bytes that are not UTF-8.
+pub const REPLACEMENT : i32 = 65533;
+
+pub const BACKSPACE : i32 = 8;
+pub const TAB : i32 = 9;
+pub const LINE_FEED : i32 = 10;
+pub const VERTICAL_TAB : i32 = 11;
+pub const FORM_FEED : i32 = 12;
+pub const CARRIAGE_RETURN : i32 = 13;
+pub const SPACE : i32 = 32;
+pub const EXCLAMATION : i32 = 33;
+pub const DOUBLE_QUOTE : i32 = 34;
+pub const HASH : i32 = 35;
+pub const DOLLAR : i32 = 36;
+pub const PERCENT : i32 = 37;
+pub const AMPERSAND : i32 = 38;
+pub const SINGLE_QUOTE : i32 = 39;
+pub const OPEN_PAREN : i32 = 40;
+pub const CLOSE_PAREN : i32 = 41;
+pub const ASTERISK : i32 = 42;
+pub const PLUS : i32 = 43;
+pub const COMMA : i32 = 44;
+pub const MINUS : i32 = 45;
+pub const DOT : i32 = 46;
+pub const SLASH : i32 = 47;
+pub const DIGIT_0 : i32 = 48;
+pub const DIGIT_1 : i32 = 49;
+pub const DIGIT_7 : i32 = 55;
+pub const DIGIT_8 : i32 = 56;
+pub const DIGIT_9 : i32 = 57;
+pub const COLON : i32 = 58;
+pub const SEMICOLON : i32 = 59;
+pub const LESS_THAN : i32 = 60;
+pub const EQUALS : i32 = 61;
+pub const GREATER_THAN : i32 = 62;
+pub const QUESTION : i32 = 63;
+pub const AT : i32 = 64;
+pub const UPPER_A : i32 = 65;
+pub const UPPER_B : i32 = 66;
+pub const UPPER_E : i32 = 69;
+pub const UPPER_F : i32 = 70;
+pub const UPPER_O : i32 = 79;
+pub const UPPER_X : i32 = 88;
+pub const UPPER_Z : i32 = 90;
+pub const OPEN_BRACKET : i32 = 91;
+pub const BACKSLASH : i32 = 92;
+pub const CLOSE_BRACKET : i32 = 93;
+pub const CARET : i32 = 94;
+pub const UNDERSCORE : i32 = 95;
+pub const BACKTICK : i32 = 96;
+pub const LOWER_A : i32 = 97;
+pub const LOWER_B : i32 = 98;
+pub const LOWER_E : i32 = 101;
+pub const LOWER_F : i32 = 102;
+pub const LOWER_N : i32 = 110;
+pub const LOWER_O : i32 = 111;
+pub const LOWER_R : i32 = 114;
+pub const LOWER_T : i32 = 116;
+pub const LOWER_U : i32 = 117;
+pub const LOWER_V : i32 = 118;
+pub const LOWER_X : i32 = 120;
+pub const LOWER_Z : i32 = 122;
+pub const OPEN_BRACE : i32 = 123;
+pub const BAR : i32 = 124;
+pub const CLOSE_BRACE : i32 = 125;
+pub const TILDE : i32 = 126;
+/// The first character that takes more than one byte.
+pub const FIRST_NON_ASCII : i32 = 128;
+pub const NEXT_LINE : i32 = 133;
+pub const BYTE_ORDER_MARK : i32 = 65279;
+
+/// A character and how many bytes it takes. The size is 0 at the end of the text.
+pub struct Character {
+  pub get code : i32,
+  pub get size : i32,
+}
+
+impl Copy for Character {}
+
+/// The character at byte `at`. Bytes that are not UTF-8 give `REPLACEMENT`, one byte at a time.
+pub fn character_at(text: &Vec<u8>, at: i32) -> Character {
+  if at >= text.len() {
+    return Character { code : END_OF_TEXT, size : 0 };
+  }
+  let first = i32::from(text[at]);
+  if first < FIRST_NON_ASCII {
+    return Character { code : first, size : 1 };
+  }
+  match decode_at(text, at) {
+    Result<Decoded, Utf8Error>::Ok(found) => {
+      return Character {
+        code : found.code as i32,
+        size : found.len
+      };
+    },
+    Result<Decoded, Utf8Error>::Err(_bad) => {
+      return Character { code : REPLACEMENT, size : 1 };
+    }
+  }
+}
+
+/// The character that ends just before byte `at`.
+pub fn character_before(text: &Vec<u8>, at: i32) -> Character {
+  if at <= 0 {
+    return Character { code : END_OF_TEXT, size : 0 };
+  }
+  for size in 1..5 {
+    if size > at {
+      break;
+    }
+    let found = character_at(text, at - size);
+    if found.size == size && (found.code != REPLACEMENT || size == 3) {
+      return found;
+    }
+  }
+  return Character { code : REPLACEMENT, size : 1 };
+}
+
+/// Adds the UTF-8 bytes of `code` to `out`. Half of a surrogate pair is written as if it were a
+/// character, in three bytes, because a JavaScript string can hold one.
+pub fn push_character(out: &mut Vec<u8>, code: i32) -> void {
+  if code < 128 {
+    out.push(code as u8);
+  } else if code < 2048 {
+    out.push((192 | code >> 6) as u8);
+    out.push((128 | code & 63) as u8);
+  } else if code < 65536 {
+    out.push((224 | code >> 12) as u8);
+    out.push((128 | code >> 6 & 63) as u8);
+    out.push((128 | code & 63) as u8);
+  } else {
+    out.push((240 | code >> 18) as u8);
+    out.push((128 | code >> 12 & 63) as u8);
+    out.push((128 | code >> 6 & 63) as u8);
+    out.push((128 | code & 63) as u8);
+  }
+}
+
+/// Adds bytes `from` to `to` of `text` to `out`.
+pub fn push_range(out: &mut Vec<u8>, text: &Vec<u8>, from: i32, to: i32) -> void {
+  out.reserve(to - from);
+  for i in from..to {
+    out.push(text[i]);
+  }
+}
+
+/// Adds the bytes of `word` to `out`.
+pub fn push_text(out: &mut Vec<u8>, word: &String) -> void {
+  out.reserve(word.len());
+  for i in 0..word.len() {
+    out.push(word.byte(i));
+  }
+}
+
+/// Whether `text` holds `word` at byte `at`.
+pub fn starts_with(text: &Vec<u8>, at: i32, word: &String) -> bool {
+  if at + word.len() > text.len() {
+    return false;
+  }
+  for i in 0..word.len() {
+    if text[at + i] != word.byte(i) {
+      return false;
+    }
+  }
+  return true;
+}
+
+pub fn is_digit(code: i32) -> bool {
+  return code >= DIGIT_0 && code <= DIGIT_9;
+}
+
+pub fn is_octal_digit(code: i32) -> bool {
+  return code >= DIGIT_0 && code <= DIGIT_7;
+}
+
+/// The value of a hexadecimal digit, or -1 for another character.
+pub fn hex_value(code: i32) -> i32 {
+  if is_digit(code) {
+    return code - DIGIT_0;
+  }
+  if code >= LOWER_A && code <= LOWER_F {
+    return code - LOWER_A + 10;
+  }
+  if code >= UPPER_A && code <= UPPER_F {
+    return code - UPPER_A + 10;
+  }
+  return -1;
+}
+
+pub fn is_ascii_letter(code: i32) -> bool {
+  return code >= LOWER_A && code <= LOWER_Z || code >= UPPER_A && code <= UPPER_Z;
+}
+
+/// Whether the character ends a line, as ECMAScript defines it.
+pub fn is_line_break(code: i32) -> bool {
+  return code == LINE_FEED || code == CARRIAGE_RETURN || code == 8232 || code == 8233;
+}
+
+/// Whether the character is white space that does not end a line. The next line character is one,
+/// because ECMAScript does not list it as a line break.
+pub fn is_blank(code: i32) -> bool {
+  if code < FIRST_NON_ASCII {
+    return code == SPACE || code == TAB || code == VERTICAL_TAB || code == FORM_FEED;
+  }
+  return code == NEXT_LINE || code == 160 || code == 5760 || code >= 8192 && code <= 8203 || code == 8239 || code == 8287 || code == 12288 || code == BYTE_ORDER_MARK;
+}
+
+pub fn is_white_space(code: i32) -> bool {
+  return is_blank(code) || is_line_break(code);
+}
+
+pub fn is_high_surrogate(code: i32) -> bool {
+  return code >= 55296 && code <= 56319;
+}
+
+pub fn is_low_surrogate(code: i32) -> bool {
+  return code >= 56320 && code <= 57343;
+}
+
+/// The character that two halves of a surrogate pair stand for.
+pub fn join_surrogates(high: i32, low: i32) -> i32 {
+  return (high - 55296 << 10) + (low - 56320) + 65536;
+}
+
+pub fn is_identifier_start(code: i32) -> bool {
+  if code < FIRST_NON_ASCII {
+    return is_ascii_letter(code) || code == UNDERSCORE || code == DOLLAR;
+  }
+  return is_unicode_identifier_start(code);
+}
+
+pub fn is_identifier_part(code: i32) -> bool {
+  if code < FIRST_NON_ASCII {
+    return is_ascii_letter(code) || is_digit(code) || code == UNDERSCORE || code == DOLLAR;
+  }
+  return is_unicode_identifier_part(code);
+}
+
+// A constant table is read one number at a time, so each table has its own search. Each search
+// finds the last run that starts at or before `code`.
+
+fn is_unicode_identifier_start(code: i32) -> bool {
+  let mut low = 0;
+  let mut high = IDENTIFIER_START_RUNS;
+  while low < high {
+    let middle = (low + high) / 2;
+    if IDENTIFIER_START_FIRST[middle] <= code {
+      low = middle + 1;
+    } else {
+      high = middle;
+    }
+  }
+  return low > 0 && code <= IDENTIFIER_START_LAST[low - 1];
+}
+
+fn is_unicode_identifier_part(code: i32) -> bool {
+  let mut low = 0;
+  let mut high = IDENTIFIER_PART_RUNS;
+  while low < high {
+    let middle = (low + high) / 2;
+    if IDENTIFIER_PART_FIRST[middle] <= code {
+      low = middle + 1;
+    } else {
+      high = middle;
+    }
+  }
+  return low > 0 && code <= IDENTIFIER_PART_LAST[low - 1];
+}

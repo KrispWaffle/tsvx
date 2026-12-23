@@ -1,0 +1,153 @@
+// A table of texts, where equal texts have one name.
+//
+// The compiler compares names much more often than it reads them. A `Name` is a number, so a
+// comparison costs nothing. Each source file has a table of its own, so that tasks can read files
+// at the same time without a lock.
+import core::convert;
+import core::cmp;
+import core::hash;
+import core::marker;
+import core::slice;
+import std::vec;
+
+/// A text in a `Names` table. Only the table that made it can read it.
+pub struct Name {
+  index : i32,
+}
+
+impl Copy for Name {}
+
+impl PartialEq for Name {
+  fn eq(self: &Name, other: &Name) -> bool {
+    return self.index == other.index;
+  }
+}
+
+impl Eq for Name {}
+
+impl Hash for Name {
+  fn hash<H: Hasher>(self: &Name, state: &mut H) -> i32 {
+    return self.index.hash(state);
+  }
+}
+
+impl Name {
+  /// The name of the empty text, which is the first name of every table.
+  pub fn empty() -> Name {
+    return Name { index : 0 };
+  }
+
+  /// The number of the name: 0 for the first text of the table.
+  pub fn index(self: Name) -> i32 {
+    return self.index;
+  }
+}
+
+/// The texts, one after the other, and a hash table of their numbers.
+pub struct Names {
+  bytes : Vec<u8>,
+  // Where each text ends. It starts where the one before it ends.
+  ends : Vec<i32>,
+  hashes : Vec<u32>,
+  // The number of a name plus 1, or 0 for a free slot. The length is a power of two.
+  slots : Vec<i32>,
+}
+
+const FIRST_SLOTS : i32 = 256;
+
+fn hash_of(text: &Vec<u8>, from: i32, to: i32) -> u32 {
+  let mut hash : u32 = 2166136261;
+  for i in from..to {
+    hash = (hash ^ u32::from(text[i])) * 16777619u32;
+  }
+  return hash ^ hash >> 15;
+}
+
+fn empty_slots(count: i32) -> Vec<i32> {
+  let mut slots = Vec<i32>::with_capacity(count);
+  for _i in 0..count {
+    slots.push(0);
+  }
+  return slots;
+}
+
+impl Names {
+  /// A table that holds only the empty text.
+  pub fn new() -> Names {
+    let mut names = Names {
+      bytes : Vec<u8>::new(),
+      ends : Vec<i32>::new(),
+      hashes : Vec<u32>::new(),
+      slots : empty_slots(FIRST_SLOTS)
+    };
+    let nothing = Vec<u8>::new();
+    names.intern(&nothing, 0, 0);
+    return names;
+  }
+
+  /// How many different texts the table holds.
+  pub fn len(self: &Names) -> i32 {
+    return self.ends.len();
+  }
+
+  fn start_of(self: &Names, index: i32) -> i32 {
+    return if index == 0 { 0 } else { self.ends[index - 1] };
+  }
+
+  /// The bytes of a name.
+  pub fn text(self: &Names, name: Name) -> Slice<u8> {
+    return self.bytes.slice(self.start_of(name.index), self.ends[name.index]);
+  }
+
+  /// The name of bytes `from` to `to` of `text`. An equal text gives the same name again.
+  pub fn intern(self: &mut Names, text: &Vec<u8>, from: i32, to: i32) -> Name {
+    let hash = hash_of(text, from, to);
+    let mask = self.slots.len() - 1;
+    let mut slot = hash as i32 & mask;
+    while self.slots[slot] != 0 {
+      let index = self.slots[slot] - 1;
+      if self.hashes[index] == hash && self.holds(index, text, from, to) {
+        return Name { index : index };
+      }
+      slot = slot + 1 & mask;
+    }
+    let index = self.ends.len();
+    for i in from..to {
+      self.bytes.push(text[i]);
+    }
+    self.ends.push(self.bytes.len());
+    self.hashes.push(hash);
+    self.slots[slot] = index + 1;
+    // At most half of the slots are in use, so a search ends soon.
+    if (index + 1) * 2 > self.slots.len() {
+      self.grow();
+    }
+    return Name { index : index };
+  }
+
+  fn holds(self: &Names, index: i32, text: &Vec<u8>, from: i32, to: i32) -> bool {
+    let start = self.start_of(index);
+    if self.ends[index] - start != to - from {
+      return false;
+    }
+    for i in 0..to - from {
+      if self.bytes[start + i] != text[from + i] {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  fn grow(self: &mut Names) -> void {
+    let mut slots = empty_slots(self.slots.len() * 2);
+    let mask = slots.len() - 1;
+    for index in 0..self.hashes.len() {
+      let mut slot = self.hashes[index] as i32 & mask;
+      while slots[slot] != 0 {
+        slot = slot + 1 & mask;
+      }
+      slots[slot] = index + 1;
+    }
+    self.slots = slots;
+  }
+}

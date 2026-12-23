@@ -1,0 +1,1546 @@
+// Cuts the text of a source file into tokens.
+//
+// The parser asks for one token at a time, because what a character means can depend on where it
+// stands: `/` divides two numbers or starts a regular expression. The parser knows which, and asks
+// the scanner to read the token again in the other way with the `rescan` functions.
+import core::convert;
+import core::marker;
+import core::option;
+import std::string;
+import std::vec;
+import tsvx::diagnostics::diagnostic;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::keywords;
+import tsvx::syntax::kind;
+import tsvx::syntax::token_flags;
+import tsvx::syntax::trivia;
+import tsvx::text::characters;
+import tsvx::text::names;
+import tsvx::text::number;
+
+/// A comment that changes the errors of the line after it.
+pub struct CommentDirective {
+  pub get start : i32,
+  pub get end : i32,
+  // True for `@ts-expect-error`, which asks for an error, and false for `@ts-ignore`.
+  pub get expects_error : bool,
+}
+
+impl Copy for CommentDirective {}
+
+/// Everything that changes from one token to the next, so that the parser can go back.
+pub struct ScannerState {
+  // The first byte after the token.
+  at : i32,
+  // Where the token starts, with the white space and comments before it.
+  full_start : i32,
+  start : i32,
+  kind : SyntaxKind,
+  value : Name,
+  flags : i32,
+  directive_count : i32,
+  // How many times the parser asked to skip the `*` at the start of a line.
+  asterisk_skips : i32,
+}
+
+impl Copy for ScannerState {}
+
+pub struct Scanner {
+  text : &Vec<u8>,
+  // Whether the file can hold JSX, where `</` is one token.
+  jsx : bool,
+  state : ScannerState,
+  names : Names,
+  // The value of a token that is not a part of the text as it is, while the scanner builds it.
+  buffer : Vec<u8>,
+  errors : SyntaxErrors,
+  directives : Vec<CommentDirective>,
+}
+
+/// Which characters an identifier can hold.
+enum IdentifierForm {
+  Plain,
+  // The name of a tag or an attribute, which can also hold `-`.
+  Jsx,
+}
+
+impl Copy for IdentifierForm {}
+
+impl IdentifierForm {
+  fn allows(self: IdentifierForm, code: i32) -> bool {
+    return is_identifier_part(code) || code == MINUS && match self {
+      IdentifierForm::Plain => {
+        false
+      },
+      IdentifierForm::Jsx => {
+        true
+      }
+    };
+  }
+}
+
+impl Scanner {
+  /// A scanner at the start of `text`.
+  pub fn new(text: &Vec<u8>, jsx: bool) -> Scanner {
+    return Scanner {
+      text : text,
+      jsx : jsx,
+      state : ScannerState {
+        at : 0,
+        full_start : 0,
+        start : 0,
+        kind : SyntaxKind::Unknown,
+        value : Name::empty(),
+        flags : NO_TOKEN_FLAGS,
+        directive_count : 0,
+        asterisk_skips : 0
+      },
+      names : names_with_keywords(),
+      buffer : Vec<u8>::new(),
+      errors : SyntaxErrors::new(),
+      directives : Vec<CommentDirective>::new()
+    };
+  }
+
+  pub fn text(self: &Scanner) -> &Vec<u8> {
+    return self.text;
+  }
+
+  pub fn kind(self: &Scanner) -> SyntaxKind {
+    return self.state.kind;
+  }
+
+  /// The token's value: the name of an identifier, or the text that a string stands for.
+  pub fn value(self: &Scanner) -> Name {
+    return self.state.value;
+  }
+
+  pub fn flags(self: &Scanner) -> i32 {
+    return self.state.flags;
+  }
+
+  pub fn has_flag(self: &Scanner, flag: i32) -> bool {
+    return self.state.flags & flag != 0;
+  }
+
+  /// Where the token starts, with the white space and comments before it.
+  pub fn full_start(self: &Scanner) -> i32 {
+    return self.state.full_start;
+  }
+
+  pub fn start(self: &Scanner) -> i32 {
+    return self.state.start;
+  }
+
+  pub fn end(self: &Scanner) -> i32 {
+    return self.state.at;
+  }
+
+  pub fn names(self: &Scanner) -> &Names {
+    return &self.names;
+  }
+
+  /// The name of bytes `from` to `to` of the source text.
+  pub fn intern(self: &mut Scanner, from: i32, to: i32) -> Name {
+    return self.names.intern(self.text, from, to);
+  }
+
+  pub fn intern_text(self: &mut Scanner, text: &Vec<u8>) -> Name {
+    return self.names.intern(text, 0, text.len());
+  }
+
+  pub fn errors(self: &Scanner) -> &SyntaxErrors {
+    return &self.errors;
+  }
+
+  pub fn errors_mut(self: &mut Scanner) -> &mut SyntaxErrors {
+    return &mut self.errors;
+  }
+
+  pub fn directives(self: &Scanner) -> &Vec<CommentDirective> {
+    return &self.directives;
+  }
+
+  pub fn mark(self: &Scanner) -> ScannerState {
+    return self.state;
+  }
+
+  /// Goes back to a token that `mark` was called at. The errors stay.
+  pub fn rewind(self: &mut Scanner, state: ScannerState) -> void {
+    self.state = state;
+    self.directives.truncate(state.directive_count);
+  }
+
+  /// Starts again at byte `at`, without a token.
+  pub fn reset(self: &mut Scanner, at: i32) -> void {
+    self.state.at = at;
+    self.state.full_start = at;
+    self.state.start = at;
+    self.state.kind = SyntaxKind::Unknown;
+    self.state.value = Name::empty();
+    self.state.flags = NO_TOKEN_FLAGS;
+  }
+
+  /// Makes `scan` skip a `*` that starts a line, as in a type inside a JSDoc comment, until
+  /// `end_asterisk_skip`. The calls can nest.
+  pub fn begin_asterisk_skip(self: &mut Scanner) -> void {
+    self.state.asterisk_skips += 1;
+  }
+
+  pub fn end_asterisk_skip(self: &mut Scanner) -> void {
+    self.state.asterisk_skips -= 1;
+  }
+
+  // The byte `ahead` bytes further on, or `END_OF_TEXT`. A byte from 128 on is a part of a
+  // character, and `character` reads all of it.
+  fn peek(self: &Scanner, ahead: i32) -> i32 {
+    let at = self.state.at + ahead;
+    return if at < self.text.len() { i32::from(self.text[at]) } else { END_OF_TEXT };
+  }
+
+  fn character(self: &Scanner) -> Character {
+    return character_at(self.text, self.state.at);
+  }
+
+  // Goes over `size` bytes and makes them the end of a token.
+  fn take(self: &mut Scanner, size: i32, kind: SyntaxKind) -> SyntaxKind {
+    self.state.at += size;
+    return kind;
+  }
+
+  fn set_flag(self: &mut Scanner, flag: i32) -> void {
+    self.state.flags = self.state.flags | flag;
+  }
+
+  // Adds the source text from byte `from` to here to the buffer.
+  fn copy_from(self: &mut Scanner, from: i32) -> void {
+    push_range(&mut self.buffer, self.text, from, self.state.at);
+  }
+
+  // Makes the text in the buffer the value of the token.
+  fn set_value_from_buffer(self: &mut Scanner) -> void {
+    self.state.value = self.names.intern(&self.buffer, 0, self.buffer.len());
+  }
+
+  // Makes the source text from byte `from` to here the value of the token.
+  fn set_value_from(self: &mut Scanner, from: i32) -> void {
+    self.state.value = self.names.intern(self.text, from, self.state.at);
+  }
+
+  // Reports an error between two characters.
+  fn report_here(self: &mut Scanner, message: Message) -> void {
+    self.errors.report(message, self.state.at, 0);
+  }
+
+  // Reports an error about everything from `start` to here.
+  fn report_from(self: &mut Scanner, message: Message, start: i32) -> void {
+    self.errors.report(message, start, self.state.at - start);
+  }
+
+  /// Reads the next token, after the white space and the comments before it.
+  pub fn scan(self: &mut Scanner) -> SyntaxKind {
+    self.state.full_start = self.state.at;
+    self.state.flags = NO_TOKEN_FLAGS;
+    loop {
+      self.state.start = self.state.at;
+      match self.scan_token() {
+        Option<SyntaxKind>::Some(kind) => {
+          self.state.kind = kind;
+          return kind;
+        },
+        Option<SyntaxKind>::None => {}
+      }
+    }
+  }
+
+  // Reads one token, or one piece of trivia, which gives `None`.
+  fn scan_token(self: &mut Scanner) -> Option<SyntaxKind> {
+    let code = self.peek(0);
+    if code == SPACE || code == TAB || code == VERTICAL_TAB || code == FORM_FEED {
+      self.state.at += 1;
+      return Option<SyntaxKind>::None;
+    }
+    if code == LINE_FEED || code == CARRIAGE_RETURN {
+      self.set_flag(PRECEDING_LINE_BREAK);
+      self.skip_ascii_space();
+      return Option<SyntaxKind>::None;
+    }
+    if is_identifier_start(code) && code < FIRST_NON_ASCII {
+      return Option<SyntaxKind>::Some(self.scan_word());
+    }
+    if is_digit(code) || code == DOT && is_digit(self.peek(1)) {
+      return Option<SyntaxKind>::Some(self.scan_number());
+    }
+    if code == DOUBLE_QUOTE || code == SINGLE_QUOTE {
+      self.scan_string(false);
+      return Option<SyntaxKind>::Some(SyntaxKind::StringLiteral);
+    }
+    if code == SLASH {
+      let next = self.peek(1);
+      if next == SLASH {
+        self.skip_line_comment();
+        return Option<SyntaxKind>::None;
+      }
+      if next == ASTERISK {
+        self.skip_block_comment();
+        return Option<SyntaxKind>::None;
+      }
+    }
+    if code == ASTERISK && self.state.asterisk_skips > 0 && self.skip_leading_asterisk() {
+      return Option<SyntaxKind>::None;
+    }
+    if (code == LESS_THAN || code == GREATER_THAN || code == EQUALS || code == BAR) && self.peek(1) == code && is_conflict_marker(self.text, self.state.at) {
+      self.skip_conflict_marker();
+      return Option<SyntaxKind>::None;
+    }
+    if code == HASH {
+      return self.scan_hash();
+    }
+    if code == END_OF_TEXT {
+      return Option<SyntaxKind>::Some(SyntaxKind::EndOfFile);
+    }
+    if code >= FIRST_NON_ASCII || code == BACKSLASH {
+      return self.scan_rare();
+    }
+    return Option<SyntaxKind>::Some(self.scan_punctuation(code));
+  }
+
+  fn skip_ascii_space(self: &mut Scanner) -> void {
+    let mut code = self.peek(0);
+    while code == SPACE || code >= TAB && code <= CARRIAGE_RETURN {
+      self.state.at += 1;
+      code = self.peek(0);
+    }
+  }
+
+  fn skip_leading_asterisk(self: &mut Scanner) -> bool {
+    let next = self.peek(1);
+    if next == EQUALS || next == ASTERISK || self.has_flag(PRECEDING_JSDOC_ASTERISKS) || !self.has_flag(PRECEDING_LINE_BREAK) {
+      return false;
+    }
+    self.set_flag(PRECEDING_JSDOC_ASTERISKS);
+    self.state.at += 1;
+    return true;
+  }
+
+  fn skip_line_comment(self: &mut Scanner) -> void {
+    self.state.at = end_of_line(self.text, self.state.at + 2);
+    self.note_directive(self.state.start, false);
+  }
+
+  fn skip_block_comment(self: &mut Scanner) -> void {
+    self.state.at += 2;
+    let is_jsdoc = self.peek(0) == ASTERISK && self.peek(1) != SLASH;
+    let mut line_start = self.state.start;
+    let mut closed = false;
+    while !closed && self.state.at < self.text.len() {
+      let code = self.peek(0);
+      if code == ASTERISK && self.peek(1) == SLASH {
+        self.state.at += 2;
+        closed = true;
+      } else if code < FIRST_NON_ASCII && code != LINE_FEED && code != CARRIAGE_RETURN {
+        self.state.at += 1;
+      } else {
+        let found = self.character();
+        self.state.at += found.size;
+        if is_line_break(found.code) {
+          line_start = self.state.at;
+          self.set_flag(PRECEDING_LINE_BREAK);
+        }
+      }
+    }
+    if is_jsdoc {
+      self.set_flag(PRECEDING_JSDOC);
+      self.note_jsdoc_tags();
+    }
+    self.note_directive(line_start, true);
+    if !closed {
+      self.report_here(Message::Asterisk_Slash_expected);
+    }
+  }
+
+  // Looks in the JSDoc comment before here for the tags that the parser wants to know about.
+  fn note_jsdoc_tags(self: &mut Scanner) -> void {
+    for i in self.state.start..self.state.at {
+      if i32::from(self.text[i]) != AT {
+        continue;
+      }
+      if self.has_tag(i + 1, &String::from_literal("deprecated")) {
+        self.set_flag(PRECEDING_JSDOC_DEPRECATED);
+      }
+      if self.has_tag(i + 1, &String::from_literal("see")) || self.has_tag(i + 1, &String::from_literal("link")) || self.has_tag(i + 1, &String::from_literal("linkcode")) || self.has_tag(i + 1, &String::from_literal("linkplain")) {
+        self.set_flag(PRECEDING_JSDOC_LINK);
+      }
+    }
+  }
+
+  // Whether the comment that ends here holds the tag `name` at byte `at`, and not only a longer
+  // name that starts with it.
+  fn has_tag(self: &Scanner, at: i32, name: &String) -> bool {
+    let end = at + name.len();
+    if end > self.state.at || !starts_with(self.text, at, name) {
+      return false;
+    }
+    if end == self.state.at {
+      return true;
+    }
+    let next = i32::from(self.text[end]);
+    return next == SPACE || next == TAB || next == LINE_FEED || next == CARRIAGE_RETURN || next == CLOSE_BRACE || next == ASTERISK;
+  }
+
+  // Notes the comment from `start` to here when it is `@ts-ignore` or `@ts-expect-error`. In a
+  // block comment, only the last line counts.
+  fn note_directive(self: &mut Scanner, start: i32, is_block: bool) -> void {
+    let end = self.state.at;
+    let mut at = start;
+    if is_block {
+      at = self.skip_blanks(at);
+      while at < end && (i32::from(self.text[at]) == SLASH || i32::from(self.text[at]) == ASTERISK) {
+        at += 1;
+      }
+    } else {
+      while at < end && i32::from(self.text[at]) == SLASH {
+        at += 1;
+      }
+    }
+    at = self.skip_blanks(at);
+    if at >= end || i32::from(self.text[at]) != AT {
+      return;
+    }
+    let expects_error = starts_with(self.text, at + 1, &String::from_literal("ts-expect-error"));
+    if expects_error || starts_with(self.text, at + 1, &String::from_literal("ts-ignore")) {
+      self.directives.push(CommentDirective {
+        start : start,
+        end : end,
+        expects_error : expects_error
+      });
+      self.state.directive_count += 1;
+    }
+  }
+
+  // The first byte from `at` to here that is not a space or a tab.
+  fn skip_blanks(self: &Scanner, at: i32) -> i32 {
+    let mut next = at;
+    while next < self.state.at && (i32::from(self.text[next]) == SPACE || i32::from(self.text[next]) == TAB) {
+      next += 1;
+    }
+    return next;
+  }
+
+  fn skip_conflict_marker(self: &mut Scanner) -> void {
+    self.errors.report(Message::Merge_conflict_marker_encountered, self.state.at, CONFLICT_MARKER_LENGTH);
+    self.state.at = end_of_conflict_marker(self.text, self.state.at);
+  }
+
+  // Reads a token that is made of signs. No other kind of token starts with `code`.
+  fn scan_punctuation(self: &mut Scanner, code: i32) -> SyntaxKind {
+    let next = self.peek(1);
+    if code == OPEN_BRACE {
+      return self.take(1, SyntaxKind::OpenBraceToken);
+    }
+    if code == CLOSE_BRACE {
+      return self.take(1, SyntaxKind::CloseBraceToken);
+    }
+    if code == OPEN_PAREN {
+      return self.take(1, SyntaxKind::OpenParenToken);
+    }
+    if code == CLOSE_PAREN {
+      return self.take(1, SyntaxKind::CloseParenToken);
+    }
+    if code == OPEN_BRACKET {
+      return self.take(1, SyntaxKind::OpenBracketToken);
+    }
+    if code == CLOSE_BRACKET {
+      return self.take(1, SyntaxKind::CloseBracketToken);
+    }
+    if code == SEMICOLON {
+      return self.take(1, SyntaxKind::SemicolonToken);
+    }
+    if code == COMMA {
+      return self.take(1, SyntaxKind::CommaToken);
+    }
+    if code == COLON {
+      return self.take(1, SyntaxKind::ColonToken);
+    }
+    if code == TILDE {
+      return self.take(1, SyntaxKind::TildeToken);
+    }
+    if code == AT {
+      return self.take(1, SyntaxKind::AtToken);
+    }
+    if code == DOT {
+      if next == DOT && self.peek(2) == DOT {
+        return self.take(3, SyntaxKind::DotDotDotToken);
+      }
+      return self.take(1, SyntaxKind::DotToken);
+    }
+    if code == EQUALS {
+      if next == EQUALS {
+        return self.take_with_equals(2, SyntaxKind::EqualsEqualsToken, SyntaxKind::EqualsEqualsEqualsToken);
+      }
+      if next == GREATER_THAN {
+        return self.take(2, SyntaxKind::EqualsGreaterThanToken);
+      }
+      return self.take(1, SyntaxKind::EqualsToken);
+    }
+    if code == EXCLAMATION {
+      if next == EQUALS {
+        return self.take_with_equals(2, SyntaxKind::ExclamationEqualsToken, SyntaxKind::ExclamationEqualsEqualsToken);
+      }
+      return self.take(1, SyntaxKind::ExclamationToken);
+    }
+    if code == LESS_THAN {
+      if next == LESS_THAN {
+        return self.take_with_equals(2, SyntaxKind::LessThanLessThanToken, SyntaxKind::LessThanLessThanEqualsToken);
+      }
+      if self.jsx && next == SLASH && self.peek(2) != ASTERISK {
+        return self.take(2, SyntaxKind::LessThanSlashToken);
+      }
+      return self.take_with_equals(1, SyntaxKind::LessThanToken, SyntaxKind::LessThanEqualsToken);
+    }
+    if code == GREATER_THAN {
+      // In `Array<Array<T>>` the two signs are two tokens. `rescan_greater` reads the longer ones.
+      return self.take(1, SyntaxKind::GreaterThanToken);
+    }
+    if code == PLUS {
+      if next == PLUS {
+        return self.take(2, SyntaxKind::PlusPlusToken);
+      }
+      return self.take_with_equals(1, SyntaxKind::PlusToken, SyntaxKind::PlusEqualsToken);
+    }
+    if code == MINUS {
+      if next == MINUS {
+        return self.take(2, SyntaxKind::MinusMinusToken);
+      }
+      return self.take_with_equals(1, SyntaxKind::MinusToken, SyntaxKind::MinusEqualsToken);
+    }
+    if code == ASTERISK {
+      if next == ASTERISK {
+        return self.take_with_equals(2, SyntaxKind::AsteriskAsteriskToken, SyntaxKind::AsteriskAsteriskEqualsToken);
+      }
+      return self.take_with_equals(1, SyntaxKind::AsteriskToken, SyntaxKind::AsteriskEqualsToken);
+    }
+    if code == SLASH {
+      return self.take_with_equals(1, SyntaxKind::SlashToken, SyntaxKind::SlashEqualsToken);
+    }
+    if code == PERCENT {
+      return self.take_with_equals(1, SyntaxKind::PercentToken, SyntaxKind::PercentEqualsToken);
+    }
+    if code == CARET {
+      return self.take_with_equals(1, SyntaxKind::CaretToken, SyntaxKind::CaretEqualsToken);
+    }
+    if code == AMPERSAND {
+      if next == AMPERSAND {
+        return self.take_with_equals(2, SyntaxKind::AmpersandAmpersandToken, SyntaxKind::AmpersandAmpersandEqualsToken);
+      }
+      return self.take_with_equals(1, SyntaxKind::AmpersandToken, SyntaxKind::AmpersandEqualsToken);
+    }
+    if code == BAR {
+      if next == BAR {
+        return self.take_with_equals(2, SyntaxKind::BarBarToken, SyntaxKind::BarBarEqualsToken);
+      }
+      return self.take_with_equals(1, SyntaxKind::BarToken, SyntaxKind::BarEqualsToken);
+    }
+    if code == QUESTION {
+      if next == DOT && !is_digit(self.peek(2)) {
+        return self.take(2, SyntaxKind::QuestionDotToken);
+      }
+      if next == QUESTION {
+        return self.take_with_equals(2, SyntaxKind::QuestionQuestionToken, SyntaxKind::QuestionQuestionEqualsToken);
+      }
+      return self.take(1, SyntaxKind::QuestionToken);
+    }
+    if code == BACKTICK {
+      return self.scan_template(false);
+    }
+    return self.scan_invalid_character();
+  }
+
+  // Takes `size` bytes as `kind`, or one more as `with_equals` when a `=` follows.
+  fn take_with_equals(
+    self: &mut Scanner,
+    size: i32,
+    kind: SyntaxKind,
+    with_equals: SyntaxKind
+  ) -> SyntaxKind {
+    return if self.peek(size) == EQUALS {
+      self.take(size + 1, with_equals)
+    } else {
+      self.take(size, kind)
+    };
+  }
+
+  fn scan_invalid_character(self: &mut Scanner) -> SyntaxKind {
+    let start = self.state.at;
+    self.state.at += self.character().size;
+    self.report_from(Message::Invalid_character, start);
+    return SyntaxKind::Unknown;
+  }
+
+  // `#name`, or the `#!` that can start a file.
+  fn scan_hash(self: &mut Scanner) -> Option<SyntaxKind> {
+    let start = self.state.at;
+    if self.peek(1) == EXCLAMATION {
+      if start == 0 {
+        self.state.at = end_of_line(self.text, 2);
+        return Option<SyntaxKind>::None;
+      }
+      self.state.at += 2;
+      self.report_from(Message::X_can_only_be_used_at_the_start_of_a_file, start);
+      return Option<SyntaxKind>::Some(SyntaxKind::Unknown);
+    }
+    self.state.at += 1;
+    if !self.scan_identifier(start, IdentifierForm::Plain) {
+      self.report_from(Message::Invalid_character, start);
+      self.set_value_from(start);
+    }
+    return Option<SyntaxKind>::Some(SyntaxKind::PrivateIdentifier);
+  }
+
+  // A token that starts with a character outside ASCII or with `\`.
+  fn scan_rare(self: &mut Scanner) -> Option<SyntaxKind> {
+    if self.scan_identifier(self.state.at, IdentifierForm::Plain) {
+      return Option<SyntaxKind>::Some(kind_of_name(self.state.value));
+    }
+    let found = self.character();
+    if found.code == REPLACEMENT {
+      self.errors.report(Message::File_appears_to_be_binary, 0, 0);
+      self.state.at = self.text.len();
+      return Option<SyntaxKind>::Some(SyntaxKind::NonTextFileMarkerTrivia);
+    }
+    if is_white_space(found.code) {
+      if is_line_break(found.code) {
+        self.set_flag(PRECEDING_LINE_BREAK);
+      }
+      self.state.at += found.size;
+      return Option<SyntaxKind>::None;
+    }
+    return Option<SyntaxKind>::Some(self.scan_invalid_character());
+  }
+
+  // A keyword or an identifier that starts with an ASCII letter.
+  fn scan_word(self: &mut Scanner) -> SyntaxKind {
+    let start = self.state.at;
+    self.scan_identifier(start, IdentifierForm::Plain);
+    return kind_of_name(self.state.value);
+  }
+
+  // Reads an identifier and sets the value to its name, which starts at byte `start`: here, or one
+  // byte before for a private name. Reads nothing and gives false when no identifier starts here.
+  fn scan_identifier(self: &mut Scanner, start: i32, form: IdentifierForm) -> bool {
+    let first = self.character();
+    if !is_identifier_start(first.code) {
+      if first.code != BACKSLASH || !is_identifier_start(self.peek_unicode_escape()) {
+        return false;
+      }
+    }
+    self.buffer.clear();
+    self.copy_from(start);
+    if self.scan_identifier_parts(form) {
+      self.set_value_from_buffer();
+    } else {
+      self.set_value_from(start);
+    }
+    return true;
+  }
+
+  // Goes over the rest of an identifier. Gives false when it holds no escapes, and so its name is
+  // its text. Otherwise it adds the name to the buffer.
+  fn scan_identifier_parts(self: &mut Scanner, form: IdentifierForm) -> bool {
+    let mut copied = self.state.at;
+    let mut has_escape = false;
+    loop {
+      let found = self.character();
+      if form.allows(found.code) {
+        self.state.at += found.size;
+      } else if found.code == BACKSLASH && form.allows(self.peek_unicode_escape()) {
+        self.copy_from(copied);
+        let code = self.scan_unicode_escape(true);
+        push_character(&mut self.buffer, code);
+        copied = self.state.at;
+        has_escape = true;
+      } else {
+        break;
+      }
+    }
+    if has_escape {
+      self.copy_from(copied);
+    }
+    return has_escape;
+  }
+
+  // The character that the Unicode escape here stands for, or -1.
+  fn peek_unicode_escape(self: &mut Scanner) -> i32 {
+    if self.peek(1) != LOWER_U {
+      return -1;
+    }
+    let state = self.state;
+    let code = self.scan_unicode_escape(false);
+    self.state = state;
+    return code;
+  }
+
+  // Reads `\uXXXX` or `\u{X}`, whose `\u` is here. Gives -1 for a bad one.
+  fn scan_unicode_escape(self: &mut Scanner, reports: bool) -> i32 {
+    self.state.at += 2;
+    let start = self.state.at;
+    if self.peek(0) == OPEN_BRACE {
+      self.state.at += 1;
+      return self.scan_braced_escape(start, reports);
+    }
+    self.set_flag(UNICODE_ESCAPE);
+    let mut code = 0;
+    while self.state.at < start + 4 {
+      let digit = hex_value(self.peek(0));
+      if digit < 0 {
+        return self.bad_escape(Message::Hexadecimal_digit_expected, reports);
+      }
+      code = code * 16 + digit;
+      self.state.at += 1;
+    }
+    return code;
+  }
+
+  // Reads the digits and the `}` of `\u{X}`, whose `{` is at byte `start`.
+  fn scan_braced_escape(self: &mut Scanner, start: i32, reports: bool) -> i32 {
+    let mut code = 0;
+    let mut digit = hex_value(self.peek(0));
+    while digit >= 0 {
+      // The largest character is 0x10FFFF. A larger number stays too large, and does not overflow.
+      code = if code > 1114111 { code } else { code * 16 + digit };
+      self.state.at += 1;
+      digit = hex_value(self.peek(0));
+    }
+    if self.state.at == start + 1 {
+      return self.bad_escape(Message::Hexadecimal_digit_expected, reports);
+    }
+    let too_large = code > 1114111;
+    if too_large && reports {
+      self.report_from(Message::An_extended_Unicode_escape_value_must_be_between_0x0_and_0x10FFFF_inclusive, start + 1);
+    }
+    if self.peek(0) == END_OF_TEXT {
+      return self.bad_escape(Message::Unexpected_end_of_text, reports);
+    }
+    if self.peek(0) != CLOSE_BRACE {
+      return self.bad_escape(Message::Unterminated_Unicode_escape_sequence, reports);
+    }
+    self.state.at += 1;
+    if too_large {
+      self.set_flag(CONTAINS_INVALID_ESCAPE);
+      return -1;
+    }
+    self.set_flag(EXTENDED_UNICODE_ESCAPE);
+    return code;
+  }
+
+  fn bad_escape(self: &mut Scanner, message: Message, reports: bool) -> i32 {
+    self.set_flag(CONTAINS_INVALID_ESCAPE);
+    if reports {
+      self.report_here(message);
+    }
+    return -1;
+  }
+
+  // Reads a string and sets the value to what it stands for. An attribute of JSX has no escapes, and
+  // can hold line breaks.
+  fn scan_string(self: &mut Scanner, is_attribute: bool) -> void {
+    let quote = self.peek(0);
+    if quote == SINGLE_QUOTE {
+      self.set_flag(SINGLE_QUOTED);
+    }
+    self.state.at += 1;
+    self.buffer.clear();
+    let mut copied = self.state.at;
+    loop {
+      let code = self.peek(0);
+      if code == quote {
+        break;
+      }
+      if code == END_OF_TEXT || !is_attribute && (code == LINE_FEED || code == CARRIAGE_RETURN) {
+        self.set_flag(UNTERMINATED);
+        break;
+      }
+      if code == BACKSLASH && !is_attribute {
+        self.copy_from(copied);
+        self.scan_escape(true);
+        copied = self.state.at;
+      } else {
+        self.state.at += 1;
+      }
+    }
+    self.copy_from(copied);
+    self.set_value_from_buffer();
+    if self.has_flag(UNTERMINATED) {
+      self.report_here(Message::Unterminated_string_literal);
+    } else {
+      self.state.at += 1;
+    }
+  }
+
+  // Reads a part of a template: from a backtick, or from the `}` after an expression, to the next
+  // `${` or to the last backtick. A tag function can take a bad escape, so for a template that
+  // may have a tag, `reports` is false.
+  fn scan_template(self: &mut Scanner, reports: bool) -> SyntaxKind {
+    let is_first = self.peek(0) == BACKTICK;
+    self.state.at += 1;
+    self.buffer.clear();
+    let mut copied = self.state.at;
+    let mut is_last = true;
+    let mut size = 1;
+    loop {
+      let code = self.peek(0);
+      if code == BACKTICK {
+        break;
+      }
+      if code == END_OF_TEXT {
+        self.set_flag(UNTERMINATED);
+        size = 0;
+        break;
+      }
+      if code == DOLLAR && self.peek(1) == OPEN_BRACE {
+        is_last = false;
+        size = 2;
+        break;
+      }
+      if code == BACKSLASH {
+        self.copy_from(copied);
+        self.scan_escape(reports);
+        copied = self.state.at;
+      } else if code == CARRIAGE_RETURN {
+        // In a template, each kind of line break is a line feed.
+        self.copy_from(copied);
+        self.buffer.push(LINE_FEED as u8);
+        self.state.at += if self.peek(1) == LINE_FEED {
+          2
+        } else {
+          1
+        };
+        copied = self.state.at;
+      } else {
+        self.state.at += 1;
+      }
+    }
+    self.copy_from(copied);
+    self.set_value_from_buffer();
+    if self.has_flag(UNTERMINATED) {
+      self.report_here(Message::Unterminated_template_literal);
+    }
+    self.state.at += size;
+    if is_last {
+      return if is_first {
+        SyntaxKind::NoSubstitutionTemplateLiteral
+      } else {
+        SyntaxKind::TemplateTail
+      };
+    }
+    return if is_first { SyntaxKind::TemplateHead } else { SyntaxKind::TemplateMiddle };
+  }
+
+  // Reads an escape in a string or a template, and adds what it stands for to the buffer. A bad escape
+  // stands for its own text, except when it is reported.
+  fn scan_escape(self: &mut Scanner, reports: bool) -> void {
+    let start = self.state.at;
+    self.state.at += 1;
+    let found = self.character();
+    let code = found.code;
+    if code == END_OF_TEXT {
+      self.report_here(Message::Unexpected_end_of_text);
+      return;
+    }
+    self.state.at += found.size;
+    if is_digit(code) && (code != DIGIT_0 || is_digit(self.peek(0))) {
+      self.scan_number_escape(start, code, reports);
+    } else if code == DIGIT_0 {
+      self.buffer.push(0);
+    } else if code == LOWER_B {
+      self.buffer.push(BACKSPACE as u8);
+    } else if code == LOWER_T {
+      self.buffer.push(TAB as u8);
+    } else if code == LOWER_N {
+      self.buffer.push(LINE_FEED as u8);
+    } else if code == LOWER_V {
+      self.buffer.push(VERTICAL_TAB as u8);
+    } else if code == LOWER_F {
+      self.buffer.push(FORM_FEED as u8);
+    } else if code == LOWER_R {
+      self.buffer.push(CARRIAGE_RETURN as u8);
+    } else if code == LOWER_U {
+      self.state.at = start;
+      self.scan_character_escape(reports);
+    } else if code == LOWER_X {
+      self.scan_byte_escape(start, reports);
+    } else if code == CARRIAGE_RETURN && self.peek(0) == LINE_FEED {
+      self.state.at += 1;
+    } else if !is_line_break(code) {
+      push_character(&mut self.buffer, code);
+    }
+  }
+
+  // `\1` to `\377`, `\8` and `\9`, which only old JavaScript allows. The digit `first` is read.
+  fn scan_number_escape(self: &mut Scanner, start: i32, first: i32, reports: bool) -> void {
+    self.set_flag(CONTAINS_INVALID_ESCAPE);
+    let mut code = first;
+    if first < DIGIT_8 {
+      let limit = start + if first <= DIGIT_0 + 3 {
+        4
+      } else {
+        3
+      };
+      code = first - DIGIT_0;
+      while self.state.at < limit && is_octal_digit(self.peek(0)) {
+        code = code * 8 + self.peek(0) - DIGIT_0;
+        self.state.at += 1;
+      }
+    }
+    if !reports {
+      self.copy_from(start);
+      return;
+    }
+    let length = self.state.at - start;
+    let mut argument = Vec<u8>::new();
+    if first < DIGIT_8 {
+      argument.push(BACKSLASH as u8);
+      argument.push(LOWER_X as u8);
+      push_hex(&mut argument, code, 2);
+      self.errors.report_about(Message::Octal_escape_sequences_are_not_allowed_Use_the_syntax_0, start, length, argument);
+    } else {
+      push_range(&mut argument, self.text, start, self.state.at);
+      self.errors.report_about(Message::Escape_sequence_0_is_not_allowed, start, length, argument);
+    }
+    push_character(&mut self.buffer, code);
+  }
+
+  // `\u`, which is here. Two escapes that are the halves of a surrogate pair stand for one character.
+  fn scan_character_escape(self: &mut Scanner, reports: bool) -> void {
+    let start = self.state.at;
+    let code = self.scan_unicode_escape(reports);
+    if code < 0 {
+      self.copy_from(start);
+      return;
+    }
+    if is_high_surrogate(code) && self.peek(0) == BACKSLASH {
+      let low = self.peek_unicode_escape();
+      if is_low_surrogate(low) {
+        self.scan_unicode_escape(false);
+        push_character(&mut self.buffer, join_surrogates(code, low));
+        return;
+      }
+    }
+    push_character(&mut self.buffer, code);
+  }
+
+  // `\xXX`, of which the `x` is read.
+  fn scan_byte_escape(self: &mut Scanner, start: i32, reports: bool) -> void {
+    let mut code = 0;
+    while self.state.at < start + 4 {
+      let digit = hex_value(self.peek(0));
+      if digit < 0 {
+        self.bad_escape(Message::Hexadecimal_digit_expected, reports);
+        self.copy_from(start);
+        return;
+      }
+      code = code * 16 + digit;
+      self.state.at += 1;
+    }
+    self.set_flag(HEX_ESCAPE);
+    push_character(&mut self.buffer, code);
+  }
+
+  // Reads digits of the given base, with a `_` between two of them, and adds them to the buffer.
+  fn scan_digits(self: &mut Scanner, base: i32) -> void {
+    let mut can_separate = false;
+    let mut after_separator = false;
+    loop {
+      let code = self.peek(0);
+      if code == UNDERSCORE {
+        self.set_flag(CONTAINS_SEPARATOR);
+        if can_separate {
+          can_separate = false;
+          after_separator = true;
+        } else {
+          // The flag is only for decimal numbers. The others keep their digits in any case.
+          self.set_flag(if base == 10 { CONTAINS_INVALID_SEPARATOR } else { 0 });
+          self.errors.report(if after_separator {
+            Message::Multiple_consecutive_numeric_separators_are_not_permitted
+          } else {
+            Message::Numeric_separators_are_not_allowed_here
+          }, self.state.at, 1);
+        }
+      } else {
+        let value = hex_value(code);
+        if value < 0 || value >= base {
+          break;
+        }
+        let lower = if code >= UPPER_A && code <= UPPER_F { code + 32 } else { code };
+        self.buffer.push(lower as u8);
+        can_separate = true;
+        after_separator = false;
+      }
+      self.state.at += 1;
+    }
+    if after_separator {
+      self.set_flag(if base == 10 { CONTAINS_INVALID_SEPARATOR } else { 0 });
+      self.errors.report(Message::Numeric_separators_are_not_allowed_here, self.state.at - 1, 1);
+    }
+  }
+
+  fn scan_number(self: &mut Scanner) -> SyntaxKind {
+    self.buffer.clear();
+    if self.peek(0) == DIGIT_0 {
+      let letter = self.peek(1);
+      if letter == LOWER_X || letter == UPPER_X {
+        return self.scan_prefixed_number(LOWER_X, 16, HEX_SPECIFIER, Message::Hexadecimal_digit_expected);
+      }
+      if letter == LOWER_B || letter == UPPER_B {
+        return self.scan_prefixed_number(LOWER_B, 2, BINARY_SPECIFIER, Message::Binary_digit_expected);
+      }
+      if letter == LOWER_O || letter == UPPER_O {
+        return self.scan_prefixed_number(LOWER_O, 8, OCTAL_SPECIFIER, Message::Octal_digit_expected);
+      }
+    }
+    return self.scan_decimal_number();
+  }
+
+  fn scan_prefixed_number(
+    self: &mut Scanner,
+    letter: i32,
+    base: i32,
+    flag: i32,
+    missing: Message
+  ) -> SyntaxKind {
+    self.buffer.push(DIGIT_0 as u8);
+    self.buffer.push(letter as u8);
+    self.state.at += 2;
+    self.scan_digits(base);
+    if self.buffer.len() == 2 {
+      self.report_here(missing);
+      self.buffer.push(DIGIT_0 as u8);
+    }
+    self.set_flag(flag);
+    return self.finish_number();
+  }
+
+  // Sets the value of a whole number whose digits are in the buffer, and reads the `n` of a bigint.
+  fn finish_number(self: &mut Scanner) -> SyntaxKind {
+    if self.peek(0) != LOWER_N {
+      self.set_number();
+      return SyntaxKind::NumericLiteral;
+    }
+    self.state.at += 1;
+    if self.has_flag(BINARY_SPECIFIER | OCTAL_SPECIFIER) {
+      let mut value = Vec<u8>::new();
+      push_bigint(&mut value, &self.buffer, 0, self.buffer.len());
+      self.buffer = value;
+    }
+    self.buffer.push(LOWER_N as u8);
+    self.set_value_from_buffer();
+    return SyntaxKind::BigIntLiteral;
+  }
+
+  // Sets the value to the number in the buffer, as JavaScript would write it.
+  fn set_number(self: &mut Scanner) -> void {
+    let size = self.buffer.len();
+    if !is_plain_whole_number(&self.buffer, 0, size) {
+      let number = number_from_text(&self.buffer, 0, size);
+      self.buffer.clear();
+      push_number(&mut self.buffer, number);
+    }
+    self.set_value_from_buffer();
+  }
+
+  fn scan_decimal_number(self: &mut Scanner) -> SyntaxKind {
+    let start = self.state.at;
+    if self.peek(0) == DIGIT_0 && is_digit(self.peek(1)) {
+      if self.scan_leading_zero() {
+        return SyntaxKind::NumericLiteral;
+      }
+    } else {
+      if self.peek(0) == DIGIT_0 && self.peek(1) == UNDERSCORE {
+        self.set_flag(CONTAINS_SEPARATOR | CONTAINS_INVALID_SEPARATOR);
+        self.errors.report(Message::Numeric_separators_are_not_allowed_here, start + 1, 1);
+      }
+      self.scan_digits(10);
+    }
+    let whole_end = self.state.at;
+    if self.peek(0) == DOT {
+      self.state.at += 1;
+      self.buffer.push(DOT as u8);
+      self.scan_digits(10);
+    }
+    self.scan_exponent();
+    if self.has_flag(CONTAINS_LEADING_ZERO) {
+      self.report_from(Message::Decimals_with_leading_zeros_are_not_allowed, start);
+      self.set_number();
+      return SyntaxKind::NumericLiteral;
+    }
+    let mut kind = SyntaxKind::NumericLiteral;
+    if self.state.at == whole_end {
+      kind = self.finish_number();
+    } else {
+      self.set_number();
+    }
+    self.check_after_number(start, whole_end, kind);
+    return kind;
+  }
+
+  // Reads digits after a 0. Gives true for an old octal number such as `0777`, which is then
+  // complete. Otherwise the number is decimal, as in `0888`.
+  fn scan_leading_zero(self: &mut Scanner) -> bool {
+    let start = self.state.at;
+    let mut is_octal = true;
+    while is_digit(self.peek(0)) {
+      is_octal = is_octal && is_octal_digit(self.peek(0));
+      self.state.at += 1;
+    }
+    if !is_octal {
+      self.copy_from(start);
+      self.set_flag(CONTAINS_LEADING_ZERO);
+      return false;
+    }
+    self.set_flag(OLD_OCTAL);
+    let mut first = start;
+    while first < self.state.at - 1 && i32::from(self.text[first]) == DIGIT_0 {
+      first += 1;
+    }
+    self.buffer.push(DIGIT_0 as u8);
+    self.buffer.push(LOWER_O as u8);
+    self.copy_from(first);
+    // The error suggests the new form of the number, with the `-` before it.
+    let mut argument = Vec<u8>::new();
+    let mut error_start = start;
+    if self.state.kind == SyntaxKind::MinusToken {
+      argument.push(MINUS as u8);
+      error_start -= 1;
+    }
+    push_range(&mut argument, &self.buffer, 0, self.buffer.len());
+    self.errors.report_about(Message::Octal_literals_are_not_allowed_Use_the_syntax_0, error_start, self.state.at - error_start, argument);
+    self.set_number();
+    return true;
+  }
+
+  fn scan_exponent(self: &mut Scanner) -> void {
+    if self.peek(0) != LOWER_E && self.peek(0) != UPPER_E {
+      return;
+    }
+    self.set_flag(SCIENTIFIC);
+    let number_end = self.buffer.len();
+    let sign = self.peek(1);
+    let size = if sign == PLUS || sign == MINUS { 2 } else { 1 };
+    self.buffer.push(LOWER_E as u8);
+    if size == 2 {
+      self.buffer.push(sign as u8);
+    }
+    self.state.at += size;
+    self.scan_digits(10);
+    if self.buffer.len() == number_end + size {
+      self.report_here(Message::Digit_expected);
+      self.buffer.truncate(number_end);
+    }
+  }
+
+  // Reports a name that directly follows the number from `start` to here. The name stays, as the next
+  // token, unless it is the `n` of a bigint that cannot be one.
+  fn check_after_number(self: &mut Scanner, start: i32, whole_end: i32, kind: SyntaxKind) -> void {
+    if !is_identifier_start(self.character().code) {
+      return;
+    }
+    let name_start = self.state.at;
+    self.buffer.clear();
+    let has_escape = self.scan_identifier_parts(IdentifierForm::Plain);
+    let is_n = !has_escape && self.state.at == name_start + 1 && i32::from(self.text[name_start]) == LOWER_N;
+    if is_n && kind == SyntaxKind::NumericLiteral {
+      if self.has_flag(SCIENTIFIC) {
+        self.report_from(Message::A_bigint_literal_cannot_use_exponential_notation, start);
+        return;
+      }
+      if whole_end < name_start {
+        self.report_from(Message::A_bigint_literal_must_be_an_integer, start);
+        return;
+      }
+    }
+    self.report_from(Message::An_identifier_or_keyword_cannot_immediately_follow_a_numeric_literal, name_start);
+    self.state.at = name_start;
+  }
+
+  // Makes the token that starts at the same byte `size` bytes long.
+  fn retake(self: &mut Scanner, size: i32, kind: SyntaxKind) -> SyntaxKind {
+    self.state.at = self.state.start + size;
+    self.state.kind = kind;
+    return kind;
+  }
+
+  /// Makes `<<` a `<`, where a list of types starts.
+  pub fn rescan_less(self: &mut Scanner) -> SyntaxKind {
+    return if self.state.kind == SyntaxKind::LessThanLessThanToken {
+      self.retake(1, SyntaxKind::LessThanToken)
+    } else {
+      self.state.kind
+    };
+  }
+
+  /// Makes `>` the longest token that starts with it, where an operator can stand.
+  pub fn rescan_greater(self: &mut Scanner) -> SyntaxKind {
+    if self.state.kind != SyntaxKind::GreaterThanToken {
+      return self.state.kind;
+    }
+    self.state.at = self.state.start;
+    let kind = if self.peek(1) != GREATER_THAN {
+      self.take_with_equals(1, SyntaxKind::GreaterThanToken, SyntaxKind::GreaterThanEqualsToken)
+    } else if self.peek(2) != GREATER_THAN {
+      self.take_with_equals(2, SyntaxKind::GreaterThanGreaterThanToken, SyntaxKind::GreaterThanGreaterThanEqualsToken)
+    } else {
+      self.take_with_equals(3, SyntaxKind::GreaterThanGreaterThanGreaterThanToken, SyntaxKind::GreaterThanGreaterThanGreaterThanEqualsToken)
+    };
+    self.state.kind = kind;
+    return kind;
+  }
+
+  /// Makes `*=` a `=`, for the JSDoc type `*` with a default after it.
+  pub fn rescan_asterisk_equals(self: &mut Scanner) -> SyntaxKind {
+    self.state.at = self.state.start + 1;
+    self.state.kind = SyntaxKind::EqualsToken;
+    return self.state.kind;
+  }
+
+  /// Makes `#name` a `#`.
+  pub fn rescan_hash(self: &mut Scanner) -> SyntaxKind {
+    return if self.state.kind == SyntaxKind::PrivateIdentifier {
+      self.retake(1, SyntaxKind::HashToken)
+    } else {
+      self.state.kind
+    };
+  }
+
+  /// Makes `??` a `?`.
+  pub fn rescan_question(self: &mut Scanner) -> SyntaxKind {
+    return if self.state.kind == SyntaxKind::QuestionQuestionToken {
+      self.retake(1, SyntaxKind::QuestionToken)
+    } else {
+      self.state.kind
+    };
+  }
+
+  /// Reads the part of a template that starts at the token again: at the `}` after an expression, or
+  /// at a backtick, to report the bad escapes of a template that has no tag.
+  pub fn rescan_template(self: &mut Scanner, is_tagged: bool) -> SyntaxKind {
+    self.state.at = self.state.start;
+    self.state.kind = self.scan_template(!is_tagged);
+    return self.state.kind;
+  }
+
+  /// Reads a regular expression that starts at the token, a `/` or a `/=`. This only finds its end.
+  /// The checker looks at what is in it.
+  pub fn rescan_slash(self: &mut Scanner) -> SyntaxKind {
+    if self.state.kind != SyntaxKind::SlashToken && self.state.kind != SyntaxKind::SlashEqualsToken {
+      return self.state.kind;
+    }
+    let body = self.state.start + 1;
+    self.state.at = body;
+    let mut in_class = false;
+    loop {
+      let code = self.peek(0);
+      if code == END_OF_TEXT || code == LINE_FEED || code == CARRIAGE_RETURN {
+        self.set_flag(UNTERMINATED);
+        break;
+      }
+      if code == SLASH && !in_class {
+        break;
+      }
+      if code == OPEN_BRACKET {
+        in_class = true;
+      } else if code == CLOSE_BRACKET {
+        in_class = false;
+      } else if code == BACKSLASH && self.peek(1) != LINE_FEED && self.peek(1) != CARRIAGE_RETURN && self.peek(1) != END_OF_TEXT {
+        self.state.at += 1;
+      }
+      self.state.at += 1;
+    }
+    if self.has_flag(UNTERMINATED) {
+      self.state.at = self.likely_end_of_expression(body, self.state.at);
+      self.report_from(Message::Unterminated_regular_expression_literal, self.state.start);
+    } else {
+      self.state.at += 1;
+      let mut found = self.character();
+      while is_identifier_part(found.code) {
+        self.state.at += found.size;
+        found = self.character();
+      }
+    }
+    self.set_value_from(self.state.start);
+    self.state.kind = SyntaxKind::RegularExpressionLiteral;
+    return self.state.kind;
+  }
+
+  // Where a regular expression without an end most likely was to end: before the first bracket that
+  // closes nothing, as in `foo(/abc)`, and before the spaces and semicolons in front of that.
+  fn likely_end_of_expression(self: &Scanner, from: i32, to: i32) -> i32 {
+    let mut at = from;
+    let mut in_escape = false;
+    let mut in_quantifier = false;
+    let mut classes = 0;
+    let mut groups = 0;
+    while at < to {
+      let code = i32::from(self.text[at]);
+      if in_escape {
+        in_escape = false;
+      } else if code == BACKSLASH {
+        in_escape = true;
+      } else if code == OPEN_BRACKET {
+        classes += 1;
+      } else if code == CLOSE_BRACKET && classes > 0 {
+        classes -= 1;
+      } else if classes == 0 {
+        if code == OPEN_BRACE {
+          in_quantifier = true;
+        } else if code == CLOSE_BRACE && in_quantifier {
+          in_quantifier = false;
+        } else if !in_quantifier {
+          if code == OPEN_PAREN {
+            groups += 1;
+          } else if code == CLOSE_PAREN && groups > 0 {
+            groups -= 1;
+          } else if code == CLOSE_PAREN || code == CLOSE_BRACKET || code == CLOSE_BRACE {
+            break;
+          }
+        }
+      }
+      at += 1;
+    }
+    while at > from {
+      let last = character_before(self.text, at);
+      if !is_white_space(last.code) && last.code != SEMICOLON {
+        break;
+      }
+      at -= last.size;
+    }
+    return at;
+  }
+
+  /// Reads the next token between the tags of JSX: text, or the start of a tag or an expression.
+  pub fn scan_jsx(self: &mut Scanner) -> SyntaxKind {
+    self.state.full_start = self.state.at;
+    self.state.start = self.state.at;
+    self.state.kind = self.scan_jsx_token();
+    return self.state.kind;
+  }
+
+  /// Reads the token again as `scan_jsx` does, with the white space before it.
+  pub fn rescan_jsx(self: &mut Scanner) -> SyntaxKind {
+    self.state.at = self.state.full_start;
+    return self.scan_jsx();
+  }
+
+  fn scan_jsx_token(self: &mut Scanner) -> SyntaxKind {
+    let first = self.peek(0);
+    if first == END_OF_TEXT {
+      return SyntaxKind::EndOfFile;
+    }
+    if first == LESS_THAN {
+      return if self.peek(1) == SLASH {
+        self.take(2, SyntaxKind::LessThanSlashToken)
+      } else {
+        self.take(1, SyntaxKind::LessThanToken)
+      };
+    }
+    if first == OPEN_BRACE {
+      return self.take(1, SyntaxKind::OpenBraceToken);
+    }
+    // White space with a line break in it is only there to lay out the source.
+    let mut is_layout = false;
+    let mut only_space = true;
+    loop {
+      let found = self.character();
+      if found.size == 0 || found.code == OPEN_BRACE {
+        break;
+      }
+      if found.code == LESS_THAN {
+        if self.peek(1) == LESS_THAN && is_conflict_marker(self.text, self.state.at) {
+          self.skip_conflict_marker();
+          return SyntaxKind::ConflictMarkerTrivia;
+        }
+        break;
+      }
+      if found.code == GREATER_THAN {
+        self.errors.report(Message::Unexpected_token_Did_you_mean_or_gt, self.state.at, 1);
+      } else if found.code == CLOSE_BRACE {
+        self.errors.report(Message::Unexpected_token_Did_you_mean_or_rbrace, self.state.at, 1);
+      }
+      if !is_white_space(found.code) {
+        only_space = false;
+      } else if is_line_break(found.code) && only_space {
+        is_layout = true;
+      }
+      self.state.at += found.size;
+    }
+    self.set_value_from(self.state.start);
+    return if is_layout && only_space {
+      SyntaxKind::JsxTextAllWhiteSpaces
+    } else {
+      SyntaxKind::JsxText
+    };
+  }
+
+  /// Makes the identifier or keyword at the token longer, because a name in JSX can hold `-`.
+  pub fn extend_jsx_identifier(self: &mut Scanner) -> SyntaxKind {
+    let kind = self.state.kind;
+    if kind == SyntaxKind::Identifier || kind.code() >= FIRST_KEYWORD && kind.code() <= LAST_KEYWORD {
+      let before = self.names.text(self.state.value);
+      self.buffer.clear();
+      for i in 0..before.len() {
+        self.buffer.push(before[i]);
+      }
+      let start = self.state.at;
+      if !self.scan_identifier_parts(IdentifierForm::Jsx) {
+        self.copy_from(start);
+      }
+      self.set_value_from_buffer();
+      self.state.kind = kind_of_name(self.state.value);
+    }
+    return self.state.kind;
+  }
+
+  /// Reads the value of an attribute of JSX: a string, or a token as `scan` reads it.
+  pub fn scan_jsx_attribute(self: &mut Scanner) -> SyntaxKind {
+    self.state.full_start = self.state.at;
+    self.state.at = self.skip_white_space();
+    self.state.start = self.state.at;
+    let first = self.peek(0);
+    if first != DOUBLE_QUOTE && first != SINGLE_QUOTE {
+      return self.scan();
+    }
+    self.scan_string(true);
+    self.state.kind = SyntaxKind::StringLiteral;
+    return self.state.kind;
+  }
+
+  fn skip_white_space(self: &Scanner) -> i32 {
+    let mut at = self.state.at;
+    loop {
+      let found = character_at(self.text, at);
+      if !is_white_space(found.code) {
+        return at;
+      }
+      at += found.size;
+    }
+  }
+
+  /// Reads the next token of a JSDoc comment, where a word is an identifier and white space is a
+  /// token too.
+  pub fn scan_jsdoc(self: &mut Scanner) -> SyntaxKind {
+    self.state.full_start = self.state.at;
+    self.state.start = self.state.at;
+    self.state.flags = NO_TOKEN_FLAGS;
+    self.state.kind = self.scan_jsdoc_token();
+    return self.state.kind;
+  }
+
+  fn scan_jsdoc_token(self: &mut Scanner) -> SyntaxKind {
+    let code = self.peek(0);
+    if code == END_OF_TEXT {
+      return SyntaxKind::EndOfFile;
+    }
+    if code == SPACE || code == TAB || code == VERTICAL_TAB || code == FORM_FEED {
+      while is_blank(self.character().code) {
+        self.state.at += self.character().size;
+      }
+      return SyntaxKind::WhitespaceTrivia;
+    }
+    if code == LINE_FEED || code == CARRIAGE_RETURN {
+      self.set_flag(PRECEDING_LINE_BREAK);
+      return self.take(if code == CARRIAGE_RETURN && self.peek(1) == LINE_FEED {
+        2
+      } else {
+        1
+      }, SyntaxKind::NewLineTrivia);
+    }
+    if self.scan_identifier(self.state.at, IdentifierForm::Jsx) {
+      return kind_of_name(self.state.value);
+    }
+    return self.take(self.character().size, jsdoc_sign(code));
+  }
+
+  /// Reads the text of a JSDoc comment, up to the next line break, backtick, `{` or tag. When there
+  /// is no text here, it reads a token as `scan_jsdoc` does. Between backticks, `{` and `@` are text.
+  pub fn scan_jsdoc_text(self: &mut Scanner, in_backticks: bool) -> SyntaxKind {
+    self.state.full_start = self.state.at;
+    self.state.start = self.state.at;
+    self.state.flags = NO_TOKEN_FLAGS;
+    loop {
+      let found = self.character();
+      if found.size == 0 || is_line_break(found.code) || found.code == BACKTICK {
+        break;
+      }
+      if !in_backticks && (found.code == OPEN_BRACE || found.code == AT && self.is_tag_here()) {
+        break;
+      }
+      self.state.at += found.size;
+    }
+    if self.state.at == self.state.start {
+      return self.scan_jsdoc();
+    }
+    self.set_value_from(self.state.start);
+    self.state.kind = SyntaxKind::JSDocCommentTextToken;
+    return self.state.kind;
+  }
+
+  // An `@` starts a tag after white space and before a name.
+  fn is_tag_here(self: &Scanner) -> bool {
+    return is_blank(character_before(self.text, self.state.at).code) && is_identifier_start(character_at(self.text, self.state.at + 1).code);
+  }
+
+  /// Whether a tag of a JSDoc comment can follow the `@` before here. White space can too, for a tag
+  /// whose name is not written yet.
+  pub fn can_follow_jsdoc_at(self: &Scanner) -> bool {
+    let code = self.character().code;
+    return code == END_OF_TEXT || is_identifier_start(code) || is_white_space(code);
+  }
+}
+
+fn jsdoc_sign(code: i32) -> SyntaxKind {
+  if code == AT {
+    return SyntaxKind::AtToken;
+  }
+  if code == ASTERISK {
+    return SyntaxKind::AsteriskToken;
+  }
+  if code == OPEN_BRACE {
+    return SyntaxKind::OpenBraceToken;
+  }
+  if code == CLOSE_BRACE {
+    return SyntaxKind::CloseBraceToken;
+  }
+  if code == OPEN_BRACKET {
+    return SyntaxKind::OpenBracketToken;
+  }
+  if code == CLOSE_BRACKET {
+    return SyntaxKind::CloseBracketToken;
+  }
+  if code == OPEN_PAREN {
+    return SyntaxKind::OpenParenToken;
+  }
+  if code == CLOSE_PAREN {
+    return SyntaxKind::CloseParenToken;
+  }
+  if code == LESS_THAN {
+    return SyntaxKind::LessThanToken;
+  }
+  if code == GREATER_THAN {
+    return SyntaxKind::GreaterThanToken;
+  }
+  if code == EQUALS {
+    return SyntaxKind::EqualsToken;
+  }
+  if code == COMMA {
+    return SyntaxKind::CommaToken;
+  }
+  if code == DOT {
+    return SyntaxKind::DotToken;
+  }
+  if code == BACKTICK {
+    return SyntaxKind::BacktickToken;
+  }
+  if code == HASH {
+    return SyntaxKind::HashToken;
+  }
+  return SyntaxKind::Unknown;
+}

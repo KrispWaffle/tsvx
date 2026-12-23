@@ -1,0 +1,264 @@
+// Numbers as JavaScript reads and writes them.
+//
+// The name of the property `a[0x10]` is `16`, so the compiler has to read and write numbers exactly
+// as a JavaScript program would.
+import core::convert;
+import core::option;
+import core::result;
+import std::string;
+import std::vec;
+import tsvx::text::characters;
+
+const MAX_EXACT_DIGITS : i32 = 15;
+
+/// The value of bytes `from` to `to` of `text`, as `Number(text)` gives it: a decimal number, or a
+/// whole number with the prefix `0x`, `0o` or `0b`, with white space around it. An empty text is 0,
+/// and a text that is not a number is NaN.
+pub fn number_from_text(text: &Vec<u8>, from: i32, to: i32) -> f64 {
+  let mut start = from;
+  let mut end = to;
+  while start < end {
+    let found = character_at(text, start);
+    if !is_number_space(found.code) {
+      break;
+    }
+    start += found.size;
+  }
+  while end > start {
+    let found = character_before(text, end);
+    if !is_number_space(found.code) {
+      break;
+    }
+    end -= found.size;
+  }
+  if start == end {
+    return 0.0;
+  }
+  let bits = radix_bits(text, start, end);
+  if bits != 0 {
+    return whole_number(text, start + 2, end, bits);
+  }
+  let first = i32::from(text[start]);
+  let negative = first == MINUS;
+  if negative || first == PLUS {
+    start += 1;
+  }
+  let size = if end - start == 8 && starts_with(text, start, &String::from_literal("Infinity")) {
+    1.0 / 0.0
+  } else {
+    decimal_number(text, start, end)
+  };
+  return if negative { -size } else { size };
+}
+
+// JavaScript's white space for numbers does not hold the next line character or the zero width
+// space, which the scanner of TypeScript skips.
+fn is_number_space(code: i32) -> bool {
+  return is_white_space(code) && code != NEXT_LINE && code != 8203;
+}
+
+// How many bits one digit stands for after a prefix such as `0x`, or 0 when there is no prefix.
+fn radix_bits(text: &Vec<u8>, from: i32, to: i32) -> i32 {
+  if to - from < 3 || i32::from(text[from]) != DIGIT_0 {
+    return 0;
+  }
+  let letter = i32::from(text[from + 1]) | 32;
+  if letter == LOWER_X {
+    return 4;
+  }
+  if letter == LOWER_O {
+    return 3;
+  }
+  return if letter == LOWER_B { 1 } else { 0 };
+}
+
+// The value of digits that stand for `bits` bits each. An `f64` holds 53 bits. This keeps at least
+// 60 bits and records whether a later bit is set, so the one rounding at the end is exact.
+fn whole_number(text: &Vec<u8>, from: i32, to: i32, bits: i32) -> f64 {
+  let mut value : u64 = 0;
+  let mut dropped = 0;
+  for i in from..to {
+    let digit = hex_value(i32::from(text[i]));
+    if digit < 0 || digit >= 1 << bits {
+      return 0.0 / 0.0;
+    }
+    if value < 1152921504606846976u64 {
+      value = value << bits as u64 | digit as u64;
+    } else {
+      dropped += bits;
+      if digit != 0 {
+        value = value | 1;
+      }
+    }
+  }
+  let mut number = value as f64;
+  for _i in 0..dropped {
+    number = number * 2.0;
+  }
+  return number;
+}
+
+fn skip_digits(text: &Vec<u8>, from: i32, to: i32) -> i32 {
+  let mut at = from;
+  while at < to && is_digit(i32::from(text[at])) {
+    at += 1;
+  }
+  return at;
+}
+
+// A decimal number without a sign: digits, a dot and digits, and an exponent. `f64::parse` also
+// reads words such as `inf`, so the form is checked first.
+fn decimal_number(text: &Vec<u8>, from: i32, to: i32) -> f64 {
+  let whole_end = skip_digits(text, from, to);
+  let mut digits = whole_end - from;
+  let mut at = whole_end;
+  if at < to && i32::from(text[at]) == DOT {
+    let fraction_end = skip_digits(text, at + 1, to);
+    digits += fraction_end - at - 1;
+    at = fraction_end;
+  }
+  if digits > 0 && at < to && i32::from(text[at]) | 32 == LOWER_E {
+    at += 1;
+    if at < to && (i32::from(text[at]) == PLUS || i32::from(text[at]) == MINUS) {
+      at += 1;
+    }
+    let exponent_end = skip_digits(text, at, to);
+    digits = exponent_end - at;
+    at = exponent_end;
+  }
+  if digits == 0 || at != to {
+    return 0.0 / 0.0;
+  }
+  return match f64::parse(text, from, to) {
+    Result<f64, ParseNumberError>::Ok(value) => {
+      value
+    },
+    Result<f64, ParseNumberError>::Err(_not_a_number) => {
+      0.0 / 0.0
+    }
+  };
+}
+
+/// Whether bytes `from` to `to` are how JavaScript writes the whole number that they stand for, so
+/// that there is nothing to convert.
+pub fn is_plain_whole_number(text: &Vec<u8>, from: i32, to: i32) -> bool {
+  let count = to - from;
+  if count == 0 || count > MAX_EXACT_DIGITS || count > 1 && i32::from(text[from]) == DIGIT_0 {
+    return false;
+  }
+  return skip_digits(text, from, to) == to;
+}
+
+/// Adds the text of `value` to `out`, as `String(value)` gives it: the fewest digits that read back
+/// as the same number, with an exponent when the number is very large or very small.
+pub fn push_number(out: &mut Vec<u8>, value: f64) -> void {
+  if value != value {
+    push_text(out, &String::from_literal("NaN"));
+    return;
+  }
+  if value == 0.0 {
+    out.push(DIGIT_0 as u8);
+    return;
+  }
+  if value < 0.0 {
+    out.push(MINUS as u8);
+    push_number(out, -value);
+    return;
+  }
+  if value == 1.0 / 0.0 {
+    push_text(out, &String::from_literal("Infinity"));
+    return;
+  }
+  // The library writes every number without an exponent.
+  let plain = value.to_string().to_bytes();
+  if value >= 0.000001 && value < 1.0e21 {
+    push_range(out, &plain, 0, plain.len());
+    return;
+  }
+  push_with_exponent(out, &plain);
+}
+
+fn push_with_exponent(out: &mut Vec<u8>, plain: &Vec<u8>) -> void {
+  let dot = skip_digits(plain, 0, plain.len());
+  let mut first = 0;
+  while i32::from(plain[first]) == DIGIT_0 || i32::from(plain[first]) == DOT {
+    first += 1;
+  }
+  let mut end = plain.len();
+  while i32::from(plain[end - 1]) == DIGIT_0 || i32::from(plain[end - 1]) == DOT {
+    end -= 1;
+  }
+  out.push(plain[first]);
+  if end > first + 1 {
+    out.push(DOT as u8);
+    for i in first + 1..end {
+      if i != dot {
+        out.push(plain[i]);
+      }
+    }
+  }
+  let exponent = if first < dot { dot - first - 1 } else { dot - first };
+  out.push(LOWER_E as u8);
+  let sign = if exponent < 0 { MINUS } else { PLUS };
+  out.push(sign as u8);
+  push_decimal(out, exponent.abs() as u64, 1);
+}
+
+/// Adds the decimal digits of `value`, with zeros before them to make at least `width` digits.
+pub fn push_decimal(out: &mut Vec<u8>, value: u64, width: i32) -> void {
+  let mut rest = value;
+  let start = out.len();
+  while rest != 0 || out.len() - start < width {
+    out.push((rest % 10) as u8 + 48u8);
+    rest = rest / 10;
+  }
+  let count = out.len() - start;
+  for i in 0..count / 2 {
+    out.swap(start + i, start + count - 1 - i);
+  }
+}
+
+const LIMB : u64 = 1000000000;
+
+/// Adds the decimal text of a bigint to `out`. Bytes `from` to `to` are its digits, maybe with a
+/// prefix such as `0x`, and without the `n`. The digits must be valid.
+pub fn push_bigint(out: &mut Vec<u8>, text: &Vec<u8>, from: i32, to: i32) -> void {
+  let bits = radix_bits(text, from, to);
+  if bits == 0 {
+    let mut start = from;
+    while start < to - 1 && i32::from(text[start]) == DIGIT_0 {
+      start += 1;
+    }
+    push_range(out, text, start, to);
+    return;
+  }
+  // The value in parts of nine decimal digits, the lowest part first.
+  let mut limbs = Vec<u64>::new();
+  limbs.push(0);
+  for i in from + 2..to {
+    let mut carry = hex_value(i32::from(text[i])) as u64;
+    for limb in 0..limbs.len() {
+      let value = (limbs[limb] << bits as u64) + carry;
+      limbs[limb] = value % LIMB;
+      carry = value / LIMB;
+    }
+    if carry != 0 {
+      limbs.push(carry);
+    }
+  }
+  let mut limb = limbs.len() - 1;
+  push_decimal(out, limbs[limb], 1);
+  while limb > 0 {
+    limb -= 1;
+    push_decimal(out, limbs[limb], 9);
+  }
+}
+
+/// Adds the last `width` hexadecimal digits of `value` to `out`.
+pub fn push_hex(out: &mut Vec<u8>, value: i32, width: i32) -> void {
+  for i in 0..width {
+    let digit = value >> (width - 1 - i) * 4 & 15;
+    let code = if digit < 10 { DIGIT_0 + digit } else { LOWER_A + digit - 10 };
+    out.push(code as u8);
+  }
+}

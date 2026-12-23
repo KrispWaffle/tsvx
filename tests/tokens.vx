@@ -1,0 +1,199 @@
+// Prints what the scanner finds in source files, for tools/check/tokens.py, which compares it with
+// what TypeScript's own scanner finds.
+//
+// Use: tokens <mode> <file with paths> [show]
+//
+// The mode says which of the scanner's functions to use: `code`, `jsx`, `jsdoc` or `text`. For each
+// file it prints a number that depends on all tokens. With `show` it prints the tokens too.
+import core::convert;
+import core::option;
+import core::result;
+import std::io;
+import std::root;
+import std::string;
+import std::vec;
+import tsvx::diagnostics::diagnostic;
+import tsvx::diagnostics::messages;
+import tsvx::files::read;
+import tsvx::syntax::kind;
+import tsvx::syntax::scanner;
+import tsvx::text::characters;
+import tsvx::text::names;
+import tsvx::text::number;
+
+fn push_field(out: &mut Vec<u8>, value: i32) -> void {
+  push_decimal(out, value as u64, 1);
+  out.push(SPACE as u8);
+}
+
+fn push_value(out: &mut Vec<u8>, names: &Names, name: Name) -> void {
+  let text = names.text(name);
+  for i in 0..text.len() {
+    if text[i] < 32 {
+      push_text(out, &String::from_literal("\\"));
+      push_hex(out, i32::from(text[i]), 2);
+    } else {
+      out.push(text[i]);
+    }
+  }
+}
+
+fn has_value(kind: SyntaxKind) -> bool {
+  let code = kind.code();
+  return code >= FIRST_LITERAL_TOKEN && code <= LAST_TEMPLATE_TOKEN && kind != SyntaxKind::JsxTextAllWhiteSpaces || kind == SyntaxKind::Identifier || kind == SyntaxKind::PrivateIdentifier || kind == SyntaxKind::JSDocCommentTextToken;
+}
+
+fn ends_operand(kind: SyntaxKind) -> bool {
+  let code = kind.code();
+  return code >= FIRST_LITERAL_TOKEN && code <= LAST_TEMPLATE_TOKEN || code >= FIRST_KEYWORD || kind == SyntaxKind::Identifier || kind == SyntaxKind::CloseParenToken || kind == SyntaxKind::CloseBracketToken || kind == SyntaxKind::CloseBraceToken;
+}
+
+struct Reader {
+  scanner : Scanner,
+  // The number of open braces in each open template.
+  templates : Vec<i32>,
+}
+
+// Reads the next token of source code.
+fn next_code(reader: &mut Reader, before: SyntaxKind) -> SyntaxKind {
+  let scanner = &mut reader.scanner;
+  let templates = &mut reader.templates;
+  let mut kind = scanner.scan();
+  if kind == SyntaxKind::GreaterThanToken {
+    kind = scanner.rescan_greater();
+  } else if (kind == SyntaxKind::SlashToken || kind == SyntaxKind::SlashEqualsToken) && !ends_operand(before) {
+    kind = scanner.rescan_slash();
+  } else if kind == SyntaxKind::NoSubstitutionTemplateLiteral || kind == SyntaxKind::TemplateHead {
+    kind = scanner.rescan_template(false);
+  }
+  let depth = templates.len();
+  if kind == SyntaxKind::TemplateHead {
+    templates.push(0);
+  } else if depth > 0 {
+    let open = templates[depth - 1];
+    if kind == SyntaxKind::OpenBraceToken {
+      templates.set(depth - 1, open + 1);
+    } else if kind == SyntaxKind::CloseBraceToken && open > 0 {
+      templates.set(depth - 1, open - 1);
+    } else if kind == SyntaxKind::CloseBraceToken {
+      kind = scanner.rescan_template(true);
+      if kind == SyntaxKind::TemplateTail {
+        templates.pop();
+      }
+    }
+  }
+  return kind;
+}
+
+fn next_jsx(scanner: &mut Scanner, before: SyntaxKind) -> SyntaxKind {
+  if before == SyntaxKind::GreaterThanToken || before == SyntaxKind::CloseBraceToken {
+    return scanner.scan_jsx();
+  }
+  if before == SyntaxKind::EqualsToken {
+    return scanner.scan_jsx_attribute();
+  }
+  scanner.scan();
+  return scanner.extend_jsx_identifier();
+}
+
+fn dump(text: &Vec<u8>, mode: &String) -> Vec<u8> {
+  let is_code = *mode == String::from_literal("code");
+  let is_jsx = *mode == String::from_literal("jsx");
+  let is_jsdoc = *mode == String::from_literal("jsdoc");
+  let mut out = Vec<u8>::new();
+  let mut reader = Reader {
+    scanner : Scanner::new(text, is_jsx),
+    templates : Vec<i32>::new()
+  };
+  let mut kind = SyntaxKind::Unknown;
+  loop {
+    kind = if is_code {
+      next_code(&mut reader, kind)
+    } else if is_jsx {
+      next_jsx(&mut reader.scanner, kind)
+    } else if is_jsdoc {
+      reader.scanner.scan_jsdoc()
+    } else {
+      reader.scanner.scan_jsdoc_text(false)
+    };
+    push_field(&mut out, kind.code());
+    push_field(&mut out, reader.scanner.full_start());
+    push_field(&mut out, reader.scanner.start());
+    push_field(&mut out, reader.scanner.end());
+    push_field(&mut out, reader.scanner.flags());
+    if has_value(kind) {
+      push_value(&mut out, reader.scanner.names(), reader.scanner.value());
+    }
+    out.push(LINE_FEED as u8);
+    if kind == SyntaxKind::EndOfFile {
+      break;
+    }
+  }
+  let errors = reader.scanner.errors();
+  for i in 0..errors.len() {
+    let error = errors.get(i);
+    push_field(&mut out, error.message.code());
+    push_field(&mut out, error.start);
+    push_field(&mut out, error.length);
+    for argument in 0..error.arguments.len() {
+      let value = error.arguments.get_ref(argument);
+      push_range(&mut out, value, 0, value.len());
+      out.push(SPACE as u8);
+    }
+    out.push(LINE_FEED as u8);
+  }
+  let directives = reader.scanner.directives();
+  for i in 0..directives.len() {
+    let directive = directives[i];
+    push_text(&mut out, &if directive.expects_error {
+      String::from_literal("expect ")
+    } else {
+      String::from_literal("ignore ")
+    });
+    push_field(&mut out, directive.start);
+    push_field(&mut out, directive.end);
+    out.push(LINE_FEED as u8);
+  }
+  return out;
+}
+
+fn hash_of(bytes: &Vec<u8>) -> u32 {
+  let mut hash : u32 = 2166136261;
+  for i in 0..bytes.len() {
+    hash = (hash ^ u32::from(bytes[i])) * 16777619u32;
+  }
+  return hash;
+}
+
+fn main(root: Root, args: Vec<String>) -> i32 {
+  if args.len() < 3 {
+    eprintln!("Use: tokens <mode> <file with paths> [show]");
+    return 2;
+  }
+  let shows = args.len() > 3;
+  let list = read_file(&root.files, args.get_ref(2)).expect("cannot read the list of files");
+  let mut out = Vec<u8>::new();
+  let mut start = 0;
+  for i in 0..list.len() {
+    if i32::from(list[i]) != LINE_FEED {
+      continue;
+    }
+    let mut path = Vec<u8>::new();
+    push_range(&mut path, &list, start, i);
+    start = i + 1;
+    let path_text = String::from_utf8(&path).expect("a path is not UTF-8");
+    let text = read_file(&root.files, &path_text).expect("cannot read a file");
+    let tokens = dump(&text, args.get_ref(1));
+    push_field(&mut out, 0);
+    push_decimal(&mut out, u64::from(hash_of(&tokens)), 1);
+    out.push(SPACE as u8);
+    push_range(&mut out, &path, 0, path.len());
+    out.push(LINE_FEED as u8);
+    if shows {
+      push_range(&mut out, &tokens, 0, tokens.len());
+    }
+  }
+  let mut output = root.stdout;
+  output.write_all(&out).expect("cannot write the output");
+  return 0;
+}
