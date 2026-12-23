@@ -1,0 +1,297 @@
+// The 128 bit hash XXH3, by which incremental builds tell whether a text has changed.
+import std::vec;
+import tsvx::text::characters;
+
+const SMALL_PRIME_1 : u64 = 2654435761;
+const SMALL_PRIME_2 : u64 = 2246822519;
+const SMALL_PRIME_3 : u64 = 3266489917;
+const PRIME_1 : u64 = 11400714785074694791u64;
+const PRIME_2 : u64 = 14029467366897019727u64;
+const PRIME_3 : u64 = 1609587929392839161;
+const PRIME_4 : u64 = 9650029242287828579u64;
+const PRIME_5 : u64 = 2870177450012600261;
+const MIX_PRIME : u64 = 0x165667919e3779f9;
+const SHORT_TEXT_PRIME : u64 = 0x9fb21c651e98df25u64;
+
+const LOW_HALF : u64 = 0xffffffff;
+const STRIPE : i32 = 64;
+// So many stripes are read before the sums are stirred.
+const STRIPES_IN_BLOCK : i32 = 16;
+const LANES : i32 = 8;
+// The longest text that is not read in stripes.
+const MIDDLE_LENGTH : i32 = 240;
+
+// The secret bytes that the hash mixes with the text, as its authors chose them.
+const KEY_LENGTH : i32 = 192;
+const KEY : Tensor<i32, [192]> = [
+  0xb8, 0xfe, 0x6c, 0x39, 0x23, 0xa4, 0x4b, 0xbe, 0x7c, 0x01, 0x81, 0x2c, 0xf7, 0x21, 0xad, 0x1c,
+  0xde, 0xd4, 0x6d, 0xe9, 0x83, 0x90, 0x97, 0xdb, 0x72, 0x40, 0xa4, 0xa4, 0xb7, 0xb3, 0x67, 0x1f,
+  0xcb, 0x79, 0xe6, 0x4e, 0xcc, 0xc0, 0xe5, 0x78, 0x82, 0x5a, 0xd0, 0x7d, 0xcc, 0xff, 0x72, 0x21,
+  0xb8, 0x08, 0x46, 0x74, 0xf7, 0x43, 0x24, 0x8e, 0xe0, 0x35, 0x90, 0xe6, 0x81, 0x3a, 0x26, 0x4c,
+  0x3c, 0x28, 0x52, 0xbb, 0x91, 0xc3, 0x00, 0xcb, 0x88, 0xd0, 0x65, 0x8b, 0x1b, 0x53, 0x2e, 0xa3,
+  0x71, 0x64, 0x48, 0x97, 0xa2, 0x0d, 0xf9, 0x4e, 0x38, 0x19, 0xef, 0x46, 0xa9, 0xde, 0xac, 0xd8,
+  0xa8, 0xfa, 0x76, 0x3f, 0xe3, 0x9c, 0x34, 0x3f, 0xf9, 0xdc, 0xbb, 0xc7, 0xc7, 0x0b, 0x4f, 0x1d,
+  0x8a, 0x51, 0xe0, 0x4b, 0xcd, 0xb4, 0x59, 0x31, 0xc8, 0x9f, 0x7e, 0xc9, 0xd9, 0x78, 0x73, 0x64,
+  0xea, 0xc5, 0xac, 0x83, 0x34, 0xd3, 0xeb, 0xc3, 0xc5, 0x81, 0xa0, 0xff, 0xfa, 0x13, 0x63, 0xeb,
+  0x17, 0x0d, 0xdd, 0x51, 0xb7, 0xf0, 0xda, 0x49, 0xd3, 0x16, 0x55, 0x26, 0x29, 0xd4, 0x68, 0x9e,
+  0x2b, 0x16, 0xbe, 0x58, 0x7d, 0x47, 0xa1, 0xfc, 0x8f, 0xf8, 0xb8, 0xd1, 0x7a, 0xd0, 0x31, 0xce,
+  0x45, 0xcb, 0x3a, 0x8f, 0x95, 0x16, 0x04, 0x28, 0xaf, 0xd7, 0xfb, 0xca, 0xbb, 0x4b, 0x40, 0x7e
+];
+
+/// A hash, as its upper and its lower half.
+pub struct TextHash {
+  high: u64,
+  low: u64
+}
+
+fn byte_of_key(at: i32) -> u64 {
+  return KEY[at] as u64;
+}
+
+fn key_at(at: i32) -> u64 {
+  let mut value : u64 = 0;
+  for i in 0..8 {
+    value = value << 8u64 | byte_of_key(at + 7 - i);
+  }
+  return value;
+}
+
+/// The two keys at a place, mixed.
+fn keys_at(at: i32) -> u64 {
+  return key_at(at) ^ key_at(at + 8);
+}
+
+fn byte_at(text: &Vec<u8>, at: i32) -> u64 {
+  return text[at] as u64;
+}
+
+fn half_word_at(text: &Vec<u8>, at: i32) -> u64 {
+  return byte_at(text, at)
+    | byte_at(text, at + 1) << 8u64
+    | byte_at(text, at + 2) << 16u64
+    | byte_at(text, at + 3) << 24u64;
+}
+
+fn word_at(text: &Vec<u8>, at: i32) -> u64 {
+  return half_word_at(text, at) | half_word_at(text, at + 4) << 32u64;
+}
+
+/// The whole product of two numbers.
+fn product(a: u64, b: u64) -> TextHash {
+  let low_low = (a & LOW_HALF) * (b & LOW_HALF);
+  let high_low = (a >> 32u64) * (b & LOW_HALF);
+  let low_high = (a & LOW_HALF) * (b >> 32u64);
+  let middle = (low_low >> 32u64) + (high_low & LOW_HALF) + low_high;
+  return TextHash {
+    high: (a >> 32u64) * (b >> 32u64) + (high_low >> 32u64) + (middle >> 32u64),
+    low: middle << 32u64 | low_low & LOW_HALF
+  };
+}
+
+/// The two halves of a product, mixed.
+fn folded_product(a: u64, b: u64) -> u64 {
+  let whole = product(a, b);
+  return whole.high ^ whole.low;
+}
+
+fn reversed_bytes(value: u64) -> u64 {
+  let mut left = value;
+  let mut reversed : u64 = 0;
+  for i in 0..8 {
+    reversed = reversed << 8u64 | left & 255u64;
+    left = left >> 8u64;
+  }
+  return reversed;
+}
+
+fn stirred(value: u64) -> u64 {
+  let first = (value ^ value >> 37u64) * MIX_PRIME;
+  return first ^ first >> 32u64;
+}
+
+fn stirred_half(value: u64) -> u64 {
+  let first = value * PRIME_2;
+  let second = (first ^ first >> 29u64) * PRIME_3;
+  return second ^ second >> 32u64;
+}
+
+/// The hash of a text with 1 to 3 bytes.
+fn hash_of_few(text: &Vec<u8>) -> TextHash {
+  let length = text.len();
+  let word = byte_at(text, 0) << 16u64
+    | byte_at(text, length / 2) << 24u64
+    | byte_at(text, length - 1)
+    | length as u64 << 8u64;
+  let turned = reversed_bytes(word) >> 32u64;
+  let rotated = (turned << 13u64 | turned >> 19u64) & LOW_HALF;
+  let low_key = (key_at(0) ^ key_at(0) >> 32u64) & LOW_HALF;
+  let high_key = (key_at(8) ^ key_at(8) >> 32u64) & LOW_HALF;
+  return TextHash { high: stirred_half(rotated ^ high_key), low: stirred_half(word ^ low_key) };
+}
+
+/// The hash of a text with 4 to 8 bytes.
+fn hash_of_word(text: &Vec<u8>) -> TextHash {
+  let length = text.len();
+  let word = half_word_at(text, 0) + (half_word_at(text, length - 4) << 32u64);
+  let whole = product(word ^ keys_at(16), PRIME_1 + (length as u64 << 2u64));
+  let high = whole.high + (whole.low << 1u64);
+  let first = whole.low ^ high >> 3u64;
+  let second = (first ^ first >> 35u64) * SHORT_TEXT_PRIME;
+  return TextHash { high: stirred(high), low: second ^ second >> 28u64 };
+}
+
+/// The hash of a text with 9 to 16 bytes.
+fn hash_of_two_words(text: &Vec<u8>) -> TextHash {
+  let length = text.len();
+  let start = word_at(text, 0);
+  let end = word_at(text, length - 8);
+  let whole = product(start ^ end ^ keys_at(32), PRIME_1);
+  let mixed_end = end ^ keys_at(48);
+  let high = whole.high + mixed_end + (mixed_end & LOW_HALF) * (SMALL_PRIME_2 - 1);
+  let low = whole.low + ((length - 1) as u64 << 54u64) ^ reversed_bytes(high);
+  let last = product(low, PRIME_2);
+  return TextHash { high: stirred(last.high + high * PRIME_2), low: stirred(last.low) };
+}
+
+/// Adds 32 bytes to a hash: the 16 at `first` with the key at `key`, and the 16 at `second` with the next key.
+fn add_pair(sum: TextHash, text: &Vec<u8>, first: i32, second: i32, key: i32) -> TextHash {
+  let a = word_at(text, first);
+  let b = word_at(text, first + 8);
+  let x = word_at(text, second);
+  let y = word_at(text, second + 8);
+  return TextHash {
+    high: sum.high + folded_product(x ^ key_at(key + 16), y ^ key_at(key + 24)) ^ a + b,
+    low: sum.low + folded_product(a ^ key_at(key), b ^ key_at(key + 8)) ^ x + y
+  };
+}
+
+/// The hash of a text with 17 to 240 bytes.
+fn hash_of_middle(text: &Vec<u8>) -> TextHash {
+  let length = text.len();
+  let mut sum = TextHash { high: 0, low: length as u64 * PRIME_1 };
+  if length <= 128 {
+    // Pairs from both ends, and those in the middle first.
+    let pairs = (length - 1) / 32;
+    for i in 0..pairs + 1 {
+      let from_end = pairs - i;
+      sum = add_pair(sum, text, from_end * 16, length - from_end * 16 - 16, from_end * 32);
+    }
+  } else {
+    for i in 0..4 {
+      sum = add_pair(sum, text, i * 32, i * 32 + 16, i * 32);
+    }
+    sum = TextHash { high: stirred(sum.high), low: stirred(sum.low) };
+    for i in 4..length / 32 {
+      sum = add_pair(sum, text, i * 32, i * 32 + 16, i * 32 - 125);
+    }
+    sum = add_pair(sum, text, length - 16, length - 32, 103);
+  }
+  let high = sum.low * PRIME_1 + sum.high * PRIME_4 + length as u64 * PRIME_2;
+  let zero : u64 = 0;
+  return TextHash { high: zero - stirred(high), low: stirred(sum.high + sum.low) };
+}
+
+/// Adds the 64 bytes at a place to the sums.
+fn add_stripe(sums: &mut Vec<u64>, keys: &Vec<u64>, text: &Vec<u8>, at: i32) -> void {
+  for lane in 0..LANES {
+    let word = word_at(text, at + lane * 8);
+    let mixed = word ^ keys[lane];
+    let neighbour = lane ^ 1;
+    sums.set(neighbour, sums[neighbour] + word);
+    sums.set(lane, sums[lane] + (mixed & LOW_HALF) * (mixed >> 32u64));
+  }
+}
+
+fn keys_from(at: i32) -> Vec<u64> {
+  let mut keys = Vec<u64>::with_capacity(LANES);
+  for lane in 0..LANES {
+    keys.push(key_at(at + lane * 8));
+  }
+  return keys;
+}
+
+fn stir_sums(sums: &mut Vec<u64>, keys: &Vec<u64>) -> void {
+  for lane in 0..LANES {
+    let sum = sums[lane];
+    sums.set(lane, (sum ^ sum >> 47u64 ^ keys[lane]) * SMALL_PRIME_1);
+  }
+}
+
+fn merged(sums: &Vec<u64>, start: u64, key: i32) -> u64 {
+  let mut value = start;
+  for i in 0..LANES / 2 {
+    value += folded_product(sums[i * 2] ^ key_at(key + i * 16), sums[i * 2 + 1] ^ key_at(key + i * 16 + 8));
+  }
+  return stirred(value);
+}
+
+/// The hash of a text with more than 240 bytes.
+fn hash_of_long(text: &Vec<u8>) -> TextHash {
+  let length = text.len();
+  let mut sums = Vec<u64>::with_capacity(LANES);
+  sums.push(SMALL_PRIME_3);
+  sums.push(PRIME_1);
+  sums.push(PRIME_2);
+  sums.push(PRIME_3);
+  sums.push(PRIME_4);
+  sums.push(SMALL_PRIME_2);
+  sums.push(PRIME_5);
+  sums.push(SMALL_PRIME_1);
+  let mut keys = Vec<Vec<u64>>::with_capacity(STRIPES_IN_BLOCK);
+  for i in 0..STRIPES_IN_BLOCK {
+    keys.push(keys_from(i * 8));
+  }
+  let stir_keys = keys_from(KEY_LENGTH - STRIPE);
+  let stripes = (length - 1) / STRIPE;
+  for i in 0..stripes {
+    let place = i % STRIPES_IN_BLOCK;
+    add_stripe(&mut sums, keys.get_ref(place), text, i * STRIPE);
+    if place == STRIPES_IN_BLOCK - 1 {
+      stir_sums(&mut sums, &stir_keys);
+    }
+  }
+  add_stripe(&mut sums, &keys_from(KEY_LENGTH - STRIPE - 7), text, length - STRIPE);
+  let size = length as u64;
+  return TextHash {
+    high: merged(&sums, !(size * PRIME_2), KEY_LENGTH - STRIPE - 11),
+    low: merged(&sums, size * PRIME_1, 11)
+  };
+}
+
+/// The hash of a text.
+pub fn hash_of(text: &Vec<u8>) -> TextHash {
+  let length = text.len();
+  if length == 0 {
+    return TextHash { high: 0x99aa06d3014798d8u64, low: 0x6001c324468d497f };
+  }
+  if length <= 3 {
+    return hash_of_few(text);
+  }
+  if length <= 8 {
+    return hash_of_word(text);
+  }
+  if length <= 16 {
+    return hash_of_two_words(text);
+  }
+  if length <= MIDDLE_LENGTH {
+    return hash_of_middle(text);
+  }
+  return hash_of_long(text);
+}
+
+fn push_hexadecimal(out: &mut Vec<u8>, value: u64) -> void {
+  for i in 0..16 {
+    let digit = (value >> ((15 - i) * 4) as u64 & 15u64) as i32;
+    let code = if digit < 10 { DIGIT_0 + digit } else { LOWER_A + digit - 10 };
+    out.push(code as u8);
+  }
+}
+
+/// The hash of a text as 32 hexadecimal digits.
+pub fn hash_text(text: &Vec<u8>) -> Vec<u8> {
+  let hash = hash_of(text);
+  let mut out = Vec<u8>::with_capacity(32);
+  push_hexadecimal(&mut out, hash.high);
+  push_hexadecimal(&mut out, hash.low);
+  return out;
+}

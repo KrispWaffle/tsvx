@@ -1,0 +1,158 @@
+// Chooses the output that has to be written, from what is still to do in the state of a program.
+import std::vec;
+import tsvx::checking::checker;
+import tsvx::diagnostics::diagnostic;
+import tsvx::incremental::affected_files;
+import tsvx::incremental::build_state;
+import tsvx::incremental::output_work;
+import tsvx::incremental::signatures;
+import tsvx::incremental::start_state;
+import tsvx::options::option_table;
+import tsvx::program::emit;
+import tsvx::program::output_paths;
+import tsvx::text::bytes;
+
+pub struct OutputPlan {
+  // What to write of each file.
+  pub parts: Vec<FileOutput>,
+  pub declarations: MadeDeclarations,
+  // What the declarations of files cannot say that are not made again. They are missing in the output.
+  pub errors: Vec<Diagnostic>,
+}
+
+/// Makes the declarations of all files that need them only to find out what they cannot say. The state then has
+/// the errors.
+pub fn check_declarations(c: &mut Checker, state: &mut BuildState, known: MadeDeclarations) -> MadeDeclarations {
+  let mut made = follow_changes(c, state, known);
+  for i in 0..state.files.len() {
+    let work = state.files.get_ref(i).work;
+    if work == WORK_NONE {
+      continue;
+    }
+    if !is_written_out(&c.program, i) {
+      drop_work(state, i);
+    } else if (work & WORK_DECLARATION_ERRORS) != 0 {
+      made.make(c, i);
+      take_errors(state, i, &made);
+      state.files[i].work = rest_of_work(work, WORK_DECLARATION_ERRORS);
+      state.needs_writing = true;
+    }
+  }
+  return made;
+}
+
+fn take_errors(state: &mut BuildState, file: i32, made: &MadeDeclarations) -> void {
+  let errors = in_order(&made.get(file).errors, file);
+  if !errors.is_empty() {
+    state.files[file].declaration_errors = errors;
+  }
+}
+
+fn drop_work(state: &mut BuildState, file: i32) -> void {
+  state.files[file].work = WORK_NONE;
+  state.needs_writing = true;
+}
+
+/// Chooses the output, and says in the state that it is done. No path in `blocked` is written.
+pub fn plan_output(
+  c: &mut Checker,
+  state: &mut BuildState,
+  known: MadeDeclarations,
+  blocked: &Vec<Vec<u8>>
+) -> OutputPlan {
+  let mut made = follow_changes(c, state, known);
+  let sources = source_folder(&c.program);
+  let count = state.files.len();
+  let mut errors = Vec<Diagnostic>::new();
+  let mut parts = Vec<FileOutput>::with_capacity(count);
+  for i in 0..count {
+    parts.push(FileOutput::none());
+    let file = state.files.get_ref(i);
+    let is_new = (file.work & WORK_ALL_DECLARATION) != 0;
+    for j in 0..file.declaration_errors.len() {
+      if !is_new {
+        errors.push(file.declaration_errors.get_ref(j).copy());
+      }
+    }
+  }
+  // TypeScript writes the last file first. The order can change the names of types.
+  for i in 0..count {
+    let file = count - 1 - i;
+    let work = state.files.get_ref(file).work;
+    if work == WORK_NONE {
+      continue;
+    }
+    drop_work(state, file);
+    if !is_written_out(&c.program, file) {
+      continue;
+    }
+    let mut part = FileOutput::none();
+    part.has_script = (work & WORK_ALL_SCRIPT) != 0;
+    let paths = output_paths(&c.program, file, &sources);
+    if (work & WORK_ALL_DECLARATION) != 0 && !paths.declaration.is_empty() {
+      made.make(c, file);
+      take_errors(state, file, &made);
+      let is_wrong = !made.get(file).errors.is_empty() || has_text(blocked, &paths.declaration);
+      let change = if is_wrong {
+        DeclarationChange::Text
+      } else {
+        note_declaration(c, state, file, &made, &paths.declaration)
+      };
+      match change {
+        DeclarationChange::Nothing => {},
+        DeclarationChange::OnlyMap => {
+          part.has_declaration = true;
+          part.keeps_time = state.settings.is_build;
+        },
+        DeclarationChange::Text => {
+          part.has_declaration = true;
+        },
+      }
+    }
+    parts.set(file, part);
+  }
+  return OutputPlan { parts: parts, declarations: made, errors: errors };
+}
+
+/// How a declaration file differs from the one that was written last.
+enum DeclarationChange {
+  Nothing,
+  OnlyMap,
+  Text,
+}
+
+/// Notes the declarations that will be written to `path`, and says what is new about them.
+fn note_declaration(
+  c: &Checker,
+  state: &mut BuildState,
+  file: i32,
+  made: &MadeDeclarations,
+  path: &Vec<u8>
+) -> DeclarationChange {
+  if !keeps_state(&state.settings) {
+    return DeclarationChange::Text;
+  }
+  let hash = signature_of(&c.program, file, made.get(file));
+  if hash != state.files.get_ref(file).signature {
+    state.files[file].signature = copy_bytes(&hash);
+  }
+  if !state.settings.is_on(OPTION_COMPOSITE) {
+    return DeclarationChange::Text;
+  }
+  // Other projects use these files. They can see from the time that one has not changed.
+  let old = state.files.get_ref(file).written.copy();
+  let is_same = old.hash == hash;
+  if is_same && !old.has_other_map {
+    return DeclarationChange::Nothing;
+  }
+  state.files[file].written = WrittenDeclaration::of(hash);
+  if is_same {
+    return DeclarationChange::OnlyMap;
+  }
+  // The last file of the program counts, and it comes first here.
+  if !state.has_new_declaration {
+    state.has_new_declaration = true;
+    state.latest_declaration = copy_bytes(path);
+  }
+  return DeclarationChange::Text;
+}

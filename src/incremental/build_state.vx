@@ -1,0 +1,252 @@
+// What the compiler knows about a program after a run, and what is still to do. The next run starts from it and
+// leaves out what has not changed.
+import core::option;
+import std::hash_map;
+import std::vec;
+import tsvx::diagnostics::diagnostic;
+import tsvx::incremental::output_work;
+import tsvx::options::settings;
+import tsvx::text::bytes;
+
+/// The declaration file that was last written for a source file.
+pub struct WrittenDeclaration {
+  // The hash of its text, or empty when none was written.
+  pub hash: Vec<u8>,
+  // Whether it was written with another choice for `declarationMap`.
+  pub has_other_map: bool,
+}
+
+pub struct FileState {
+  // The hash of the text.
+  pub version: Vec<u8>,
+  // The hash of the declarations, by which other files see a change. It can be the version too, and it is empty
+  // when it is not known.
+  pub signature: Vec<u8>,
+  // Whether files that do not import this one can see what it declares.
+  pub is_global: bool,
+  // The format that the name and the package of the file ask for.
+  pub format: i32,
+  // The numbers of the paths that the file depends on, in their order.
+  pub uses: Vec<i32>,
+  // Whether the errors in the names and types are known, and these errors.
+  pub is_checked: bool,
+  pub errors: Vec<Diagnostic>,
+  // What the declarations cannot say.
+  pub declaration_errors: Vec<Diagnostic>,
+  // Whether the file is another one than in the last run, and what follows from that is not known yet.
+  pub is_changed: bool,
+  // The output that is still to write.
+  pub work: i32,
+  pub written: WrittenDeclaration,
+}
+
+pub struct BuildState {
+  pub settings: Settings,
+  // The files of the program in their order, and after them other paths that they depend on.
+  pub get paths: Vec<Vec<u8>>,
+  numbers: HashMap<Vec<u8>, i32>,
+  pub files: Vec<FileState>,
+  // The path of the declaration file that was the last one to change, or empty.
+  pub latest_declaration: Vec<u8>,
+  // Whether there are errors that are not among those of the files.
+  pub has_errors: bool,
+  // Whether there are errors in the types. Only used for programs that do not keep them.
+  pub has_type_errors: bool,
+  // Whether the types are not checked because of the option `noCheck`.
+  pub is_check_pending: bool,
+  // The `package.json` files that count for the program, and those that are not there.
+  pub packages: Vec<Vec<u8>>,
+  pub missing_packages: Vec<Vec<u8>>,
+  // Whether the state is not the one on the disk.
+  pub needs_writing: bool,
+  pub has_new_declaration: bool,
+}
+
+fn copy_errors(errors: &Vec<Diagnostic>) -> Vec<Diagnostic> {
+  let mut copy = Vec<Diagnostic>::new();
+  for i in 0..errors.len() {
+    copy.push(errors.get_ref(i).copy());
+  }
+  return copy;
+}
+
+impl WrittenDeclaration {
+  pub fn none() -> WrittenDeclaration {
+    return WrittenDeclaration { hash: Vec<u8>::new(), has_other_map: false };
+  }
+
+  /// One that was written with the options of now.
+  pub fn of(hash: Vec<u8>) -> WrittenDeclaration {
+    return WrittenDeclaration { hash: hash, has_other_map: false };
+  }
+
+  pub fn is_there(self: &WrittenDeclaration) -> bool {
+    return !self.hash.is_empty();
+  }
+
+  pub fn copy(self: &WrittenDeclaration) -> WrittenDeclaration {
+    return WrittenDeclaration { hash: copy_bytes(&self.hash), has_other_map: self.has_other_map };
+  }
+}
+
+impl FileState {
+  pub fn new(version: Vec<u8>) -> FileState {
+    return FileState {
+      version: version,
+      signature: Vec<u8>::new(),
+      is_global: false,
+      format: 0,
+      uses: Vec<i32>::new(),
+      is_checked: false,
+      errors: Vec<Diagnostic>::new(),
+      declaration_errors: Vec<Diagnostic>::new(),
+      is_changed: false,
+      work: 0,
+      written: WrittenDeclaration::none()
+    };
+  }
+
+  /// Forgets the errors in the names and types.
+  pub fn forget_errors(self: &mut FileState) -> void {
+    self.is_checked = false;
+    self.errors.clear();
+  }
+
+  pub fn copy(self: &FileState) -> FileState {
+    let mut uses = Vec<i32>::with_capacity(self.uses.len());
+    for i in 0..self.uses.len() {
+      uses.push(self.uses[i]);
+    }
+    return FileState {
+      version: copy_bytes(&self.version),
+      signature: copy_bytes(&self.signature),
+      is_global: self.is_global,
+      format: self.format,
+      uses: uses,
+      is_checked: self.is_checked,
+      errors: copy_errors(&self.errors),
+      declaration_errors: copy_errors(&self.declaration_errors),
+      is_changed: self.is_changed,
+      work: self.work,
+      written: self.written.copy()
+    };
+  }
+}
+
+impl BuildState {
+  pub fn new(settings: &Settings) -> BuildState {
+    let mut own_settings = Settings::new();
+    own_settings.take_from(settings);
+    own_settings.config_file = copy_bytes(&settings.config_file);
+    own_settings.is_build = settings.is_build;
+    return BuildState {
+      settings: own_settings,
+      paths: Vec<Vec<u8>>::new(),
+      numbers: HashMap<Vec<u8>, i32>::new(),
+      files: Vec<FileState>::new(),
+      latest_declaration: Vec<u8>::new(),
+      has_errors: false,
+      has_type_errors: false,
+      is_check_pending: false,
+      packages: Vec<Vec<u8>>::new(),
+      missing_packages: Vec<Vec<u8>>::new(),
+      needs_writing: false,
+      has_new_declaration: false
+    };
+  }
+
+  /// The number of a path, which is new when the state does not have it.
+  pub fn add_path(self: &mut BuildState, path: &Vec<u8>) -> i32 {
+    let known = self.number_of(path);
+    if known >= 0 {
+      return known;
+    }
+    let number = self.paths.len();
+    let _old = self.numbers.insert(copy_bytes(path), number);
+    self.paths.push(copy_bytes(path));
+    return number;
+  }
+
+  /// The number of a path, or -1.
+  pub fn number_of(self: &BuildState, path: &Vec<u8>) -> i32 {
+    return match self.numbers.get(path) {
+      Option::Some(number) => {
+        *number
+      },
+      Option::None => {
+        -1
+      }
+    };
+  }
+
+  /// The number of the file with a path, or -1 when the program does not have it.
+  pub fn file_of(self: &BuildState, path: &Vec<u8>) -> i32 {
+    let number = self.number_of(path);
+    return if number < self.files.len() { number } else { -1 };
+  }
+
+  /// Says that a file is not what it was.
+  pub fn add_change(self: &mut BuildState, file: i32) -> void {
+    self.files[file].is_changed = true;
+    self.needs_writing = true;
+  }
+
+  /// Adds output that has to be written.
+  pub fn add_work(self: &mut BuildState, file: i32, work: i32) -> void {
+    self.files[file].work = self.files.get_ref(file).work | work;
+    if (work & WORK_DECLARATION_ERRORS) != 0 {
+      self.files[file].declaration_errors.clear();
+    }
+    self.needs_writing = true;
+  }
+
+  pub fn has_changes(self: &BuildState) -> bool {
+    for i in 0..self.files.len() {
+      if self.files.get_ref(i).is_changed {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// Whether the errors of all files are known.
+  pub fn is_checked(self: &BuildState) -> bool {
+    for i in 0..self.files.len() {
+      if !self.files.get_ref(i).is_checked {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /// The numbers of all files, in the order of their paths.
+  pub fn files_by_path(self: &BuildState) -> Vec<i32> {
+    let mut paths = Vec<Vec<u8>>::with_capacity(self.files.len());
+    for i in 0..self.files.len() {
+      paths.push(copy_bytes(self.paths.get_ref(i)));
+    }
+    sort_texts(&mut paths);
+    let mut numbers = Vec<i32>::with_capacity(paths.len());
+    for i in 0..paths.len() {
+      numbers.push(self.number_of(paths.get_ref(i)));
+    }
+    return numbers;
+  }
+
+  pub fn copy(self: &BuildState) -> BuildState {
+    let mut copy = BuildState::new(&self.settings);
+    for i in 0..self.paths.len() {
+      let _number = copy.add_path(self.paths.get_ref(i));
+    }
+    for i in 0..self.files.len() {
+      copy.files.push(self.files.get_ref(i).copy());
+    }
+    copy.latest_declaration = copy_bytes(&self.latest_declaration);
+    copy.has_errors = self.has_errors;
+    copy.has_type_errors = self.has_type_errors;
+    copy.is_check_pending = self.is_check_pending;
+    copy.packages = copy_texts(&self.packages);
+    copy.missing_packages = copy_texts(&self.missing_packages);
+    return copy;
+  }
+}

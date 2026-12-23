@@ -1,4 +1,6 @@
 // Compiles a program: finds its files, shows what is wrong, and writes the output.
+import core::option;
+import core::result;
 import std::fs;
 import std::vec;
 import tsvx::checking::check_element;
@@ -11,7 +13,17 @@ import tsvx::diagnostics::diagnostic;
 import tsvx::diagnostics::order;
 import tsvx::diagnostics::print;
 import tsvx::diagnostics::sources;
+import tsvx::files::read;
+import tsvx::incremental::affected_files;
+import tsvx::incremental::build_state;
+import tsvx::incremental::finish_state;
+import tsvx::incremental::output_plan;
+import tsvx::incremental::read_state;
+import tsvx::incremental::signatures;
+import tsvx::incremental::start_state;
+import tsvx::incremental::write_state;
 import tsvx::options::option_table;
+import tsvx::options::settings;
 import tsvx::output::answers;
 import tsvx::program::check_options;
 import tsvx::program::emit;
@@ -34,20 +46,46 @@ fn push_errors(list: &mut Vec<Diagnostic>, more: &Vec<Diagnostic>) -> void {
   }
 }
 
-// A program, what is wrong with it, and its declarations.
-struct CheckedProgram {
-  program: Program,
+// What to write of a program, and what is wrong with it.
+struct ChosenOutput {
   errors: Vec<Diagnostic>,
-  // One for each file, or none at all.
+  // One for each file, or none at all when nothing is written.
   declarations: Vec<DeclarationText>,
-  // What the output has to know. One for each file, or none at all when nothing is written.
+  // What the output has to know, and which output there is. As many as there are declarations.
   answers: Vec<Answers>,
+  parts: Vec<FileOutput>,
   // Whether the errors keep the program from being written.
   is_stopped: bool,
+  // Whether a file is missing in the output because of something that was found before.
+  is_skipped: bool,
 }
 
-/// Finds the errors in the program. Those of a later step only show when there are none before.
-fn find_errors(program: Program, option_errors: &OptionErrors) -> CheckedProgram {
+struct CheckedProgram {
+  program: Program,
+  output: ChosenOutput,
+  // The state for the next run.
+  state: Option<BuildState>,
+}
+
+fn no_output(errors: Vec<Diagnostic>) -> ChosenOutput {
+  return ChosenOutput {
+    errors: errors,
+    declarations: Vec<DeclarationText>::new(),
+    answers: Vec<Answers>::new(),
+    parts: Vec<FileOutput>::new(),
+    is_stopped: true,
+    is_skipped: false
+  };
+}
+
+/// Finds the errors in the program and chooses its output. Errors of a later step only show when there are none
+/// before. `old` is the state after the last run, and `has_config_errors` is about `tsconfig.json`.
+fn check_program(
+  program: Program,
+  option_errors: &OptionErrors,
+  old: &Option<BuildState>,
+  has_config_errors: bool
+) -> CheckedProgram {
   let mut list = Vec<Diagnostic>::new();
   for i in 0..program.files.len() {
     push_syntax_errors(&mut list, &program, i);
@@ -60,24 +98,34 @@ fn find_errors(program: Program, option_errors: &OptionErrors) -> CheckedProgram
   }
   // The output needs what the checker knows, also in a program that is wrong.
   let is_never_written = settings.is_on(OPTION_NO_EMIT) || settings.is_on(OPTION_NO_EMIT_ON_ERROR);
-  if is_only_list || has_syntax_errors && is_never_written {
-    return CheckedProgram {
-      program: program,
-      errors: list,
-      declarations: Vec<DeclarationText>::new(),
-      answers: Vec<Answers>::new(),
-      is_stopped: true
-    };
+  let has_state = !build_info_path(settings).is_empty();
+  if is_only_list || has_syntax_errors && is_never_written && !has_state {
+    return CheckedProgram { program: program, output: no_output(list), state: Option<BuildState>::None };
   }
   let mut c = start_checker(program);
-  if !has_syntax_errors {
-    let has_option_errors = !list.is_empty();
+  let mut state = start_state(&mut c, old);
+  let mut made = MadeDeclarations::new(&c.program);
+  let has_files = !c.program.files.is_empty();
+  if !has_syntax_errors && has_files {
     push_general_errors(&mut list, &c.errors);
-    if !has_option_errors && list.is_empty() {
-      list = find_type_errors(&mut c, option_errors);
+    if list.is_empty() && !c.program.settings.is_on(OPTION_NO_CHECK) {
+      made = follow_changes(&mut c, &mut state, made);
+      check_files(&mut c, &mut state);
+      list = errors_of_files(&c.program, &state, option_errors);
     }
   }
-  return find_output(c, list);
+  let output = choose_output(&mut c, &mut state, made, list, &option_errors.blocked, has_config_errors);
+  let mut kept = Option<BuildState>::None;
+  if has_state {
+    let mut has_others = has_config_errors || has_syntax_errors || has_general_error(&option_errors.list);
+    has_others = has_others || has_files && has_general_error(&c.errors);
+    for i in 0..c.program.files.len() {
+      has_others = has_others || !list_errors(&c.program, i, &option_errors.list).is_empty();
+    }
+    finish_errors(&mut state, has_others);
+    kept = Option<BuildState>::Some(state);
+  }
+  return CheckedProgram { program: c.program, output: output, state: kept };
 }
 
 /// Adds the errors that are not about a source file.
@@ -89,57 +137,87 @@ fn push_general_errors(list: &mut Vec<Diagnostic>, errors: &Vec<Diagnostic>) -> 
   }
 }
 
-/// Makes the declarations of a program that has these errors, and finds what its other output has to know.
-fn find_output(checker: Checker, errors: Vec<Diagnostic>) -> CheckedProgram {
-  let mut c = checker;
+fn has_general_error(errors: &Vec<Diagnostic>) -> bool {
+  let mut general = Vec<Diagnostic>::new();
+  push_general_errors(&mut general, errors);
+  return !general.is_empty();
+}
+
+/// Finds the errors in the names and types of the files for which they are not known.
+fn check_files(c: &mut Checker, state: &mut BuildState) -> void {
+  for i in 0..state.files.len() {
+    if state.files.get_ref(i).is_checked {
+      continue;
+    }
+    let mut errors = Vec<Diagnostic>::new();
+    if !never_checks(&c.program, i) {
+      let known = c.errors.len();
+      check_file(c, i);
+      // Errors in this file that only show in a later one do not count, as in TypeScript.
+      errors = checked_errors(&c.program, i, &errors_of_file(&c.errors, i));
+      for j in known..c.errors.len() {
+        if c.errors.get_ref(j).file < 0 {
+          errors.push(c.errors.get_ref(j).copy());
+        }
+      }
+    }
+    let sorted = sorted_messages(&errors, &Sources::new());
+    state.files[i].errors = sorted;
+    state.files[i].is_checked = true;
+    state.needs_writing = true;
+  }
+}
+
+/// The errors in all files, as the user gets to see them.
+fn errors_of_files(program: &Program, state: &BuildState, option_errors: &OptionErrors) -> Vec<Diagnostic> {
+  let mut list = Vec<Diagnostic>::new();
+  for i in 0..state.files.len() {
+    push_errors(&mut list, &shown_errors(&program.settings, &state.files.get_ref(i).errors));
+    push_errors(&mut list, &list_errors(program, i, &option_errors.list));
+  }
+  return list;
+}
+
+/// Chooses the output of a program that has these errors, and finds what it has to know.
+fn choose_output(
+  c: &mut Checker,
+  state: &mut BuildState,
+  known: MadeDeclarations,
+  errors: Vec<Diagnostic>,
+  blocked: &Vec<Vec<u8>>,
+  has_config_errors: bool
+) -> ChosenOutput {
+  let mut made = known;
   let mut list = errors;
-  let mut made = Vec<DeclarationText>::new();
   let settings = &c.program.settings;
   let is_never_written = settings.is_on(OPTION_NO_EMIT);
   // With these options, what the declarations cannot say is an error like all others.
   let is_checked = is_never_written || settings.is_on(OPTION_NO_EMIT_ON_ERROR);
-  let has_them = has_declarations(settings) && (list.is_empty() || !is_checked);
-  let options = declaration_options_of(settings);
-  if has_them {
-    made = declare_program(&mut c, options, is_checked);
-  }
-  if is_checked {
-    for i in 0..made.len() {
-      push_errors(&mut list, &made.get_ref(i).errors);
+  if is_checked && has_declarations(settings) && list.is_empty() {
+    made = check_declarations(c, state, made);
+    for i in 0..state.files.len() {
+      push_errors(&mut list, &state.files.get_ref(i).declaration_errors);
     }
   }
-  let is_stopped = is_never_written || is_checked && !list.is_empty();
+  if is_never_written || is_checked && (has_config_errors || !list.is_empty()) {
+    return no_output(list);
+  }
+  let plan = plan_output(c, state, made, blocked);
+  let is_skipped = !plan.errors.is_empty();
+  push_errors(&mut list, &plan.errors);
   let mut answers = Vec<Answers>::new();
-  if !is_stopped {
-    let has_scripts = !c.program.settings.is_on(OPTION_EMIT_DECLARATION_ONLY);
-    for i in 0..c.program.files.len() {
-      let is_script = has_scripts && is_written_out(&c.program, i) && !c.program.files.get_ref(i).format.is_json;
-      answers.push(if is_script { answers_about(&mut c, i) } else { Answers::new(0) });
-    }
-  }
-  return CheckedProgram {
-    program: c.program,
-    errors: list,
-    declarations: made,
-    answers: answers,
-    is_stopped: is_stopped
-  };
-}
-
-/// Finds the errors in the names and types of a program.
-fn find_type_errors(c: &mut Checker, option_errors: &OptionErrors) -> Vec<Diagnostic> {
-  let mut list = Vec<Diagnostic>::new();
   for i in 0..c.program.files.len() {
-    if skips_checks(&c.program, i) {
-      continue;
-    }
-    check_file(c, i);
-    // Errors in this file that only show in a later one do not count, as in TypeScript.
-    push_errors(&mut list, &checked_errors(&c.program, i, &errors_of_file(&c.errors, i)));
-    push_errors(&mut list, &list_errors(&c.program, i, &option_errors.list));
+    let is_script = plan.parts[i].has_script && !c.program.files.get_ref(i).format.is_json;
+    answers.push(if is_script { answers_about(c, i) } else { Answers::new(0) });
   }
-  push_general_errors(&mut list, &c.errors);
-  return list;
+  return ChosenOutput {
+    errors: list,
+    declarations: plan.declarations.all(),
+    answers: answers,
+    parts: plan.parts,
+    is_stopped: false,
+    is_skipped: is_skipped
+  };
 }
 
 fn errors_of_file(errors: &Vec<Diagnostic>, file: i32) -> Vec<Diagnostic> {
@@ -178,63 +256,151 @@ fn list_files(program: &Program, folder: &Vec<u8>) -> Vec<u8> {
   return out;
 }
 
-/// Compiles what the user asks for, and shows the messages. `errors` are those in `tsconfig.json`.
-/// Gives the number for the system.
+/// What became of a program.
+pub struct Outcome {
+  // The number for the system.
+  pub code: i32,
+  // The messages in their order, and the texts that they are about.
+  pub messages: Vec<Diagnostic>,
+  pub sources: Sources,
+  // The files that were written.
+  pub written: Vec<Vec<u8>>,
+  // Whether there is a declaration file that is not what it was before.
+  pub has_new_declaration: bool,
+}
+
+/// The state after the last run, which is in the file `path`. There is none when this run cannot use it.
+fn old_state(files: &Files, path: &Vec<u8>, settings: &Settings, library_folder: &Vec<u8>) -> Option<BuildState> {
+  if path.is_empty() || !keeps_state(settings) {
+    return Option<BuildState>::None;
+  }
+  let text = match read_source(files, path) {
+    Result::Ok(text) => {
+      text
+    },
+    Result::Err(_) => {
+      return Option<BuildState>::None;
+    }
+  };
+  return match read_state(&text, path, library_folder) {
+    Option::Some(run) => {
+      if run.is_usable && run.is_whole {
+        Option<BuildState>::Some(run.state)
+      } else {
+        Option<BuildState>::None
+      }
+    },
+    Option::None => {
+      Option<BuildState>::None
+    }
+  };
+}
+
+/// The text of the state after this run, or nothing when it is on the disk already.
+fn text_to_keep(
+  files: &Files,
+  program: &Program,
+  state: &mut BuildState,
+  old: &Option<BuildState>,
+  path: &Vec<u8>
+) -> Vec<u8> {
+  finish_packages(files, program, state);
+  let is_new = match old {
+    Option::Some(before) => {
+      differs_from(state, before)
+    },
+    Option::None => {
+      true
+    }
+  };
+  return if is_new || state.needs_writing { text_of_state(program, state, path) } else { Vec<u8>::new() };
+}
+
+/// Compiles what the user asks for, and shows the messages. `errors` are those in `tsconfig.json`. With
+/// `forgets_state`, the last run does not count.
 pub fn compile(
   files: &Files,
   screen: &mut Screen,
   wish: Wish,
   library_folder: Vec<u8>,
   errors: Vec<Diagnostic>,
-  known_sources: Sources
-) -> i32 {
+  known_sources: Sources,
+  forgets_state: bool
+) -> Outcome {
   let mut sources = known_sources;
   let folder = copy_bytes(&screen.folder);
+  let state_path = build_info_path(&wish.settings);
+  let old = if forgets_state {
+    Option<BuildState>::None
+  } else {
+    old_state(files, &state_path, &wish.settings, &library_folder)
+  };
   let loaded = load_program(files, wish, library_folder);
   for i in 0..loaded.traces.len() {
     screen.show_line("", loaded.traces.get_ref(i));
   }
   let option_errors = check_options(files, &loaded, &mut sources);
-  let checked = find_errors(loaded, &option_errors);
+  let checked = check_program(loaded, &option_errors, &old, !errors.is_empty());
   let program = checked.program;
-  let is_stopped = checked.is_stopped;
-  let declarations = checked.declarations;
-  let answers = checked.answers;
+  let output = checked.output;
+  let is_stopped = output.is_stopped;
   let mut all = errors;
-  push_errors(&mut all, &checked.errors);
+  push_errors(&mut all, &output.errors);
   add_sources(&mut sources, &program, &all);
-  for i in 0..declarations.len() {
-    add_sources(&mut sources, &program, &declarations.get_ref(i).errors);
+  for i in 0..output.declarations.len() {
+    add_sources(&mut sources, &program, &output.declarations.get_ref(i).errors);
+  }
+  let mut state_text = Vec<u8>::new();
+  let mut has_new_declaration = false;
+  match checked.state {
+    Option::Some(found) => {
+      let mut state = found;
+      has_new_declaration = state.has_new_declaration;
+      if !has_text(&option_errors.blocked, &state_path) {
+        state_text = text_to_keep(files, &program, &mut state, &old, &state_path);
+      }
+    },
+    Option::None => {}
   }
   let listing = list_files(&program, &folder);
   let lists_output = program.settings.is_on(OPTION_LIST_EMITTED_FILES);
-  let mut written = Vec<Vec<u8>>::new();
   // Nothing is skipped with `noEmit`, because nothing was to be written.
-  let mut is_skipped = is_stopped && !program.settings.is_on(OPTION_NO_EMIT);
-  if !is_stopped && program.settings.is_on(OPTION_NO_EMIT_ON_ERROR) && all.len() > 0 {
-    is_skipped = true;
-  } else if !is_stopped {
-    let result = emit_program(files, program, answers, declarations, &option_errors.blocked);
-    is_skipped = result.is_skipped;
-    push_errors(&mut all, &result.errors);
-    written = result.written;
+  let is_skipped = is_stopped && !program.settings.is_on(OPTION_NO_EMIT);
+  let mut result = if is_stopped {
+    Emitted::nothing()
+  } else {
+    emit_program(files, program, output.answers, output.declarations, &output.parts, &option_errors.blocked)
+  };
+  result.is_skipped = result.is_skipped || is_skipped || output.is_skipped;
+  if !state_text.is_empty() {
+    result.write(files, copy_bytes(&state_path), &state_text, &state_path);
   }
+  push_errors(&mut all, &result.errors);
   let sorted = sorted_messages(&all, &sources);
   screen.show(&sorted, &sources);
   if lists_output {
-    for i in 0..written.len() {
+    for i in 0..result.written.len() {
       let mut line = bytes_of("TSFILE: ");
-      push_all(&mut line, written.get_ref(i));
+      push_all(&mut line, result.written.get_ref(i));
       line.push(LINE_FEED as u8);
       screen.write(&line);
     }
   }
   screen.write(&listing);
-  screen.show_summary(&sorted, &sources);
-  if sorted.is_empty() {
-    return ALL_WELL;
-  }
-  return if is_skipped { ERRORS_WITHOUT_OUTPUT } else { ERRORS_WITH_OUTPUT };
+  let code = if sorted.is_empty() {
+    ALL_WELL
+  } else if result.is_skipped {
+    ERRORS_WITHOUT_OUTPUT
+  } else {
+    ERRORS_WITH_OUTPUT
+  };
+  return Outcome {
+    code: code,
+    messages: sorted,
+    sources: sources,
+    written: result.written,
+    has_new_declaration: has_new_declaration
+  };
 }
 
 fn push_reasons(out: &mut Vec<u8>, path: &Vec<u8>, reasons: &Vec<Diagnostic>) -> void {

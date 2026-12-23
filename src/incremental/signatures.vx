@@ -1,0 +1,115 @@
+// The signature of a file: what the files that depend on it can see of it. It is the hash of its declarations.
+import std::vec;
+import tsvx::checking::checker;
+import tsvx::declaring::file;
+import tsvx::diagnostics::diagnostic;
+import tsvx::diagnostics::message_keys;
+import tsvx::diagnostics::order;
+import tsvx::diagnostics::print;
+import tsvx::diagnostics::sources;
+import tsvx::files::path;
+import tsvx::program::emit;
+import tsvx::program::output_paths;
+import tsvx::program::program;
+import tsvx::text::bytes;
+import tsvx::text::characters;
+import tsvx::text::hash;
+import tsvx::text::number;
+
+/// The declarations that were made to find out the signatures, by the number of the file. The output uses them too.
+pub struct MadeDeclarations {
+  list: Vec<DeclarationText>,
+  is_made: Vec<bool>,
+  // The common folder of the source files.
+  sources: Vec<u8>,
+}
+
+impl MadeDeclarations {
+  pub fn new(program: &Program) -> MadeDeclarations {
+    let mut list = Vec<DeclarationText>::new();
+    let mut is_made = Vec<bool>::new();
+    for _i in 0..program.files.len() {
+      list.push(DeclarationText::none());
+      is_made.push(false);
+    }
+    return MadeDeclarations { list: list, is_made: is_made, sources: source_folder(program) };
+  }
+
+  /// Makes the declarations of a file, unless they are there.
+  pub fn make(self: &mut MadeDeclarations, c: &mut Checker, file: i32) -> void {
+    if self.is_made[file] {
+      return;
+    }
+    let path = declaration_path(&c.program.settings, &c.program.files.get_ref(file).path, &self.sources);
+    let options = declaration_options_of(&c.program.settings);
+    self.list.set(file, declare_file(c, file, &path, &self.sources, options));
+    self.is_made[file] = true;
+  }
+
+  pub fn get(self: &MadeDeclarations, file: i32) -> &DeclarationText {
+    return self.list.get_ref(file);
+  }
+
+  /// All of them. Those that were not made are empty.
+  pub fn all(self: MadeDeclarations) -> Vec<DeclarationText> {
+    return self.list;
+  }
+}
+
+/// The hash by which other files see a change in this one: of its declarations, and of what they cannot say.
+pub fn signature_of(program: &Program, file: i32, made: &DeclarationText) -> Vec<u8> {
+  let mut text = start_of_output(&program.settings, &made.text);
+  let folder = folder_of(&program.files.get_ref(file).path);
+  let errors = in_order(&made.errors, file);
+  for i in 0..errors.len() {
+    push_error(&mut text, program, file, &folder, errors.get_ref(i));
+  }
+  return hash_text(&text);
+}
+
+/// Errors in the order of their places, when all of them are in one file.
+pub fn in_order(errors: &Vec<Diagnostic>, file: i32) -> Vec<Diagnostic> {
+  let mut copy = Vec<Diagnostic>::with_capacity(errors.len());
+  let mut is_one_file = true;
+  for i in 0..errors.len() {
+    is_one_file = is_one_file && errors.get_ref(i).file == file;
+    copy.push(errors.get_ref(i).copy());
+  }
+  return if is_one_file { sorted_messages(&copy, &Sources::new()) } else { copy };
+}
+
+/// Adds an error as TypeScript writes it, so that the hash is the same one.
+fn push_error(
+  out: &mut Vec<u8>,
+  program: &Program,
+  file: i32,
+  folder: &Vec<u8>,
+  error: &Diagnostic
+) -> void {
+  out.push(LINE_FEED as u8);
+  if error.file >= 0 {
+    if error.file != file {
+      push_all(out, &dotted_path(&program.files.get_ref(error.file).path, folder));
+    }
+    out.push(OPEN_PAREN as u8);
+    push_decimal(out, error.start as u64, 1);
+    out.push(COMMA as u8);
+    push_decimal(out, error.length as u64, 1);
+    push_all(out, &bytes_of("): "));
+  }
+  push_all(out, &category_name(error.message.category()));
+  push_decimal(out, error.message.code() as u64, 1);
+  push_all(out, &bytes_of(": "));
+  push_all(out, &key_of(error.message));
+  out.push(LINE_FEED as u8);
+  for i in 0..error.arguments.len() {
+    push_all(out, error.arguments.get_ref(i));
+    out.push(LINE_FEED as u8);
+  }
+  for i in 0..error.details.len() {
+    push_error(out, program, file, folder, error.details.get_ref(i));
+  }
+  for i in 0..error.related.len() {
+    push_error(out, program, file, folder, error.related.get_ref(i));
+  }
+}

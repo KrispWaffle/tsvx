@@ -1,0 +1,65 @@
+// Completes the state of a program after a run, for the file from which the next run starts.
+import std::fs;
+import std::vec;
+import tsvx::files::disk;
+import tsvx::files::path;
+import tsvx::incremental::build_state;
+import tsvx::incremental::start_state;
+import tsvx::program::program;
+import tsvx::text::bytes;
+
+/// Notes the errors that are not kept with the files. `has_other_errors` says whether there are some.
+pub fn finish_errors(state: &mut BuildState, has_other_errors: bool) -> void {
+  let keeps = keeps_state(&state.settings);
+  let mut has_errors = false;
+  let mut has_declaration_errors = false;
+  for i in 0..state.files.len() {
+    has_errors = has_errors || !state.files.get_ref(i).errors.is_empty();
+    has_declaration_errors = has_declaration_errors || !state.files.get_ref(i).declaration_errors.is_empty();
+  }
+  // Errors that are kept do not have to be noted a second time.
+  state.has_errors = if has_declaration_errors { !keeps } else { has_other_errors };
+  state.has_type_errors = !keeps && !state.has_errors && has_errors;
+}
+
+/// Notes the `package.json` files that were read, and those that were looked for in vain in `node_modules`. A
+/// change of them can lead imports to other files.
+pub fn finish_packages(files: &Files, program: &Program, state: &mut BuildState) -> void {
+  if program.settings.config_file.is_empty() {
+    return;
+  }
+  let mut found = Vec<Vec<u8>>::new();
+  let mut missing = Vec<Vec<u8>>::new();
+  let packages = program.places.resolver.seen_packages();
+  for i in 0..packages.len() {
+    let package = packages.get_ref(i);
+    let folder = if package.has_folder { real_path(files, &package.folder) } else { copy_bytes(&package.folder) };
+    let path = joined(&folder, &bytes_of("package.json"));
+    if package.has_file {
+      found.push(path);
+    } else if find_text(&path, &bytes_of("/node_modules/"), 0) >= 0 {
+      missing.push(path);
+    }
+  }
+  state.packages = sorted_once(found);
+  state.missing_packages = sorted_once(missing);
+}
+
+/// The texts in their order, each one once.
+fn sorted_once(texts: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+  let mut sorted = texts;
+  sort_texts(&mut sorted);
+  let mut kept = Vec<Vec<u8>>::with_capacity(sorted.len());
+  for text in sorted {
+    if kept.is_empty() || kept.get_ref(kept.len() - 1) != &text {
+      kept.push(text);
+    }
+  }
+  return kept;
+}
+
+/// Whether what these functions note is not what the old state has.
+pub fn differs_from(state: &BuildState, old: &BuildState) -> bool {
+  let has_same_errors = state.has_errors == old.has_errors && state.has_type_errors == old.has_type_errors;
+  return !has_same_errors || state.packages != old.packages || state.missing_packages != old.missing_packages;
+}

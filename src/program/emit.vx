@@ -8,6 +8,7 @@ import tsvx::binding::bound_file;
 import tsvx::declaring::file;
 import tsvx::diagnostics::diagnostic;
 import tsvx::diagnostics::messages;
+import tsvx::files::disk;
 import tsvx::files::path;
 import tsvx::files::write;
 import tsvx::options::compiler_options;
@@ -37,6 +38,22 @@ pub struct Emitted {
   pub errors: Vec<Diagnostic>,
   // Whether there is a file that must not be written.
   pub is_skipped: bool,
+}
+
+/// Which output of a file is written. The other output is there already.
+pub struct FileOutput {
+  pub has_script: bool,
+  pub has_declaration: bool,
+  // Whether the declaration file keeps its old time, because only its source map is another one.
+  pub keeps_time: bool,
+}
+
+impl Copy for FileOutput {}
+
+impl FileOutput {
+  pub fn none() -> FileOutput {
+    return FileOutput { has_script: false, has_declaration: false, keeps_time: false };
+  }
 }
 
 /// What all output files need to know.
@@ -170,7 +187,16 @@ fn reason_of(error: FileError) -> Vec<u8> {
 }
 
 impl Emitted {
-  fn write(
+  pub fn nothing() -> Emitted {
+    return Emitted {
+      written: Vec<Vec<u8>>::new(),
+      errors: Vec<Diagnostic>::new(),
+      is_skipped: false
+    };
+  }
+
+  /// Writes one file, or notes why that is not possible. `script` is the output that it belongs to.
+  pub fn write(
     self: &mut Emitted,
     files: &Files,
     path: Vec<u8>,
@@ -242,7 +268,8 @@ impl Emitted {
     plan: &Plan,
     path: &Vec<u8>,
     made: &DeclarationText,
-    paths: &OutputPaths
+    paths: &OutputPaths,
+    keeps_time: bool
   ) -> void {
     let mut out = start_of_output(&plan.settings, &made.text);
     if !paths.declaration_map.is_empty() {
@@ -252,12 +279,16 @@ impl Emitted {
       push_all(&mut out, &map_address(plan, path, &paths.declaration, &paths.declaration_map));
       self.write(files, copy_bytes(&paths.declaration_map), &map, &paths.declaration);
     }
+    let time = if keeps_time { time_of(files, &paths.declaration) } else { 0i64 };
     self.write(files, copy_bytes(&paths.declaration), &out, &paths.declaration);
+    if time != 0i64 {
+      let _is_set = set_time(files, &paths.declaration, time);
+    }
   }
 }
 
 /// The text of an output file, with the end of the last line.
-fn start_of_output(settings: &Settings, text: &Vec<u8>) -> Vec<u8> {
+pub fn start_of_output(settings: &Settings, text: &Vec<u8>) -> Vec<u8> {
   let mut out = if settings.is_on(OPTION_EMIT_BOM) { byte_order_mark() } else { Vec<u8>::new() };
   push_all(&mut out, text);
   if text.len() > 0 && code_at(text, text.len() - 1) != LINE_FEED {
@@ -277,20 +308,17 @@ fn byte_order_mark() -> Vec<u8> {
   return mark;
 }
 
-/// Writes the output of all files of a program, except to the paths that are blocked. `declarations` has one entry
-/// for each file if the program has declaration files, and `answers` one for each file.
+/// Writes the output of a program, except to the paths that are blocked. The lists have one entry for each file.
+/// `parts` says what to write of it, and only for that the others have to be right.
 pub fn emit_program(
   files: &Files,
   program: Program,
   answers: Vec<Answers>,
   declarations: Vec<DeclarationText>,
+  parts: &Vec<FileOutput>,
   blocked: &Vec<Vec<u8>>
 ) -> Emitted {
-  let mut result = Emitted {
-    written: Vec<Vec<u8>>::new(),
-    errors: Vec<Diagnostic>::new(),
-    is_skipped: false
-  };
+  let mut result = Emitted::nothing();
   let sources = source_folder(&program);
   let mut paths = Vec<OutputPaths>::new();
   for i in 0..program.files.len() {
@@ -322,14 +350,14 @@ pub fn emit_program(
     let known = waiting_answers.pop().expect("each file has its answers");
     let place = paths.get_ref(i);
     let path = copy_bytes(&file.path);
-    if !place.script.is_empty() {
+    if parts[i].has_script && !place.script.is_empty() {
       if has_text(blocked, &place.script) {
         result.is_skipped = true;
       } else {
         result.write_script(files, &plan, file, known, place);
       }
     }
-    if place.declaration.is_empty() || i >= declarations.len() {
+    if !parts[i].has_declaration || place.declaration.is_empty() {
       continue;
     }
     let made = declarations.get_ref(i);
@@ -339,7 +367,7 @@ pub fn emit_program(
     if has_text(blocked, &place.declaration) || !made.errors.is_empty() {
       result.is_skipped = true;
     } else {
-      result.write_declarations(files, &plan, &path, made, place);
+      result.write_declarations(files, &plan, &path, made, place, parts[i].keeps_time);
     }
   }
   return result;

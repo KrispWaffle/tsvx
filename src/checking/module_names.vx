@@ -529,6 +529,16 @@ pub fn has_resolution_mode(c: &Checker, node: Node) -> bool {
 
 /// What to change to make the file an ES module.
 fn how_to_be_module(c: &Checker, number: i32) -> Diagnostic {
+  let mut answer = words_for_module(c, number);
+  answer.advice = Option<ModuleAdvice>::Some(ModuleAdvice {
+    module: Vec<u8>::new(),
+    mode: MODULE_UNSET,
+    package: Vec<u8>::new()
+  });
+  return answer;
+}
+
+fn words_for_module(c: &Checker, number: i32) -> Diagnostic {
   let file = c.program.files.get_ref(number);
   let better = if has_ending(&file.path, String::from_literal(".ts")) {
     ".mts"
@@ -645,8 +655,38 @@ fn name_for_types(name: &Vec<u8>) -> Vec<u8> {
   return out;
 }
 
+/// What a message says about a module, which can have changed since the message was made. `file` has the message.
+pub fn renewed_advice(c: &Checker, file: i32, advice: &ModuleAdvice) -> Diagnostic {
+  if advice.module.is_empty() {
+    return how_to_be_module(c, file);
+  }
+  let mut found = Found::never();
+  let modules = &c.program.files.get_ref(file).modules;
+  for i in 0..modules.len() {
+    let resolved = modules.get_ref(i);
+    if &resolved.name == &advice.module && resolved.mode.format() == advice.mode {
+      found = resolved.answer.found.copy();
+      break;
+    }
+  }
+  let package = if advice.package.is_empty() { &advice.module } else { &advice.package };
+  let mut answer = words_for_types(c, &advice.module, &found, package);
+  answer.advice = Option<ModuleAdvice>::Some(advice.copy());
+  return answer;
+}
+
 /// Where the user could get types for a package.
 fn why_no_types(c: &Checker, request: &Request, found: &Found, package: &Vec<u8>) -> Diagnostic {
+  let mut answer = words_for_types(c, &request.text, found, package);
+  answer.advice = Option<ModuleAdvice>::Some(ModuleAdvice {
+    module: copy_bytes(&request.text),
+    mode: request.mode.format(),
+    package: if package == &request.text { Vec<u8>::new() } else { copy_bytes(package) }
+  });
+  return answer;
+}
+
+fn words_for_types(c: &Checker, module: &Vec<u8>, found: &Found, package: &Vec<u8>) -> Diagnostic {
   let mut types_name = bytes_of("@types/");
   push_all(&mut types_name, &name_for_types(package));
   if found.hidden_types.len() > 0 {
@@ -668,9 +708,9 @@ fn why_no_types(c: &Checker, request: &Request, found: &Found, package: &Vec<u8>
     return Diagnostic::general(Message::If_the_0_package_actually_exposes_this_module_consider_sending_a_pull_request_to_amend_https_Colon_Slash_Slashgithub_com_SlashDefinitelyTyped_SlashDefinitelyTyped_Slashtree_Slashmaster_Slashtypes_Slash_1, texts2(copy_bytes(package), name_for_types(package)));
   }
   if has_own_types {
-    return Diagnostic::general(Message::If_the_0_package_actually_exposes_this_module_try_adding_a_new_declaration_d_ts_file_containing_declare_module_1, texts2(copy_bytes(package), copy_bytes(&request.text)));
+    return Diagnostic::general(Message::If_the_0_package_actually_exposes_this_module_try_adding_a_new_declaration_d_ts_file_containing_declare_module_1, texts2(copy_bytes(package), copy_bytes(module)));
   }
-  return Diagnostic::general(Message::Try_npm_i_save_dev_types_Slash_1_if_it_exists_or_add_a_new_declaration_d_ts_file_containing_declare_module_0, texts2(copy_bytes(&request.text), name_for_types(package)));
+  return Diagnostic::general(Message::Try_npm_i_save_dev_types_Slash_1_if_it_exists_or_add_a_new_declaration_d_ts_file_containing_declare_module_0, texts2(copy_bytes(module), name_for_types(package)));
 }
 
 /// The type of the attributes that a `declare module` asks for.
