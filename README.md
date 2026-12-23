@@ -11,6 +11,18 @@ TypeScript 7.1.2. Work in progress: it does not compile a program yet.
 | JavaScript output | The printer, the removal of types, the code for enums, namespaces and parameter properties, the CommonJS and ES module formats, and the removal of unused imports are done, with the same text and source maps as TypeScript. Next: older versions of JavaScript, JSX and decorators |
 | Modules, options, declaration files, checker | Not started |
 
+## Where the output is not the same
+
+TypeScript 7.1.2 has a few bugs in its JavaScript output. For these the output here works instead:
+
+- `await` in the computed name of a method, inside an `async` generator. TypeScript leaves the `await`
+  in a function that is not `async` any more
+- `arguments` in several `async` arrow functions of one function, for targets before ES2017. TypeScript
+  declares the variable for it in only the first one
+- A function with `{ ...rest }` in its parameters, or a loop with it, directly in the body of a
+  `for (let { ...rest } of ..)`, for targets before ES2018. TypeScript loses the names of the inner one
+- `super.a` in the default value of a parameter of an `async` generator, for targets before ES2018
+
 ## Folders
 
 - `src/text/`: characters, names and numbers

@@ -1,0 +1,274 @@
+// The variables of an `async` function with the name of a parameter.
+//
+// `async function f(a) { var a; }` has one variable `a`. When the code moves to a generator inside the
+// function, `var a` there would be another one. So it is taken out, and only its value is assigned.
+import core::marker;
+import std::vec;
+import tsvx::output::async_functions;
+import tsvx::output::draft;
+import tsvx::output::make;
+import tsvx::output::pattern_values;
+import tsvx::output::rewrite;
+import tsvx::output::visit;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::text::names;
+
+/// Whether the node can be, or have in it, a `var` of the function that it is in.
+pkg fn can_hold_variables(kind: SyntaxKind) -> bool {
+  return match kind {
+    SyntaxKind::Block => {
+      true
+    },
+    SyntaxKind::VariableStatement => {
+      true
+    },
+    SyntaxKind::WithStatement => {
+      true
+    },
+    SyntaxKind::IfStatement => {
+      true
+    },
+    SyntaxKind::SwitchStatement => {
+      true
+    },
+    SyntaxKind::CaseBlock => {
+      true
+    },
+    SyntaxKind::CaseClause => {
+      true
+    },
+    SyntaxKind::DefaultClause => {
+      true
+    },
+    SyntaxKind::LabeledStatement => {
+      true
+    },
+    SyntaxKind::ForStatement => {
+      true
+    },
+    SyntaxKind::ForInStatement => {
+      true
+    },
+    SyntaxKind::ForOfStatement => {
+      true
+    },
+    SyntaxKind::DoStatement => {
+      true
+    },
+    SyntaxKind::WhileStatement => {
+      true
+    },
+    SyntaxKind::TryStatement => {
+      true
+    },
+    SyntaxKind::CatchClause => {
+      true
+    },
+    _ => {
+      false
+    }
+  };
+}
+
+/// Visits such a node.
+pkg fn visit_in_body(c: &mut AsyncChange, node: Node) -> Node {
+  return match c.work.draft.tree.kind(node) {
+    SyntaxKind::VariableStatement => {
+      replace_variable_statement(c, node)
+    },
+    SyntaxKind::ForStatement => {
+      replace_loop(c, node)
+    },
+    SyntaxKind::ForInStatement => {
+      replace_loop(c, node)
+    },
+    SyntaxKind::ForOfStatement => {
+      replace_loop(c, node)
+    },
+    SyntaxKind::CatchClause => {
+      replace_catch(c, node)
+    },
+    _ => {
+      visit_children(c, node)
+    }
+  };
+}
+
+/// Goes into a function, and gives what `close_parameter_names` needs.
+pkg fn open_parameter_names(c: &mut AsyncChange, parameters: NodeList) -> i32 {
+  let outer = c.first_parameter;
+  c.first_parameter = c.parameter_names.len();
+  for i in 0..c.work.draft.tree.count(parameters) {
+    let parameter = c.work.draft.tree.item(parameters, i);
+    push_names(&c.work.draft.tree, parameter, &mut c.parameter_names);
+  }
+  return outer;
+}
+
+pkg fn close_parameter_names(c: &mut AsyncChange, outer: i32) -> void {
+  c.parameter_names.truncate(c.first_parameter);
+  c.first_parameter = outer;
+}
+
+/// Adds the names that a declaration declares.
+fn push_names(tree: &Tree, declaration: Node, names: &mut Vec<Name>) -> void {
+  let name = tree.name(declaration);
+  if tree.is(name, SyntaxKind::Identifier) {
+    // A name that the compiler made up can be empty here. No other declaration has it.
+    if tree.text(name) != Name::empty() {
+      names.push(tree.text(name));
+    }
+  } else if is_binding_pattern(tree.kind(name)) {
+    for element in tree.items(tree.elements(name)) {
+      push_names(tree, element, names);
+    }
+  }
+}
+
+fn is_parameter_name(c: &AsyncChange, name: Name) -> bool {
+  for i in c.first_parameter..c.parameter_names.len() {
+    if c.parameter_names[i] == name {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// Whether the node is `var a, b` with the name of a parameter.
+fn has_parameter_name(c: &AsyncChange, list: Node) -> bool {
+  let tree = c.work.tree();
+  if !tree.is(list, SyntaxKind::VariableDeclarationList) || tree.has_flag(list, NODE_BLOCK_SCOPED) {
+    return false;
+  }
+  let mut names = Vec<Name>::new();
+  for variable in tree.items(tree.declarations(list)) {
+    push_names(tree, variable, &mut names);
+  }
+  for i in 0..names.len() {
+    if is_parameter_name(c, names[i]) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// Visits code that has no statements of the function in it.
+fn visit_outside(c: &mut AsyncChange, node: Node) -> Node {
+  c.is_in_body = false;
+  let visited = visit_node(c, node);
+  c.is_in_body = true;
+  return visited;
+}
+
+fn replace_variable_statement(c: &mut AsyncChange, node: Node) -> Node {
+  let list = c.work.draft.tree.declaration_list(node);
+  if has_parameter_name(c, list) {
+    let values = take_variables(c, list, false);
+    return if values.exists() {
+      new_around(&mut c.work.draft, SyntaxKind::ExpressionStatement, values)
+    } else {
+      values
+    };
+  }
+  c.is_in_body = false;
+  let changed = visit_children(c, node);
+  c.is_in_body = true;
+  return changed;
+}
+
+/// Changes a `for` of any kind.
+fn replace_loop(c: &mut AsyncChange, node: Node) -> Node {
+  let is_for = c.work.draft.tree.is(node, SyntaxKind::ForStatement);
+  let mut change = Change::of(node);
+  for number in 0..c.work.draft.tree.part_count(node) {
+    let old = c.work.draft.tree.part(node, number).node();
+    let new = if number == c.work.draft.tree.part_number(node, Field::Initializer) {
+      if has_parameter_name(c, old) {
+        take_variables(c, old, !is_for)
+      } else {
+        visit_outside(c, old)
+      }
+    } else if number == c.work.draft.tree.part_number(node, Field::Statement) {
+      visit_embedded(c, old)
+    } else {
+      visit_outside(c, old)
+    };
+    change.put(&mut c.work.draft, number, Part::of_node(new));
+  }
+  return change.result();
+}
+
+/// Hides the parameters that the variable of `catch` has the name of.
+fn replace_catch(c: &mut AsyncChange, node: Node) -> Node {
+  let variable = c.work.draft.tree.variable_declaration(node);
+  let mut hidden = Vec<Name>::new();
+  if variable.exists() {
+    push_names(&c.work.draft.tree, variable, &mut hidden);
+  }
+  let outer = c.first_parameter;
+  let end = c.parameter_names.len();
+  if !hidden.is_empty() {
+    for i in outer..end {
+      let name = c.parameter_names[i];
+      if !has_name(&hidden, name) {
+        c.parameter_names.push(name);
+      }
+    }
+    c.first_parameter = end;
+  }
+  let changed = visit_children(c, node);
+  c.parameter_names.truncate(end);
+  c.first_parameter = outer;
+  return changed;
+}
+
+fn has_name(names: &Vec<Name>, name: Name) -> bool {
+  for i in 0..names.len() {
+    if names[i] == name {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// Declares the variables at the start of the generator, and gives the assignments of their values, or
+/// none. A loop over values needs what they are given to.
+fn take_variables(c: &mut AsyncChange, list: Node, is_given_value: bool) -> Node {
+  let variables = c.work.draft.tree.declarations(list);
+  let mut values = Vec<Node>::new();
+  for i in 0..c.work.draft.tree.count(variables) {
+    declare_names(c, c.work.draft.tree.item(variables, i));
+  }
+  for i in 0..c.work.draft.tree.count(variables) {
+    let variable = c.work.draft.tree.item(variables, i);
+    let value = c.work.draft.tree.initializer(variable);
+    if value.exists() {
+      let target = new_target(&mut c.work.draft, c.work.draft.tree.name(variable));
+      let assignment = new_assignment(&mut c.work.draft, target, value);
+      c.work.draft.set_map_place(assignment, c.work.draft.place(variable));
+      values.push(visit_outside(c, assignment));
+    }
+  }
+  if values.is_empty() && is_given_value {
+    let name = c.work.draft.tree.name(c.work.draft.tree.item(variables, 0));
+    let target = new_target(&mut c.work.draft, name);
+    return visit_outside(c, target);
+  }
+  return new_sequence(&mut c.work.draft, &values);
+}
+
+fn declare_names(c: &mut AsyncChange, declaration: Node) -> void {
+  let name = c.work.draft.tree.name(declaration);
+  if c.work.draft.tree.is(name, SyntaxKind::Identifier) {
+    c.work.declare(name);
+  } else if is_binding_pattern(c.work.draft.tree.kind(name)) {
+    let elements = c.work.draft.tree.elements(name);
+    for i in 0..c.work.draft.tree.count(elements) {
+      declare_names(c, c.work.draft.tree.item(elements, i));
+    }
+  }
+}

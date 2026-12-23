@@ -1,0 +1,292 @@
+// Keeps `super.a` working in code that moves into a function where `super` is not allowed.
+//
+// The code of an `async` method becomes a generator inside the method. In it `super.a` becomes
+// `_super.a` and `super[a]` becomes `_superIndex(a)`. Those are declared at the start of the method:
+//
+//   const _super = Object.create(null, { a: { get: () => super.a } });
+import core::cmp;
+import std::string;
+import std::vec;
+import tsvx::output::draft;
+import tsvx::output::make;
+import tsvx::output::patterns;
+import tsvx::output::print_flags;
+import tsvx::output::visit;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::kind_groups;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::token_flags;
+import tsvx::syntax::tree;
+import tsvx::text::names;
+
+/// What one function does with `super`.
+struct SuperScope {
+  // The names in `super.name`, each of them once.
+  names: Vec<Name>,
+  has_key: bool,
+  has_change: bool,
+  // The identifiers `_super` and `_superIndex`.
+  object: Node,
+  function: Node,
+}
+
+/// What the functions around the current node do with `super`. A transform that uses this has it in a
+/// field `supers`, and its `visit` calls `visit_super` when `is_replacing` is true.
+pub struct SuperAccess {
+  scopes: Vec<SuperScope>,
+  pub is_replacing: bool,
+}
+
+impl SuperAccess {
+  pub fn new() -> SuperAccess {
+    return SuperAccess {
+      scopes: Vec<SuperScope>::new(),
+      is_replacing: false
+    };
+  }
+
+  /// Whether there is a function to note something about.
+  pub fn is_open(self: &SuperAccess) -> bool {
+    return !self.scopes.is_empty();
+  }
+
+  /// Goes into a function that may have to declare `_super`.
+  pub fn open(self: &mut SuperAccess, d: &mut Draft) -> void {
+    self.scopes.push(SuperScope {
+      names: Vec<Name>::new(),
+      has_key: false,
+      has_change: false,
+      object: new_name_for_file(d, String::from_literal("_super")),
+      function: new_name_for_file(d, String::from_literal("_superIndex"))
+    });
+  }
+
+  pub fn close(self: &mut SuperAccess) -> void {
+    self.scopes.pop();
+  }
+
+  fn last(self: &SuperAccess) -> i32 {
+    return self.scopes.len() - 1;
+  }
+
+  fn object(self: &SuperAccess) -> Node {
+    return self.scopes.get_ref(self.last()).object;
+  }
+
+  /// Whether the function uses `super.a` or `super[a]`.
+  pub fn is_used(self: &SuperAccess) -> bool {
+    if self.scopes.is_empty() {
+      return false;
+    }
+    let scope = self.scopes.get_ref(self.last());
+    return scope.has_key || !scope.names.is_empty();
+  }
+
+  /// Notes what a node by itself does with `super`.
+  pub fn note(self: &mut SuperAccess, tree: &Tree, node: Node) -> void {
+    if self.scopes.is_empty() {
+      return;
+    }
+    let last = self.last();
+    match tree.kind(node) {
+      SyntaxKind::PropertyAccessExpression => {
+        if tree.is(tree.expression(node), SyntaxKind::SuperKeyword) {
+          self.add_name(tree.text(tree.name(node)));
+        }
+      },
+      SyntaxKind::ElementAccessExpression => {
+        if tree.is(tree.expression(node), SyntaxKind::SuperKeyword) {
+          self.scopes[last].has_key = true;
+        }
+      },
+      SyntaxKind::BinaryExpression => {
+        if is_assignment_operator(binary_operator(tree, node)) && has_super_target(tree, tree.left(node)) {
+          self.scopes[last].has_change = true;
+        }
+      },
+      SyntaxKind::PrefixUnaryExpression => {
+        if is_step_operator(tree.token(node)) && has_super_target(tree, tree.operand(node)) {
+          self.scopes[last].has_change = true;
+        }
+      },
+      SyntaxKind::PostfixUnaryExpression => {
+        if is_step_operator(tree.token(node)) && has_super_target(tree, tree.operand(node)) {
+          self.scopes[last].has_change = true;
+        }
+      },
+      _ => {}
+    }
+  }
+
+  fn add_name(self: &mut SuperAccess, name: Name) -> void {
+    let last = self.last();
+    for i in 0..self.scopes[last].names.len() {
+      if self.scopes[last].names[i] == name {
+        return;
+      }
+    }
+    self.scopes[last].names.push(name);
+  }
+
+  /// The statement that declares `_super`, or none when nothing uses it.
+  pub fn new_declaration(self: &SuperAccess, d: &mut Draft) -> Node {
+    let scope = self.scopes.get_ref(self.last());
+    if scope.names.is_empty() {
+      return Node::none();
+    }
+    let mut members = Vec<Node>::with_capacity(scope.names.len());
+    for i in 0..scope.names.len() {
+      let name = new_identifier(d, scope.names[i]);
+      let accessors = new_accessors(d, scope.names[i], scope.has_change);
+      members.push(new_property(d, name, accessors));
+    }
+    let object = new_object(d, &members);
+    d.tree.set_details(object, MULTI_LINE);
+    let owner = new_identifier_of(d, String::from_literal("Object"));
+    let create = new_member_of(d, owner, String::from_literal("create"));
+    let no_parent = d.add(SyntaxKind::NullKeyword);
+    let value = new_call(d, create, &two(no_parent, object));
+    let variable = new_variable(d, scope.object, value);
+    return new_variable_statement(d, &one(variable), NODE_CONST);
+  }
+
+  /// The print flag for the body of the function, which declares `_superIndex` when it is needed.
+  pub fn body_flag(self: &SuperAccess) -> i32 {
+    let scope = self.scopes.get_ref(self.last());
+    if !scope.has_key {
+      return PRINT_AS_USUAL;
+    }
+    return if scope.has_change { CHANGES_SUPER_BY_KEY } else { READS_SUPER_BY_KEY };
+  }
+
+  /// `_superIndex(key)`, or `_superIndex(key).value`
+  fn new_key_access(self: &SuperAccess, d: &mut Draft, key: Node) -> Node {
+    let scope = self.scopes.get_ref(self.last());
+    let call = new_call(d, scope.function, &one(key));
+    return if scope.has_change {
+      new_member_of(d, call, String::from_literal("value"))
+    } else {
+      call
+    };
+  }
+}
+
+/// `{ get: () => super.name, set: v => super.name = v }`
+fn new_accessors(d: &mut Draft, name: Name, is_changed: bool) -> Node {
+  let value = new_super_member(d, name);
+  let read = new_arrow_function(d, &Vec<Node>::new(), value);
+  let get = new_identifier_of(d, String::from_literal("get"));
+  let mut accessors = one(new_property(d, get, read));
+  if is_changed {
+    let parameter = d.add(SyntaxKind::Parameter);
+    let new_value = new_identifier_of(d, String::from_literal("v"));
+    d.tree.attach(parameter, Field::Name, new_value);
+    let target = new_super_member(d, name);
+    let again = new_identifier_of(d, String::from_literal("v"));
+    let assignment = new_assignment(d, target, again);
+    let write = new_arrow_function(d, &one(parameter), assignment);
+    let set = new_identifier_of(d, String::from_literal("set"));
+    accessors.push(new_property(d, set, write));
+  }
+  return new_object(d, &accessors);
+}
+
+fn new_super_member(d: &mut Draft, name: Name) -> Node {
+  let object = d.add(SyntaxKind::SuperKeyword);
+  let member = new_identifier(d, name);
+  return new_access(d, object, member);
+}
+
+/// Whether an assignment to the target changes a member of `super`.
+fn has_super_target(tree: &Tree, target: Node) -> bool {
+  let kind = tree.kind(target);
+  if is_access(kind) {
+    return tree.is(tree.expression(target), SyntaxKind::SuperKeyword);
+  }
+  if is_assignment_pattern(kind) {
+    for element in tree.items(pattern_elements(tree, target)) {
+      if has_super_target(tree, element) {
+        return true;
+      }
+    }
+    return false;
+  }
+  return match kind {
+    SyntaxKind::ParenthesizedExpression => {
+      has_super_target(tree, tree.expression(target))
+    },
+    SyntaxKind::SpreadElement => {
+      has_super_target(tree, tree.expression(target))
+    },
+    SyntaxKind::SpreadAssignment => {
+      has_super_target(tree, tree.expression(target))
+    },
+    SyntaxKind::PropertyAssignment => {
+      has_super_target(tree, tree.initializer(target))
+    },
+    _ => {
+      false
+    }
+  };
+}
+
+/// Replaces `super.a` in the code of the function, which is a block or a list of parameters.
+pub fn replace_super<T: Transform>(t: &mut T, node: Node) -> Node {
+  t.supers.is_replacing = true;
+  let changed = visit_node(t, node);
+  t.supers.is_replacing = false;
+  return changed;
+}
+
+pub fn replace_super_in_list<T: Transform>(t: &mut T, list: NodeList) -> NodeList {
+  t.supers.is_replacing = true;
+  let changed = visit_list(t, list);
+  t.supers.is_replacing = false;
+  return changed;
+}
+
+/// The part of `visit` that does this.
+pub fn visit_super<T: Transform>(t: &mut T, node: Node) -> Node {
+  let kind = t.work.draft.tree.kind(node);
+  if kind == SyntaxKind::CallExpression && is_super_member(&t.work.draft.tree, t.work.draft.tree.expression(node)) {
+    return replace_super_call(t, node);
+  }
+  if is_super_member(&t.work.draft.tree, node) {
+    return replace_super_member(t, node);
+  }
+  // Functions and classes have a `super` of their own. Arrow functions do not.
+  if is_function_declaration(kind) && kind != SyntaxKind::ArrowFunction || is_class(kind) {
+    return node;
+  }
+  return visit_children(t, node);
+}
+
+fn is_super_member(tree: &Tree, node: Node) -> bool {
+  return is_access(tree.kind(node)) && tree.is(tree.expression(node), SyntaxKind::SuperKeyword);
+}
+
+fn replace_super_member<T: Transform>(t: &mut T, node: Node) -> Node {
+  if t.work.draft.tree.is(node, SyntaxKind::ElementAccessExpression) {
+    let key = visit_node(t, t.work.draft.tree.argument_expression(node));
+    return t.supers.new_key_access(&mut t.work.draft, key);
+  }
+  let object = t.supers.object();
+  let name = t.work.draft.tree.name(node);
+  return new_access(&mut t.work.draft, object, name);
+}
+
+/// `super.a(b)` becomes `_super.a.call(this, b)`.
+fn replace_super_call<T: Transform>(t: &mut T, node: Node) -> Node {
+  let function = replace_super_member(t, t.work.draft.tree.expression(node));
+  let callee = new_member_of(&mut t.work.draft, function, String::from_literal("call"));
+  let mut arguments = one(t.work.draft.add(SyntaxKind::ThisKeyword));
+  let visited = visit_list(t, t.work.draft.tree.arguments(node));
+  for argument in t.work.draft.tree.items(visited) {
+    arguments.push(argument);
+  }
+  let call = new_call(&mut t.work.draft, callee, &arguments);
+  t.work.draft.put_at(call, node);
+  return call;
+}

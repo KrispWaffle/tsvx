@@ -1,0 +1,374 @@
+// The code for `async` functions and `await`, from ES2017.
+//
+//   async function f(a) { await a; }
+//
+// becomes a function that runs a generator:
+//
+//   function f(a) {
+//     return __awaiter(this, void 0, void 0, function* () { yield a; });
+//   }
+//
+// `this`, `arguments` and `super` have to be the same in the generator. When the parameters have
+// patterns or default values, they move to the generator too, so that an error in them rejects the
+// promise.
+import core::marker;
+import std::string;
+import std::vec;
+import tsvx::output::async_parts;
+import tsvx::output::async_variables;
+import tsvx::output::draft;
+import tsvx::output::facts;
+import tsvx::output::helpers;
+import tsvx::output::make;
+import tsvx::output::print_flags;
+import tsvx::output::rewrite;
+import tsvx::output::super_access;
+import tsvx::output::visit;
+import tsvx::syntax::declarations;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::known_names;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::text::names;
+
+pub struct AsyncChange {
+  pub work: Rewrite,
+  pub supers: SuperAccess,
+  // Whether the node is a statement of an `async` function, whose variables can have the name of a
+  // parameter.
+  pkg is_in_body: bool,
+  // `await` outside of all functions stays.
+  is_at_top: bool,
+  has_this: bool,
+  // The variable that holds `arguments` for the generator, or none outside of `async` functions.
+  arguments_name: Node,
+  uses_arguments: bool,
+  // The names of the parameters of the `async` functions around this node. Those of the current one
+  // start at `first_parameter`.
+  pkg parameter_names: Vec<Name>,
+  pkg first_parameter: i32,
+}
+
+/// Replaces `async` and `await` everywhere in `file`, and gives the new file.
+pub fn replace_async(work: Rewrite, file: Node) -> (Rewrite, Node) {
+  let mut change = AsyncChange {
+    work: work,
+    supers: SuperAccess::new(),
+    is_in_body: false,
+    is_at_top: true,
+    has_this: false,
+    arguments_name: Node::none(),
+    uses_arguments: false,
+    parameter_names: Vec<Name>::new(),
+    first_parameter: 0
+  };
+  let changed = change.visit(file);
+  return (change.work, changed);
+}
+
+impl Transform for AsyncChange {
+  fn visit(self: &mut AsyncChange, node: Node) -> Node {
+    if self.supers.is_replacing {
+      return visit_super(self, node);
+    }
+    if self.is_in_body && can_hold_variables(self.work.draft.tree.kind(node)) {
+      return visit_in_body(self, node);
+    }
+    let is_in_body = self.is_in_body;
+    let has_this = self.has_this;
+    self.is_in_body = false;
+    self.has_this = has_this && !self.work.draft.has_print_flag(node, OWN_THIS_VALUE);
+    let changed = if self.work.has(node, HAS_ASYNC | HAS_AWAIT) {
+      self.replace(node)
+    } else {
+      self.replace_names(node)
+    };
+    self.is_in_body = is_in_body;
+    self.has_this = has_this;
+    return changed;
+  }
+}
+
+impl AsyncChange {
+  fn replace(self: &mut AsyncChange, node: Node) -> Node {
+    self.supers.note(&self.work.draft.tree, node);
+    let kind = self.work.draft.tree.kind(node);
+    if is_function_declaration(kind) {
+      return self.replace_function(node);
+    }
+    if is_class(kind) {
+      let is_at_top = self.is_at_top;
+      self.is_at_top = false;
+      self.has_this = true;
+      let changed = visit_children(self, node);
+      self.is_at_top = is_at_top;
+      return changed;
+    }
+    if kind == SyntaxKind::AsyncKeyword {
+      return Node::none();
+    }
+    if kind == SyntaxKind::AwaitExpression && !self.is_at_top {
+      let value = visit_node(self, self.work.draft.tree.expression(node));
+      let result = new_around(&mut self.work.draft, SyntaxKind::YieldExpression, value);
+      self.work.draft.put_at(result, node);
+      self.work.draft.set_original(result, node);
+      return result;
+    }
+    return visit_children(self, node);
+  }
+
+  /// Goes through code without `async`, which can still have the `arguments` and `super` of an `async`
+  /// function around it.
+  fn replace_names(self: &mut AsyncChange, node: Node) -> Node {
+    if !self.supers.is_open() && !self.arguments_name.exists() {
+      return node;
+    }
+    self.supers.note(&self.work.draft.tree, node);
+    let kind = self.work.draft.tree.kind(node);
+    if is_function_declaration(kind) && kind != SyntaxKind::ArrowFunction {
+      return node;
+    }
+    if kind == SyntaxKind::Identifier && self.arguments_name.exists() && is_arguments(self.work.tree(), node) {
+      self.uses_arguments = true;
+      return self.arguments_name;
+    }
+    return visit_children(self, node);
+  }
+
+  fn replace_function(self: &mut AsyncChange, node: Node) -> Node {
+    let is_arrow = self.work.draft.tree.is(node, SyntaxKind::ArrowFunction);
+    let mut change = Change::of(node);
+    // A computed name belongs to the code around the function.
+    let name = self.work.draft.tree.name(node);
+    if self.work.has(name, HAS_ASYNC | HAS_AWAIT) {
+      let new_name = visit_node(self, name);
+      change.set(&mut self.work.draft, Field::Name, new_name);
+    }
+    let is_at_top = self.is_at_top;
+    let arguments_name = self.arguments_name;
+    let uses_arguments = self.uses_arguments;
+    let has_own_arguments = !is_arrow || self.work.draft.has_print_flag(node, OWN_ARGUMENTS);
+    self.is_at_top = false;
+    self.has_this = self.has_this || !is_arrow;
+    if has_own_arguments {
+      self.arguments_name = Node::none();
+      self.uses_arguments = false;
+    }
+    let old = self.work.draft.tree.parameters(node);
+    let body = self.work.draft.tree.body(node);
+    let is_async = is_async_function(self.work.tree(), node);
+    let parameters = if is_async && !are_simple_parameters(self.work.tree(), old) {
+      new_outer_parameters(&mut self.work.draft, old, is_arrow)
+    } else {
+      visit_parameters(self, old)
+    };
+    let new_body = if is_async {
+      self.new_async_body(node, parameters)
+    } else if self.work.draft.tree.is(node, SyntaxKind::FunctionDeclaration) || is_function_value(self.work.draft.tree.kind(node)) {
+      visit_function_body(self, body)
+    } else {
+      self.replace_method_body(node, body)
+    };
+    let modifiers = visit_list(self, self.work.draft.tree.modifiers(node));
+    change.set_list(&mut self.work.draft, Field::Modifiers, modifiers);
+    change.set_list(&mut self.work.draft, Field::Parameters, parameters);
+    change.set(&mut self.work.draft, Field::Body, new_body);
+    self.is_at_top = is_at_top;
+    if has_own_arguments {
+      self.arguments_name = arguments_name;
+      self.uses_arguments = uses_arguments;
+    }
+    return change.result();
+  }
+
+  /// The body of a method that is not `async`. When an arrow function in it is, that one uses the
+  /// `_super` of the method.
+  fn replace_method_body(self: &mut AsyncChange, node: Node, body: Node) -> Node {
+    self.supers.open(&mut self.work.draft);
+    self.work.open_function();
+    let visited = visit_function_body(self, body);
+    // An `async` generator declared its `_super` before.
+    let is_used = self.supers.is_used() && !was_async_generator(&self.work.draft, node);
+    let flag = if is_used { self.supers.body_flag() } else { PRINT_AS_USUAL };
+    if is_used {
+      self.declare_super();
+    }
+    let start = self.work.close_function();
+    self.supers.close();
+    let old = self.work.draft.tree.statements(visited);
+    let statements = self.work.list_with_start(old, &start);
+    let mut new_body = visited;
+    if flag != PRINT_AS_USUAL && !self.work.draft.tree.has_detail(visited, MULTI_LINE) {
+      new_body = new_block(&mut self.work.draft, statements, true);
+      self.work.draft.put_at(new_body, visited);
+    } else {
+      let mut change = Change::of(visited);
+      change.set_list(&mut self.work.draft, Field::Statements, statements);
+      new_body = change.result();
+    }
+    self.work.draft.add_print_flags(new_body, flag);
+    return new_body;
+  }
+
+  fn declare_super(self: &mut AsyncChange) -> void {
+    let declaration = self.supers.new_declaration(&mut self.work.draft);
+    if declaration.exists() {
+      self.work.add_statement_at_start(declaration);
+    }
+  }
+
+  /// `var arguments_1 = arguments;`
+  fn new_arguments_variable(self: &mut AsyncChange) -> Node {
+    let value = new_identifier_of(&mut self.work.draft, String::from_literal("arguments"));
+    let variable = new_variable(&mut self.work.draft, self.arguments_name, value);
+    let statement = new_variable_statement(&mut self.work.draft, &one(variable), NODE_NONE);
+    self.work.draft.add_print_flags(statement, PRINT_ON_NEW_LINE | ADDED_AT_START);
+    return statement;
+  }
+
+  /// The body of an `async` function, which gives the promise that `__awaiter` makes.
+  fn new_async_body(self: &mut AsyncChange, node: Node, outer_parameters: NodeList) -> Node {
+    let is_arrow = self.work.draft.tree.is(node, SyntaxKind::ArrowFunction);
+    let old_parameters = self.work.draft.tree.parameters(node);
+    let is_simple = are_simple_parameters(self.work.tree(), old_parameters);
+    if !is_arrow {
+      self.supers.open(&mut self.work.draft);
+    }
+    let mut parameters = NodeList::none();
+    if !is_simple {
+      parameters = visit_parameters(self, old_parameters);
+    }
+    let takes_arguments = !self.arguments_name.exists();
+    if takes_arguments {
+      let text = self.work.draft.names.intern_all(&String::from_literal("arguments").to_bytes());
+      self.arguments_name = new_numbered_name(&mut self.work.draft, text);
+      self.uses_arguments = false;
+    }
+    let first_parameter = open_parameter_names(self, old_parameters);
+    let mut body = self.replace_statements(self.work.draft.tree.body(node));
+    let has_super = self.supers.is_used();
+    if has_super {
+      parameters = replace_super_in_list(self, parameters);
+      body = replace_super(self, body);
+    }
+    let sent = if is_simple {
+      new_void_zero(&mut self.work.draft)
+    } else if is_arrow {
+      new_forwarded(&mut self.work.draft, old_parameters, outer_parameters)
+    } else {
+      new_identifier_of(&mut self.work.draft, String::from_literal("arguments"))
+    };
+    let mut arguments = two(new_this_value(&mut self.work.draft, self.has_this), sent);
+    arguments.push(new_void_zero(&mut self.work.draft));
+    arguments.push(new_generator(&mut self.work.draft, Node::none(), parameters, body));
+    let call = self.work.new_helper_call(Helper::Awaiter, &arguments);
+    let needs_variable = takes_arguments && self.uses_arguments;
+    let result = if is_arrow {
+      self.finish_arrow_body(call, needs_variable)
+    } else {
+      self.finish_function_body(node, call, has_super, needs_variable)
+    };
+    close_parameter_names(self, first_parameter);
+    if takes_arguments {
+      self.arguments_name = Node::none();
+      self.uses_arguments = false;
+    }
+    return result;
+  }
+
+  fn finish_function_body(
+    self: &mut AsyncChange,
+    node: Node,
+    call: Node,
+    has_super: bool,
+    needs_arguments: bool
+  ) -> Node {
+    self.work.open_function();
+    let mut flag = PRINT_AS_USUAL;
+    if has_super {
+      self.declare_super();
+      flag = self.supers.body_flag();
+    }
+    if needs_arguments {
+      let variable = self.new_arguments_variable();
+      self.work.add_statement_at_start(variable);
+    }
+    let start = self.work.close_function();
+    self.supers.close();
+    let result = new_around(&mut self.work.draft, SyntaxKind::ReturnStatement, call);
+    let statements = self.work.with_start(&one(result), &start);
+    let list = self.work.draft.add_list(&statements);
+    let block = new_block(&mut self.work.draft, list, true);
+    self.work.draft.put_at(block, self.work.draft.tree.body(node));
+    self.work.draft.add_print_flags(block, flag);
+    return block;
+  }
+
+  fn finish_arrow_body(self: &mut AsyncChange, call: Node, needs_arguments: bool) -> Node {
+    if !needs_arguments {
+      return call;
+    }
+    let result = new_around(&mut self.work.draft, SyntaxKind::ReturnStatement, call);
+    self.work.draft.set_original(result, call);
+    let variable = self.new_arguments_variable();
+    let list = self.work.draft.add_list(&two(variable, result));
+    return new_block(&mut self.work.draft, list, true);
+  }
+
+  /// The code of an `async` function, which is a block or the expression of an arrow function.
+  fn replace_statements(self: &mut AsyncChange, body: Node) -> Node {
+    self.is_in_body = true;
+    let mut block = body;
+    if self.work.draft.tree.is(body, SyntaxKind::Block) {
+      let statements = visit_list(self, self.work.draft.tree.statements(body));
+      let mut change = Change::of(body);
+      change.set_list(&mut self.work.draft, Field::Statements, statements);
+      block = change.result();
+    } else {
+      let value = visit_node(self, body);
+      let result = new_around(&mut self.work.draft, SyntaxKind::ReturnStatement, value);
+      self.work.draft.put_at(result, body);
+      let place = self.work.draft.place(body);
+      let list = self.work.draft.tree.add_list(place.start, place.end, &one(result), 0);
+      block = new_block(&mut self.work.draft, list, false);
+      self.work.draft.put_at(block, body);
+    }
+    self.is_in_body = false;
+    let start = self.work.close_function();
+    let statements = self.work.list_with_start(self.work.draft.tree.statements(block), &start);
+    let mut change = Change::of(block);
+    change.set_list(&mut self.work.draft, Field::Statements, statements);
+    return change.result();
+  }
+}
+
+fn was_async_generator(d: &Draft, node: Node) -> bool {
+  let original = d.first_original(node);
+  let is_method = d.tree.is(original, SyntaxKind::MethodDeclaration);
+  return is_method && d.tree.asterisk_token(original).exists() && has_modifier(&d.tree, original, MODIFIER_ASYNC);
+}
+
+/// Whether the identifier is the `arguments` of a function, and not the name of a member or label.
+fn is_arguments(tree: &Tree, node: Node) -> bool {
+  if !tree.text(node).is(NAME_ARGUMENTS) || is_member_name(tree, node) {
+    return false;
+  }
+  let kind = tree.kind(tree.parent(node));
+  let has_label = kind == SyntaxKind::LabeledStatement || kind == SyntaxKind::BreakStatement || kind == SyntaxKind::ContinueStatement;
+  return !has_label || tree.label(tree.parent(node)) != node;
+}
+
+/// `[a, ...args_1]`, which gives the parameters of an arrow function to the generator.
+fn new_forwarded(d: &mut Draft, parameters: NodeList, outer: NodeList) -> Node {
+  let mut values = Vec<Node>::new();
+  for i in 0..d.tree.count(outer) {
+    let old = d.tree.item(parameters, i);
+    let name = d.tree.name(d.tree.item(outer, i));
+    let is_last = d.tree.initializer(old).exists() || d.tree.dot_dot_dot_token(old).exists();
+    values.push(if is_last { new_around(d, SyntaxKind::SpreadElement, name) } else { name });
+  }
+  return new_array(d, &values);
+}

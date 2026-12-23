@@ -1,6 +1,7 @@
 // Writes functions, classes, interfaces and enums, and what they hold.
 import core::marker;
 import core::option;
+import std::string;
 import std::vec;
 import tsvx::output::draft;
 import tsvx::output::generated_names;
@@ -10,6 +11,7 @@ import tsvx::output::print_comments;
 import tsvx::output::print_expressions;
 import tsvx::output::print_flags;
 import tsvx::output::print_lists;
+import tsvx::output::print_modules;
 import tsvx::output::print_types;
 import tsvx::output::printer;
 import tsvx::output::writer;
@@ -17,6 +19,7 @@ import tsvx::syntax::fields;
 import tsvx::syntax::kind;
 import tsvx::syntax::node_groups;
 import tsvx::syntax::tree;
+import tsvx::text::characters;
 import tsvx::text::names;
 
 /// The later one of a place in the text and the end of a node, if there is one.
@@ -231,6 +234,7 @@ pkg fn print_function_body(p: &mut Printer, body: Node) -> void {
   print_detached_comments(p, body, p.tree().list_start(statements));
   let first = print_directives(p, statements);
   let length = p.out.len();
+  print_super_function(p, body);
   if first == 0 && length == p.out.len() && is_body_on_one_line(p, body) {
     p.out.indent_less();
     print_list_from(p, body, Field::Statements, statements, first, FORMAT_BODY_ON_LINE, Item::Node());
@@ -242,6 +246,29 @@ pkg fn print_function_body(p: &mut Printer, body: Node) -> void {
   print_comments_at_end(p, body, end);
   p.out.indent_less();
   p.token_as(SyntaxKind::CloseBraceToken, end, body, false, false);
+}
+
+/// Writes the function that stands for `super[name]` in the code of an `async` function.
+fn print_super_function(p: &mut Printer, body: Node) -> void {
+  let is_changing = p.has_flag(body, CHANGES_SUPER_BY_KEY);
+  if !is_changing && !p.has_flag(body, READS_SUPER_BY_KEY) {
+    return;
+  }
+  let usual = p.draft.names.intern_all(&String::from_literal("_superIndex").to_bytes());
+  let name = name_of_helper(p, usual);
+  let mut code = String::from_literal("const ").to_bytes();
+  let text = p.draft.names.bytes(name);
+  push_range(&mut code, &text, 0, text.len());
+  let value = if is_changing {
+    String::from_literal(" = (function (geti, seti) {
+    const cache = Object.create(null);
+    return name => cache[name] || (cache[name] = { get value() { return geti(name); }, set value(v) { seti(name, v); } });
+})(name => super[name], (name, value) => super[name] = value);")
+  } else {
+    String::from_literal(" = name => super[name];")
+  };
+  push_range(&mut code, &value.to_bytes(), 0, value.len());
+  print_code(p, &code);
 }
 
 /// Writes the directives at the start of a list of statements, such as `"use strict"`, and gives the

@@ -1,0 +1,76 @@
+// The parts of the code for `async` functions and `async` generators, which have a function around the
+// generator with their code.
+import core::marker;
+import std::string;
+import std::vec;
+import tsvx::output::draft;
+import tsvx::output::make;
+import tsvx::output::print_flags;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::tree;
+
+/// Whether the parameters are only names, so that the outer function can have them as they are.
+pub fn are_simple_parameters(tree: &Tree, parameters: NodeList) -> bool {
+  for parameter in tree.items(parameters) {
+    if tree.initializer(parameter).exists() || !tree.is(tree.name(parameter), SyntaxKind::Identifier) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/// Parameters for the outer function when the real ones go to the generator. There are as many as the
+/// `length` of the function says. With `takes_rest`, `...args` takes all others.
+pub fn new_outer_parameters(d: &mut Draft, parameters: NodeList, takes_rest: bool) -> NodeList {
+  let mut outer = Vec<Node>::new();
+  for i in 0..d.tree.count(parameters) {
+    let parameter = d.tree.item(parameters, i);
+    if d.tree.initializer(parameter).exists() || d.tree.dot_dot_dot_token(parameter).exists() {
+      if takes_rest {
+        outer.push(new_rest_parameter(d));
+      }
+      break;
+    }
+    let mut name = MadeUpName::new(NameStyle::OfNode);
+    name.node = d.tree.name(parameter);
+    name.is_kept_free_inside = true;
+    let new = d.add(SyntaxKind::Parameter);
+    let new_name = new_made_up_name(d, name);
+    d.tree.attach(new, Field::Name, new_name);
+    outer.push(new);
+  }
+  return d.add_list_at(&outer, parameters);
+}
+
+/// `...args_1`
+fn new_rest_parameter(d: &mut Draft) -> Node {
+  let mut info = MadeUpName::new(NameStyle::Numbered);
+  info.is_kept_free_inside = true;
+  let name = new_identifier_of(d, String::from_literal("args"));
+  d.make_up_name(name, info);
+  let dots = d.add(SyntaxKind::DotDotDotToken);
+  let parameter = d.add(SyntaxKind::Parameter);
+  d.tree.attach(parameter, Field::DotDotDotToken, dots);
+  d.tree.attach(parameter, Field::Name, name);
+  return parameter;
+}
+
+/// `function* name(parameters) body`, with the code of a function that was `async`. The name and the
+/// parameters can be none.
+pub fn new_generator(d: &mut Draft, name: Node, parameters: NodeList, body: Node) -> Node {
+  let function = d.add(SyntaxKind::FunctionExpression);
+  let star = d.add(SyntaxKind::AsteriskToken);
+  let list = if parameters.exists() { parameters } else { d.add_list(&Vec<Node>::new()) };
+  d.tree.attach(function, Field::AsteriskToken, star);
+  d.tree.attach(function, Field::Name, name);
+  d.tree.attach_list(function, Field::Parameters, list);
+  d.tree.attach(function, Field::Body, body);
+  d.add_print_flags(function, WAS_ASYNC_BODY | SHARES_SHORT_NAMES);
+  return function;
+}
+
+/// `this`, or `void 0` where there is none.
+pub fn new_this_value(d: &mut Draft, has_this: bool) -> Node {
+  return if has_this { d.add(SyntaxKind::ThisKeyword) } else { new_void_zero(d) };
+}

@@ -1,0 +1,460 @@
+// The code for `async function*` and `for await`, from ES2018.
+//
+// The first becomes a function that runs a generator, where `await a` is `yield __await(a)`, so that
+// the helper `__asyncGenerator` can tell it from the other values that come out. The second becomes a
+// loop that calls the iterator by itself, and that closes it when the loop ends early.
+import core::marker;
+import std::string;
+import std::vec;
+import tsvx::output::async_parts;
+import tsvx::output::draft;
+import tsvx::output::facts;
+import tsvx::output::helpers;
+import tsvx::output::loops;
+import tsvx::output::make;
+import tsvx::output::print_flags;
+import tsvx::output::rewrite;
+import tsvx::output::super_access;
+import tsvx::output::visit;
+import tsvx::syntax::declarations;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+
+struct ForAwaitChange {
+  work: Rewrite,
+  pub supers: SuperAccess,
+  // Whether the function around the node is an `async function*`.
+  is_generator: bool,
+  // Whether it has a `*`. With `for await` in a `function*`, which is an error, the output is the one
+  // for a generator.
+  has_star: bool,
+  is_in_loop: bool,
+  has_this: bool,
+}
+
+/// Replaces `async function*` and `for await` everywhere in `file`, and gives the new file.
+pub fn replace_for_await(work: Rewrite, file: Node) -> (Rewrite, Node) {
+  let mut change = ForAwaitChange {
+    work: work,
+    supers: SuperAccess::new(),
+    is_generator: false,
+    has_star: false,
+    is_in_loop: false,
+    has_this: false
+  };
+  let changed = change.visit(file);
+  return (change.work, changed);
+}
+
+impl Transform for ForAwaitChange {
+  fn visit(self: &mut ForAwaitChange, node: Node) -> Node {
+    if self.supers.is_replacing {
+      return visit_super(self, node);
+    }
+    let kind = self.work.draft.tree.kind(node);
+    if !self.work.has(node, HAS_FOR_AWAIT) {
+      // The code can still have the `super` of a generator around it.
+      if !self.supers.is_open() || is_function_declaration(kind) && kind != SyntaxKind::ArrowFunction {
+        return node;
+      }
+      self.supers.note(&self.work.draft.tree, node);
+      return visit_children(self, node);
+    }
+    self.supers.note(&self.work.draft.tree, node);
+    let is_in_loop = self.is_in_loop;
+    let has_this = self.has_this;
+    let changed = self.replace(node, kind);
+    self.is_in_loop = is_in_loop;
+    self.has_this = has_this;
+    return changed;
+  }
+}
+
+impl ForAwaitChange {
+  fn replace(self: &mut ForAwaitChange, node: Node, kind: SyntaxKind) -> Node {
+    if is_function_declaration(kind) {
+      return self.replace_function(node, kind);
+    }
+    if is_class(kind) {
+      self.is_in_loop = false;
+      self.has_this = true;
+      return visit_children(self, node);
+    }
+    let is_loop = kind == SyntaxKind::DoStatement || kind == SyntaxKind::WhileStatement || kind == SyntaxKind::ForStatement;
+    if is_loop || is_for_in_or_of(kind) {
+      if is_for_await(self.work.tree(), node) {
+        return self.replace_loop(node, Node::none());
+      }
+      self.is_in_loop = true;
+      return visit_children(self, node);
+    }
+    if kind == SyntaxKind::LabeledStatement {
+      let loop_node = labeled_statement(self.work.tree(), node);
+      if is_for_await(self.work.tree(), loop_node) {
+        return self.replace_loop(loop_node, node);
+      }
+    }
+    if self.is_generator {
+      if kind == SyntaxKind::AwaitExpression {
+        let value = visit_node(self, self.work.draft.tree.expression(node));
+        let result = self.new_wait(value);
+        return self.finish(result, node);
+      }
+      if kind == SyntaxKind::YieldExpression {
+        return self.replace_yield(node);
+      }
+      if kind == SyntaxKind::ReturnStatement {
+        let mut change = Change::of(node);
+        let value = self.visit_value(node);
+        let waited = self.new_wait(value);
+        change.set(&mut self.work.draft, Field::Expression, waited);
+        return change.result();
+      }
+    }
+    return visit_children(self, node);
+  }
+
+  /// Puts a new node in the place of an old one.
+  fn finish(self: &mut ForAwaitChange, new: Node, old: Node) -> Node {
+    self.work.draft.put_at(new, old);
+    self.work.draft.set_original(new, old);
+    return new;
+  }
+
+  /// The expression after `yield` or `return`, or `void 0`.
+  fn visit_value(self: &mut ForAwaitChange, node: Node) -> Node {
+    let value = self.work.draft.tree.expression(node);
+    if value.exists() {
+      return visit_node(self, value);
+    }
+    return new_void_zero(&mut self.work.draft);
+  }
+
+  /// `await value`, or in a generator `yield __await(value)`.
+  fn new_wait(self: &mut ForAwaitChange, value: Node) -> Node {
+    if !self.has_star {
+      return new_around(&mut self.work.draft, SyntaxKind::AwaitExpression, value);
+    }
+    let call = self.work.new_helper_call(Helper::Await, &one(value));
+    return new_around(&mut self.work.draft, SyntaxKind::YieldExpression, call);
+  }
+
+  /// `yield a` becomes `yield yield __await(a)`, because it waits for the value before it gives it.
+  /// `yield* a` becomes `yield __await(yield* __asyncDelegator(__asyncValues(a)))`.
+  fn replace_yield(self: &mut ForAwaitChange, node: Node) -> Node {
+    let value = self.visit_value(node);
+    if !self.work.draft.tree.asterisk_token(node).exists() {
+      let waited = self.new_wait(value);
+      let result = new_around(&mut self.work.draft, SyntaxKind::YieldExpression, waited);
+      return self.finish(result, node);
+    }
+    let values = self.work.new_helper_call(Helper::AsyncValues, &one(value));
+    self.work.draft.put_at(values, value);
+    self.work.draft.need_helper(Helper::Await);
+    let delegator = self.work.new_helper_call(Helper::AsyncDelegator, &one(values));
+    self.work.draft.put_at(delegator, value);
+    let mut change = Change::of(node);
+    change.set(&mut self.work.draft, Field::Expression, delegator);
+    let result = self.new_wait(change.result());
+    return self.finish(result, node);
+  }
+
+  fn replace_function(self: &mut ForAwaitChange, node: Node, kind: SyntaxKind) -> Node {
+    let mut change = Change::of(node);
+    // A computed name belongs to the code around the function.
+    let name = self.work.draft.tree.name(node);
+    if self.work.has(name, HAS_FOR_AWAIT) {
+      let new_name = visit_node(self, name);
+      change.set(&mut self.work.draft, Field::Name, new_name);
+    }
+    let is_generator = self.is_generator;
+    let has_star = self.has_star;
+    self.has_star = has_asterisk(self.work.tree(), node);
+    self.is_generator = self.has_star && has_modifier(self.work.tree(), node, MODIFIER_ASYNC);
+    self.is_in_loop = false;
+    self.has_this = self.has_this || kind != SyntaxKind::ArrowFunction;
+    let old = self.work.draft.tree.parameters(node);
+    let mut parameters = old;
+    let mut body = self.work.draft.tree.body(node);
+    if self.is_generator {
+      let is_simple = are_simple_parameters(self.work.tree(), old);
+      parameters = if is_simple {
+        visit_parameters(self, old)
+      } else {
+        new_outer_parameters(&mut self.work.draft, old, false)
+      };
+      body = self.new_generator_body(node, is_simple);
+      let modifiers = self.work.modifiers_without(node, MODIFIER_ASYNC);
+      change.set_list(&mut self.work.draft, Field::Modifiers, modifiers);
+      change.set(&mut self.work.draft, Field::AsteriskToken, Node::none());
+    } else {
+      parameters = visit_parameters(self, old);
+      body = visit_function_body(self, body);
+    }
+    change.set_list(&mut self.work.draft, Field::Parameters, parameters);
+    change.set(&mut self.work.draft, Field::Body, body);
+    self.is_generator = is_generator;
+    self.has_star = has_star;
+    return change.result();
+  }
+
+  /// `{ return __asyncGenerator(this, arguments, function* () { .. }); }`
+  fn new_generator_body(self: &mut ForAwaitChange, node: Node, is_simple: bool) -> Node {
+    let old = self.work.draft.tree.body(node);
+    self.supers.open(&mut self.work.draft);
+    let mut parameters = NodeList::none();
+    if !is_simple {
+      parameters = visit_parameters(self, self.work.draft.tree.parameters(node));
+    }
+    let visited = visit_list(self, self.work.draft.tree.statements(old));
+    let inner_start = self.work.close_function();
+    let statements = self.work.list_with_start(visited, &inner_start);
+    let mut inner = Change::of(old);
+    inner.set_list(&mut self.work.draft, Field::Statements, statements);
+    let mut code = inner.result();
+    let has_super = self.supers.is_used();
+    self.work.open_function();
+    let mut flag = PRINT_AS_USUAL;
+    if has_super {
+      parameters = replace_super_in_list(self, parameters);
+      code = replace_super(self, code);
+      flag = self.supers.body_flag();
+      let declaration = self.supers.new_declaration(&mut self.work.draft);
+      if declaration.exists() {
+        self.work.add_statement_at_start(declaration);
+      }
+    }
+    let start = self.work.close_function();
+    self.supers.close();
+    let mut name = self.work.draft.tree.name(node);
+    if name.exists() {
+      name = new_name_of(&mut self.work.draft, name);
+    }
+    let generator = new_generator(&mut self.work.draft, name, parameters, code);
+    let this_value = new_this_value(&mut self.work.draft, self.has_this);
+    let mut arguments = one(this_value);
+    arguments.push(new_identifier_of(&mut self.work.draft, String::from_literal("arguments")));
+    arguments.push(generator);
+    self.work.draft.need_helper(Helper::Await);
+    let call = self.work.new_helper_call(Helper::AsyncGenerator, &arguments);
+    let result = new_around(&mut self.work.draft, SyntaxKind::ReturnStatement, call);
+    let all = self.work.with_start(&one(result), &start);
+    let list = self.work.draft.add_list(&all);
+    let mut change = Change::of(old);
+    change.set_list(&mut self.work.draft, Field::Statements, list);
+    self.work.draft.add_print_flags(change.result(), flag);
+    return change.result();
+  }
+
+  /// Changes a `for await` loop, with the labels before it if there are any:
+  ///
+  ///   try {
+  ///     for (var _d = true, a_1 = __asyncValues(a), a_1_1; a_1_1 = await a_1.next(), _a = a_1_1.done, !_a; _d = true) {
+  ///       _c = a_1_1.value;
+  ///       _d = false;
+  ///       let b = _c;
+  ///     }
+  ///   }
+  ///   catch (e_1_1) { e_1 = { error: e_1_1 }; }
+  ///   finally {
+  ///     try {
+  ///       if (!_d && !_a && (_b = a_1.return)) await _b.call(a_1);
+  ///     }
+  ///     finally { if (e_1) throw e_1.error; }
+  ///   }
+  fn replace_loop(self: &mut ForAwaitChange, node: Node, label: Node) -> Node {
+    let is_in_outer_loop = self.is_in_loop;
+    self.is_in_loop = true;
+    let place = self.work.draft.place(self.work.draft.tree.expression(node));
+    let values = visit_node(self, self.work.draft.tree.expression(node));
+    let has_name = self.work.draft.tree.is(values, SyntaxKind::Identifier);
+    let iterator = if has_name {
+      new_name_of(&mut self.work.draft, values)
+    } else {
+      new_short_name(&mut self.work.draft)
+    };
+    let result = if has_name {
+      new_name_of(&mut self.work.draft, iterator)
+    } else {
+      new_short_name(&mut self.work.draft)
+    };
+    // Whether the loop is not in the code of the user, where an error means that the iterator is
+    // broken and must not be closed.
+    let is_between = new_short_name(&mut self.work.draft);
+    let is_done = self.work.declare_short_name();
+    let text = self.work.draft.names.intern_all(&String::from_literal("e").to_bytes());
+    let error = new_numbered_name(&mut self.work.draft, text);
+    let closing = new_short_name(&mut self.work.draft);
+    self.work.declare(error);
+    self.work.declare(closing);
+    let mut start = self.work.new_helper_call(Helper::AsyncValues, &one(values));
+    self.work.draft.tree.set_range(start, place.start, place.end);
+    if is_in_outer_loop {
+      let d = &mut self.work.draft;
+      let reset = new_assignment(d, error, new_void_zero(d));
+      start = new_sequence(d, &two(reset, start));
+    }
+    let next = new_member_of(&mut self.work.draft, iterator, String::from_literal("next"));
+    let next_call = new_call(&mut self.work.draft, next, &Vec<Node>::new());
+    let waited = self.new_wait(next_call);
+    let new_value = new_member_of(&mut self.work.draft, result, String::from_literal("value"));
+    let body = self.new_loop_body(node, new_value, is_between);
+    let close_call = new_member_of(&mut self.work.draft, closing, String::from_literal("call"));
+    let closed = new_call(&mut self.work.draft, close_call, &one(iterator));
+    let waited_close = self.new_wait(closed);
+    let d = &mut self.work.draft;
+    let first = new_variable(d, is_between, d.add(SyntaxKind::TrueKeyword));
+    let second = new_variable(d, iterator, start);
+    d.tree.set_range(second, place.start, place.end);
+    let mut variables = two(first, second);
+    variables.push(new_variable(d, result, Node::none()));
+    let list = new_variable_list(d, &variables, NODE_NONE);
+    d.tree.set_range(list, place.start, place.end);
+    let done = new_member_of(d, result, String::from_literal("done"));
+    let mut steps = two(new_assignment(d, result, waited), new_assignment(d, is_done, done));
+    steps.push(new_not(d, is_done));
+    let new_loop = d.add(SyntaxKind::ForStatement);
+    let condition = new_sequence(d, &steps);
+    let after = new_assignment(d, is_between, d.add(SyntaxKind::TrueKeyword));
+    d.tree.attach(new_loop, Field::Initializer, list);
+    d.tree.attach(new_loop, Field::Condition, condition);
+    d.tree.attach(new_loop, Field::Incrementor, after);
+    d.tree.attach(new_loop, Field::Statement, body);
+    d.put_at(new_loop, node);
+    d.add_print_flags(new_loop, NO_TOKEN_END_IN_MAP);
+    d.set_original(new_loop, node);
+    let labeled = with_labels(d, new_loop, label);
+    let catch_clause = new_catch(d, error);
+    let finally_block = new_closing_block(d, is_between, is_done, closing, iterator, waited_close, error);
+    return new_try(d, new_block_of(d, labeled, true), catch_clause, finally_block);
+  }
+
+  /// `{ _c = value; _d = false; let b = _c; .. }`
+  fn new_loop_body(
+    self: &mut ForAwaitChange,
+    node: Node,
+    new_value: Node,
+    is_between: Node
+  ) -> Node {
+    let place = self.work.draft.place(self.work.draft.tree.expression(node));
+    let value = self.work.declare_short_name();
+    let d = &mut self.work.draft;
+    let take = new_around(d, SyntaxKind::ExpressionStatement, new_assignment(d, value, new_value));
+    d.set_map_place(take, place);
+    let enter = new_around(d, SyntaxKind::ExpressionStatement, new_assignment(d, is_between, d.add(SyntaxKind::FalseKeyword)));
+    d.set_map_place(enter, place);
+    let mut statements = two(take, enter);
+    let first = visit_node(self, new_loop_start(&mut self.work.draft, self.work.draft.tree.initializer(node), value));
+    statements.push(first);
+    let body = visit_embedded(self, self.work.draft.tree.statement(node));
+    if !self.work.draft.tree.is(body, SyntaxKind::Block) {
+      // As in TypeScript, the source map has the start of the file for the braces.
+      statements.push(body);
+      let list = self.work.draft.tree.add_list(0, 0, &statements, 0);
+      let block = new_block(&mut self.work.draft, list, true);
+      self.work.draft.tree.set_range(block, 0, 0);
+      return block;
+    }
+    let old = self.work.draft.tree.statements(body);
+    for statement in self.work.draft.tree.items(old) {
+      statements.push(statement);
+    }
+    let list = self.work.draft.add_list_at(&statements, old);
+    let block = new_block(&mut self.work.draft, list, true);
+    self.work.draft.put_at(block, body);
+    return block;
+  }
+}
+
+fn has_asterisk(tree: &Tree, node: Node) -> bool {
+  return tree.part_number(node, Field::AsteriskToken) >= 0 && tree.asterisk_token(node).exists();
+}
+
+fn is_for_await(tree: &Tree, node: Node) -> bool {
+  return tree.is(node, SyntaxKind::ForOfStatement) && tree.await_modifier(node).exists();
+}
+
+/// The statement after all labels.
+fn labeled_statement(tree: &Tree, node: Node) -> Node {
+  let mut inner = node;
+  while tree.is(inner, SyntaxKind::LabeledStatement) {
+    inner = tree.statement(inner);
+  }
+  return inner;
+}
+
+/// Puts the labels of an old statement, if there are any, before a new one.
+fn with_labels(d: &mut Draft, statement: Node, label: Node) -> Node {
+  if !d.tree.is(label, SyntaxKind::LabeledStatement) {
+    return statement;
+  }
+  let inner = with_labels(d, statement, d.tree.statement(label));
+  let mut change = Change::of(label);
+  change.set(d, Field::Statement, inner);
+  return change.result();
+}
+
+/// `!value`
+fn new_not(d: &mut Draft, value: Node) -> Node {
+  let node = d.add(SyntaxKind::PrefixUnaryExpression);
+  d.tree.set_token(node, SyntaxKind::ExclamationToken);
+  d.tree.attach(node, Field::Operand, value);
+  return node;
+}
+
+fn new_block_of(d: &mut Draft, statement: Node, is_multi_line: bool) -> Node {
+  let list = d.add_list(&one(statement));
+  return new_block(d, list, is_multi_line);
+}
+
+/// A `try` statement. The clause for `catch` can be none.
+fn new_try(d: &mut Draft, block: Node, catch_clause: Node, finally_block: Node) -> Node {
+  let node = d.add(SyntaxKind::TryStatement);
+  d.tree.attach(node, Field::TryBlock, block);
+  d.tree.attach(node, Field::CatchClause, catch_clause);
+  d.tree.attach(node, Field::FinallyBlock, finally_block);
+  return node;
+}
+
+/// `catch (e_1_1) { e_1 = { error: e_1_1 }; }`
+fn new_catch(d: &mut Draft, error: Node) -> Node {
+  let caught = new_name_of(d, error);
+  let name = new_identifier_of(d, String::from_literal("error"));
+  let object = new_object(d, &one(new_property(d, name, caught)));
+  let statement = new_around(d, SyntaxKind::ExpressionStatement, new_assignment(d, error, object));
+  let block = new_block_of(d, statement, false);
+  d.add_print_flags(block, PRINT_ON_ONE_LINE);
+  let variable = new_variable(d, caught, Node::none());
+  let clause = d.add(SyntaxKind::CatchClause);
+  d.tree.attach(clause, Field::VariableDeclaration, variable);
+  d.tree.attach(clause, Field::Block, block);
+  return clause;
+}
+
+/// Closes the iterator when the loop ended early, and then throws the error again if there was one.
+fn new_closing_block(
+  d: &mut Draft,
+  is_between: Node,
+  is_done: Node,
+  closing: Node,
+  iterator: Node,
+  waited_close: Node,
+  error: Node
+) -> Node {
+  let is_early = new_binary(d, new_not(d, is_between), SyntaxKind::AmpersandAmpersandToken, new_not(d, is_done));
+  let method = new_member_of(d, iterator, String::from_literal("return"));
+  let condition = new_binary(d, is_early, SyntaxKind::AmpersandAmpersandToken, new_assignment(d, closing, method));
+  let close = new_if(d, condition, new_around(d, SyntaxKind::ExpressionStatement, waited_close));
+  d.add_print_flags(close, PRINT_ON_ONE_LINE);
+  let old_error = new_member_of(d, error, String::from_literal("error"));
+  let throw_again = new_if(d, error, new_around(d, SyntaxKind::ThrowStatement, old_error));
+  d.add_print_flags(throw_again, PRINT_ON_ONE_LINE);
+  let last = new_block_of(d, throw_again, false);
+  d.add_print_flags(last, PRINT_ON_ONE_LINE);
+  let inner = new_try(d, new_block_of(d, close, false), Node::none(), last);
+  return new_block_of(d, inner, true);
+}
