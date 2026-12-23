@@ -52,8 +52,14 @@ func (t *Tr) write(out string) {
 			b.WriteString(docs[n.Origin().Obj()])
 		}
 		fmt.Fprintf(b, "pub struct %s {\n", si.name)
-		for _, f := range si.fields {
-			fmt.Fprintf(b, "  pub %s : %s,\n", f.name, f.vt)
+		// An empty struct takes one byte in Vx and none in Go. At the end it leaves the offsets of
+		// the other fields alone, which the casts between a node and its header need.
+		for _, empty := range []bool{false, true} {
+			for _, f := range si.fields {
+				if zeroSize(f.typ) == empty {
+					fmt.Fprintf(b, "  pub %s : %s,\n", f.name, f.vt)
+				}
+			}
 		}
 		if len(si.fields) == 0 {
 			b.WriteString("  pub empty_ : i8,\n")
@@ -130,7 +136,7 @@ extern impl MapKey for Iface {
 		return a.Offset < b.Offset
 	})
 	decl := map[string]string{}
-	shard, size := 0, 0
+	sizes := map[string]int{}
 	for _, in := range fns {
 		if in.text == "" {
 			continue
@@ -154,11 +160,12 @@ extern impl MapKey for Iface {
 			path = t.pkgName(in.pkg.PkgPath) + "/" + file
 		}
 		if t.extern {
-			if size > 400_000 {
-				shard, size = shard+1, 0
-			}
-			path = fmt.Sprintf("s/s%03d", shard)
-			size += len(in.text) + len(in.aux)
+			// A piece for each package, or more than one, so that most pieces stay as they are when
+			// something changes.
+			pkg := path[:strings.IndexByte(path, '/')]
+			n := sizes[pkg]
+			sizes[pkg] += len(in.text) + len(in.aux)
+			path = fmt.Sprintf("s/%s_%02d", pkg, n/250_000)
 		}
 		m := mod(path)
 		m.text.WriteString("\n")
@@ -340,4 +347,20 @@ func (t *Tr) hashText(si *structInfo) string {
 	fmt.Fprintf(&b, "  return h;\n}\n")
 	fmt.Fprintf(&b, "impl MapKey for %s {\n  fn key_hash(self : &%s) -> u64 { return hash_%s(*self); }\n  fn key_eq(self : &%s, other : &%s) -> bool { return eq_%s(*self, *other); }\n}\n", si.name, si.name, si.name, si.name, si.name, si.name)
 	return b.String()
+}
+
+// zeroSize reports whether Go gives values of the type no space.
+func zeroSize(t types.Type) bool {
+	switch u := t.Underlying().(type) {
+	case *types.Struct:
+		for i := range u.NumFields() {
+			if !zeroSize(u.Field(i).Type()) {
+				return false
+			}
+		}
+		return true
+	case *types.Array:
+		return u.Len() == 0 || zeroSize(u.Elem())
+	}
+	return false
 }

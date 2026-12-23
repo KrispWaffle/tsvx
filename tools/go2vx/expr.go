@@ -143,6 +143,9 @@ func (f *fctx) constUse(e ast.Expr, v constant.Value, ty types.Type) string {
 }
 
 func (t *Tr) constName(c *types.Const) string {
+	if r, ok := t.canonObj(c).(*types.Const); ok {
+		c = r
+	}
 	if n, ok := t.consts[c]; ok {
 		return n
 	}
@@ -263,7 +266,7 @@ func (f *fctx) expr(e ast.Expr) string {
 	case *ast.IndexExpr:
 		return f.index(x)
 	case *ast.IndexListExpr:
-		return f.funcValue(x.X)
+		return f.funcValue(x)
 	case *ast.SliceExpr:
 		return f.slice(x)
 	case *ast.TypeAssertExpr:
@@ -434,6 +437,8 @@ func (f *fctx) unary(x *ast.UnaryExpr) string {
 		return f.expr(x.X)
 	case token.XOR:
 		return "(!" + f.expr(x.X) + ")"
+	case token.ARROW:
+		return "chan_recv2(" + f.expr(x.X) + ").0"
 	}
 	return f.t.fail(x.Pos(), "unary %s", x.Op)
 }
@@ -614,7 +619,7 @@ func (f *fctx) arrayBase(e ast.Expr) (string, *types.Array) {
 func (f *fctx) index(x *ast.IndexExpr) string {
 	if tv := f.pkg.TypesInfo.Types[x.X]; tv.IsValue() {
 		if _, ok := under(f.typeOf(x.X)).(*types.Signature); ok {
-			return f.funcValue(x.X)
+			return f.funcValue(x)
 		}
 	}
 	ty := f.typeOf(x.X)
@@ -724,8 +729,8 @@ func (f *fctx) composite(x *ast.CompositeLit, ty types.Type) string {
 			return f.t.zeroOf(ty)
 		}
 		si := f.t.structs[vt]
-		if len(si.fields) <= 8 || len(x.Elts)*2 >= len(si.fields) {
-			names, vals := f.structVals(x, u)
+		if (len(si.fields) <= 8 || len(x.Elts)*2 >= len(si.fields)) && !hasPromoted(x, u) {
+			names, vals, _ := f.structVals(x, u)
 			got := map[string]string{}
 			for i, n := range names {
 				got[n] = vals[i]
@@ -741,10 +746,10 @@ func (f *fctx) composite(x *ast.CompositeLit, ty types.Type) string {
 			return vt + " { " + strings.Join(p, ", ") + " }"
 		}
 		n := f.tmp("t")
-		names, vals := f.structVals(x, u)
+		names, vals, tys := f.structVals(x, u)
 		f.line("let mut %s : %s = zero<%s>();", n, vt, vt)
 		for i := range names {
-			f.set(n+"."+names[i], vals[i], f.fieldType(u, names[i]))
+			f.set(n+"."+names[i], vals[i], tys[i])
 		}
 		return n
 	case *types.Slice:
@@ -770,15 +775,6 @@ func (f *fctx) composite(x *ast.CompositeLit, ty types.Type) string {
 	return f.t.fail(x.Pos(), "composite literal of %s", ty)
 }
 
-func (f *fctx) fieldType(st *types.Struct, name string) types.Type {
-	for i := range st.NumFields() {
-		if ident(st.Field(i).Name()) == name {
-			return f.sub(st.Field(i).Type())
-		}
-	}
-	return types.Typ[types.Int]
-}
-
 // element gives an element of a composite literal, whose type may be left out.
 func (f *fctx) element(e ast.Expr, ty types.Type) string {
 	if c, ok := e.(*ast.CompositeLit); ok && c.Type == nil {
@@ -787,31 +783,61 @@ func (f *fctx) element(e ast.Expr, ty types.Type) string {
 	return f.conv(e, ty)
 }
 
-func (f *fctx) structVals(x *ast.CompositeLit, st *types.Struct) (names, vals []string) {
+// hasPromoted says whether a literal names a field of an embedded struct.
+func hasPromoted(x *ast.CompositeLit, st *types.Struct) bool {
+	for _, e := range x.Elts {
+		if kv, ok := e.(*ast.KeyValueExpr); ok && directField(st, kv.Key.(*ast.Ident).Name) == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func directField(st *types.Struct, name string) *types.Var {
+	for i := range st.NumFields() {
+		if st.Field(i).Name() == name {
+			return st.Field(i)
+		}
+	}
+	return nil
+}
+
+func (f *fctx) structVals(x *ast.CompositeLit, st *types.Struct) (names, vals []string, tys []types.Type) {
 	var gen []func() string
 	for i, e := range x.Elts {
-		fd := (*types.Var)(nil)
+		var name string
+		var ty types.Type
 		val := e
 		if kv, ok := e.(*ast.KeyValueExpr); ok {
-			name := kv.Key.(*ast.Ident).Name
-			for j := range st.NumFields() {
-				if st.Field(j).Name() == name {
-					fd = st.Field(j)
-				}
-			}
+			key := kv.Key.(*ast.Ident)
 			val = kv.Value
+			if fd := directField(st, key.Name); fd != nil {
+				name, ty = ident(key.Name), fd.Type()
+			} else {
+				obj, path, _ := types.LookupFieldOrMethod(st, true, f.pkg.Types, key.Name)
+				if obj == nil {
+					f.t.fail(x.Pos(), "field %s in literal", key.Name)
+					continue
+				}
+				in := types.Type(st)
+				for _, j := range path {
+					fd := under(in).(*types.Struct).Field(j)
+					if name != "" {
+						name += "."
+					}
+					name += ident(fd.Name())
+					in = fd.Type()
+				}
+				ty = in
+			}
 		} else {
-			fd = st.Field(i)
+			name, ty = ident(st.Field(i).Name()), st.Field(i).Type()
 		}
-		if fd == nil {
-			f.t.fail(x.Pos(), "field in literal")
-			continue
-		}
-		names = append(names, ident(fd.Name()))
-		ft := f.sub(fd.Type())
-		gen = append(gen, func() string { return f.element(val, ft) })
+		ty = f.sub(ty)
+		names, tys = append(names, name), append(tys, ty)
+		gen = append(gen, func() string { return f.element(val, ty) })
 	}
-	return names, f.exprs(gen)
+	return names, f.exprs(gen), tys
 }
 
 // newComposite gives a pointer to a new composite value.
@@ -822,11 +848,11 @@ func (f *fctx) newComposite(x *ast.CompositeLit, ty types.Type) string {
 		if len(x.Elts) == 0 {
 			return "new_<" + vt + ">()"
 		}
-		names, vals := f.structVals(x, u)
+		names, vals, tys := f.structVals(x, u)
 		n := f.tmp("n")
 		f.line("let %s = new_<%s>();", n, vt)
 		for i := range names {
-			f.set("(*"+n+")."+names[i], vals[i], f.fieldType(u, names[i]))
+			f.set("(*"+n+")."+names[i], vals[i], tys[i])
 		}
 		return n
 	case *types.Array:

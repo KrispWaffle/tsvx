@@ -25,6 +25,7 @@ func (t *Tr) initVar(v *types.Var) {
 
 func (t *Tr) translateInit(vi *varInit) {
 	in := vi.in
+	t.cur = in.name
 	f := t.newCtx(in, vi.pkg, map[*types.TypeParam]types.Type{})
 	f.result = types.NewTuple()
 	f.an = f.analyze(vi.rhs)

@@ -47,6 +47,8 @@ type Tr struct {
 	tidOrder  []*tidInfo
 	tidNames  map[string]bool
 	convs     []*tidInfo
+	jsonKeys  typeMap
+	jsonOrder []*jsonInfo
 	initQueue []*varInit
 	inits     []initFn
 	dyn       map[string]*dynMethod
@@ -65,6 +67,9 @@ type Tr struct {
 	extern  bool
 	replace map[string]string
 	std     string
+	hoisted map[types.Object]bool
+	cur     string
+	byName  map[string]*inst
 
 	mainName string
 }
@@ -144,7 +149,7 @@ func main() {
 		structs: map[string]*structInfo{}, consts: map[types.Object]string{}, globals: map[*types.Var]*globalInfo{},
 		varInits: map[*types.Var]*varInit{}, dyn: map[string]*dynMethod{}, impl: map[string]*implInfo{},
 		eqs: map[string]types.Type{}, keyStruct: map[string]bool{}, tidNames: map[string]bool{}, heap: map[string]bool{}, errSet: map[string]int{},
-		ctxt: types.NewContext(), extern: *extern, replace: map[string]string{}, lits: map[*types.Func]string{}, std: *std,
+		ctxt: types.NewContext(), extern: *extern, replace: map[string]string{}, lits: map[*types.Func]string{}, std: *std, hoisted: map[types.Object]bool{}, byName: map[string]*inst{},
 	}
 	packages.Visit(roots, nil, func(p *packages.Package) {
 		t.pkgs[p.PkgPath] = p
@@ -231,7 +236,7 @@ func (t *Tr) fail(pos token.Pos, format string, a ...any) string {
 		full := msg
 		t.errs = append(t.errs, full)
 		p := t.fset.Position(pos)
-		fmt.Fprintf(os.Stderr, "%s:%d: %s\n", p.Filename, p.Line, msg)
+		fmt.Fprintf(os.Stderr, "%s:%d: %s (in %s)\n", p.Filename, p.Line, msg, t.chain(t.cur))
 	}
 	t.errSet[msg]++
 	return "unsupported_()"

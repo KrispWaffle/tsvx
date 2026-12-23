@@ -43,12 +43,12 @@ type fctx struct {
 
 // target is a statement that break or continue can name.
 type target struct {
-	label    string
-	isLoop   bool
-	loop     *vloop // the Vx loop to break from
-	post     func()
-	stmt     ast.Stmt
-	fallback bool
+	label  string
+	isLoop bool
+	loop   *vloop // the Vx loop to break from
+	post   func()
+	stmt   ast.Stmt
+	gotos  bool // a label that only a goto names
 }
 
 type vloop struct{ pending []jump }
@@ -353,6 +353,10 @@ func (f *fctx) lookup(o types.Object) (string, bool) {
 func (f *fctx) define(o types.Object, val string) {
 	ty := f.sub(o.Type())
 	vt := f.t.vt(ty)
+	if f.t.hoisted[o] {
+		f.set(f.varPlace(o), val, ty)
+		return
+	}
 	n := f.declare(o)
 	if !f.isCell(o) {
 		m := ""
@@ -393,7 +397,9 @@ func (t *Tr) need(fn *types.Func, recvT, args []types.Type, via string) string {
 		return in.name
 	}
 	if n, ok := intrinsics[fn.FullName()]; ok {
-		if len(args) > 0 {
+		if n[0] == '~' {
+			n = n[1:]
+		} else if len(args) > 0 {
 			var p []string
 			for _, a := range args {
 				p = append(p, t.vt(a))
@@ -407,6 +413,18 @@ func (t *Tr) need(fn *types.Func, recvT, args []types.Type, via string) string {
 		n := "sys" + snake(fn.Name())
 		t.insts[key] = &inst{name: n}
 		return n
+	}
+	if fn.Pkg() != nil && fn.Pkg().Path() == "math" && strings.HasPrefix(fn.Name(), "arch") {
+		// The version in Go of a function that is in assembly on this machine.
+		if o, ok := fn.Pkg().Scope().Lookup(strings.ToLower(fn.Name()[4:])).(*types.Func); ok {
+			return t.need(o, nil, nil, via)
+		}
+	}
+	missing := ""
+	if d := t.decls[fn]; fn.Pkg() != nil && forbidden(fn.Pkg().Path()) {
+		missing = "needs a replacement"
+	} else if d == nil || d.decl.Body == nil {
+		missing = "function without a body"
 	}
 	name := ""
 	if fn.Pkg() != nil {
@@ -429,23 +447,25 @@ func (t *Tr) need(fn *types.Func, recvT, args []types.Type, via string) string {
 	if len(name) > 150 {
 		name = name[:120] + "_" + hash(name)
 	}
-	for _, o := range t.order {
-		if o.name == name {
-			name += "_" + hash(key)
-			break
-		}
+	if t.byName[name] != nil {
+		name += "_" + hash(key)
 	}
 	d := t.decls[fn]
 	in := &inst{fn: fn, recvT: recvT, args: args, name: name, via: via, calls: map[string]bool{}}
 	t.insts[key] = in
-	if d == nil || d.decl.Body == nil {
-		t.fail(fn.Pos(), "function without a body: %s (from %s)", fn.FullName(), via)
-		in.name = "missing_" + name
+	t.byName[name] = in
+	if missing != "" {
+		t.fail(fn.Pos(), "%s: %s (from %s)", missing, fn.FullName(), t.chain(via))
+		t.stub(in, sig)
 		return in.name
 	}
 	in.decl, in.pkg = d.decl, d.pkg
 	in.env = map[*types.TypeParam]types.Type{}
 	if tp := sig.RecvTypeParams(); tp != nil {
+		if tp.Len() != len(recvT) {
+			t.fail(fn.Pos(), "type arguments of %s (from %s)", fn.FullName(), via)
+			return in.name
+		}
 		for i := range tp.Len() {
 			in.env[tp.At(i)] = recvT[i]
 		}
@@ -460,6 +480,46 @@ func (t *Tr) need(fn *types.Func, recvT, args []types.Type, via string) string {
 	return name
 }
 
+// chain tells how the program reaches a function.
+func (t *Tr) chain(via string) string {
+	s := via
+	for range 6 {
+		in := t.byName[via]
+		if in == nil || in.via == "" {
+			break
+		}
+		via = in.via
+		s += " < " + via
+	}
+	return s
+}
+
+// stub makes a function that ends the program, in place of one that is not translated.
+func (t *Tr) stub(in *inst, sig *types.Signature) {
+	env := map[*types.TypeParam]types.Type{}
+	if tp := sig.RecvTypeParams(); tp != nil {
+		for i := range min(tp.Len(), len(in.recvT)) {
+			env[tp.At(i)] = in.recvT[i]
+		}
+	}
+	if tp := sig.TypeParams(); tp != nil {
+		for i := range tp.Len() {
+			env[tp.At(i)] = in.args[i]
+		}
+	}
+	var p []string
+	if r := sig.Recv(); r != nil {
+		p = append(p, "p0 : "+t.vt(t.subst(r.Type(), env)))
+	}
+	for i := range sig.Params().Len() {
+		p = append(p, fmt.Sprintf("p%d : %s", len(p), t.vt(t.subst(sig.Params().At(i).Type(), env))))
+	}
+	in.pkg = t.pkgs[in.fn.Pkg().Path()]
+	in.declStr = fmt.Sprintf("%s(%s) -> %s", in.name, strings.Join(p, ", "), t.vt(t.subst(sig.Results(), env)))
+	in.text = "FN " + in.declStr + " { unsafe {\n  unsupported_()\n} }\n"
+	t.order = append(t.order, in)
+}
+
 func (t *Tr) newCtx(in *inst, pkg *packages.Package, env map[*types.TypeParam]types.Type) *fctx {
 	n := 0
 	return &fctx{t: t, in: in, pkg: pkg, env: env, names: map[types.Object]string{}, used: map[string]int{}, w: &strings.Builder{},
@@ -467,6 +527,7 @@ func (t *Tr) newCtx(in *inst, pkg *packages.Package, env map[*types.TypeParam]ty
 }
 
 func (t *Tr) translate(in *inst) {
+	t.cur = in.name
 	f := t.newCtx(in, in.pkg, in.env)
 	f.an = f.analyze(in.decl)
 	sig := in.fn.Signature()
@@ -511,17 +572,15 @@ func (f *fctx) paramList(vars []*types.Var) []string {
 			r = append(r, fmt.Sprintf("%s : %s", f.tmp("u"), vt))
 			continue
 		}
-		if f.isCell(v) {
+		if f.isCell(v) || f.an.assigned[v] {
+			// vxc 0.0.7 makes wrong code for a parameter that is a pointer and changes in a loop, so
+			// the variable is a copy.
 			p := f.tmp("p")
 			r = append(r, fmt.Sprintf("%s : %s", p, vt))
 			f.define(v, p)
 			continue
 		}
-		m := ""
-		if f.an.assigned[v] {
-			m = "mut "
-		}
-		r = append(r, fmt.Sprintf("%s%s : %s", m, f.declare(v), vt))
+		r = append(r, fmt.Sprintf("%s : %s", f.declare(v), vt))
 	}
 	return r
 }
@@ -533,6 +592,7 @@ func (f *fctx) body(results *types.Tuple, body *ast.BlockStmt) {
 		if v.Name() != "" {
 			if v.Name() == "_" {
 				v2 := types.NewVar(v.Pos(), v.Pkg(), "blank", v.Type())
+				f.an.assigned[v2] = true
 				f.define(v2, f.t.zeroOf(f.result.At(i).Type()))
 				f.named = append(f.named, v2)
 				continue
@@ -554,7 +614,7 @@ func (f *fctx) body(results *types.Tuple, body *ast.BlockStmt) {
 		return true
 	})
 	text := f.capture(func() {
-		f.gotoBlock(body.List)
+		f.block(body.List)
 		f.finish(body.List)
 	})
 	if f.defers {

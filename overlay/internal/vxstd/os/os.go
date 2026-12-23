@@ -368,3 +368,66 @@ func Executable() (string, error) {
 }
 
 func Exit(code int) { sys.Exit(code) }
+
+type Signal interface {
+	String() string
+	Signal()
+}
+
+func IsPathSeparator(c uint8) bool { return c == '/' }
+
+func Readlink(name string) (string, error) {
+	s, ok := sys.Readlink(name)
+	if !ok {
+		return "", failure("readlink", name)
+	}
+	return s, nil
+}
+
+func UserCacheDir() (string, error) {
+	if dir := Getenv("XDG_CACHE_HOME"); dir != "" {
+		return dir, nil
+	}
+	if dir := Getenv("HOME"); dir != "" {
+		return dir + "/.cache", nil
+	}
+	return "", ErrNotExist
+}
+
+func Chtimes(name string, atime time.Time, mtime time.Time) error {
+	if sys.Utimes(name, atime.Unix(), int64(atime.Nanosecond()), mtime.Unix(), int64(mtime.Nanosecond())) != 0 {
+		return failure("chtimes", name)
+	}
+	return nil
+}
+
+func Getpid() int { return 1 }
+
+type dirFS string
+
+// DirFS gives the files under dir.
+func DirFS(dir string) fs.FS { return dirFS(dir) }
+
+func (dir dirFS) join(name string) string {
+	if name == "." {
+		return string(dir)
+	}
+	if n := len(dir); n > 0 && dir[n-1] == '/' {
+		return string(dir) + name
+	}
+	return string(dir) + "/" + name
+}
+
+func (dir dirFS) Open(name string) (fs.File, error) {
+	f, err := Open(dir.join(name))
+	if err != nil {
+		return nil, err
+	}
+	return f, nil
+}
+
+func (dir dirFS) ReadFile(name string) ([]byte, error)    { return ReadFile(dir.join(name)) }
+func (dir dirFS) ReadDir(name string) ([]DirEntry, error) { return ReadDir(dir.join(name)) }
+func (dir dirFS) Stat(name string) (FileInfo, error)      { return Stat(dir.join(name)) }
+func (dir dirFS) Lstat(name string) (FileInfo, error)     { return Lstat(dir.join(name)) }
+func (dir dirFS) ReadLink(name string) (string, error)    { return Readlink(dir.join(name)) }

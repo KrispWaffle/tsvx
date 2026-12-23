@@ -120,7 +120,7 @@ func (t *Tr) growDyn() bool {
 				continue
 			}
 			recv := t.fromIface("r", ti.typ)
-			c, ok := t.method(recv, true, ti.typ, d.m.Pkg(), d.m.Name(), d.fname)
+			c, ok := t.method(recv, true, ti.typ, d.m.Pkg(), d.m.Name(), nil, d.fname)
 			if !ok {
 				t.fail(d.m.Pos(), "no method %s in %s", d.m.Name(), ti.typ)
 				continue
@@ -226,11 +226,225 @@ func (t *Tr) writeDyn() {
 	names.WriteString("    _ => { }\n  }\n  return lit(\"nil\", 3i64);\n")
 	ints.WriteString("    _ => { }\n  }\n  return (0i64, 0i64);\n")
 	strs.WriteString("    _ => { }\n  }\n  return (zero<Str>(), false);\n")
+	t.writeReflect(add)
 	add("sys_type_name", "a : Iface", "Str", names.String())
 	sizes.WriteString("    _ => { }\n  }\n  return 0i64;\n")
 	add("sys_elem_size", "a : Iface", "i64", sizes.String())
 	add("sys_int_kind", "a : Iface", "(i64, i64)", ints.String())
 	add("sys_string_kind", "a : Iface", "(Str, bool)", strs.String())
+}
+
+// jsonType asks for a description of a type, for the JSON package. The description of a struct
+// covers its fields when it is the start or a field has a json tag.
+func (t *Tr) jsonType(ty types.Type, root bool) {
+	ty = t.subst(ty, nil)
+	if isIface(ty) {
+		t.tidOf(ty, false)
+		return
+	}
+	if v, ok := t.jsonKeys.get(ty); ok {
+		ji := v.(*jsonInfo)
+		if !root || ji.root {
+			return
+		}
+		ji.root = true
+	} else {
+		t.tidOf(ty, true)
+		if _, isPtr := ptrElem(ty); !isPtr {
+			t.tidOf(types.NewPointer(ty), true)
+		}
+		ji := &jsonInfo{ty, root}
+		t.jsonKeys.set(ty, ji)
+		t.jsonOrder = append(t.jsonOrder, ji)
+	}
+	switch u := under(ty).(type) {
+	case *types.Pointer:
+		t.jsonType(u.Elem(), root)
+	case *types.Slice:
+		t.jsonType(u.Elem(), root)
+	case *types.Array:
+		t.jsonType(u.Elem(), root)
+	case *types.Map:
+		t.jsonType(u.Key(), root)
+		t.jsonType(u.Elem(), root)
+	case *types.Struct:
+		tagged := root
+		for i := range u.NumFields() {
+			tagged = tagged || strings.Contains(u.Tag(i), "json:")
+		}
+		if !tagged {
+			return
+		}
+		for i := range u.NumFields() {
+			if f := u.Field(i); f.Exported() || f.Embedded() {
+				t.jsonType(f.Type(), true)
+			}
+		}
+	}
+}
+
+type jsonInfo struct {
+	typ  types.Type
+	root bool
+}
+
+// sizeOf gives the size and alignment that a type has in Vx.
+func (t *Tr) sizeOf(ty types.Type) (size, align int64) {
+	switch u := under(ty).(type) {
+	case *types.Basic:
+		switch t.vt(ty) {
+		case "bool", "i8", "u8":
+			return 1, 1
+		case "i16", "u16":
+			return 2, 2
+		case "i32", "u32", "f32":
+			return 4, 4
+		case "Str":
+			return 16, 8
+		}
+		return 8, 8
+	case *types.Slice:
+		return 24, 8
+	case *types.Interface, *types.Signature:
+		return 16, 8
+	case *types.Array:
+		s, a := t.sizeOf(u.Elem())
+		return s * u.Len(), a
+	case *types.Struct:
+		align = 1
+		n := t.vt(ty)
+		if n == "Unit" || len(t.structs[n].fields) == 0 {
+			return 1, 1
+		}
+		for _, f := range t.structs[n].fields {
+			s, a := t.sizeOf(f.typ)
+			size = (size + a - 1) / a * a
+			size += s
+			align = max(align, a)
+		}
+		return (size + align - 1) / align * align, align
+	}
+	return 8, 8
+}
+
+func kindOf(ty types.Type) int {
+	switch u := under(ty).(type) {
+	case *types.Basic:
+		if u.Kind() == types.UnsafePointer {
+			return 26
+		}
+		if u.Kind() == types.String {
+			return 24
+		}
+		return int(u.Kind()) // reflect numbers the other basic kinds as go/types does
+	case *types.Array:
+		return 17
+	case *types.Chan:
+		return 18
+	case *types.Signature:
+		return 19
+	case *types.Interface:
+		return 20
+	case *types.Map:
+		return 21
+	case *types.Pointer:
+		return 22
+	case *types.Slice:
+		return 23
+	case *types.Struct:
+		return 25
+	}
+	return 0
+}
+
+func (t *Tr) idOf(ty types.Type) int {
+	v, _ := t.tids.get(t.subst(ty, nil))
+	if v == nil {
+		return 0
+	}
+	return v.(*tidInfo).id
+}
+
+// writeReflect adds the functions that describe types to the JSON package.
+func (t *Tr) writeReflect(add func(name, params, ret, body string)) {
+	var kinds, info, fields, entry, put strings.Builder
+	for _, b := range []*strings.Builder{&info, &entry, &put} {
+		b.WriteString("  match t {\n")
+	}
+	kinds.WriteString("  match a.t {\n")
+	fields.WriteString("  match t * 1000i64 + i {\n")
+	for _, ti := range t.convs {
+		fmt.Fprintf(&kinds, "    %di64 => { return %di64; },\n", ti.id, kindOf(ti.typ))
+	}
+	for _, ji := range t.jsonOrder {
+		id := t.idOf(ji.typ)
+		size, _ := t.sizeOf(ji.typ)
+		elem, key, n := 0, 0, int64(0)
+		switch u := under(ji.typ).(type) {
+		case *types.Pointer:
+			elem = t.idOf(u.Elem())
+		case *types.Slice:
+			elem = t.idOf(u.Elem())
+			n, _ = t.sizeOf(u.Elem())
+		case *types.Array:
+			elem = t.idOf(u.Elem())
+			n = u.Len()
+		case *types.Map:
+			elem, key = t.idOf(u.Elem()), t.idOf(u.Key())
+			k, v := t.kt(u.Key()), t.vt(u.Elem())
+			fmt.Fprintf(&entry, `    %di64 => {
+      let m%d = pcast<i8, Map<%s, %s>>(m);
+      let k%d = map_next(m%d, i);
+      if k%d < 0i64 { return (-1i64, null_mut<i8>(), null_mut<i8>()); }
+      let e%d = map_entry(m%d, k%d);
+      return (k%d + 1i64, pcast<%s, i8>(&mut (*e%d).key as *mut %s), pcast<%s, i8>(&mut (*e%d).value as *mut %s));
+    },
+`, id, id, k, v, id, id, id, id, id, id, id, k, id, k, v, id, v)
+			fmt.Fprintf(&put, `    %di64 => {
+      let m%d = pcast<i8, *mut Map<%s, %s>>(m);
+      if nil(*m%d) { *m%d = map_new<%s, %s>(0i64); }
+      if nil(k) { return; }
+      map_set(*m%d, *pcast<i8, %s>(k), *pcast<i8, %s>(v));
+      return;
+    },
+`, id, id, k, v, id, id, k, v, id, k, v)
+		case *types.Struct:
+			name := t.vt(ji.typ)
+			if name == "Unit" {
+				break
+			}
+			off := int64(0)
+			k := 0
+			for i := range u.NumFields() {
+				f := u.Field(i)
+				if f.Name() == "_" {
+					continue
+				}
+				ft := t.structs[name].fields[k].typ
+				k++
+				s, a := t.sizeOf(ft)
+				off = (off + a - 1) / a * a
+				if (f.Exported() || f.Embedded()) && t.idOf(ft) != 0 {
+					fmt.Fprintf(&fields, "    %di64 => { return (%s, %s, %di64, %di64, %t); },\n", int64(id)*1000+n, strLit(f.Name()), strLit(u.Tag(i)), off, t.idOf(ft), f.Embedded())
+					n++
+				}
+				off += s
+			}
+		}
+		ptr := t.idOf(types.NewPointer(ji.typ))
+		fmt.Fprintf(&info, "    %di64 => { return (%di64, %di64, %di64, %di64, %di64, %di64); },\n", id, kindOf(ji.typ), size, elem, key, n, ptr)
+	}
+	for _, ti := range t.tidOrder {
+		if _, ok := t.jsonKeys.get(ti.typ); !ok && isIface(ti.typ) {
+			fmt.Fprintf(&info, "    %di64 => { return (20i64, 16i64, 0i64, 0i64, %di64, 0i64); },\n", ti.id, under(ti.typ).(*types.Interface).NumMethods())
+		}
+	}
+	const end = "    _ => { }\n  }\n"
+	add("sys_kind", "a : Iface", "i64", kinds.String()+end+"  return 0i64;\n")
+	add("sys_type_info", "t : i64", "(i64, i64, i64, i64, i64, i64)", info.String()+end+"  return (0i64, 0i64, 0i64, 0i64, 0i64, 0i64);\n")
+	add("sys_type_field", "t : i64, i : i64", "(Str, Str, i64, i64, bool)", fields.String()+end+"  return (zero<Str>(), zero<Str>(), 0i64, 0i64, false);\n")
+	add("sys_map_entry", "t : i64, m : *mut i8, i : i64", "(i64, *mut i8, *mut i8)", entry.String()+end+"  return (-1i64, null_mut<i8>(), null_mut<i8>());\n")
+	add("sys_map_put", "t : i64, m : *mut i8, k : *mut i8, v : *mut i8", "void", put.String()+end)
 }
 
 // hashExpr gives the hash of a value.

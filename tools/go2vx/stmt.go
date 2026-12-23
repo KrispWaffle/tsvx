@@ -10,6 +10,16 @@ import (
 )
 
 func (f *fctx) block(list []ast.Stmt) {
+	for i, s := range list {
+		if l, ok := s.(*ast.LabeledStmt); ok && i > 0 && !isLoop(l.Stmt) {
+			f.gotoBlock(list)
+			return
+		}
+	}
+	f.plainBlock(list)
+}
+
+func (f *fctx) plainBlock(list []ast.Stmt) {
 	for _, s := range list {
 		f.stmt(s, "")
 	}
@@ -30,7 +40,11 @@ func (f *fctx) gotoBlock(list []ast.Stmt) {
 	}
 	first := slices.IndexFunc(list, hasGoto)
 	if first < 0 {
-		f.block(list)
+		f.plainBlock(list)
+		return
+	}
+	if f.backward(list) {
+		f.states(list)
 		return
 	}
 	last := first
@@ -40,10 +54,10 @@ func (f *fctx) gotoBlock(list []ast.Stmt) {
 		}
 	}
 	if last == first {
-		f.block(list)
+		f.plainBlock(list)
 		return
 	}
-	f.block(list[:first])
+	f.plainBlock(list[:first])
 	var part func(end int)
 	part = func(end int) {
 		f.loop("loop", &target{label: list[end].(*ast.LabeledStmt).Label.Name}, func() {
@@ -56,13 +70,100 @@ func (f *fctx) gotoBlock(list []ast.Stmt) {
 					break
 				}
 			}
-			f.block(list[start:end])
+			f.plainBlock(list[start:end])
 			f.line("break;")
 		})
 	}
 	part(last)
 	f.stmt(list[last].(*ast.LabeledStmt).Stmt, "")
-	f.block(list[last+1:])
+	f.plainBlock(list[last+1:])
+}
+
+// backward says whether a goto in a block jumps to a label before it.
+func (f *fctx) backward(list []ast.Stmt) bool {
+	at := map[string]int{}
+	for i, s := range list {
+		if l, ok := s.(*ast.LabeledStmt); ok {
+			at[l.Label.Name] = i
+		}
+	}
+	r := false
+	for i, s := range list {
+		ast.Inspect(s, func(n ast.Node) bool {
+			if b, ok := n.(*ast.BranchStmt); ok && b.Tok == token.GOTO {
+				if j, ok := at[b.Label.Name]; ok && j <= i {
+					r = true
+				}
+			}
+			return !r
+		})
+	}
+	return r
+}
+
+// states writes a block with gotos in both directions. The parts between its labels stand in a
+// loop, and a goto sets the part to start from.
+func (f *fctx) states(list []ast.Stmt) {
+	st := f.tmp("part")
+	f.line("let mut %s = 0i64;", st)
+	n := 0
+	var parts [][]ast.Stmt
+	start := 0
+	for i, s := range list {
+		if l, ok := s.(*ast.LabeledStmt); ok && !isLoop(l.Stmt) {
+			parts = append(parts, list[start:i])
+			start = i
+			n++
+			f.targets = append(f.targets, &target{label: l.Label.Name, gotos: true, post: func() { f.line("%s = %di64;", st, n) }})
+		}
+	}
+	parts = append(parts, list[start:])
+	mine := f.targets[len(f.targets)-n:]
+	// A later part can use the variables of an earlier one, so those stand before the loop.
+	for _, p := range parts[:n] {
+		for _, s := range p {
+			var ids []*ast.Ident
+			switch x := s.(type) {
+			case *ast.AssignStmt:
+				if x.Tok == token.DEFINE {
+					for _, l := range x.Lhs {
+						ids = append(ids, l.(*ast.Ident))
+					}
+				}
+			case *ast.DeclStmt:
+				for _, sp := range x.Decl.(*ast.GenDecl).Specs {
+					if vs, ok := sp.(*ast.ValueSpec); ok {
+						ids = append(ids, vs.Names...)
+					}
+				}
+			}
+			for _, id := range ids {
+				if o, ok := f.pkg.TypesInfo.Defs[id].(*types.Var); ok && id.Name != "_" {
+					f.an.assigned[o] = true
+					f.define(o, f.t.zeroOf(f.sub(o.Type())))
+					f.t.hoisted[o] = true
+				}
+			}
+		}
+	}
+	f.loop("loop", nil, func() {
+		for _, t := range mine {
+			t.loop = f.loops[len(f.loops)-1]
+		}
+		for i, p := range parts {
+			f.line("if %s <= %di64 {", st, i)
+			f.depth++
+			if i > 0 {
+				f.stmt(p[0].(*ast.LabeledStmt).Stmt, "")
+				p = p[1:]
+			}
+			f.plainBlock(p)
+			f.depth--
+			f.line("}")
+		}
+		f.line("break;")
+	})
+	f.targets = f.targets[:len(f.targets)-n]
 }
 
 func isLoop(s ast.Stmt) bool {
@@ -314,9 +415,25 @@ func (f *fctx) isScalar(ty types.Type) bool {
 	return false
 }
 
+// isCallText says whether an expression is one call or one struct literal.
 func isCallText(v string) bool {
-	c := v[0]
-	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+	i := 0
+	for i < len(v) && isName(v[i:i+1]) {
+		i++
+	}
+	if i == 0 || i == len(v) || strings.HasPrefix(v, "if ") {
+		return false
+	}
+	if v[i] == '<' {
+		j := strings.IndexAny(v[i:], "({")
+		if j < 0 {
+			return false
+		}
+		i += j
+	} else if strings.HasPrefix(v[i:], " {") {
+		i++
+	}
+	return (v[i] == '(' && v[len(v)-1] == ')' || v[i] == '{' && v[len(v)-1] == '}') && balanced(v[i+1:len(v)-1])
 }
 
 func (f *fctx) assign(x *ast.AssignStmt) {
@@ -661,6 +778,13 @@ func (f *fctx) branch(x *ast.BranchStmt) {
 	cont := x.Tok == token.CONTINUE
 	for i := len(f.targets) - 1; i >= 0; i-- {
 		t := f.targets[i]
+		if t.gotos {
+			if x.Tok == token.GOTO && t.label == label {
+				f.jump(jump{tgt: t, cont: true})
+				return
+			}
+			continue
+		}
 		if label != "" && t.label != label || label == "" && cont && !t.isLoop {
 			continue
 		}
@@ -668,7 +792,7 @@ func (f *fctx) branch(x *ast.BranchStmt) {
 		return
 	}
 	if x.Tok == token.GOTO {
-		f.t.fail(x.Pos(), "goto")
+		f.t.fail(x.Pos(), "goto %s", label)
 		f.line("unsupported_();")
 		return
 	}

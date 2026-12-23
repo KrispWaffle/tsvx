@@ -2,7 +2,10 @@
 // without a body are in runtime/sys.vx.
 package sys
 
-import "sort"
+import (
+	"sort"
+	"unsafe"
+)
 
 func Write(fd int, s string) int
 func Exit(code int)
@@ -18,6 +21,36 @@ func IntKind(v any) (kind int, bits int64)
 
 // StringKind gives the text of a value whose type is a string type.
 func StringKind(v any) (string, bool)
+
+// Kind gives the kind of the type of v, as package reflect numbers it.
+func Kind(v any) int
+
+// Unpack gives the number of the type of v, and the address of the value. For a pointer type it
+// gives the pointer itself.
+func Unpack(v any) (typ int, p unsafe.Pointer)
+func Pack(typ int, p unsafe.Pointer) any
+func Alloc(size int) unsafe.Pointer
+func Copy(dst, src unsafe.Pointer, size int)
+
+// TypeInfo describes a type that goes to or comes from JSON. n is the number of fields of a
+// struct, the length of an array, the size of an element of a slice, or the number of methods of
+// an interface. ptr is the type of a pointer to the type.
+func TypeInfo(typ int) (kind, size, elem, key, n, ptr int)
+func TypeField(typ, i int) (name, tag string, offset, ftype int, embedded bool)
+
+// MapEntry gives the first entry from i on, and where the search for the next one starts, or -1.
+func MapEntry(typ int, m unsafe.Pointer, i int) (next int, key, value unsafe.Pointer)
+
+// MapPut sets an entry of the map variable at m.
+func MapPut(typ int, m, key, value unsafe.Pointer)
+
+// AppendZero adds a zero element to the slice variable at s and gives its address.
+func AppendZero(s unsafe.Pointer, size int) unsafe.Pointer
+func Hash(s string) uint64
+
+// Used gives the bytes of memory in use.
+func Used() uint64
+func Utimes(path string, asec, ansec, msec, mnsec int64) int
 
 // ElemSize gives the size of an element of a slice.
 func ElemSize(slice any) int
@@ -47,6 +80,7 @@ func Stat(path string, follow bool) (mode int, size int64, sec int64, nsec int64
 
 // ReadDir gives the names in a directory, each after a byte with its type as in getdents.
 func ReadDir(path string) ([]string, bool)
+func Readlink(path string) (string, bool)
 func Realpath(path string) (string, bool)
 
 // Panic ends the program with a message. Nothing in the compiler recovers from a panic.

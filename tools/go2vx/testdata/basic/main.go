@@ -176,7 +176,7 @@ func variadic(prefix string, n ...int) int {
 	return t
 }
 
-func two() (int, string) { return 7, "seven" }
+func two() (int, string)          { return 7, "seven" }
 func take(a any, s string) string { return fmt.Sprint(a, s) }
 
 func main() {

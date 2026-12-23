@@ -17,7 +17,7 @@ type callee struct {
 
 // method finds the method of a value of type ty. recv is a place or a value, and isPlace says
 // whether its address can be taken.
-func (t *Tr) method(recv string, isPlace bool, ty types.Type, pkg *types.Package, name string, via string) (c callee, ok bool) {
+func (t *Tr) method(recv string, isPlace bool, ty types.Type, pkg *types.Package, name string, targs []types.Type, via string) (c callee, ok bool) {
 	obj, path, _ := types.LookupFieldOrMethod(ty, true, pkg, name)
 	m, isF := obj.(*types.Func)
 	if !isF {
@@ -31,7 +31,14 @@ func (t *Tr) method(recv string, isPlace bool, ty types.Type, pkg *types.Package
 		fd := under(ty).(*types.Struct).Field(i)
 		recv, ty = field(recv, ident(fd.Name())), t.subst(fd.Type(), nil)
 	}
-	sig := t.subst(m.Type(), nil).(*types.Signature)
+	var env map[*types.TypeParam]types.Type
+	if len(targs) > 0 {
+		env = map[*types.TypeParam]types.Type{}
+		for i, a := range targs {
+			env[m.Signature().TypeParams().At(i)] = a
+		}
+	}
+	sig := t.subst(m.Type(), env).(*types.Signature)
 	if isIface(ty) {
 		return callee{t.dispatcher(m, sig), []string{recv}, sig}, true
 	}
@@ -62,7 +69,7 @@ func (t *Tr) method(recv string, isPlace bool, ty types.Type, pkg *types.Package
 	case !wantPtr && isPtr:
 		recv = deref(recv)
 	}
-	return callee{t.need(m, ta, nil, via), []string{recv}, sig}, true
+	return callee{t.need(m, ta, targs, via), []string{recv}, sig}, true
 }
 
 func isPlaceExpr(e ast.Expr) bool {
@@ -103,7 +110,7 @@ func (f *fctx) funcRef(e ast.Expr) (c callee, ok bool) {
 					}
 				}
 			}
-			c, ok = f.t.method(f.expr(x.X), place, rt, s.Obj().Pkg(), x.Sel.Name, f.in.name)
+			c, ok = f.t.method(f.expr(x.X), place, rt, s.Obj().Pkg(), x.Sel.Name, f.typeArgs(x.Sel), f.in.name)
 			if !ok {
 				f.t.fail(x.Pos(), "method %s of %s", x.Sel.Name, rt)
 			}
@@ -120,12 +127,7 @@ func (f *fctx) funcRef(e ast.Expr) (c callee, ok bool) {
 	if !isF {
 		return c, false
 	}
-	var ta []types.Type
-	if in, ok := info.Instances[id]; ok {
-		for i := range in.TypeArgs.Len() {
-			ta = append(ta, f.sub(in.TypeArgs.At(i)))
-		}
-	}
+	ta := f.typeArgs(id)
 	sig := fn.Signature()
 	if len(ta) > 0 {
 		env := map[*types.TypeParam]types.Type{}
@@ -137,6 +139,16 @@ func (f *fctx) funcRef(e ast.Expr) (c callee, ok bool) {
 		sig = f.sub(sig).(*types.Signature)
 	}
 	return callee{f.t.need(fn, nil, ta, f.in.name), nil, sig}, true
+}
+
+func (f *fctx) typeArgs(id *ast.Ident) []types.Type {
+	var ta []types.Type
+	if in, ok := f.pkg.TypesInfo.Instances[id]; ok {
+		for i := range in.TypeArgs.Len() {
+			ta = append(ta, f.sub(in.TypeArgs.At(i)))
+		}
+	}
+	return ta
 }
 
 func (f *fctx) call(x *ast.CallExpr) string {
@@ -203,6 +215,13 @@ func (f *fctx) call(x *ast.CallExpr) string {
 			return f.emitCall(ok, c, head, args, sig)
 		}
 	}
+	if fn, isF := info.Uses[calleeIdentAny(fun)].(*types.Func); isF && fn.Pkg() != nil && strings.HasSuffix(strings.TrimSuffix(fn.Pkg().Path(), "/v2"), "/json") {
+		for i, a := range x.Args {
+			if i < np && isIface(sig.Params().At(i).Type()) && !isIface(f.typeOf(a)) && !f.isNil(a) {
+				f.t.jsonType(f.typeOf(a), true)
+			}
+		}
+	}
 	for i, a := range x.Args {
 		if sig.Variadic() && i >= np-1 {
 			break
@@ -240,6 +259,16 @@ func (f *fctx) call(x *ast.CallExpr) string {
 		args = append([]string{head}, args...)
 	}
 	return f.emitCall(ok, c, head, args, sig)
+}
+
+func calleeIdentAny(e ast.Expr) *ast.Ident {
+	switch x := ast.Unparen(e).(type) {
+	case *ast.IndexExpr:
+		return calleeIdent(x.X)
+	case *ast.IndexListExpr:
+		return calleeIdent(x.X)
+	}
+	return calleeIdent(ast.Unparen(e))
 }
 
 func calleeIdent(e ast.Expr) *ast.Ident {
@@ -575,7 +604,7 @@ func (f *fctx) funcValue(e ast.Expr) string {
 	}
 	if s, ok := ast.Unparen(e).(*ast.SelectorExpr); ok {
 		if sel := info.Selections[s]; sel != nil && sel.Kind() == types.MethodExpr {
-			c, ok := f.t.method("a0", false, sig.Params().At(0).Type(), sel.Obj().Pkg(), s.Sel.Name, f.in.name)
+			c, ok := f.t.method("a0", false, sig.Params().At(0).Type(), sel.Obj().Pkg(), s.Sel.Name, f.typeArgs(s.Sel), f.in.name)
 			if !ok {
 				return f.t.fail(e.Pos(), "method expression")
 			}

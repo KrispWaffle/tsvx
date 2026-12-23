@@ -408,7 +408,8 @@ func (t *Tr) kt(ty types.Type) string {
 		return "PtrKey<" + t.vt(e) + ">"
 	}
 	t.needEq(ty)
-	if _, ok := under(ty).(*types.Struct); ok {
+	switch under(ty).(type) {
+	case *types.Struct, *types.Array:
 		t.keyStruct[t.vt(ty)] = true
 	}
 	return t.vt(ty)

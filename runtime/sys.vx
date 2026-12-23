@@ -18,6 +18,8 @@ extern "C" {
   fn rmdir(path : *const i8) -> i32;
   fn getcwd(p : *mut i8, n : i64) -> *mut i8;
   fn getenv(name : *const i8) -> *mut i8;
+  fn utimensat(dir : i32, path : *const i8, times : *mut i64, flags : i32) -> i32;
+  fn readlink(path : *const i8, out : *mut i8, n : i64) -> i64;
   fn realpath(path : *const i8, out : *mut i8) -> *mut i8;
   fn strlen(p : *const i8) -> i64;
   fn clock_gettime(clock : i32, out : *mut i64) -> i32;
@@ -39,6 +41,51 @@ pub fn c_str(s : Str) -> *const i8 {
 pub fn sys_write(fd : i64, s : Str) -> i64 {
   return unsafe { write(fd as i32, str_bytes(s), s.n) };
 }
+
+/// The time of day, the nanoseconds, and a clock that only goes forward.
+pub fn sys_now() -> (i64, i32, i64) {
+  let (s, n) = sys_walltime();
+  return (s, n, sys_nanotime());
+}
+
+/// The parts of an interface value. For a pointer the second is the pointer itself.
+pub fn sys_unpack(v : Iface) -> (i64, *mut i8) { return (v.t, v.d); }
+pub fn sys_pack(t : i64, p : *mut i8) -> Iface { return Iface { t : t, d : p }; }
+pub fn sys_alloc(n : i64) -> *mut i8 { return alloc_bytes(n); }
+
+/// Adds a zero element of `size` bytes to the slice at `s` and gives its address.
+pub fn sys_append_zero(s : *mut i8, size : i64) -> *mut i8 {
+  unsafe {
+    let p = pcast<i8, Slice<u8>>(s);
+    let old = *p;
+    if nil(old.p) || old.n >= old.c {
+      let mut c = old.c * 2i64;
+      if c < 4i64 { c = 4i64; }
+      let q = alloc_bytes(c * size);
+      copy_bytes(q, pcast<u8, i8>(old.p) as *const i8, old.n * size);
+      *p = Slice<u8> { p : pcast<i8, u8>(q), n : old.n, c : c };
+    }
+    let r = offset_mut((*p).p, (*p).n * size);
+    (*p).n = (*p).n + 1i64;
+    return pcast<u8, i8>(r);
+  }
+}
+
+pub fn sys_copy(d : *mut i8, s : *mut i8, n : i64) -> void { copy_bytes(d, s as *const i8, n); }
+pub fn sys_used() -> u64 { return rt_used() as u64; }
+
+pub fn sys_utimes(path : Str, asec : i64, ansec : i64, msec : i64, mnsec : i64) -> i64 {
+  unsafe {
+    let t = pcast<i8, i64>(alloc_bytes(32i64));
+    *t = asec;
+    *offset_mut(t, 1i64) = ansec;
+    *offset_mut(t, 2i64) = msec;
+    *offset_mut(t, 3i64) = mnsec;
+    return utimensat(-100, c_str(path), t, 0) as i64;
+  }
+}
+
+pub fn sys_hash(s : Str) -> u64 { return str_hash(s); }
 
 /// The string that C wrote at `p`.
 fn of_c(p : *mut i8) -> Str {
@@ -155,6 +202,13 @@ pub fn sys_read_dir(path : Str) -> (Slice<Str>, bool) {
     let _r = closedir(d);
     return (r, true);
   }
+}
+
+pub fn sys_readlink(path : Str) -> (Str, bool) {
+  let out = alloc_bytes(4097i64);
+  let n = unsafe { readlink(c_str(path), out, 4096i64) };
+  if n < 0i64 { return (zero<Str>(), false); }
+  return (Str { p : pcast<i8, u8>(out), n : n }, true);
 }
 
 pub fn sys_realpath(path : Str) -> (Str, bool) {

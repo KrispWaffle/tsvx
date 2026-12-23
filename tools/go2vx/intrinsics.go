@@ -1,5 +1,7 @@
 package main
 
+import "strings"
+
 // intrinsics are Go functions that the Vx runtime has a version of.
 var intrinsics = map[string]string{
 	"internal/bytealg.IndexByte":       "bytes_index_byte",
@@ -27,6 +29,12 @@ var intrinsics = map[string]string{
 	"math.Ceil":                        "f64_ceil",
 	"math.Trunc":                       "f64_trunc",
 	"math.Abs":                         "f64_abs",
+	"maps.Clone":                       "~map_clone",
+	"time.runtimeNow":                  "sys_now",
+	"time.now":                         "sys_now",
+	"time.runtimeNano":                 "sys_nanotime",
+	"time.initLocal":                   "noop",
+	"time.runtimeIsBubbled":            "ret_false",
 	"math.FMA":                         "f64_fma",
 	"math.Float64bits":                 "f64_bits",
 	"math.Float64frombits":             "f64_from_bits",
@@ -38,4 +46,18 @@ var replaceFn = map[string]string{
 	"sort.SliceStable":             "SortSliceStable",
 	"sort.SliceIsSorted":           "SliceIsSorted",
 	"internal/reflectlite.Swapper": "Swapper",
+}
+
+// forbidden says whether a package depends so much on Go's own runtime that a translation of it
+// makes no sense. The compiler must not reach it.
+func forbidden(path string) bool {
+	if strings.Contains(path, "/vxstd/") {
+		return false
+	}
+	for _, p := range []string{"runtime", "reflect", "syscall", "net", "testing", "os/signal", "internal/poll", "internal/reflectlite", "internal/runtime", "internal/godebug", "internal/syscall", "golang.org/x/sys", "github.com/klauspost", "embed", "flag"} {
+		if path == p || strings.HasPrefix(path, p+"/") {
+			return true
+		}
+	}
+	return false
 }
