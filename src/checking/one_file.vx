@@ -14,6 +14,7 @@ import tsvx::binding::symbols;
 import tsvx::checking::aliases;
 import tsvx::checking::constants;
 import tsvx::checking::resolve_name;
+import tsvx::checking::type_values;
 import tsvx::checking::used_imports;
 import tsvx::options::compiler_options;
 import tsvx::output::answers;
@@ -188,14 +189,14 @@ impl OneFile {
     return answers.add_source(imported, symbols.value_declaration(declared), &declarations);
   }
 
-  /// What the name of a value stands for where it is.
-  fn value_of_name(self: &mut OneFile, name: Node) -> Symbol {
+  /// What the name of a value stands for at `start`, which is mostly the name itself.
+  fn value_of_name(self: &mut OneFile, name: Node, start: Node) -> Symbol {
     let text = self.bound.file.tree.text(name);
-    return resolve_name(self, name, text, SYMBOL_EXPORT_VALUE | SYMBOL_VALUE | SYMBOL_ALIAS).symbol;
+    return resolve_name(self, start, text, SYMBOL_EXPORT_VALUE | SYMBOL_VALUE | SYMBOL_ALIAS).symbol;
   }
 
-  /// Where the value of a name is exported.
-  fn export_place(self: &mut OneFile, name: Node) -> ExportPlace {
+  /// Where the value of a name is exported that is used at `start`, which is mostly the name itself.
+  fn export_place(self: &mut OneFile, name: Node, start: Node) -> ExportPlace {
     let nowhere = ExportPlace {
       container: Node::none(),
       has_local: false
@@ -209,7 +210,7 @@ impl OneFile {
     let parent = tree.parent(name);
     let is_own_name = (tree.is(parent, SyntaxKind::ModuleDeclaration) || tree.is(parent, SyntaxKind::EnumDeclaration)) && tree.name(parent) == name;
     // What a namespace has in it does not count for its own name.
-    let place = if is_own_name { tree.parent(parent) } else { name };
+    let place = if is_own_name { tree.parent(parent) } else { start };
     let mut symbol = resolve_name(self, place, text, SYMBOL_EXPORT_VALUE | SYMBOL_VALUE | SYMBOL_ALIAS).symbol;
     let symbols = &self.bound.symbols;
     let mut has_local = false;
@@ -287,6 +288,20 @@ fn can_declare_value(kind: SyntaxKind) -> bool {
   return is_variable || is_member || is_scope || kind == SyntaxKind::ObjectLiteralExpression;
 }
 
+/// The innermost block, namespace or file with the class in it. Metadata about the class uses names as
+/// code there does.
+fn block_around(tree: &Tree, class: Node) -> Node {
+  let mut node = tree.parent(class);
+  while node.exists() {
+    let kind = tree.kind(node);
+    if kind == SyntaxKind::Block || kind == SyntaxKind::ModuleBlock || kind == SyntaxKind::CaseBlock || kind == SyntaxKind::SourceFile {
+      break;
+    }
+    node = tree.parent(node);
+  }
+  return node;
+}
+
 /// Answers what the output of a file with this text has to know.
 pub fn answer_one_file(
   text: &Vec<u8>,
@@ -305,6 +320,8 @@ pub fn answer_one_file(
   let mut hidden = Vec<Node>::new();
   let mut needs_names = one.is_module(one.bound.file.root);
   let mut names = Vec<Node>::new();
+  let mut starts = Vec<Node>::new();
+  let mut type_names = Vec<Node>::new();
   for i in 0..nodes.len() {
     let node = nodes[i];
     match one.bound.file.tree.kind(node) {
@@ -333,6 +350,20 @@ pub fn answer_one_file(
       SyntaxKind::Identifier => {
         if one.can_be_value(node) {
           names.push(node);
+          starts.push(node);
+        }
+      },
+      SyntaxKind::TypeReference => {
+        let class = class_around(&one.bound.file.tree, node);
+        if options.emit_decorator_metadata && class.exists() {
+          let name = one.bound.file.tree.type_name(node);
+          type_names.push(name);
+          let mut first = name;
+          while one.bound.file.tree.is(first, SyntaxKind::QualifiedName) {
+            first = one.bound.file.tree.left(first);
+          }
+          names.push(first);
+          starts.push(block_around(&one.bound.file.tree, class));
         }
       },
       _ => {},
@@ -344,8 +375,8 @@ pub fn answer_one_file(
   let mut places = Vec<ExportPlace>::new();
   if needs_names {
     for i in 0..names.len() {
-      found.push(one.value_of_name(names[i]));
-      places.push(one.export_place(names[i]));
+      found.push(one.value_of_name(names[i], starts[i]));
+      places.push(one.export_place(names[i], starts[i]));
     }
   }
   let mut sources = HashMap<i32, i32>::new();
@@ -371,6 +402,11 @@ pub fn answer_one_file(
   }
   for i in 0..hidden.len() {
     answers.add_hidden_name(hidden[i]);
+  }
+  for i in 0..type_names.len() {
+    let class = class_around(&one.bound.file.tree, type_names[i]);
+    let value = value_of_type_name(&mut one, type_names[i], class);
+    answers.set_type_value(type_names[i], value);
   }
   answers.set_enum_values(one.enum_values);
   return (one.bound, answers);

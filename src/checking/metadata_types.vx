@@ -1,0 +1,114 @@
+// The types in the source that `emitDecoratorMetadata` writes into the output, where they need their
+// imports.
+import core::cmp;
+import std::vec;
+import tsvx::options::compiler_options;
+import tsvx::syntax::accessors;
+import tsvx::syntax::declarations;
+import tsvx::syntax::decorators;
+import tsvx::syntax::kind;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+
+/// The type of each value of a parameter, for one with `...` that of the elements.
+pub fn type_of_parameter(tree: &Tree, parameter: Node) -> Node {
+  let annotation = tree.type_node(parameter);
+  if !tree.dot_dot_dot_token(parameter).exists() {
+    return annotation;
+  }
+  if tree.is(annotation, SyntaxKind::ArrayType) {
+    return tree.element_type(annotation);
+  }
+  return if tree.is(annotation, SyntaxKind::TypeReference) {
+    tree.first(tree.type_arguments(annotation))
+  } else {
+    Node::none()
+  };
+}
+
+/// The type of what a setter takes, or none.
+fn type_of_setter(tree: &Tree, setter: Node) -> Node {
+  let parameters = tree.parameters(setter);
+  let mut value = tree.first(parameters);
+  if tree.count(parameters) >= 2 && is_this_parameter(tree, value) {
+    value = tree.item(parameters, 1);
+  }
+  return tree.type_node(value);
+}
+
+/// The type of a getter and its setter, which can be written at each of them.
+pub fn type_of_accessors(tree: &Tree, both: Accessors) -> Node {
+  let from_setter = type_of_setter(tree, both.setter);
+  return if from_setter.exists() { from_setter } else { tree.type_node(both.getter) };
+}
+
+fn push_parameter_types(tree: &Tree, function: Node, types: &mut Vec<Node>) -> void {
+  for parameter in tree.items(tree.parameters(function)) {
+    types.push(type_of_parameter(tree, parameter));
+  }
+}
+
+/// The types that a decorated class, member or parameter gets metadata from. Some can be none.
+pub fn metadata_types(tree: &Tree, node: Node) -> Vec<Node> {
+  let mut types = Vec<Node>::new();
+  let kind = tree.kind(node);
+  if kind == SyntaxKind::ClassDeclaration {
+    push_parameter_types(tree, constructor_with_body(tree, node), &mut types);
+  } else if is_accessor(kind) {
+    types.push(type_of_accessors(tree, accessors_of(tree, tree.parent(node), node)));
+  } else if kind == SyntaxKind::MethodDeclaration {
+    push_parameter_types(tree, node, &mut types);
+    types.push(tree.type_node(node));
+  } else if kind == SyntaxKind::PropertyDeclaration {
+    types.push(tree.type_node(node));
+  } else if kind == SyntaxKind::Parameter {
+    push_parameter_types(tree, tree.parent(node), &mut types);
+    types.push(tree.type_node(tree.parent(node)));
+  }
+  return types;
+}
+
+/// Whether the type is `null` or `undefined`, which only counts with strict checks.
+pub fn is_nothing_type(tree: &Tree, node: Node) -> bool {
+  let is_null = tree.is(node, SyntaxKind::LiteralType) && tree.is(tree.literal(node), SyntaxKind::NullKeyword);
+  return is_null || tree.is(node, SyntaxKind::UndefinedKeyword);
+}
+
+/// The name that metadata has for a type, or none when it has something else.
+pub fn name_in_metadata(tree: &Tree, node: Node, options: CompilerOptions) -> Node {
+  let kind = tree.kind(node);
+  if kind == SyntaxKind::TypeReference {
+    return tree.type_name(node);
+  }
+  if kind == SyntaxKind::ParenthesizedType || kind == SyntaxKind::NamedTupleMember {
+    return name_in_metadata(tree, tree.type_node(node), options);
+  }
+  let mut parts = Vec<Node>::new();
+  if kind == SyntaxKind::ConditionalType {
+    parts.push(tree.true_type(node));
+    parts.push(tree.false_type(node));
+  } else if kind == SyntaxKind::UnionType || kind == SyntaxKind::IntersectionType {
+    for part in tree.items(tree.types(node)) {
+      parts.push(part);
+    }
+  }
+  let mut common = Node::none();
+  for i in 0..parts.len() {
+    let is_skipped = tree.is(parts[i], SyntaxKind::NeverKeyword) || !options.has_strict_null_checks() && is_nothing_type(tree, parts[i]);
+    if is_skipped {
+      continue;
+    }
+    let name = name_in_metadata(tree, parts[i], options);
+    if !name.exists() {
+      return name;
+    }
+    let is_same = tree.is(common, SyntaxKind::Identifier) && tree.is(name, SyntaxKind::Identifier) && tree.text(common) == tree.text(name);
+    if common.exists() && !is_same {
+      return Node::none();
+    }
+    if !common.exists() {
+      common = name;
+    }
+  }
+  return common;
+}

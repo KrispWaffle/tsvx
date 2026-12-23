@@ -8,6 +8,7 @@ import tsvx::binding::node_tables;
 import tsvx::binding::symbol_flags;
 import tsvx::binding::symbols;
 import tsvx::checking::aliases;
+import tsvx::checking::metadata_types;
 import tsvx::checking::resolve_name;
 import tsvx::options::compiler_options;
 import tsvx::syntax::declarations;
@@ -38,6 +39,9 @@ pub fn note_used_aliases<S: Scoping + Linking + Usage>(
   node: Node,
   jsx: &JsxSettings
 ) -> void {
+  if s.options().emit_decorator_metadata {
+    note_metadata(s, node);
+  }
   if s.tree().has_flag(node, NODE_AMBIENT | NODE_IN_WITH_STATEMENT) {
     return;
   }
@@ -75,6 +79,47 @@ pub fn note_used_aliases<S: Scoping + Linking + Usage>(
       note_export_specifier(s, node);
     },
     _ => {},
+  }
+}
+
+/// The types of what has a decorator are there when the program runs.
+fn note_metadata<S: Scoping + Linking>(s: &mut S, node: Node) -> void {
+  let hidden = if s.tree().is(node, SyntaxKind::PropertyDeclaration) {
+    NODE_IN_WITH_STATEMENT
+  } else {
+    NODE_AMBIENT | NODE_IN_WITH_STATEMENT
+  };
+  let tree = s.tree();
+  let options = s.options();
+  if tree.has_flag(node, hidden) || !has_modifier(tree, node, MODIFIER_DECORATOR) || !can_be_decorated(tree, node, options.experimental_decorators) {
+    return;
+  }
+  let types = metadata_types(tree, node);
+  for i in 0..types.len() {
+    let name = name_in_metadata(s.tree(), types[i], options);
+    if name.exists() {
+      note_type_name(s, name);
+    }
+  }
+}
+
+fn note_type_name<S: Scoping + Linking>(s: &mut S, name: Node) -> void {
+  let mut first = name;
+  while s.tree().is(first, SyntaxKind::QualifiedName) {
+    first = s.tree().left(first);
+  }
+  if s.tree().is_missing(first) {
+    return;
+  }
+  let meaning = if first == name { SYMBOL_TYPE } else { SYMBOL_NAMESPACE };
+  let text = s.tree().text(first);
+  let symbol = resolve_name(s, first, text, meaning | SYMBOL_ALIAS).symbol;
+  if !s.symbols().has_flag(symbol, SYMBOL_ALIAS) || type_only_declaration(s, symbol).exists() {
+    return;
+  }
+  let target = follow_alias(s, symbol);
+  if meanings_of(s, symbol, true, false) & SYMBOL_VALUE != 0 && !is_constant_enum(s.symbols(), target) {
+    use_alias(s, symbol);
   }
 }
 

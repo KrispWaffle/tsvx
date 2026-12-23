@@ -72,12 +72,17 @@ func readSteps(text string) (*core.CompilerOptions, []transformers.TransformerFa
 	var steps []transformers.TransformerFactory
 	for _, name := range strings.Split(text, ",") {
 		switch name {
+		case "metadata":
+			options.EmitDecoratorMetadata = core.TSTrue
+			steps = append(steps, tstransforms.NewMetadataTransformer)
 		case "types":
 			steps = append(steps, tstransforms.NewTypeEraserTransformer)
 		case "imports":
 			steps = append(steps, tstransforms.NewImportElisionTransformer)
 		case "enums":
 			steps = append(steps, tstransforms.NewRuntimeSyntaxTransformer)
+		case "legacy-decorators":
+			steps = append(steps, tstransforms.NewLegacyDecoratorsTransformer)
 		case "using":
 			steps = append(steps, estransforms.OnlyUsing)
 		case "decorators":
@@ -117,6 +122,8 @@ func readSteps(text string) (*core.CompilerOptions, []transformers.TransformerFa
 			options.Target = core.ScriptTargetES2022
 		case "define-fields":
 			options.UseDefineForClassFields = core.TSTrue
+		case "loose-nulls":
+			options.StrictNullChecks = core.TSFalse
 		case "set-fields":
 			options.UseDefineForClassFields = core.TSFalse
 		case "commonjs":

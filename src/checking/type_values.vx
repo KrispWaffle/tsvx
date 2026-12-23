@@ -1,0 +1,431 @@
+// What types are when the program runs, for `emitDecoratorMetadata`: the class itself, or the function
+// that JavaScript has for such values, as `String` for the type `string`.
+//
+// This works from the declarations of types alone. It knows what a type is made of, but not what a
+// generic type is with its arguments, or what an operation on types gives. Those count as objects.
+import core::marker;
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::aliases;
+import tsvx::checking::constants;
+import tsvx::checking::resolve_name;
+import tsvx::options::compiler_options;
+import tsvx::output::answers;
+import tsvx::syntax::kind;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+
+// The kinds of values that a type has. Each is one bit, and a type without values has none.
+const HAS_VOID : i32 = 1;
+const HAS_UNDEFINED : i32 = 2;
+const HAS_NULL : i32 = 4;
+const HAS_BOOLEAN : i32 = 8;
+const HAS_NUMBER : i32 = 16;
+const HAS_BIGINT : i32 = 32;
+const HAS_TEXT : i32 = 64;
+const HAS_SYMBOL : i32 = 128;
+const HAS_ARRAY : i32 = 256;
+const HAS_FUNCTION : i32 = 512;
+const HAS_OBJECT : i32 = 1024;
+/// `any` and `unknown`.
+const HAS_ANYTHING : i32 = 2048;
+/// The type is not in this file, or is an error.
+const IS_UNKNOWN : i32 = 4096;
+const HAS_ONLY_PLAIN_VALUES : i32 = 255;
+const HAS_NOTHING_VALUE : i32 = HAS_UNDEFINED + HAS_NULL;
+
+/// How many types can be inside of each other before the type counts as an error.
+const DEEPEST : i32 = 50;
+
+/// What the type with this name is, as code in `class` sees the name.
+pub fn value_of_type_name<S: Scoping + Linking + Evaluation>(
+  s: &mut S,
+  name: Node,
+  class: Node
+) -> TypeValue {
+  let mut is_type_only = false;
+  if s.tree().is(name, SyntaxKind::QualifiedName) {
+    let mut first = name;
+    while s.tree().is(first, SyntaxKind::QualifiedName) {
+      first = s.tree().left(first);
+    }
+    let root = find_entity_from(s, first, class, SYMBOL_VALUE, true);
+    is_type_only = is_only_declared_for_types(s, root);
+  }
+  let value = find_entity_from(s, name, class, SYMBOL_VALUE, true);
+  let type_symbol = find_entity_from(s, name, class, SYMBOL_TYPE, true);
+  is_type_only = is_type_only || is_for_types(s, value, SYMBOL_VALUE) || is_for_types(s, type_symbol, SYMBOL_TYPE);
+  let value_target = target_of(s, value);
+  let type_target = target_of(s, type_symbol);
+  if value_target.exists() && value_target == type_target && can_be_called_with_new(s, value_target) {
+    return if is_type_only { TypeValue::Function } else { TypeValue::Class };
+  }
+  let kinds = kinds_of_symbol(s, type_target, 0);
+  if kinds & IS_UNKNOWN != 0 {
+    return if is_type_only { TypeValue::Object } else { TypeValue::Unknown };
+  }
+  return value_of_kinds(kinds);
+}
+
+fn value_of_kinds(kinds: i32) -> TypeValue {
+  if kinds == 0 || kinds == HAS_NULL || kinds & (HAS_VOID | HAS_UNDEFINED) == kinds {
+    return TypeValue::Nothing;
+  }
+  if kinds == HAS_BOOLEAN {
+    return TypeValue::Boolean;
+  }
+  if kinds == HAS_NUMBER {
+    return TypeValue::Number;
+  }
+  if kinds == HAS_BIGINT {
+    return TypeValue::BigInt;
+  }
+  if kinds == HAS_TEXT {
+    return TypeValue::Text;
+  }
+  if kinds == HAS_SYMBOL {
+    return TypeValue::Symbol;
+  }
+  if kinds == HAS_ARRAY {
+    return TypeValue::Array;
+  }
+  return if kinds == HAS_FUNCTION { TypeValue::Function } else { TypeValue::Object };
+}
+
+/// Whether all declarations of the symbol are imports with `type`.
+fn is_only_declared_for_types<S: Scoping>(s: &S, symbol: Symbol) -> bool {
+  let mut has_one = false;
+  for declaration in s.symbols().declarations(symbol) {
+    if !is_alias_declaration(s.tree(), declaration) || !has_type_word(s.tree(), declaration) {
+      return false;
+    }
+    has_one = true;
+  }
+  return has_one;
+}
+
+fn is_for_types<S: Scoping + Linking>(s: &mut S, symbol: Symbol, meaning: i32) -> bool {
+  return is_only_alias(s.symbols(), symbol, meaning) && type_only_declaration(s, symbol).exists();
+}
+
+fn target_of<S: Scoping + Linking>(s: &mut S, symbol: Symbol) -> Symbol {
+  return if s.symbols().has_flag(symbol, SYMBOL_ALIAS) { follow_alias(s, symbol) } else { symbol };
+}
+
+/// Whether `new` makes something from the value of the symbol.
+fn can_be_called_with_new<S: Scoping + Linking>(s: &mut S, symbol: Symbol) -> bool {
+  if s.symbols().has_flag(symbol, SYMBOL_CLASS) {
+    return true;
+  }
+  let declaration = s.symbols().value_declaration(symbol);
+  if !s.tree().is(declaration, SyntaxKind::VariableDeclaration) {
+    return false;
+  }
+  let annotation = s.tree().type_node(declaration);
+  if !annotation.exists() {
+    return s.tree().is(s.tree().initializer(declaration), SyntaxKind::ClassExpression);
+  }
+  return has_signature(s, annotation, SyntaxKind::ConstructSignature, 0);
+}
+
+/// Whether a type has a call signature or a construct signature.
+fn has_signature<S: Scoping + Linking>(
+  s: &mut S,
+  annotation: Node,
+  wanted: SyntaxKind,
+  depth: i32
+) -> bool {
+  if depth > DEEPEST {
+    return false;
+  }
+  let kind = s.tree().kind(annotation);
+  if kind == SyntaxKind::ParenthesizedType {
+    return has_signature(s, s.tree().type_node(annotation), wanted, depth + 1);
+  }
+  if kind == SyntaxKind::ConstructorType || kind == SyntaxKind::FunctionType {
+    return (kind == SyntaxKind::ConstructorType) == (wanted == SyntaxKind::ConstructSignature);
+  }
+  if kind == SyntaxKind::TypeLiteral {
+    return has_member(s.tree(), annotation, wanted);
+  }
+  if kind == SyntaxKind::TypeQuery {
+    let found = find_entity(s, s.tree().expr_name(annotation), SYMBOL_VALUE, false);
+    let flag = if wanted == SyntaxKind::ConstructSignature {
+      SYMBOL_CLASS
+    } else {
+      SYMBOL_FUNCTION
+    };
+    return s.symbols().has_flag(found, flag);
+  }
+  if kind != SyntaxKind::TypeReference && kind != SyntaxKind::ExpressionWithTypeArguments {
+    return false;
+  }
+  let name = if kind == SyntaxKind::TypeReference {
+    s.tree().type_name(annotation)
+  } else {
+    s.tree().expression(annotation)
+  };
+  let symbol = find_entity(s, name, SYMBOL_TYPE, false);
+  return symbol_has_signature(s, symbol, wanted, depth + 1);
+}
+
+fn has_member(tree: &Tree, node: Node, wanted: SyntaxKind) -> bool {
+  for member in tree.items(tree.members(node)) {
+    if tree.is(member, wanted) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// The same for all declarations of an interface or of another name for a type.
+fn symbol_has_signature<S: Scoping + Linking>(
+  s: &mut S,
+  symbol: Symbol,
+  wanted: SyntaxKind,
+  depth: i32
+) -> bool {
+  let mut types = Vec<Node>::new();
+  for declaration in s.symbols().declarations(symbol) {
+    if s.tree().is(declaration, SyntaxKind::TypeAliasDeclaration) {
+      types.push(s.tree().type_node(declaration));
+    } else if s.tree().is(declaration, SyntaxKind::InterfaceDeclaration) {
+      if has_member(s.tree(), declaration, wanted) {
+        return true;
+      }
+      for clause in s.tree().items(s.tree().heritage_clauses(declaration)) {
+        for base in s.tree().items(s.tree().types(clause)) {
+          types.push(base);
+        }
+      }
+    }
+  }
+  for i in 0..types.len() {
+    if has_signature(s, types[i], wanted, depth) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// The kinds of values of the type that a symbol names.
+fn kinds_of_symbol<S: Scoping + Linking + Evaluation>(
+  s: &mut S,
+  symbol: Symbol,
+  depth: i32
+) -> i32 {
+  if !symbol.exists() || depth > DEEPEST {
+    return IS_UNKNOWN;
+  }
+  if s.symbols().has_flag(symbol, SYMBOL_CLASS | SYMBOL_INTERFACE) {
+    return if symbol_has_signature(s, symbol, SyntaxKind::CallSignature, depth) {
+      HAS_FUNCTION
+    } else {
+      HAS_OBJECT
+    };
+  }
+  if s.symbols().has_flag(symbol, SYMBOL_ENUM) {
+    return kinds_of_enum(s, symbol);
+  }
+  if s.symbols().has_flag(symbol, SYMBOL_ENUM_MEMBER) {
+    return kinds_of_member(s, s.symbols().value_declaration(symbol));
+  }
+  let declaration = s.symbols().first_declaration(symbol);
+  if s.symbols().has_flag(symbol, SYMBOL_TYPE_ALIAS) {
+    return kinds_of_type(s, s.tree().type_node(declaration), depth + 1);
+  }
+  if s.symbols().has_flag(symbol, SYMBOL_TYPE_PARAMETER) {
+    let limit = s.tree().constraint(declaration);
+    let kinds = if limit.exists() { kinds_of_type(s, limit, depth + 1) } else { HAS_OBJECT };
+    return if kinds != 0 && kinds & HAS_ONLY_PLAIN_VALUES == kinds { kinds } else { HAS_OBJECT };
+  }
+  return IS_UNKNOWN;
+}
+
+fn kinds_of_member<S: Scoping + Evaluation>(s: &mut S, member: Node) -> i32 {
+  return match value_of_member(s, member).value {
+    ConstantValue::Text(_) => {
+      HAS_TEXT
+    },
+    _ => {
+      HAS_NUMBER
+    }
+  };
+}
+
+fn kinds_of_enum<S: Scoping + Evaluation>(s: &mut S, symbol: Symbol) -> i32 {
+  let mut members = Vec<Node>::new();
+  for declaration in s.symbols().declarations(symbol) {
+    if s.tree().is(declaration, SyntaxKind::EnumDeclaration) {
+      for member in s.tree().items(s.tree().members(declaration)) {
+        members.push(member);
+      }
+    }
+  }
+  if members.is_empty() {
+    return HAS_NUMBER;
+  }
+  let mut kinds = 0;
+  for i in 0..members.len() {
+    kinds |= kinds_of_member(s, members[i]);
+  }
+  return kinds;
+}
+
+fn kinds_of_literal(tree: &Tree, literal: Node) -> i32 {
+  return match tree.kind(literal) {
+    SyntaxKind::NullKeyword => {
+      HAS_NULL
+    },
+    SyntaxKind::TrueKeyword => {
+      HAS_BOOLEAN
+    },
+    SyntaxKind::FalseKeyword => {
+      HAS_BOOLEAN
+    },
+    SyntaxKind::NumericLiteral => {
+      HAS_NUMBER
+    },
+    SyntaxKind::BigIntLiteral => {
+      HAS_BIGINT
+    },
+    SyntaxKind::PrefixUnaryExpression => {
+      kinds_of_literal(tree, tree.operand(literal))
+    },
+    _ => {
+      HAS_TEXT
+    }
+  };
+}
+
+/// The kinds of values of a type that is written in the source.
+fn kinds_of_type<S: Scoping + Linking + Evaluation>(
+  s: &mut S,
+  annotation: Node,
+  depth: i32
+) -> i32 {
+  if depth > DEEPEST {
+    return IS_UNKNOWN;
+  }
+  return match s.tree().kind(annotation) {
+    SyntaxKind::AnyKeyword => {
+      HAS_ANYTHING
+    },
+    SyntaxKind::UnknownKeyword => {
+      HAS_ANYTHING
+    },
+    SyntaxKind::VoidKeyword => {
+      HAS_VOID
+    },
+    SyntaxKind::UndefinedKeyword => {
+      HAS_UNDEFINED
+    },
+    SyntaxKind::NeverKeyword => {
+      0
+    },
+    SyntaxKind::BooleanKeyword => {
+      HAS_BOOLEAN
+    },
+    SyntaxKind::NumberKeyword => {
+      HAS_NUMBER
+    },
+    SyntaxKind::BigIntKeyword => {
+      HAS_BIGINT
+    },
+    SyntaxKind::StringKeyword => {
+      HAS_TEXT
+    },
+    SyntaxKind::TemplateLiteralType => {
+      HAS_TEXT
+    },
+    SyntaxKind::SymbolKeyword => {
+      HAS_SYMBOL
+    },
+    SyntaxKind::LiteralType => {
+      kinds_of_literal(s.tree(), s.tree().literal(annotation))
+    },
+    SyntaxKind::ArrayType => {
+      HAS_ARRAY
+    },
+    SyntaxKind::TupleType => {
+      HAS_ARRAY
+    },
+    SyntaxKind::ParenthesizedType => {
+      kinds_of_type(s, s.tree().type_node(annotation), depth + 1)
+    },
+    SyntaxKind::TypeOperator => {
+      if s.tree().token(annotation) == SyntaxKind::KeyOfKeyword {
+        HAS_OBJECT
+      } else {
+        // `readonly a[]` and `unique symbol`
+        kinds_of_type(s, s.tree().type_node(annotation), depth + 1)
+      }
+    },
+    SyntaxKind::UnionType => {
+      kinds_of_union(s, annotation, depth)
+    },
+    SyntaxKind::IntersectionType => {
+      kinds_of_intersection(s, annotation, depth)
+    },
+    SyntaxKind::TypeReference => {
+      let symbol = find_entity(s, s.tree().type_name(annotation), SYMBOL_TYPE, false);
+      kinds_of_symbol(s, symbol, depth + 1)
+    },
+    SyntaxKind::ImportType => {
+      IS_UNKNOWN
+    },
+    _ => {
+      if has_signature(s, annotation, SyntaxKind::CallSignature, depth) {
+        HAS_FUNCTION
+      } else {
+        HAS_OBJECT
+      }
+    }
+  };
+}
+
+fn kinds_of_union<S: Scoping + Linking + Evaluation>(s: &mut S, union: Node, depth: i32) -> i32 {
+  let types = s.tree().types(union);
+  let mut all = 0;
+  let mut count = 0;
+  for i in 0..s.tree().count(types) {
+    let kinds = kinds_of_type(s, s.tree().item(types, i), depth + 1);
+    all |= kinds;
+    if kinds != 0 {
+      count += 1;
+    }
+  }
+  if all & IS_UNKNOWN != 0 || all & HAS_ANYTHING != 0 || count < 2 {
+    return all;
+  }
+  if !s.options().has_strict_null_checks() {
+    let others = all - (all & HAS_NOTHING_VALUE);
+    all = if others == 0 { HAS_UNDEFINED } else { others };
+  }
+  // Several arrays, or several functions, have only in common that they are objects.
+  return if all & (HAS_ARRAY | HAS_FUNCTION) != 0 { HAS_OBJECT } else { all };
+}
+
+fn kinds_of_intersection<S: Scoping + Linking + Evaluation>(
+  s: &mut S,
+  node: Node,
+  depth: i32
+) -> i32 {
+  let types = s.tree().types(node);
+  let mut common = HAS_ONLY_PLAIN_VALUES;
+  let mut is_plain = false;
+  let mut all = 0;
+  for i in 0..s.tree().count(types) {
+    let kinds = kinds_of_type(s, s.tree().item(types, i), depth + 1);
+    all |= kinds;
+    if kinds & HAS_ONLY_PLAIN_VALUES == kinds {
+      common = common & kinds;
+      is_plain = true;
+    }
+  }
+  if all & IS_UNKNOWN != 0 {
+    return IS_UNKNOWN;
+  }
+  return if is_plain { common } else { HAS_OBJECT };
+}

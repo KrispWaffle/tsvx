@@ -29,6 +29,7 @@ import tsvx::options::compiler_options;
 import tsvx::output::for_await;
 import tsvx::output::new_decorators;
 import tsvx::output::object_rests;
+import tsvx::output::old_decorators;
 import tsvx::output::old_operators;
 import tsvx::output::optional_chain_code;
 import tsvx::output::print_modules;
@@ -36,6 +37,7 @@ import tsvx::output::printer;
 import tsvx::output::rewrite;
 import tsvx::output::runtime_syntax;
 import tsvx::output::tagged_templates;
+import tsvx::output::type_metadata;
 import tsvx::output::unused_imports;
 import tsvx::output::use_strict;
 import tsvx::output::using_code;
@@ -46,9 +48,11 @@ import tsvx::text::number;
 
 struct Steps {
   options: CompilerOptions,
+  adds_metadata: bool,
   erases_types: bool,
   removes_imports: bool,
   replaces_enums: bool,
+  replaces_old_decorators: bool,
   replaces_using: bool,
   replaces_decorators: bool,
   replaces_class_fields: bool,
@@ -89,6 +93,7 @@ fn read_steps(text: &String) -> Steps {
   let mut options = CompilerOptions::new();
   options.preserve_const_enums = has_step(text, String::from_literal("keep-const-enums"));
   options.experimental_decorators = has_step(text, String::from_literal("old-decorators"));
+  options.emit_decorator_metadata = has_step(text, String::from_literal("metadata"));
   options.verbatim_module_syntax = has_step(text, String::from_literal("keep-imports"));
   options.isolated_modules = has_step(text, String::from_literal("isolated"));
   options.import_helpers = has_step(text, String::from_literal("import-helpers"));
@@ -102,6 +107,9 @@ fn read_steps(text: &String) -> Steps {
   }
   if has_step(text, String::from_literal("define-fields")) {
     options.use_define_for_class_fields = Choice::On;
+  }
+  if has_step(text, String::from_literal("loose-nulls")) {
+    options.strict_null_checks = Choice::Off;
   }
   if has_step(text, String::from_literal("set-fields")) {
     options.use_define_for_class_fields = Choice::Off;
@@ -123,9 +131,11 @@ fn read_steps(text: &String) -> Steps {
   }
   return Steps {
     options: options,
+    adds_metadata: options.emit_decorator_metadata,
     erases_types: has_step(text, String::from_literal("types")),
     removes_imports: has_step(text, String::from_literal("imports")),
     replaces_enums: has_step(text, String::from_literal("enums")),
+    replaces_old_decorators: has_step(text, String::from_literal("legacy-decorators")),
     replaces_using: has_step(text, String::from_literal("using")),
     replaces_decorators: has_step(text, String::from_literal("decorators")),
     replaces_class_fields: has_step(text, String::from_literal("class-fields")),
@@ -152,6 +162,12 @@ fn transform(
 ) -> (Rewrite, Node) {
   let mut answers = first_answers;
   let mut state = (Rewrite::new(Draft::of_file(file)), file.root);
+  if steps.adds_metadata {
+    let (work, root) = state;
+    let (new_work, same_answers, new_root) = add_type_metadata(work, steps.options, answers, root);
+    answers = same_answers;
+    state = (new_work, new_root);
+  }
   if steps.erases_types {
     let (work, root) = state;
     state = erase_types(work, steps.options, root);
@@ -165,6 +181,12 @@ fn transform(
   if steps.replaces_enums {
     let (work, root) = state;
     let (new_work, same_answers, new_root) = replace_runtime_syntax(work, steps.options, answers, root);
+    answers = same_answers;
+    state = (new_work, new_root);
+  }
+  if steps.replaces_old_decorators {
+    let (work, root) = state;
+    let (new_work, same_answers, new_root) = replace_old_decorators(work, steps.options, answers, root);
     answers = same_answers;
     state = (new_work, new_root);
   }

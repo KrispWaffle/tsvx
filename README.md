@@ -8,7 +8,7 @@ TypeScript 7.1.2. Work in progress: it does not compile a program yet.
 | Scanner | Done. It gives the same tokens and errors as TypeScript on every test file |
 | Parser | Done for TypeScript, TSX and JSON, with the same trees and errors as TypeScript. JavaScript files still need the types in their JSDoc comments |
 | Binder | Done for the same files, with the same symbols, scopes, code flow and errors as TypeScript |
-| JavaScript output | The printer, the removal of types, the code for enums, namespaces and parameter properties, the CommonJS and ES module formats, and the removal of unused imports are done, with the same text and source maps as TypeScript. So is newer syntax for older versions of JavaScript, down to ES2015: `using`, `async`, `for await`, object rest and spread, `?.`, `??`, class fields, private names, static blocks, `accessor`, decorators and more. Next: `experimentalDecorators` and JSX |
+| JavaScript output | The printer, the removal of types, the code for enums, namespaces and parameter properties, the CommonJS and ES module formats, and the removal of unused imports are done, with the same text and source maps as TypeScript. So is newer syntax for older versions of JavaScript, down to ES2015: `using`, `async`, `for await`, object rest and spread, `?.`, `??`, class fields, private names, static blocks, `accessor`, decorators and more. `experimentalDecorators` and `emitDecoratorMetadata` are done too. Next: JSX |
 | Modules, options, declaration files, checker | Not started |
 
 ## Where the output is not the same
@@ -22,6 +22,10 @@ TypeScript 7.1.2 has a few bugs in its JavaScript output. For these the output h
 - A function with `{ ...rest }` in its parameters, or a loop with it, directly in the body of a
   `for (let { ...rest } of ..)`, for targets before ES2018. TypeScript loses the names of the inner one
 - `super.a` in the default value of a parameter of an `async` generator, for targets before ES2018
+- With `experimentalDecorators`, a decorated class that uses its own name, inside a method of a class
+  with decorators. TypeScript has one variable for all the classes that the method makes
+- With `experimentalDecorators`, a method with a computed name whose parameters have decorators, but not
+  the method itself. TypeScript uses a variable that it does not declare
 
 ## Folders
 

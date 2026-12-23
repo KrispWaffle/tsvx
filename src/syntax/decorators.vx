@@ -2,6 +2,8 @@
 //
 // The older decorators of TypeScript can be on parameters, and those of JavaScript on class
 // expressions. A decorator in another place is an error, and the output is without it.
+import std::vec;
+import tsvx::syntax::accessors;
 import tsvx::syntax::declarations;
 import tsvx::syntax::kind;
 import tsvx::syntax::modifier_flags;
@@ -15,12 +17,8 @@ pub fn has_class_decorator(tree: &Tree, class: Node, is_old: bool) -> bool {
 
 /// Whether a parameter of the constructor has a decorator, which only the older decorators can.
 pub fn has_constructor_decorator(tree: &Tree, class: Node) -> bool {
-  for member in tree.items(tree.members(class)) {
-    if tree.is(member, SyntaxKind::Constructor) && tree.body(member).exists() {
-      return has_parameter_decorator(tree, class, member);
-    }
-  }
-  return false;
+  let constructor = constructor_with_body(tree, class);
+  return constructor.exists() && has_parameter_decorator(tree, class, constructor);
 }
 
 /// Whether a member of the class, or a parameter of one, has a decorator.
@@ -33,7 +31,8 @@ pub fn has_member_decorator(tree: &Tree, class: Node, is_old: bool) -> bool {
   return false;
 }
 
-fn is_decorated_member(tree: &Tree, class: Node, member: Node, is_old: bool) -> bool {
+/// Whether the member itself has a decorator that does something.
+pub fn is_decorated_member(tree: &Tree, class: Node, member: Node, is_old: bool) -> bool {
   return has_modifier(tree, member, MODIFIER_DECORATOR) && can_decorate_member(tree, class, member, is_old);
 }
 
@@ -46,7 +45,7 @@ fn can_decorate_member(tree: &Tree, class: Node, member: Node, is_old: bool) -> 
   if kind == SyntaxKind::PropertyDeclaration {
     return is_in_place && (is_old || !has_modifier(tree, member, MODIFIER_ABSTRACT | MODIFIER_AMBIENT));
   }
-  return is_in_place && is_method_or_accessor(kind) && tree.body(member).exists();
+  return is_in_place && is_method_or_accessor(kind) && has_body(tree, member);
 }
 
 /// Whether a decorator on the node does something.
@@ -71,10 +70,11 @@ pub fn can_be_decorated(tree: &Tree, node: Node, is_old: bool) -> bool {
 fn can_decorate_parameters(tree: &Tree, class: Node, member: Node) -> bool {
   let kind = tree.kind(member);
   let can_have = kind == SyntaxKind::Constructor || kind == SyntaxKind::MethodDeclaration || kind == SyntaxKind::SetAccessor;
-  return can_have && tree.body(member).exists() && tree.is(class, SyntaxKind::ClassDeclaration);
+  return can_have && has_body(tree, member) && tree.is(class, SyntaxKind::ClassDeclaration);
 }
 
-fn has_parameter_decorator(tree: &Tree, class: Node, member: Node) -> bool {
+/// Whether a parameter of the member has a decorator that does something.
+pub fn has_parameter_decorator(tree: &Tree, class: Node, member: Node) -> bool {
   if !can_decorate_parameters(tree, class, member) {
     return false;
   }
@@ -84,4 +84,39 @@ fn has_parameter_decorator(tree: &Tree, class: Node, member: Node) -> bool {
     }
   }
   return false;
+}
+
+/// Whether a method, an accessor or a constructor is more than a declaration.
+pub fn has_body(tree: &Tree, member: Node) -> bool {
+  let body = tree.body(member);
+  // A body that the parser had to make up counts as none.
+  return body.exists() && !tree.is_missing(body);
+}
+
+/// The constructor of a class that has a body, or none.
+pub fn constructor_with_body(tree: &Tree, class: Node) -> Node {
+  for member in tree.items(tree.members(class)) {
+    if tree.is(member, SyntaxKind::Constructor) && has_body(tree, member) {
+      return member;
+    }
+  }
+  return Node::none();
+}
+
+/// The decorators of a node, in the order of the source.
+pub fn decorators_of(tree: &Tree, node: Node) -> Vec<Node> {
+  let mut found = Vec<Node>::new();
+  for modifier in tree.items(tree.modifiers(node)) {
+    if tree.is(modifier, SyntaxKind::Decorator) {
+      found.push(modifier);
+    }
+  }
+  return found;
+}
+
+/// Whether the accessor is the one of a getter and its setter that has the decorators of both. A second
+/// one cannot have more.
+pub fn has_accessor_decorator(tree: &Tree, both: &Accessors, accessor: Node) -> bool {
+  let is_first = both.first == accessor || !has_modifier(tree, both.first, MODIFIER_DECORATOR);
+  return is_first && has_modifier(tree, accessor, MODIFIER_DECORATOR);
 }

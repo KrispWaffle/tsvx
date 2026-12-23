@@ -1,0 +1,524 @@
+// Adds decorators that tell the types of what is decorated, for `emitDecoratorMetadata`.
+//
+// `@a b: string;` becomes `@a @__metadata("design:type", String) b: string;`. A type that is not a
+// class becomes the function that JavaScript has for its values. This runs before the types go away.
+import core::cmp;
+import core::marker;
+import std::string;
+import std::vec;
+import tsvx::checking::metadata_types;
+import tsvx::options::compiler_options;
+import tsvx::output::answers;
+import tsvx::output::declared_names;
+import tsvx::output::draft;
+import tsvx::output::facts;
+import tsvx::output::helpers;
+import tsvx::output::make;
+import tsvx::output::rewrite;
+import tsvx::output::visit;
+import tsvx::syntax::accessors;
+import tsvx::syntax::declarations;
+import tsvx::syntax::decorators;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::known_names;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::text::names;
+
+struct TypeMetadata {
+  work: Rewrite,
+  answers: Answers,
+  options: CompilerOptions,
+}
+
+/// Adds the types to the decorators of `file`, and gives the new file.
+pub fn add_type_metadata(
+  work: Rewrite,
+  options: CompilerOptions,
+  answers: Answers,
+  file: Node
+) -> (Rewrite, Answers, Node) {
+  if !options.experimental_decorators {
+    // The decorators of JavaScript have no metadata about types.
+    return (work, answers, file);
+  }
+  let mut m = TypeMetadata {
+    work: work,
+    answers: answers,
+    options: options
+  };
+  let changed = visit_node(&mut m, file);
+  return (m.work, m.answers, changed);
+}
+
+impl Transform for TypeMetadata {
+  fn visit(self: &mut TypeMetadata, node: Node) -> Node {
+    if !self.work.has(node, HAS_DECORATORS) {
+      return node;
+    }
+    let kind = self.work.draft.tree.kind(node);
+    let is_member = kind == SyntaxKind::PropertyDeclaration || is_method_or_accessor(kind);
+    if kind == SyntaxKind::ClassDeclaration && self.is_decorated_class(node) {
+      let added = self.metadata_of_class(node);
+      return self.visit_with(node, &added);
+    }
+    if is_member && self.is_decorated_member(node) {
+      let added = self.metadata_of_member(node);
+      return self.visit_with(node, &added);
+    }
+    return visit_children(self, node);
+  }
+}
+
+impl TypeMetadata {
+  fn is_decorated_class(self: &TypeMetadata, node: Node) -> bool {
+    let tree = self.work.tree();
+    return has_class_decorator(tree, node, true) || has_constructor_decorator(tree, node);
+  }
+
+  fn is_decorated_member(self: &TypeMetadata, node: Node) -> bool {
+    let tree = self.work.tree();
+    let class = tree.parent(node);
+    if is_accessor(tree.kind(node)) && is_class(tree.kind(class)) && !has_accessor_decorator(tree, &accessors_of(tree, class, node), node) {
+      return false;
+    }
+    return is_decorated_member(tree, class, node, true) || has_parameter_decorator(tree, class, node);
+  }
+
+  /// `@__metadata("design:type", value)`
+  fn new_decorator(self: &mut TypeMetadata, key: String, value: Node) -> Node {
+    let name = new_string_of(&mut self.work.draft, key);
+    let call = self.work.new_helper_call(Helper::Metadata, &two(name, value));
+    return new_around(&mut self.work.draft, SyntaxKind::Decorator, call);
+  }
+
+  fn metadata_of_class(self: &mut TypeMetadata, class: Node) -> Vec<Node> {
+    let constructor = constructor_with_body(self.work.tree(), class);
+    if !constructor.exists() {
+      return Vec<Node>::new();
+    }
+    let types = self.new_parameter_types(self.work.draft.tree.parameters(constructor));
+    return one(self.new_decorator(String::from_literal("design:paramtypes"), types));
+  }
+
+  fn metadata_of_member(self: &mut TypeMetadata, member: Node) -> Vec<Node> {
+    let kind = self.work.draft.tree.kind(member);
+    if kind == SyntaxKind::PropertyDeclaration {
+      let value = self.new_type_value(self.work.draft.tree.type_node(member));
+      return one(self.new_decorator(String::from_literal("design:type"), value));
+    }
+    let mut parameters = self.work.draft.tree.parameters(member);
+    let mut value = Node::none();
+    if is_accessor(kind) {
+      let tree = self.work.tree();
+      let both = accessors_of(tree, tree.parent(member), member);
+      if both.setter.exists() {
+        parameters = tree.parameters(both.setter);
+      }
+      value = self.new_type_value(type_of_accessors(self.work.tree(), both));
+    } else {
+      value = new_identifier_of(&mut self.work.draft, String::from_literal("Function"));
+    }
+    let mut added = one(self.new_decorator(String::from_literal("design:type"), value));
+    let types = if has_body(self.work.tree(), member) {
+      self.new_parameter_types(parameters)
+    } else {
+      new_array(&mut self.work.draft, &Vec<Node>::new())
+    };
+    added.push(self.new_decorator(String::from_literal("design:paramtypes"), types));
+    if kind == SyntaxKind::MethodDeclaration {
+      let result = self.new_result_type(member);
+      added.push(self.new_decorator(String::from_literal("design:returntype"), result));
+    }
+    return added;
+  }
+
+  fn new_result_type(self: &mut TypeMetadata, method: Node) -> Node {
+    let annotation = self.work.draft.tree.type_node(method);
+    if annotation.exists() {
+      return self.new_type_value(annotation);
+    }
+    if is_async_function(self.work.tree(), method) {
+      return new_identifier_of(&mut self.work.draft, String::from_literal("Promise"));
+    }
+    return new_void_zero(&mut self.work.draft);
+  }
+
+  /// `[String, Number]`
+  fn new_parameter_types(self: &mut TypeMetadata, parameters: NodeList) -> Node {
+    let mut values = Vec<Node>::new();
+    for i in 0..self.work.draft.tree.count(parameters) {
+      let parameter = self.work.draft.tree.item(parameters, i);
+      if i > 0 || !is_this_parameter(self.work.tree(), parameter) {
+        values.push(self.new_type_value(type_of_parameter(self.work.tree(), parameter)));
+      }
+    }
+    return new_array(&mut self.work.draft, &values);
+  }
+
+  /// Visits a declaration with more decorators. They go after those that are there, and before the
+  /// other modifiers, but `export` and `default` stay at the start.
+  fn visit_with(self: &mut TypeMetadata, node: Node, added: &Vec<Node>) -> Node {
+    if added.is_empty() {
+      return visit_children(self, node);
+    }
+    let old = self.work.draft.tree.modifiers(node);
+    let mut first = Vec<Node>::new();
+    let mut rest = Vec<Node>::new();
+    let mut decorators = Vec<Node>::new();
+    let tree = self.work.tree();
+    let can_start = tree.is(node, SyntaxKind::ClassDeclaration);
+    for modifier in tree.items(old) {
+      let kind = tree.kind(modifier);
+      if kind == SyntaxKind::Decorator {
+        decorators.push(modifier);
+      } else if can_start && decorators.is_empty() && rest.is_empty() && (kind == SyntaxKind::ExportKeyword || kind == SyntaxKind::DefaultKeyword) {
+        first.push(modifier);
+      } else {
+        rest.push(modifier);
+      }
+    }
+    push_nodes(&mut first, &decorators, 0, decorators.len());
+    push_nodes(&mut first, added, 0, added.len());
+    push_nodes(&mut first, &rest, 0, rest.len());
+    let d = &mut self.work.draft;
+    let list = if old.exists() { d.add_list_at(&first, old) } else { d.add_list(&first) };
+    let mut change = Change::of(node);
+    change.set_list(d, Field::Modifiers, list);
+    return visit_children(self, change.result());
+  }
+
+  fn new_word(self: &mut TypeMetadata, word: String) -> Node {
+    return new_identifier_of(&mut self.work.draft, word);
+  }
+
+  fn new_object_word(self: &mut TypeMetadata) -> Node {
+    return self.new_word(String::from_literal("Object"));
+  }
+
+  /// `typeof BigInt === "function" ? BigInt : Object`, or only `BigInt` when it is sure to be there.
+  fn new_bigint_value(self: &mut TypeMetadata) -> Node {
+    let word = self.new_word(String::from_literal("BigInt"));
+    if self.options.target >= TARGET_ES2020 {
+      return word;
+    }
+    let tested = self.new_word(String::from_literal("BigInt"));
+    let object = self.new_object_word();
+    let is_there = new_is_of_type(&mut self.work.draft, tested, String::from_literal("function"));
+    return new_conditional(&mut self.work.draft, is_there, word, object);
+  }
+
+  /// What a type is when the program runs. A declaration without a type can have anything.
+  fn new_type_value(self: &mut TypeMetadata, annotation: Node) -> Node {
+    return self.new_value(annotation, false);
+  }
+
+  fn new_value(self: &mut TypeMetadata, annotation: Node, is_in_conditional: bool) -> Node {
+    let kind = self.work.draft.tree.kind(annotation);
+    let word = match kind {
+      SyntaxKind::VoidKeyword => {
+        return new_void_zero(&mut self.work.draft);
+      },
+      SyntaxKind::UndefinedKeyword => {
+        return new_void_zero(&mut self.work.draft);
+      },
+      SyntaxKind::NeverKeyword => {
+        return new_void_zero(&mut self.work.draft);
+      },
+      SyntaxKind::TypePredicate => {
+        if self.work.draft.tree.asserts_modifier(annotation).exists() {
+          return new_void_zero(&mut self.work.draft);
+        }
+        String::from_literal("Boolean")
+      },
+      SyntaxKind::BigIntKeyword => {
+        return self.new_bigint_value();
+      },
+      SyntaxKind::LiteralType => {
+        return self.new_literal_value(self.work.draft.tree.literal(annotation));
+      },
+      SyntaxKind::TypeReference => {
+        return self.new_reference_value(self.work.draft.tree.type_name(annotation), is_in_conditional);
+      },
+      SyntaxKind::IntersectionType => {
+        let parts = nodes_of(self.work.tree(), self.work.draft.tree.types(annotation));
+        return self.new_common_value(&parts, true, is_in_conditional);
+      },
+      SyntaxKind::UnionType => {
+        let parts = nodes_of(self.work.tree(), self.work.draft.tree.types(annotation));
+        return self.new_common_value(&parts, false, is_in_conditional);
+      },
+      SyntaxKind::ConditionalType => {
+        let tree = self.work.tree();
+        let parts = two(tree.true_type(annotation), tree.false_type(annotation));
+        return self.new_common_value(&parts, false, true);
+      },
+      SyntaxKind::TypeOperator => {
+        if self.work.draft.tree.token(annotation) == SyntaxKind::ReadonlyKeyword {
+          return self.new_value(self.work.draft.tree.type_node(annotation), is_in_conditional);
+        }
+        String::from_literal("Object")
+      },
+      _ => {
+        if holds_one_type(kind) {
+          return self.new_value(self.work.draft.tree.type_node(annotation), is_in_conditional);
+        }
+        plain_word(kind)
+      }
+    };
+    return self.new_word(word);
+  }
+
+  fn new_literal_value(self: &mut TypeMetadata, literal: Node) -> Node {
+    let word = match self.work.draft.tree.kind(literal) {
+      SyntaxKind::NullKeyword => {
+        return new_void_zero(&mut self.work.draft);
+      },
+      SyntaxKind::BigIntLiteral => {
+        return self.new_bigint_value();
+      },
+      SyntaxKind::PrefixUnaryExpression => {
+        return self.new_literal_value(self.work.draft.tree.operand(literal));
+      },
+      SyntaxKind::NumericLiteral => {
+        String::from_literal("Number")
+      },
+      SyntaxKind::TrueKeyword => {
+        String::from_literal("Boolean")
+      },
+      SyntaxKind::FalseKeyword => {
+        String::from_literal("Boolean")
+      },
+      _ => {
+        String::from_literal("String")
+      }
+    };
+    return self.new_word(word);
+  }
+
+  /// What several types have in common: the same value for all, or `Object`.
+  fn new_common_value(
+    self: &mut TypeMetadata,
+    parts: &Vec<Node>,
+    is_intersection: bool,
+    is_in_conditional: bool
+  ) -> Node {
+    let mut common = Node::none();
+    for i in 0..parts.len() {
+      let part = without_parentheses(self.work.tree(), parts[i]);
+      let kind = self.work.draft.tree.kind(part);
+      if kind == SyntaxKind::NeverKeyword {
+        if is_intersection {
+          return new_void_zero(&mut self.work.draft);
+        }
+        continue;
+      }
+      if kind == SyntaxKind::UnknownKeyword && is_intersection {
+        continue;
+      }
+      if kind == SyntaxKind::UnknownKeyword || kind == SyntaxKind::AnyKeyword {
+        return self.new_object_word();
+      }
+      if !self.options.has_strict_null_checks() && is_nothing_type(self.work.tree(), part) {
+        continue;
+      }
+      let value = self.new_value(part, is_in_conditional);
+      if is_object_word(&self.work.draft, value) {
+        return value;
+      }
+      if common.exists() && !is_same_value(&self.work.draft, common, value) {
+        return self.new_object_word();
+      }
+      if !common.exists() {
+        common = value;
+      }
+    }
+    return if common.exists() { common } else { new_void_zero(&mut self.work.draft) };
+  }
+
+  fn new_reference_value(self: &mut TypeMetadata, name: Node, is_in_conditional: bool) -> Node {
+    let word = match self.answers.type_value(name) {
+      TypeValue::Unknown => {
+        if !is_in_conditional {
+          return self.new_guess(name);
+        }
+        String::from_literal("Object")
+      },
+      TypeValue::Class => {
+        return new_name_as_value(&mut self.work.draft, name);
+      },
+      TypeValue::Nothing => {
+        return new_void_zero(&mut self.work.draft);
+      },
+      TypeValue::BigInt => {
+        return self.new_bigint_value();
+      },
+      TypeValue::Boolean => {
+        String::from_literal("Boolean")
+      },
+      TypeValue::Number => {
+        String::from_literal("Number")
+      },
+      TypeValue::Text => {
+        String::from_literal("String")
+      },
+      TypeValue::Symbol => {
+        String::from_literal("Symbol")
+      },
+      TypeValue::Array => {
+        String::from_literal("Array")
+      },
+      TypeValue::Function => {
+        String::from_literal("Function")
+      },
+      TypeValue::Object => {
+        String::from_literal("Object")
+      }
+    };
+    return self.new_word(word);
+  }
+
+  /// `typeof (_a = typeof A !== "undefined" && A) === "function" ? _a : Object`, for a name that can be
+  /// a class or only a type.
+  fn new_guess(self: &mut TypeMetadata, name: Node) -> Node {
+    let checked = self.new_checked_value(name);
+    let variable = self.work.declare_short_name();
+    let object = self.new_object_word();
+    let d = &mut self.work.draft;
+    let value = new_binary(d, checked.condition, SyntaxKind::AmpersandAmpersandToken, checked.value);
+    let assignment = new_assignment(d, variable, value);
+    let is_class = new_is_of_type(d, assignment, String::from_literal("function"));
+    return new_conditional(d, is_class, variable, object);
+  }
+
+  /// The value of a name that may not exist, and what has to be true for that.
+  fn new_checked_value(self: &mut TypeMetadata, name: Node) -> CheckedValue {
+    let tree = self.work.tree();
+    let left = if tree.is(name, SyntaxKind::QualifiedName) { tree.left(name) } else { name };
+    if !tree.is(left, SyntaxKind::QualifiedName) {
+      // `typeof A !== "undefined"` for `A` and for `A.B`
+      let d = &mut self.work.draft;
+      let first = new_name_as_value(d, left);
+      let value = if left == name { first } else { new_name_as_value(d, name) };
+      let kind = new_around(d, SyntaxKind::TypeOfExpression, first);
+      let nothing = new_string_of(d, String::from_literal("undefined"));
+      return CheckedValue {
+        condition: new_binary(d, kind, SyntaxKind::ExclamationEqualsEqualsToken, nothing),
+        value: value
+      };
+    }
+    // `typeof A !== "undefined" && (_a = A.B) !== void 0` for `A.B.C`
+    let before = self.new_checked_value(left);
+    let variable = self.work.declare_short_name();
+    let d = &mut self.work.draft;
+    let assignment = new_assignment(d, variable, before.value);
+    let nothing = new_void_zero(d);
+    let is_there = new_binary(d, assignment, SyntaxKind::ExclamationEqualsEqualsToken, nothing);
+    return CheckedValue {
+      condition: new_binary(d, before.condition, SyntaxKind::AmpersandAmpersandToken, is_there),
+      value: new_access(d, variable, d.tree.right(name))
+    };
+  }
+}
+
+struct CheckedValue {
+  condition: Node,
+  value: Node,
+}
+
+impl Copy for CheckedValue {}
+
+/// Whether the node is another type with something around it that does not matter here.
+fn holds_one_type(kind: SyntaxKind) -> bool {
+  let is_from_comment = kind == SyntaxKind::JSDocNullableType || kind == SyntaxKind::JSDocNonNullableType || kind == SyntaxKind::JSDocOptionalType;
+  return kind == SyntaxKind::ParenthesizedType || is_from_comment;
+}
+
+fn without_parentheses(tree: &Tree, annotation: Node) -> Node {
+  let mut inner = annotation;
+  while tree.is(inner, SyntaxKind::ParenthesizedType) {
+    inner = tree.type_node(inner);
+  }
+  return inner;
+}
+
+/// The function for a type that has no other types in it which matter.
+fn plain_word(kind: SyntaxKind) -> String {
+  return match kind {
+    SyntaxKind::FunctionType => {
+      String::from_literal("Function")
+    },
+    SyntaxKind::ConstructorType => {
+      String::from_literal("Function")
+    },
+    SyntaxKind::ArrayType => {
+      String::from_literal("Array")
+    },
+    SyntaxKind::TupleType => {
+      String::from_literal("Array")
+    },
+    SyntaxKind::BooleanKeyword => {
+      String::from_literal("Boolean")
+    },
+    SyntaxKind::StringKeyword => {
+      String::from_literal("String")
+    },
+    SyntaxKind::TemplateLiteralType => {
+      String::from_literal("String")
+    },
+    SyntaxKind::NumberKeyword => {
+      String::from_literal("Number")
+    },
+    SyntaxKind::SymbolKeyword => {
+      String::from_literal("Symbol")
+    },
+    _ => {
+      String::from_literal("Object")
+    }
+  };
+}
+
+/// The name of a type as an expression.
+fn new_name_as_value(d: &mut Draft, name: Node) -> Node {
+  if !d.tree.is(name, SyntaxKind::QualifiedName) {
+    return copy_in_place(d, name);
+  }
+  let object = new_name_as_value(d, d.tree.left(name));
+  return new_access(d, object, d.tree.right(name));
+}
+
+fn is_object_word(d: &Draft, value: Node) -> bool {
+  let is_word = d.tree.is(value, SyntaxKind::Identifier) && !d.has_made_up_name(value);
+  return is_word && d.tree.text(value).is(NAME_OBJECT_CLASS);
+}
+
+/// Whether two values are the same code. The variables in them can be different ones.
+fn is_same_value(d: &Draft, a: Node, b: Node) -> bool {
+  if d.tree.kind(a) != d.tree.kind(b) || d.has_made_up_name(a) != d.has_made_up_name(b) || d.tree.token(a) != d.tree.token(b) {
+    return false;
+  }
+  if !d.has_made_up_name(a) && d.tree.text(a) != d.tree.text(b) {
+    return false;
+  }
+  let first = parts_of(&d.tree, a);
+  let second = parts_of(&d.tree, b);
+  if first.len() != second.len() {
+    return false;
+  }
+  for i in 0..first.len() {
+    if !is_same_value(d, first[i], second[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn parts_of(tree: &Tree, node: Node) -> Vec<Node> {
+  let mut parts = Vec<Node>::new();
+  for part in tree.children(node) {
+    parts.push(part);
+  }
+  return parts;
+}

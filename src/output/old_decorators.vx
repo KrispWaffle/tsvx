@@ -1,0 +1,633 @@
+// Changes decorators into calls of `__decorate`, for `experimentalDecorators`.
+//
+// `@a class B { @c d() {} }` becomes `let B = class B { d() {} };` and then the calls: first those for
+// the members, and at last `B = __decorate([a], B);`. A decorator can give another class than the one
+// it gets. So code in the class cannot use the name `B`, which there is always the class from the
+// source. It uses a variable that has the same value as the `B` outside.
+//
+// `type_metadata.vx` runs before this, and adds the decorators for `emitDecoratorMetadata`.
+import core::cmp;
+import core::marker;
+import core::option;
+import std::string;
+import std::vec;
+import tsvx::options::compiler_options;
+import tsvx::output::answers;
+import tsvx::output::class_members;
+import tsvx::output::classes;
+import tsvx::output::declared_names;
+import tsvx::output::decorated_classes;
+import tsvx::output::draft;
+import tsvx::output::es_module;
+import tsvx::output::facts;
+import tsvx::output::helpers;
+import tsvx::output::make;
+import tsvx::output::patterns;
+import tsvx::output::precedence;
+import tsvx::output::print_flags;
+import tsvx::output::rewrite;
+import tsvx::output::visit;
+import tsvx::syntax::accessors;
+import tsvx::syntax::declarations;
+import tsvx::syntax::decorators;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::known_names;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::tree;
+import tsvx::text::names;
+
+/// How a name is written that is not the class itself, but code that the compiler added about it.
+const ADDED_NAME : i32 = NO_COMMENTS + NOT_IN_MAP;
+
+/// A class with decorators whose code uses its name.
+struct RenamedClass {
+  // The class in the source.
+  declaration: Node,
+  // The variable that the code uses for it.
+  variable: Node,
+}
+
+impl Copy for RenamedClass {}
+
+struct OldDecorators {
+  work: Rewrite,
+  answers: Answers,
+  options: CompilerOptions,
+  // The class whose members are being visited.
+  class: Node,
+  // The classes around the current place whose name in their own code is a variable.
+  renamed: Vec<RenamedClass>,
+}
+
+/// Replaces the decorators of `file`, and gives the new file.
+pub fn replace_old_decorators(
+  work: Rewrite,
+  options: CompilerOptions,
+  answers: Answers,
+  file: Node
+) -> (Rewrite, Answers, Node) {
+  let mut t = OldDecorators {
+    work: work,
+    answers: answers,
+    options: options,
+    class: Node::none(),
+    renamed: Vec<RenamedClass>::new()
+  };
+  let replaced = visit_node(&mut t, file);
+  return (t.work, t.answers, replaced);
+}
+
+impl Transform for OldDecorators {
+  fn visit(self: &mut OldDecorators, node: Node) -> Node {
+    if self.renamed.is_empty() && !self.work.has(node, HAS_DECORATORS) {
+      return node;
+    }
+    return match self.work.draft.tree.kind(node) {
+      SyntaxKind::Identifier => {
+        self.replace_name(node)
+      },
+      SyntaxKind::PropertyAccessExpression => {
+        self.replace_access(node)
+      },
+      SyntaxKind::Decorator => {
+        Node::none()
+      },
+      SyntaxKind::ClassDeclaration => {
+        self.replace_class(node)
+      },
+      SyntaxKind::ClassExpression => {
+        // These decorators are not for class expressions.
+        self.visit_class(node)
+      },
+      SyntaxKind::MethodDeclaration => {
+        self.replace_member(node)
+      },
+      SyntaxKind::GetAccessor => {
+        self.replace_member(node)
+      },
+      SyntaxKind::SetAccessor => {
+        self.replace_member(node)
+      },
+      SyntaxKind::PropertyDeclaration => {
+        self.replace_member(node)
+      },
+      SyntaxKind::Parameter => {
+        self.replace_parameter(node)
+      },
+      _ => {
+        visit_children(self, node)
+      }
+    };
+  }
+}
+
+/// The decorators of something that is decorated by one call.
+struct Decorators {
+  own: Vec<Node>,
+  // Those of the parameters, and the number of the parameter of each.
+  of_parameters: Vec<Node>,
+  numbers: Vec<i32>,
+}
+
+impl Decorators {
+  fn none() -> Decorators {
+    return Decorators {
+      own: Vec<Node>::new(),
+      of_parameters: Vec<Node>::new(),
+      numbers: Vec<i32>::new()
+    };
+  }
+
+  /// Those of `node`, with those of the parameters of `function`. That can be none.
+  fn of(tree: &Tree, node: Node, function: Node) -> Decorators {
+    let mut found = Decorators::none();
+    found.own = decorators_of(tree, node);
+    let mut number = 0;
+    for parameter in tree.items(tree.parameters(function)) {
+      if number == 0 && is_this_parameter(tree, parameter) {
+        continue;
+      }
+      let decorators = decorators_of(tree, parameter);
+      for i in 0..decorators.len() {
+        found.of_parameters.push(decorators[i]);
+        found.numbers.push(number);
+      }
+      number += 1;
+    }
+    return found;
+  }
+
+  /// Those for the class itself.
+  fn of_class(tree: &Tree, class: Node) -> Decorators {
+    return Decorators::of(tree, class, constructor_with_body(tree, class));
+  }
+
+  /// Those for a member. A getter and its setter have one call, for the first one with decorators.
+  fn of_member(tree: &Tree, class: Node, member: Node) -> Decorators {
+    let kind = tree.kind(member);
+    if kind == SyntaxKind::PropertyDeclaration {
+      return Decorators::of(tree, member, Node::none());
+    }
+    if !has_body(tree, member) {
+      return Decorators::none();
+    }
+    if kind == SyntaxKind::MethodDeclaration {
+      return Decorators::of(tree, member, member);
+    }
+    if kind != SyntaxKind::GetAccessor && kind != SyntaxKind::SetAccessor {
+      return Decorators::none();
+    }
+    let both = accessors_of(tree, class, member);
+    if !has_accessor_decorator(tree, &both, member) {
+      return Decorators::none();
+    }
+    return Decorators::of(tree, member, both.setter);
+  }
+}
+
+/// Whether the decorator is a call of `__metadata` that the compiler added.
+fn is_metadata(d: &Draft, decorator: Node) -> bool {
+  let call = d.tree.expression(decorator);
+  return d.tree.is(call, SyntaxKind::CallExpression) && is_helper_name(d, d.tree.expression(call), Helper::Metadata);
+}
+
+/// Whether code runs to get the name of a member, so that its value has to be kept.
+fn has_kept_name(tree: &Tree, name: Node) -> bool {
+  if !tree.is(name, SyntaxKind::ComputedPropertyName) {
+    return false;
+  }
+  let key = skip_partly_printed(tree, tree.expression(name));
+  return tree.is(key, SyntaxKind::Identifier) || !can_be_repeated(tree, key);
+}
+
+impl OldDecorators {
+  /// Whether the name stands for the class with this declaration.
+  fn names_class(self: &OldDecorators, name: Node, declaration: Node) -> bool {
+    return self.answers.source(self.work.draft.first_original(name)).declaration == declaration;
+  }
+
+  fn replace_name(self: &mut OldDecorators, name: Node) -> Node {
+    for i in 0..self.renamed.len() {
+      if self.names_class(name, self.renamed[i].declaration) {
+        return self.renamed[i].variable;
+      }
+    }
+    return name;
+  }
+
+  /// The name after the `.` is never the name of a class.
+  fn replace_access(self: &mut OldDecorators, node: Node) -> Node {
+    let mut change = Change::of(node);
+    visit_field(self, &mut change, Field::Expression);
+    return change.result();
+  }
+
+  fn replace_parameter(self: &mut OldDecorators, node: Node) -> Node {
+    let mut change = Change::of(node);
+    let modifiers = self.work.modifiers_without(node, MODIFIER_ALL);
+    change.set_list(&mut self.work.draft, Field::Modifiers, modifiers);
+    visit_field(self, &mut change, Field::Name);
+    visit_field(self, &mut change, Field::Initializer);
+    let changed = change.result();
+    if changed == node {
+      return node;
+    }
+    let d = &mut self.work.draft;
+    let place = d.place_after_modifiers(node);
+    d.set_comment_place(changed, d.place(node));
+    d.set_map_place(changed, place);
+    d.tree.set_range(changed, place.start, place.end);
+    d.set_print_flags(d.tree.name(changed), NO_END_IN_MAP);
+    return changed;
+  }
+
+  /// Whether a call of `__decorate` has the name of the member.
+  fn is_name_used_again(self: &OldDecorators, member: Node) -> bool {
+    let tree = self.work.tree();
+    let is_method = tree.is(member, SyntaxKind::MethodDeclaration);
+    return has_modifier(tree, member, MODIFIER_DECORATOR) || is_method && has_parameter_decorator(tree, self.class, member);
+  }
+
+  /// The name of a member. When code runs to get it, a variable keeps the value for the decorators.
+  fn replace_member_name(self: &mut OldDecorators, member: Node) -> Node {
+    let name = self.work.draft.tree.name(member);
+    if !self.is_name_used_again(member) || !self.work.draft.tree.is(name, SyntaxKind::ComputedPropertyName) {
+      return visit_node(self, name);
+    }
+    let value = visit_node(self, self.work.draft.tree.expression(name));
+    let mut change = Change::of(name);
+    if !has_kept_name(self.work.tree(), name) {
+      change.set(&mut self.work.draft, Field::Expression, value);
+      return change.result();
+    }
+    let variable = new_name_of(&mut self.work.draft, name);
+    self.work.declare(variable);
+    let assignment = new_assignment(&mut self.work.draft, variable, value);
+    change.set(&mut self.work.draft, Field::Expression, assignment);
+    return change.result();
+  }
+
+  /// A method, accessor or field of a class or of an object.
+  fn replace_member(self: &mut OldDecorators, node: Node) -> Node {
+    let tree = self.work.tree();
+    let has_no_code = tree.has_flag(node, NODE_AMBIENT) || has_modifier(tree, node, MODIFIER_AMBIENT | MODIFIER_ABSTRACT);
+    if tree.is(node, SyntaxKind::PropertyDeclaration) && has_no_code {
+      // A field that is only declared was kept for its decorators.
+      return Node::none();
+    }
+    let mut change = Change::of(node);
+    let modifiers = self.work.modifiers_without(node, MODIFIER_DECORATOR);
+    change.set_list(&mut self.work.draft, Field::Modifiers, modifiers);
+    let name = self.replace_member_name(node);
+    change.set(&mut self.work.draft, Field::Name, name);
+    if self.work.draft.tree.is(node, SyntaxKind::PropertyDeclaration) {
+      visit_field(self, &mut change, Field::Initializer);
+    } else {
+      let parameters = visit_parameters(self, self.work.draft.tree.parameters(node));
+      change.set_list(&mut self.work.draft, Field::Parameters, parameters);
+      let body = visit_function_body(self, self.work.draft.tree.body(node));
+      change.set(&mut self.work.draft, Field::Body, body);
+    }
+    let changed = change.result();
+    if changed != node {
+      let d = &mut self.work.draft;
+      d.set_comment_place(changed, d.place(node));
+      d.set_map_place(changed, d.place_after_modifiers(node));
+    }
+    return changed;
+  }
+
+  fn visit_members(self: &mut OldDecorators, class: Node) -> NodeList {
+    let around = self.class;
+    self.class = class;
+    let members = visit_list(self, self.work.draft.tree.members(class));
+    self.class = around;
+    return members;
+  }
+
+  /// A class that is not decorated itself. Its own name stays as it is.
+  fn visit_class(self: &mut OldDecorators, node: Node) -> Node {
+    let mut change = Change::of(node);
+    let modifiers = self.work.modifiers_without(node, MODIFIER_DECORATOR);
+    change.set_list(&mut self.work.draft, Field::Modifiers, modifiers);
+    visit_field(self, &mut change, Field::HeritageClauses);
+    let members = self.visit_members(node);
+    change.set_list(&mut self.work.draft, Field::Members, members);
+    return change.result();
+  }
+
+  fn replace_class(self: &mut OldDecorators, node: Node) -> Node {
+    if has_class_decorator(self.work.tree(), node, true) || has_constructor_decorator(self.work.tree(), node) {
+      return self.replace_decorated_class(node);
+    }
+    let class = self.visit_class(node);
+    let calls = self.new_member_calls(node);
+    if calls.is_empty() {
+      return class;
+    }
+    let is_inside = self.uses_private_names(node);
+    let mut members = self.work.draft.tree.members(class);
+    if is_inside {
+      members = self.with_calls_inside(members, &calls);
+    }
+    let d = &mut self.work.draft;
+    let mut change = Change::of(node);
+    change.set_list(d, Field::Modifiers, d.tree.modifiers(class));
+    change.set_list(d, Field::HeritageClauses, d.tree.heritage_clauses(class));
+    change.set_list(d, Field::Members, members);
+    if is_inside {
+      return change.result();
+    }
+    if !d.tree.name(node).exists() {
+      let name = new_name_of(d, node);
+      change.set(d, Field::Name, name);
+    }
+    let mut nodes = one(change.result());
+    push_nodes(&mut nodes, &calls, 0, calls.len());
+    return new_group(d, &nodes);
+  }
+
+  /// Whether a decorator of a member uses a private name, which only code in the class can.
+  fn uses_private_names(self: &mut OldDecorators, class: Node) -> bool {
+    let members = nodes_of(self.work.tree(), self.work.draft.tree.members(class));
+    for i in 0..members.len() {
+      let found = Decorators::of_member(self.work.tree(), class, members[i]);
+      for j in 0..found.own.len() {
+        if self.work.has(found.own[j], HAS_PRIVATE_ACCESS) {
+          return true;
+        }
+      }
+      for j in 0..found.of_parameters.len() {
+        if self.work.has(found.of_parameters[j], HAS_PRIVATE_ACCESS) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  fn with_calls_inside(self: &mut OldDecorators, members: NodeList, calls: &Vec<Node>) -> NodeList {
+    let mut all = nodes_of(self.work.tree(), members);
+    all.push(new_static_block_of(&mut self.work.draft, calls));
+    return self.work.draft.add_list(&all);
+  }
+
+  /// The values for a call of `__decorate`, those from types at the end.
+  fn new_values(self: &mut OldDecorators, found: &Decorators) -> Vec<Node> {
+    let mut values = Vec<Node>::new();
+    for i in 0..found.own.len() {
+      if !is_metadata(&self.work.draft, found.own[i]) {
+        values.push(visit_node(self, self.work.draft.tree.expression(found.own[i])));
+      }
+    }
+    for i in 0..found.of_parameters.len() {
+      let expression = self.work.draft.tree.expression(found.of_parameters[i]);
+      let value = visit_node(self, expression);
+      let number = new_number(&mut self.work.draft, found.numbers[i]);
+      let call = self.work.new_helper_call(Helper::Parameter, &two(number, value));
+      self.work.draft.put_at(call, expression);
+      self.work.draft.set_print_flags(call, NO_COMMENTS);
+      values.push(call);
+    }
+    for i in 0..found.own.len() {
+      if is_metadata(&self.work.draft, found.own[i]) {
+        values.push(visit_node(self, self.work.draft.tree.expression(found.own[i])));
+      }
+    }
+    return values;
+  }
+
+  /// `__decorate([a, b], target)`, with the name and the descriptor of a member when they exist.
+  fn new_decorate_call(
+    self: &mut OldDecorators,
+    values: &Vec<Node>,
+    target: Node,
+    name: Node,
+    descriptor: Node
+  ) -> Node {
+    let list = new_array(&mut self.work.draft, values);
+    self.work.draft.tree.set_details(list, MULTI_LINE);
+    let mut arguments = two(list, target);
+    if name.exists() {
+      arguments.push(name);
+      arguments.push(descriptor);
+    }
+    return self.work.new_helper_call(Helper::Decorate, &arguments);
+  }
+
+  /// Statements that run the decorators of the members, those of the static ones after the others.
+  fn new_member_calls(self: &mut OldDecorators, class: Node) -> Vec<Node> {
+    let members = nodes_of(self.work.tree(), self.work.draft.tree.members(class));
+    let mut statements = Vec<Node>::new();
+    for pass in 0..2 {
+      for i in 0..members.len() {
+        let member = members[i];
+        let is_decorated = is_decorated_member(self.work.tree(), class, member, true) || has_parameter_decorator(self.work.tree(), class, member);
+        if !is_decorated || is_static(self.work.tree(), member) != (pass == 1) {
+          continue;
+        }
+        let found = Decorators::of_member(self.work.tree(), class, member);
+        let values = self.new_values(&found);
+        if !values.is_empty() {
+          let call = self.new_member_call(class, member, &values);
+          statements.push(new_around(&mut self.work.draft, SyntaxKind::ExpressionStatement, call));
+        }
+      }
+    }
+    return statements;
+  }
+
+  /// `__decorate([a], B.prototype, "c", null)`
+  fn new_member_call(
+    self: &mut OldDecorators,
+    class: Node,
+    member: Node,
+    values: &Vec<Node>
+  ) -> Node {
+    let d = &mut self.work.draft;
+    let mut target = new_declared_name(d, class, ADDED_NAME);
+    if !is_static(&d.tree, member) {
+      target = new_member_of(d, target, String::from_literal("prototype"));
+    }
+    let name = new_member_key(d, d.tree.name(member), !d.tree.has_flag(member, NODE_AMBIENT));
+    let is_field = d.tree.is(member, SyntaxKind::PropertyDeclaration) && !has_modifier(&d.tree, member, MODIFIER_ACCESSOR);
+    // A field has no descriptor to change. `null` makes `__decorate` ask for the one of the member.
+    let descriptor = if is_field { new_void_zero(d) } else { d.add(SyntaxKind::NullKeyword) };
+    let place = d.place_after_modifiers(member);
+    let call = self.new_decorate_call(values, target, name, descriptor);
+    self.work.draft.set_print_flags(call, NO_COMMENTS);
+    self.work.draft.set_map_place(call, place);
+    return call;
+  }
+
+  /// Whether the members of the class have its name in them.
+  fn has_own_name(self: &OldDecorators, class: Node) -> bool {
+    let tree = self.work.tree();
+    let declaration = self.work.draft.first_original(class);
+    for member in tree.items(tree.members(class)) {
+      for part in tree.children(member) {
+        if self.has_name_of(part, declaration) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  fn has_name_of(self: &OldDecorators, node: Node, declaration: Node) -> bool {
+    let tree = self.work.tree();
+    if tree.is(node, SyntaxKind::Identifier) {
+      return self.names_class(node, declaration);
+    }
+    if tree.is(node, SyntaxKind::PropertyAccessExpression) {
+      return self.has_name_of(tree.expression(node), declaration);
+    }
+    for part in tree.children(node) {
+      if self.has_name_of(part, declaration) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// Makes a variable for a class whose code uses the name of the class, or gives none.
+  fn declare_variable(self: &mut OldDecorators, class: Node) -> Node {
+    if !self.has_own_name(class) {
+      return Node::none();
+    }
+    let name = self.work.draft.tree.name(class);
+    let has_name = name.exists() && !self.work.draft.has_made_up_name(name);
+    let text = if has_name { self.work.draft.tree.text(name) } else { Name::at(NAME_DEFAULT) };
+    let variable = new_numbered_name(&mut self.work.draft, text);
+    self.work.declare(variable);
+    return variable;
+  }
+
+  /// `C = __decorate([a], C);`
+  fn new_class_call(self: &mut OldDecorators, class: Node, variable: Node) -> Node {
+    let found = Decorators::of_class(self.work.tree(), class);
+    let values = self.new_values(&found);
+    if values.is_empty() {
+      return Node::none();
+    }
+    let name = new_declared_name(&mut self.work.draft, class, NO_COMMENTS);
+    let mut value = self.new_decorate_call(&values, name, Node::none(), Node::none());
+    let d = &mut self.work.draft;
+    if variable.exists() {
+      value = new_assignment(d, variable, value);
+    }
+    let assignment = new_assignment(d, name, value);
+    d.set_print_flags(assignment, NO_COMMENTS);
+    d.set_map_place(assignment, d.place_after_modifiers(class));
+    let statement = new_around(d, SyntaxKind::ExpressionStatement, assignment);
+    d.set_original(statement, class);
+    return statement;
+  }
+
+  /// Replaces a class that is decorated itself, or whose constructor is.
+  fn replace_decorated_class(self: &mut OldDecorators, node: Node) -> Node {
+    let modifiers = modifiers_of(self.work.tree(), node);
+    let kept = self.work.modifiers_without(node, MODIFIER_EXPORT_DEFAULT | MODIFIER_DECORATOR);
+    let place = self.work.draft.place_after_modifiers(node);
+    let variable = self.declare_variable(node);
+    if variable.exists() {
+      let declaration = self.work.draft.first_original(node);
+      self.renamed.push(RenamedClass {
+        declaration: declaration,
+        variable: variable
+      });
+    }
+    let name = new_declared_name(&mut self.work.draft, node, LOCAL_NAME | NO_COMMENTS);
+    let heritage = visit_list(self, self.work.draft.tree.heritage_clauses(node));
+    let mut members = self.visit_members(node);
+    let mut calls = self.new_member_calls(node);
+    if self.uses_private_names(node) {
+      members = self.with_calls_inside(members, &calls);
+      calls.clear();
+    }
+    if variable.exists() {
+      self.renamed.pop();
+    }
+    // The variable has to have its value before the static fields and blocks run.
+    let is_set_inside = variable.exists() && self.options.target >= TARGET_ES2022 && has_static_code(self.work.tree(), members);
+    let d = &mut self.work.draft;
+    if is_set_inside {
+      let object = d.add(SyntaxKind::ThisKeyword);
+      let assignment = new_assignment(d, variable, object);
+      let block = new_static_block(d, new_around(d, SyntaxKind::ExpressionStatement, assignment), false);
+      let mut all = one(block);
+      let old = nodes_of(&d.tree, members);
+      push_nodes(&mut all, &old, 0, old.len());
+      members = d.add_list_at(&all, members);
+    }
+    let class = d.add(SyntaxKind::ClassExpression);
+    d.tree.attach_list(class, Field::Modifiers, kept);
+    let own_name = d.tree.name(node);
+    if own_name.exists() && !d.has_made_up_name(own_name) {
+      d.tree.attach(class, Field::Name, own_name);
+    }
+    d.tree.attach_list(class, Field::HeritageClauses, heritage);
+    d.tree.attach_list(class, Field::Members, members);
+    d.set_original(class, node);
+    d.tree.set_range(class, place.start, place.end);
+    let mut value = class;
+    if variable.exists() && !is_set_inside {
+      value = new_assignment(d, variable, class);
+    }
+    let declared = new_variable(d, name, value);
+    d.set_original(declared, node);
+    let statement = new_variable_statement(d, &one(declared), NODE_LET);
+    d.set_original(statement, node);
+    d.tree.set_range(statement, place.start, place.end);
+    d.set_comment_place(statement, d.place(node));
+
+    let mut statements = one(statement);
+    push_nodes(&mut statements, &calls, 0, calls.len());
+    let class_call = self.new_class_call(node, variable);
+    if class_call.exists() {
+      statements.push(class_call);
+    }
+    if modifiers & MODIFIER_EXPORT_DEFAULT == MODIFIER_EXPORT_DEFAULT {
+      statements.push(new_around(&mut self.work.draft, SyntaxKind::ExportAssignment, name));
+    } else if modifiers & MODIFIER_EXPORT != 0 {
+      let exported = new_declared_name(&mut self.work.draft, node, ADDED_NAME);
+      let specifier = new_specifier(&mut self.work.draft, SyntaxKind::ExportSpecifier, Node::none(), exported);
+      statements.push(new_export_of(&mut self.work.draft, &one(specifier)));
+    }
+    return new_replacement(&mut self.work.draft, &statements);
+  }
+}
+
+/// Whether one of the members is a static field or block, which run when the class is made.
+fn has_static_code(tree: &Tree, members: NodeList) -> bool {
+  for member in tree.items(members) {
+    let is_static_field = tree.is(member, SyntaxKind::PropertyDeclaration) && has_modifier(tree, member, MODIFIER_STATIC);
+    if is_static_field || tree.is(member, SyntaxKind::ClassStaticBlockDeclaration) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// The name of a member as an expression: a string, or the variable with the value of a computed one.
+/// There is no such variable for a member that is not in the output.
+fn new_member_key(d: &mut Draft, name: Node, is_in_output: bool) -> Node {
+  let kind = d.tree.kind(name);
+  if kind == SyntaxKind::PrivateIdentifier {
+    // The code has an error here. No expression gives this name.
+    return new_identifier(d, Name::empty());
+  }
+  if kind == SyntaxKind::Identifier {
+    return new_string(d, d.tree.text(name));
+  }
+  if kind != SyntaxKind::ComputedPropertyName {
+    return new_copy(d, name);
+  }
+  let key = d.tree.expression(name);
+  if !is_in_output || !d.tree.is(key, SyntaxKind::Identifier) && can_be_repeated(&d.tree, key) {
+    return key;
+  }
+  return new_name_of(d, name);
+}
