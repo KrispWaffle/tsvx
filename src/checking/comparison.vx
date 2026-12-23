@@ -1,0 +1,378 @@
+// A comparison of two types while it goes on.
+//
+// Whether a type fits to another one depends on whether their properties fit, and so on. Types can
+// contain themselves, so the comparison keeps a list of what it is comparing: when it comes to the same
+// two types again it answers "maybe", which becomes "yes" if nothing else speaks against it.
+//
+// One comparison can start others, for example to find out what a conditional type is. Each of them is a
+// run, and the checker keeps all runs that are going on.
+import core::marker;
+import core::option;
+import std::vec;
+import tsvx::checking::checker;
+import tsvx::diagnostics::diagnostic;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::tree;
+import tsvx::text::bytes;
+import tsvx::types::cache;
+import tsvx::types::numbers;
+import tsvx::types::relation;
+
+/// The answer to whether a type fits to another one.
+pub enum Answer {
+  No,
+  // It is not known yet, because the answer depends on how type parameters are used.
+  Unknown,
+  // It fits if two types fit that are being compared.
+  Maybe,
+  Yes,
+}
+
+impl Copy for Answer {}
+
+impl Answer {
+  pub fn of(fits: bool) -> Answer {
+    return if fits { Answer::Yes } else { Answer::No };
+  }
+
+  fn code(self: Answer) -> i32 {
+    return match self {
+      Answer::No => {
+        0
+      },
+      Answer::Unknown => {
+        1
+      },
+      Answer::Maybe => {
+        2
+      },
+      Answer::Yes => {
+        3
+      }
+    };
+  }
+
+  /// Whether nothing speaks against it.
+  pub fn holds(self: Answer) -> bool {
+    return self.code() != 0;
+  }
+
+  pub fn is_yes(self: Answer) -> bool {
+    return self.code() == 3;
+  }
+
+  pub fn is_maybe(self: Answer) -> bool {
+    return self.code() == 2;
+  }
+
+  /// The answer to whether both hold, which is the less certain one.
+  pub fn and(self: Answer, other: Answer) -> Answer {
+    return if self.code() < other.code() { self } else { other };
+  }
+}
+
+/// The source is a part of an intersection that is compared.
+pub const INSIDE_SOURCE : i32 = 1;
+/// The target is a part of an intersection that is compared.
+pub const INSIDE_TARGET : i32 = 2;
+
+/// How types are compared, and for which run.
+pub struct Comparison {
+  pub relation: Relation,
+  // The number of the run, or 0 to start a new one for each question.
+  pub run: i32,
+  // `INSIDE_..` flags
+  pub inside: i32,
+}
+
+impl Copy for Comparison {}
+
+impl Comparison {
+  /// Compares types on their own.
+  pub fn by(relation: Relation) -> Comparison {
+    return Comparison { relation: relation, run: 0, inside: 0 };
+  }
+
+  /// The same comparison for the parts of an intersection.
+  pub fn within(self: Comparison, inside: i32) -> Comparison {
+    return Comparison {
+      relation: self.relation,
+      run: self.run,
+      inside: inside
+    };
+  }
+
+  /// The same comparison for types that are not parts of an intersection.
+  pub fn outside(self: Comparison) -> Comparison {
+    return self.within(0);
+  }
+
+  pub fn is_identity(self: Comparison) -> bool {
+    return self.relation == Relation::Identity;
+  }
+
+  pub fn is_comparable(self: Comparison) -> bool {
+    return self.relation == Relation::Comparable;
+  }
+
+  pub fn is_strict_subtype(self: Comparison) -> bool {
+    return self.relation == Relation::StrictSubtype;
+  }
+
+  pub fn is_any_subtype(self: Comparison) -> bool {
+    return self.relation == Relation::Subtype || self.relation == Relation::StrictSubtype;
+  }
+
+  /// Whether `any` fits to everything.
+  pub fn is_loose(self: Comparison) -> bool {
+    return self.relation == Relation::Assignable || self.relation == Relation::Comparable;
+  }
+}
+
+/// One reason why types do not fit. The last one is the most general.
+struct Reason {
+  message: Message,
+  texts: Vec<Vec<u8>>,
+  // The number of the reason for this one, or 0.
+  because: i32,
+}
+
+/// The source, the target or both.
+pub const SIDE_SOURCE : i32 = 1;
+pub const SIDE_TARGET : i32 = 2;
+pub const SIDE_BOTH : i32 = 3;
+
+/// A comparison that is going on.
+pub struct Run {
+  // The node at which errors are reported, or none if nobody wants to know the reasons.
+  pub node: Node,
+  // Reason 0 is none. Some reasons are not in the chain that starts at `last` any more.
+  reasons: Vec<Reason>,
+  last: i32,
+  related: Vec<Diagnostic>,
+  // The keys of the types that are being compared, or whose answer depends on such types.
+  pub open: Vec<Key>,
+  // The same keys, with 1 for those that are open.
+  pub is_open: Cache,
+  pub sources: Vec<Type>,
+  pub targets: Vec<Type>,
+  // `SIDE_..` flags for those that seem to go on for ever.
+  pub expanding: i32,
+  pub is_too_complex: bool,
+  // How many more answers it can find before it gives up.
+  pub budget: i32,
+}
+
+fn new_run() -> Run {
+  let mut run = Run {
+    node: Node::none(),
+    reasons: Vec<Reason>::new(),
+    last: 0,
+    related: Vec<Diagnostic>::new(),
+    open: Vec<Key>::new(),
+    is_open: Cache::small(),
+    sources: Vec<Type>::new(),
+    targets: Vec<Type>::new(),
+    expanding: 0,
+    is_too_complex: false,
+    budget: 0
+  };
+  run.reasons.push(no_reason());
+  return run;
+}
+
+fn no_reason() -> Reason {
+  return Reason {
+    message: Message::Type_0_is_not_assignable_to_type_1,
+    texts: Vec<Vec<u8>>::new(),
+    because: 0
+  };
+}
+
+const MOST_ANSWERS : i32 = 16000000;
+
+/// Starts a comparison. `node` is where to report errors, or none if the reasons do not matter.
+pub fn start_run(c: &mut Checker, relation: Relation, node: Node) -> Comparison {
+  // Run 0 is none.
+  let number = c.run_count + 1;
+  while c.runs.len() <= number {
+    c.runs.push(new_run());
+  }
+  c.run_count = number;
+  let known = c.answers.len();
+  c.runs[number].node = node;
+  c.runs[number].budget = (MOST_ANSWERS - known) / 8;
+  return Comparison {
+    relation: relation,
+    run: number,
+    inside: 0
+  };
+}
+
+/// Ends the comparison that was started last.
+pub fn end_run(c: &mut Checker) -> void {
+  let number = c.run_count;
+  c.run_count = number - 1;
+  let run = &mut c.runs[number];
+  if run.reasons.len() > 1 {
+    run.reasons.truncate(1);
+  }
+  run.last = 0;
+  run.related.clear();
+  run.open.clear();
+  run.is_open.forget();
+  run.sources.clear();
+  run.targets.clear();
+  run.expanding = 0;
+  run.is_too_complex = false;
+}
+
+/// The node at which errors are reported, or none.
+pub fn node_of_run(c: &Checker, how: Comparison) -> Node {
+  return c.runs.get_ref(how.run).node;
+}
+
+/// The key at a place of the list of open ones.
+pub fn open_key(c: &Checker, how: Comparison, place: i32) -> Key {
+  return c.runs.get_ref(how.run).open[place];
+}
+
+// The reasons why types do not fit.
+
+/// The reasons at some time, to go back to them.
+pub struct Reasons {
+  last: i32,
+  related: i32,
+}
+
+impl Copy for Reasons {}
+
+/// What the reasons are now.
+pub fn reasons_of(c: &Checker, how: Comparison) -> Reasons {
+  let run = c.runs.get_ref(how.run);
+  return Reasons {
+    last: run.last,
+    related: run.related.len()
+  };
+}
+
+/// Takes back all reasons that were found since then.
+pub fn go_back(c: &mut Checker, how: Comparison, then: Reasons) -> void {
+  c.runs[how.run].last = then.last;
+  c.runs[how.run].related.truncate(then.related);
+}
+
+/// The number of the last reason, or 0.
+pub fn last_reason(c: &Checker, how: Comparison) -> i32 {
+  return c.runs.get_ref(how.run).last;
+}
+
+pub fn reason_then(then: Reasons) -> i32 {
+  return then.last;
+}
+
+/// Makes an earlier reason the last one again.
+pub fn set_last_reason(c: &mut Checker, how: Comparison, number: i32) -> void {
+  c.runs[how.run].last = number;
+}
+
+/// Adds a reason as it is.
+pub fn add_reason(c: &mut Checker, how: Comparison, message: Message, texts: Vec<Vec<u8>>) -> void {
+  let run = &mut c.runs[how.run];
+  run.reasons.push(Reason {
+    message: message,
+    texts: texts,
+    because: run.last
+  });
+  run.last = run.reasons.len() - 1;
+}
+
+/// The number of the reason that is `depth` steps below the last one, or 0.
+pub fn reason_below(c: &Checker, how: Comparison, depth: i32) -> i32 {
+  let run = c.runs.get_ref(how.run);
+  let mut number = run.last;
+  for _i in 0..depth {
+    number = run.reasons.get_ref(number).because;
+  }
+  return number;
+}
+
+/// The code of the message of a reason, or 0 for no reason.
+pub fn code_of_reason(c: &Checker, how: Comparison, number: i32) -> i32 {
+  return if number == 0 {
+    0
+  } else {
+    c.runs.get_ref(how.run).reasons.get_ref(number).message.code()
+  };
+}
+
+/// The text for `{0}`, `{1}` and so on of a reason.
+pub fn text_of_reason(c: &Checker, how: Comparison, number: i32, index: i32) -> Vec<u8> {
+  return copy_bytes(c.runs.get_ref(how.run).reasons.get_ref(number).texts.get_ref(index));
+}
+
+/// How many reasons there are, one for another.
+pub fn depth_of_reason(c: &Checker, how: Comparison, last: i32) -> i32 {
+  let run = c.runs.get_ref(how.run);
+  let mut depth = 0;
+  let mut number = last;
+  while number != 0 {
+    depth += 1;
+    number = run.reasons.get_ref(number).because;
+  }
+  return depth;
+}
+
+/// Adds another place that has to do with the error.
+pub fn relate_to_reason(c: &mut Checker, how: Comparison, other: Diagnostic) -> void {
+  c.runs[how.run].related.push(other);
+}
+
+// The places that belong to the error, which are not needed in the run any more.
+pub fn take_related(c: &mut Checker, how: Comparison) -> Vec<Diagnostic> {
+  let mut taken = Vec<Diagnostic>::new();
+  let related = &c.runs.get_ref(how.run).related;
+  for i in 0..related.len() {
+    taken.push(related.get_ref(i).copy());
+  }
+  return taken;
+}
+
+/// The message of a reason with those of the reasons for it as details, or nothing if it has none that
+/// says something on its own.
+pub fn explained(c: &Checker, how: Comparison, last: i32) -> Option<Diagnostic> {
+  let run = c.runs.get_ref(how.run);
+  let mut number = last;
+  while number != 0 && is_left_out(run.reasons.get_ref(number).message) {
+    number = run.reasons.get_ref(number).because;
+  }
+  if number == 0 {
+    return Option<Diagnostic>::None;
+  }
+  let reason = run.reasons.get_ref(number);
+  let mut texts = Vec<Vec<u8>>::with_capacity(reason.texts.len());
+  for i in 0..reason.texts.len() {
+    texts.push(copy_bytes(reason.texts.get_ref(i)));
+  }
+  let mut made = Diagnostic::general(reason.message, texts);
+  match explained(c, how, reason.because) {
+    Option::Some(detail) => {
+      made.explain(detail);
+    },
+    Option::None => {
+    }
+  }
+  return Option<Diagnostic>::Some(made);
+}
+
+// Messages that only help to make others: "The types returned by 'f()' are incompatible".
+fn is_left_out(message: Message) -> bool {
+  let code = message.code();
+  return code >= CODE_OF_CALL_RESULTS && code <= CODE_OF_NEW_RESULTS_WITHOUT_ARGUMENTS;
+}
+
+/// "Call signature return types '{0}' and '{1}' are incompatible" and the three messages like it.
+pub const CODE_OF_CALL_RESULTS : i32 = 2202;
+pub const CODE_OF_NEW_RESULTS : i32 = 2203;
+pub const CODE_OF_CALL_RESULTS_WITHOUT_ARGUMENTS : i32 = 2204;
+pub const CODE_OF_NEW_RESULTS_WITHOUT_ARGUMENTS : i32 = 2205;

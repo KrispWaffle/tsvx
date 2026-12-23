@@ -1,0 +1,456 @@
+// Compares two signatures: whether a function can be used where one with another signature is expected.
+import core::marker;
+import std::vec;
+import tsvx::checking::arrays;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::comparison;
+import tsvx::checking::facts_of_types;
+import tsvx::checking::generic_types;
+import tsvx::checking::global_types;
+import tsvx::checking::inference;
+import tsvx::checking::instantiate;
+import tsvx::checking::parameters;
+import tsvx::checking::relation_errors;
+import tsvx::checking::relations;
+import tsvx::checking::resolutions;
+import tsvx::checking::signature_instances;
+import tsvx::checking::signatures;
+import tsvx::checking::type_text;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::kind;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::numbered;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+import tsvx::types::relation;
+import tsvx::types::type_facts;
+import tsvx::types::type_flags;
+
+/// The parameters of a callback fit if they fit in one of the two directions.
+pub const SIGNATURES_LOOSE_CALLBACK : i32 = 1;
+pub const SIGNATURES_STRICT_CALLBACK : i32 = 2;
+/// The results do not matter.
+pub const SIGNATURES_WITHOUT_RESULT : i32 = 4;
+/// The source can not have more parameters than the target, not even optional ones.
+pub const SIGNATURES_STRICT_COUNT : i32 = 8;
+/// `(...args: any[]) => any` does not fit to other signatures.
+pub const SIGNATURES_STRICT_TOP : i32 = 16;
+
+const SIGNATURES_CALLBACK : i32 = 3;
+
+/// Whether a function with the first signature can be used for the second.
+pub fn is_signature_assignable_to(
+  c: &mut Checker,
+  source: Signature,
+  target: Signature,
+  ignores_result: bool
+) -> bool {
+  let flags = if ignores_result { SIGNATURES_WITHOUT_RESULT } else { 0 };
+  let how = Comparison::by(Relation::Assignable);
+  return compare_signatures(c, how, source, target, flags, false, Mapper::none()).holds();
+}
+
+/// Whether what a function says about itself without a body fits to the signature with the body.
+pub fn fits_to_implementation(
+  c: &mut Checker,
+  implementation: Signature,
+  overload: Signature
+) -> bool {
+  let source = erased_signature(c, implementation);
+  let target = erased_signature(c, overload);
+  let own = return_type_of(c, source);
+  let wanted = return_type_of(c, target);
+  if wanted == c.void_type || is_type_assignable_to(c, wanted, own) || is_type_assignable_to(c, own, wanted) {
+    return is_signature_assignable_to(c, source, target, true);
+  }
+  return false;
+}
+
+/// Compares two signatures. `marker` is a mapper that notes when type parameters are used in a way that
+/// variances do not describe well.
+pub fn compare_signatures(
+  c: &mut Checker,
+  how: Comparison,
+  first: Signature,
+  second: Signature,
+  flags: i32,
+  reports: bool,
+  marker: Mapper
+) -> Answer {
+  if first == second {
+    return Answer::Yes;
+  }
+  let is_strict_top = flags & SIGNATURES_STRICT_TOP != 0 && is_top_signature(c, first);
+  if is_top_signature(c, second) {
+    if !is_strict_top {
+      return Answer::Yes;
+    }
+  } else if is_strict_top {
+    return Answer::No;
+  }
+  if has_more_parameters(c, how, first, second, flags, reports) {
+    return Answer::No;
+  }
+  let mut source = first;
+  let mut target = second;
+  let own_parameters = c.types.signature(first).type_parameters;
+  if !c.lists.is_empty(own_parameters) && own_parameters != c.types.signature(second).type_parameters {
+    target = canonical_signature(c, second);
+    source = instance_in_context(c, how, first, target);
+  }
+  let source_rest = open_rest_type(c, source);
+  let target_rest = open_rest_type(c, target);
+  if source_rest.exists() || target_rest.exists() {
+    let rest = if source_rest.exists() { source_rest } else { target_rest };
+    instantiate_type(c, rest, marker);
+  }
+  let pair = SignaturePair {
+    source: source,
+    target: target,
+    flags: flags,
+    is_strict: flags & SIGNATURES_CALLBACK == 0 && c.strict_function_types && !is_method(c, target),
+    reports: reports,
+    marker: marker
+  };
+  let mut answer = compare_this_types(c, how, pair);
+  if answer.holds() {
+    let has_rest = source_rest.exists() || target_rest.exists();
+    answer = answer.and(compare_parameters(c, how, pair, has_rest));
+  }
+  if answer.holds() && flags & SIGNATURES_WITHOUT_RESULT == 0 {
+    answer = answer.and(compare_results(c, how, pair));
+  }
+  return answer;
+}
+
+// Two signatures that are compared.
+struct SignaturePair {
+  source: Signature,
+  target: Signature,
+  flags: i32,
+  // Whether the parameters of the target must fit to those of the source.
+  is_strict: bool,
+  reports: bool,
+  marker: Mapper,
+}
+
+impl Copy for SignaturePair {}
+
+fn is_method(c: &Checker, signature: Signature) -> bool {
+  let kind = c.tree.kind(c.types.signature(signature).declaration);
+  return kind == SyntaxKind::MethodDeclaration || kind == SyntaxKind::MethodSignature || kind == SyntaxKind::Constructor;
+}
+
+fn has_more_parameters(
+  c: &mut Checker,
+  how: Comparison,
+  source: Signature,
+  target: Signature,
+  flags: i32,
+  reports: bool
+) -> bool {
+  if takes_any_count(c, target) {
+    return false;
+  }
+  let most = parameter_count(c, target);
+  if flags & SIGNATURES_STRICT_COUNT != 0 {
+    return takes_any_count(c, source) || parameter_count(c, source) > most;
+  }
+  let least = least_arguments(c, source);
+  if least <= most {
+    return false;
+  }
+  if reports {
+    let texts = texts2(decimal_text(least), decimal_text(most));
+    report_reason(c, how, Message::Target_signature_provides_too_few_arguments_Expected_0_or_more_but_got_1, texts);
+  }
+  return true;
+}
+
+/// The signature with types for its type parameters that make its parameters fit to those of `context`.
+pub fn instance_in_context(
+  c: &mut Checker,
+  how: Comparison,
+  signature: Signature,
+  context: Signature
+) -> Signature {
+  let parameters = c.types.signature(signature).type_parameters;
+  let inference = new_inference_in(c, parameters, signature, how);
+  infer_from_parameters(c, inference, context, signature);
+  infer_from_results(c, inference, context, signature);
+  let arguments = inferred_types(c, inference);
+  let is_javascript = c.tree.has_flag(c.types.signature(context).declaration, NODE_JAVASCRIPT_FILE);
+  return signature_with_arguments(c, signature, &arguments, is_javascript);
+}
+
+fn compare_this_types(c: &mut Checker, how: Comparison, pair: SignaturePair) -> Answer {
+  let own = this_type_of_signature(c, pair.source);
+  if !own.exists() || own == c.void_type {
+    return Answer::Yes;
+  }
+  let wanted = this_type_of_signature(c, pair.target);
+  if !wanted.exists() {
+    return Answer::Yes;
+  }
+  let mut answer = Answer::No;
+  if !pair.is_strict {
+    answer = compare_types_in(c, how, own, wanted, false);
+  }
+  if !answer.holds() {
+    answer = compare_types_in(c, how, wanted, own, pair.reports);
+  }
+  if !answer.holds() && pair.reports {
+    report_reason(c, how, Message::The_this_types_of_each_signature_are_incompatible, Vec<Vec<u8>>::new());
+  }
+  return answer;
+}
+
+// `has_rest` says whether one of the signatures has a rest parameter that is not an array, such as
+// `...args: T`. Then all parameters from there on are compared at once.
+fn compare_parameters(
+  c: &mut Checker,
+  how: Comparison,
+  pair: SignaturePair,
+  has_rest: bool
+) -> Answer {
+  let first = parameter_count(c, pair.source);
+  let second = parameter_count(c, pair.target);
+  let is_first_smaller = first < second;
+  let count = if has_rest && is_first_smaller || !has_rest && !is_first_smaller {
+    first
+  } else {
+    second
+  };
+  let mut result = Answer::Yes;
+  for i in 0..count {
+    let is_rest = has_rest && i == count - 1;
+    let own = if is_rest {
+      rest_or_any_at(c, pair.source, i)
+    } else {
+      type_at_or_none(c, pair.source, i)
+    };
+    let wanted = if is_rest {
+      rest_or_any_at(c, pair.target, i)
+    } else {
+      type_at_or_none(c, pair.target, i)
+    };
+    let is_strict_count = pair.flags & SIGNATURES_STRICT_COUNT != 0;
+    if !own.exists() || !wanted.exists() || own == wanted && !is_strict_count {
+      continue;
+    }
+    let mut answer = compare_parameter(c, how, pair, i, own, wanted);
+    if answer.holds() && is_strict_count && i >= least_arguments(c, pair.source) && i < least_arguments(c, pair.target) {
+      if compare_types_in(c, how, own, wanted, false).holds() {
+        answer = Answer::No;
+      }
+    }
+    if !answer.holds() {
+      if pair.reports {
+        let own_name = name_at(c, pair.source, i);
+        let wanted_name = name_at(c, pair.target, i);
+        let texts = texts2(c.names.bytes(own_name), c.names.bytes(wanted_name));
+        report_reason(c, how, Message::Types_of_parameters_0_and_1_are_incompatible, texts);
+      }
+      return answer;
+    }
+    result = result.and(answer);
+  }
+  return result;
+}
+
+fn compare_parameter(
+  c: &mut Checker,
+  how: Comparison,
+  pair: SignaturePair,
+  place: i32,
+  own: Type,
+  wanted: Type
+) -> Answer {
+  let is_callback = pair.flags & SIGNATURES_CALLBACK != 0;
+  if !is_callback {
+    // The parameters of callbacks go in the same direction as the function itself.
+    let own_call = callback_of_parameter(c, pair.source, place, own);
+    let wanted_call = callback_of_parameter(c, pair.target, place, wanted);
+    if own_call.exists() && wanted_call.exists() && !predicate_of(c, own_call).exists() && !predicate_of(c, wanted_call).exists() {
+      let own_facts = facts_of_type(c, own, FACTS_IS_UNDEFINED_OR_NULL);
+      if own_facts == facts_of_type(c, wanted, FACTS_IS_UNDEFINED_OR_NULL) {
+        let callback = if pair.is_strict {
+          SIGNATURES_STRICT_CALLBACK
+        } else {
+          SIGNATURES_LOOSE_CALLBACK
+        };
+        let flags = pair.flags & SIGNATURES_STRICT_COUNT | callback;
+        return compare_signatures(c, how, wanted_call, own_call, flags, pair.reports, pair.marker);
+      }
+    }
+    if !pair.is_strict {
+      let answer = compare_types_in(c, how, own, wanted, false);
+      if answer.holds() {
+        return answer;
+      }
+    }
+  }
+  return compare_types_in(c, how, wanted, own, pair.reports);
+}
+
+fn callback_of_parameter(c: &mut Checker, signature: Signature, place: i32, t: Type) -> Signature {
+  let target = c.types.signature(signature).target;
+  if target.exists() {
+    let generic = type_at_or_none(c, target, place);
+    if generic.exists() && is_generic_type(c, generic) {
+      return Signature::none();
+    }
+  }
+  let present = without_null(c, t);
+  return single_call_signature(c, present);
+}
+
+fn rest_or_any_at(c: &mut Checker, signature: Signature, place: i32) -> Type {
+  let rest = rest_type_at(c, signature, place, false);
+  if is_array_type(c, rest) {
+    let element = element_types(c, rest)[0];
+    if c.types.is(element, TYPE_ANY) {
+      return c.any_type;
+    }
+  }
+  return rest;
+}
+
+// The type of a rest parameter that is neither an array nor `any`, or none.
+fn open_rest_type(c: &mut Checker, signature: Signature) -> Type {
+  let rest = variable_rest_type(c, signature);
+  let is_open = rest.exists() && !is_array_type(c, rest) && !c.types.is(rest, TYPE_ANY);
+  return if is_open { rest } else { Type::none() };
+}
+
+/// Whether every function fits to the signature: `(...args: any[]) => any` and the like.
+pub fn is_top_signature(c: &mut Checker, signature: Signature) -> bool {
+  let record = c.types.signature(signature);
+  if !c.lists.is_empty(record.type_parameters) || c.symbol_lists.count(record.parameters) != 1 || record.flags & SIGNATURE_HAS_REST_PARAMETER == 0 {
+    return false;
+  }
+  let own_this = this_type_of_signature(c, signature);
+  if own_this.exists() && !c.types.is(own_this, TYPE_ANY) {
+    return false;
+  }
+  let parameter = type_of_parameter_symbol(c, c.symbol_lists.at(record.parameters, 0));
+  let rest = if is_array_type(c, parameter) { element_types(c, parameter)[0] } else { parameter };
+  if !c.types.is(rest, TYPE_ANY | TYPE_NEVER) {
+    return false;
+  }
+  let result = return_type_of(c, signature);
+  return c.types.is(result, TYPE_ANY_OR_UNKNOWN);
+}
+
+// Results.
+
+fn compare_results(c: &mut Checker, how: Comparison, pair: SignaturePair) -> Answer {
+  let wanted = result_or_any(c, pair.target);
+  if wanted == c.void_type || wanted == c.any_type {
+    return Answer::Yes;
+  }
+  let own = result_or_any(c, pair.source);
+  let wanted_predicate = predicate_of(c, pair.target);
+  if wanted_predicate.exists() {
+    let predicate = predicate_of(c, pair.source);
+    if predicate.exists() {
+      return compare_predicates(c, how, predicate, wanted_predicate, pair.reports);
+    }
+    if c.types.predicate(wanted_predicate).kind.is_assertion() {
+      return Answer::Yes;
+    }
+    if pair.reports {
+      let text = signature_text(c, pair.source);
+      report_reason(c, how, Message::Signature_0_must_be_a_type_predicate, texts1(text));
+    }
+    return Answer::No;
+  }
+  let mut answer = Answer::No;
+  if pair.flags & SIGNATURES_LOOSE_CALLBACK != 0 {
+    answer = compare_types_in(c, how, wanted, own, false);
+  }
+  if !answer.holds() {
+    answer = compare_types_in(c, how, own, wanted, pair.reports);
+  }
+  if !answer.holds() && pair.reports {
+    report_results(c, how, pair, own, wanted);
+  }
+  return answer;
+}
+
+/// The type that a function returns, or `any` if that is what is being found out.
+pub fn result_or_any(c: &mut Checker, signature: Signature) -> Type {
+  return if is_resolving_result(c, signature) { c.any_type } else { return_type_of(c, signature) };
+}
+
+/// Whether the type that the function returns is being found out.
+pub fn is_resolving_result(c: &Checker, signature: Signature) -> bool {
+  let record = c.types.signature(signature);
+  if record.composite.exists() {
+    for part in c.signature_lists.elements(record.composite).iter() {
+      if is_resolving_result(c, *part) {
+        return true;
+      }
+    }
+  }
+  return !record.return_type.exists() && is_resolving(c, signature.number(), Question::ReturnType);
+}
+
+// These messages are never shown. They are there to make "The types returned by 'f()' are incompatible".
+fn report_results(
+  c: &mut Checker,
+  how: Comparison,
+  pair: SignaturePair,
+  own: Type,
+  wanted: Type
+) -> void {
+  let source = c.types.signature(pair.source);
+  let target = c.types.signature(pair.target);
+  let is_construct = source.flags & SIGNATURE_CONSTRUCT != 0;
+  let has_none = c.symbol_lists.is_empty(source.parameters) && c.symbol_lists.is_empty(target.parameters);
+  let texts = texts2(type_text(c, own), type_text(c, wanted));
+  let message = if has_none {
+    if is_construct {
+      Message::Construct_signatures_with_no_arguments_have_incompatible_return_types_0_and_1
+    } else {
+      Message::Call_signatures_with_no_arguments_have_incompatible_return_types_0_and_1
+    }
+  } else if is_construct {
+    Message::Construct_signature_return_types_0_and_1_are_incompatible
+  } else {
+    Message::Call_signature_return_types_0_and_1_are_incompatible
+  };
+  report_reason(c, how, message, texts);
+}
+
+fn compare_predicates(
+  c: &mut Checker,
+  how: Comparison,
+  source: TypePredicate,
+  target: TypePredicate,
+  reports: bool
+) -> Answer {
+  let own = c.types.predicate(source);
+  let wanted = c.types.predicate(target);
+  let mut answer = Answer::No;
+  if own.kind != wanted.kind {
+    if reports {
+      report_reason(c, how, Message::A_this_based_type_guard_is_not_compatible_with_a_parameter_based_type_guard, Vec<Vec<u8>>::new());
+    }
+  } else if own.parameter != wanted.parameter {
+    if reports {
+      let texts = texts2(c.names.bytes(own.name), c.names.bytes(wanted.name));
+      report_reason(c, how, Message::Parameter_0_is_not_in_the_same_position_as_parameter_1, texts);
+    }
+  } else if own.is_type == wanted.is_type {
+    answer = Answer::Yes;
+  } else if own.is_type.exists() && wanted.is_type.exists() {
+    answer = compare_types_in(c, how, own.is_type, wanted.is_type, reports);
+  }
+  if !answer.holds() && reports {
+    let texts = texts2(predicate_text(c, source), predicate_text(c, target));
+    report_reason(c, how, Message::Type_predicate_0_is_not_assignable_to_1, texts);
+  }
+  return answer;
+}

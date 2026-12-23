@@ -1,0 +1,799 @@
+// Compares two types, with unions, intersections and all that types can contain.
+import core::option;
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::combined_properties;
+import tsvx::checking::compare_types;
+import tsvx::checking::comparison;
+import tsvx::checking::constraints;
+import tsvx::checking::declared_types;
+import tsvx::checking::each_type;
+import tsvx::checking::empty_types;
+import tsvx::checking::index_infos;
+import tsvx::checking::intersections;
+import tsvx::checking::late_members;
+import tsvx::checking::literals;
+import tsvx::checking::matching_types;
+import tsvx::checking::members;
+import tsvx::checking::module_values;
+import tsvx::checking::properties;
+import tsvx::checking::recursion;
+import tsvx::checking::reduced_types;
+import tsvx::checking::related_structure;
+import tsvx::checking::relation_errors;
+import tsvx::checking::relations;
+import tsvx::checking::signatures;
+import tsvx::checking::simplified_types;
+import tsvx::checking::symbol_types;
+import tsvx::checking::template_types;
+import tsvx::checking::type_text;
+import tsvx::checking::unions;
+import tsvx::checking::widening;
+import tsvx::diagnostics::messages;
+import tsvx::text::bytes;
+import tsvx::text::names;
+import tsvx::types::numbers;
+import tsvx::types::relation;
+import tsvx::types::type_flags;
+
+// Union types with fewer types than this are compared without keeping the answer.
+const FEW_TYPES : i32 = 4;
+const DEEPEST_COMPARISON : i32 = 100;
+const DEEP_NESTING : i32 = 3;
+
+/// Compares two types as a part of a comparison that is going on. `sides` says which of them are inside
+/// of the types that were compared before.
+pub fn relate_types(
+  c: &mut Checker,
+  how: Comparison,
+  source: Type,
+  target: Type,
+  sides: i32,
+  reports: bool
+) -> Answer {
+  return relate_with(c, how, source, target, sides, reports, Option<Message>::None);
+}
+
+/// Compares the types that are inside of both types, without reporting anything.
+pub fn relate_parts(c: &mut Checker, how: Comparison, source: Type, target: Type) -> Answer {
+  return relate_types(c, how.outside(), source, target, SIDE_BOTH, false);
+}
+
+/// The same with a message for the whole.
+pub fn relate_with(
+  c: &mut Checker,
+  how: Comparison,
+  original_source: Type,
+  original_target: Type,
+  sides: i32,
+  reports: bool,
+  message: Option<Message>
+) -> Answer {
+  if original_source == original_target {
+    return Answer::Yes;
+  }
+  // An object and a primitive type are the most frequent types that do not fit.
+  if c.types.is(original_source, TYPE_OBJECT) && c.types.is(original_target, TYPE_PRIMITIVE) {
+    if is_simply_related_either_way(c, how, original_source, original_target, reports) {
+      return Answer::Yes;
+    }
+    if reports {
+      report_difference(c, how, original_source, original_target, original_source, original_target, message);
+    }
+    return Answer::No;
+  }
+  if c.types.is(original_target, TYPE_TEMPLATE_LITERAL) && !how.is_identity() && can_never_match_template(c, original_source, original_target, how) {
+    if reports {
+      let source = normalized_type(c, original_source, false);
+      report_difference(c, how, original_source, original_target, source, original_target, message);
+    }
+    return Answer::No;
+  }
+  let source = normalized_type(c, original_source, false);
+  let mut target = normalized_type(c, original_target, true);
+  if source == target {
+    return Answer::Yes;
+  }
+  if how.is_identity() {
+    if c.types.flags(source) != c.types.flags(target) {
+      return Answer::No;
+    }
+    if c.types.is(source, TYPE_SINGLETON) {
+      return Answer::Yes;
+    }
+    return relate_deeply(c, how.outside(), source, target, sides, false);
+  }
+  // `T` fits to its constraint. This is so frequent that it is worth a test of its own.
+  if c.types.is(source, TYPE_TYPE_PARAMETER) && constraint_of_type(c, source) == target {
+    return Answer::Yes;
+  }
+  if c.types.is(source, TYPE_DEFINITELY_NON_NULLABLE) && c.types.is(target, TYPE_UNION) {
+    let only = only_type_besides_null(c, target);
+    if only.exists() {
+      target = normalized_type(c, only, true);
+      if source == target {
+        return Answer::Yes;
+      }
+    }
+  }
+  if is_simply_related_either_way(c, how, source, target, reports) {
+    return Answer::Yes;
+  }
+  if c.types.is(source, TYPE_STRUCTURED_OR_INSTANTIABLE) || c.types.is(target, TYPE_STRUCTURED_OR_INSTANTIABLE) {
+    let shown_source = if c.types.alias(original_source).exists() {
+      original_source
+    } else {
+      source
+    };
+    let shown_target = if c.types.alias(original_target).exists() {
+      original_target
+    } else {
+      target
+    };
+    let is_whole_target = how.inside & INSIDE_TARGET == 0;
+    let is_fresh_object = c.types.is_object(source, OBJECT_OBJECT_LITERAL) && c.types.has(source, OBJECT_FRESH_LITERAL);
+    if is_whole_target && is_fresh_object && has_unknown_properties(c, how, source, target, reports) {
+      if reports {
+        report_relation(c, how, message, source, shown_target);
+      }
+      return Answer::No;
+    }
+    if is_whole_target && has_nothing_in_common(c, how, source, target) {
+      if reports {
+        report_nothing_in_common(c, how, source, target, shown_source, shown_target);
+      }
+      return Answer::No;
+    }
+    let is_small_source = c.types.is(source, TYPE_UNION) && count_types(c, source) < FEW_TYPES && !c.types.is(target, TYPE_UNION);
+    let is_small_target = c.types.is(target, TYPE_UNION) && count_types(c, target) < FEW_TYPES && !c.types.is(source, TYPE_STRUCTURED_OR_INSTANTIABLE);
+    let answer = if is_small_source || is_small_target {
+      relate_combined(c, how, source, target, reports)
+    } else {
+      relate_deeply(c, how, source, target, sides, reports)
+    };
+    if answer.holds() {
+      return answer;
+    }
+  }
+  if reports {
+    report_difference(c, how, original_source, original_target, source, target, message);
+  }
+  return Answer::No;
+}
+
+// `T` for `T | null`, `T | undefined` and `T | null | undefined`, or none.
+fn only_type_besides_null(c: &Checker, t: Type) -> Type {
+  let parts = members_of(c, t);
+  let last = parts.len() - 1;
+  if last > 2 || c.types.is(parts[last], TYPE_NULLABLE) {
+    return Type::none();
+  }
+  for i in 0..last {
+    if !c.types.is(parts[i], TYPE_NULLABLE) {
+      return Type::none();
+    }
+  }
+  return parts[last];
+}
+
+// Objects that cannot be meant.
+
+// An object that has none of the properties of the target, all of which are optional. It would fit, but
+// such code is always a mistake.
+fn has_nothing_in_common(c: &mut Checker, how: Comparison, source: Type, target: Type) -> bool {
+  let counts = !how.is_comparable() || is_unit_type(c, source);
+  if !counts || !c.types.is(source, TYPE_PRIMITIVE | TYPE_OBJECT | TYPE_INTERSECTION) || source == c.global_object_type {
+    return false;
+  }
+  if !c.types.is(target, TYPE_OBJECT | TYPE_INTERSECTION) || !is_weak_type(c, target) {
+    return false;
+  }
+  let properties = properties_of_type(c, source);
+  if c.symbol_lists.is_empty(properties) && !has_signatures(c, source) {
+    return false;
+  }
+  let is_jsx = c.types.has(source, OBJECT_JSX_ATTRIBUTES);
+  for i in 0..c.symbol_lists.count(properties) {
+    let name = c.symbols.name(c.symbol_lists.at(properties, i));
+    if is_known_property(c, target, name, is_jsx) {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn report_nothing_in_common(
+  c: &mut Checker,
+  how: Comparison,
+  source: Type,
+  target: Type,
+  shown_source: Type,
+  shown_target: Type
+) -> void {
+  let first = type_text(c, shown_source);
+  let second = type_text(c, shown_target);
+  let message = if result_fits(c, how, source, target, false) || result_fits(c, how, source, target, true) {
+    Message::Value_of_type_0_has_no_properties_in_common_with_type_1_Did_you_mean_to_call_it
+  } else {
+    Message::Type_0_has_no_properties_in_common_with_type_1
+  };
+  add_reason(c, how, message, texts2(first, second));
+}
+
+fn result_fits(
+  c: &mut Checker,
+  how: Comparison,
+  source: Type,
+  target: Type,
+  is_construct: bool
+) -> bool {
+  let signatures = signatures_of_type(c, source, is_construct);
+  if c.signature_lists.is_empty(signatures) {
+    return false;
+  }
+  let result = return_type_of(c, c.signature_lists.at(signatures, 0));
+  return relate_types(c, how.outside(), result, target, SIDE_SOURCE, false).holds();
+}
+
+/// Whether all properties of the type are optional, so that everything fits to it.
+pub fn is_weak_type(c: &mut Checker, t: Type) -> bool {
+  if c.types.is(t, TYPE_OBJECT) {
+    resolve_members(c, t);
+    let shape = c.types.shape(t);
+    let is_only_properties = c.signature_lists.is_empty(shape.calls) && c.signature_lists.is_empty(shape.constructs) && c.info_lists.is_empty(shape.infos);
+    if !is_only_properties {
+      return false;
+    }
+    let properties = properties_of_type(c, t);
+    for i in 0..c.symbol_lists.count(properties) {
+      if !c.symbols.has_flag(c.symbol_lists.at(properties, i), SYMBOL_OPTIONAL) {
+        return false;
+      }
+    }
+    return !c.symbol_lists.is_empty(properties);
+  }
+  if c.types.is(t, TYPE_SUBSTITUTION) {
+    return is_weak_type(c, c.types.substitution(t).base);
+  }
+  if !c.types.is(t, TYPE_INTERSECTION) {
+    return false;
+  }
+  for part in members_of(c, t).iter() {
+    if !is_weak_type(c, *part) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/// Whether an object literal for the type can have a property with the name. It can if the type, or one
+/// of its types, declares such a property or has an index signature for it.
+pub fn is_known_property(c: &mut Checker, t: Type, name: Name, is_jsx: bool) -> bool {
+  if c.types.is(t, TYPE_OBJECT) {
+    if property_of_object(c, t, name).exists() || info_for_name(c, t, name).exists() || is_jsx && has_hyphen(c, name) {
+      return true;
+    }
+    let string = c.string_type;
+    if is_unique_name(c, name) && info_of_type(c, t, string).exists() {
+      return true;
+    }
+  }
+  if c.types.is(t, TYPE_SUBSTITUTION) {
+    return is_known_property(c, c.types.substitution(t).base, name, is_jsx);
+  }
+  if c.types.is(t, TYPE_UNION_OR_INTERSECTION) && can_check_properties(c, t) {
+    for part in members_of(c, t).iter() {
+      if is_known_property(c, *part, name, is_jsx) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/// Whether the name can only be that of an attribute in JSX, such as `data-id`.
+pub fn has_hyphen(c: &Checker, name: Name) -> bool {
+  return find_text(&c.names.bytes(name), &bytes_of("-"), 0) >= 0;
+}
+
+/// Whether an object literal for the type is checked for properties that the type does not have.
+pub fn can_check_properties(c: &Checker, t: Type) -> bool {
+  if c.types.is(t, TYPE_OBJECT) && !c.types.has(t, OBJECT_OBJECT_LITERAL_PATTERN_WITH_COMPUTED_PROPERTIES) || c.types.is(t, TYPE_NON_PRIMITIVE) {
+    return true;
+  }
+  if c.types.is(t, TYPE_SUBSTITUTION) {
+    return can_check_properties(c, c.types.substitution(t).base);
+  }
+  if !c.types.is(t, TYPE_UNION_OR_INTERSECTION) {
+    return false;
+  }
+  let is_union = c.types.is(t, TYPE_UNION);
+  for part in members_of(c, t).iter() {
+    if can_check_properties(c, *part) == is_union {
+      return is_union;
+    }
+  }
+  return !is_union;
+}
+
+// Whether an object literal has properties that the target does not have.
+fn has_unknown_properties(
+  c: &mut Checker,
+  how: Comparison,
+  source: Type,
+  target: Type,
+  reports: bool
+) -> bool {
+  if !can_check_properties(c, target) || !c.no_implicit_any && c.types.has(target, OBJECT_JS_LITERAL) {
+    return false;
+  }
+  let is_jsx = c.types.has(source, OBJECT_JSX_ATTRIBUTES);
+  if how.is_loose() {
+    let object = c.global_object_type;
+    if is_subset_of(c, object, target) || !is_jsx && is_empty_object_type(c, target) {
+      return false;
+    }
+  }
+  let mut reduced = target;
+  let mut parts = Vec<Type>::new();
+  if c.types.is(target, TYPE_UNION) {
+    reduced = type_by_discriminants(c, how.outside(), source, target);
+    if !reduced.exists() {
+      reduced = without_primitives(c, target);
+    }
+    parts = parts_of(c, reduced);
+  }
+  let properties = properties_of_type(c, source);
+  for i in 0..c.symbol_lists.count(properties) {
+    let property = c.symbol_lists.at(properties, i);
+    let name = c.symbols.name(property);
+    if !is_written_in(c, property, c.types.symbol(source)) || is_ignored_in_jsx(c, source, name) {
+      continue;
+    }
+    if !is_known_property(c, reduced, name, is_jsx) {
+      if reports {
+        report_unknown_property(c, how, source, reduced, property);
+      }
+      return true;
+    }
+    if !parts.is_empty() {
+      let own = type_of_symbol(c, property);
+      let wanted = type_of_property_in(c, &parts, name);
+      if !relate_types(c, how.outside(), own, wanted, SIDE_BOTH, reports).holds() {
+        if reports {
+          let text = symbol_text(c, property);
+          report_reason(c, how, Message::Types_of_property_0_are_incompatible, texts1(text));
+        }
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// Without `{ ...rest }`, whose properties nobody has written here.
+fn is_written_in(c: &Checker, property: Symbol, object: Symbol) -> bool {
+  let node = c.symbols.value_declaration(property);
+  let literal = c.symbols.value_declaration(object);
+  return node.exists() && literal.exists() && c.tree.parent(node) == literal;
+}
+
+/// Whether JSX does not check the property, because its name has a `-` in it.
+pub fn is_ignored_in_jsx(c: &Checker, source: Type, name: Name) -> bool {
+  return c.types.has(source, OBJECT_JSX_ATTRIBUTES) && has_hyphen(c, name);
+}
+
+// `object` with a union that has it: only the objects count then.
+fn without_primitives(c: &mut Checker, t: Type) -> Type {
+  if !may_be(c, t, TYPE_NON_PRIMITIVE) {
+    return t;
+  }
+  let objects = filter_type(c, t, |k: &mut Checker, part: Type| !k.types.is(part, TYPE_PRIMITIVE));
+  return if c.types.is(objects, TYPE_NEVER) { t } else { objects };
+}
+
+// The union of the types that the property has in all these types.
+fn type_of_property_in(c: &mut Checker, types: &Vec<Type>, name: Name) -> Type {
+  let mut found = Vec<Type>::new();
+  for t in types.iter() {
+    let apparent = apparent_type(c, *t);
+    let property = if c.types.is(apparent, TYPE_UNION_OR_INTERSECTION) {
+      property_of_combined(c, apparent, name, false)
+    } else {
+      property_of_object(c, apparent, name)
+    };
+    if property.exists() {
+      found.push(type_of_symbol(c, property));
+      continue;
+    }
+    let info = info_for_name(c, apparent, name);
+    found.push(if info.exists() { c.types.info(info).value } else { c.undefined_type });
+  }
+  return union_type(c, &found);
+}
+
+/// Whether all types of `source` are also types of the union `target`.
+pub fn is_subset_of(c: &mut Checker, source: Type, target: Type) -> bool {
+  if source == target || c.types.is(source, TYPE_NEVER) {
+    return true;
+  }
+  if !c.types.is(target, TYPE_UNION) {
+    return false;
+  }
+  if c.types.is(source, TYPE_UNION) {
+    let wanted = members_of(c, target);
+    for part in members_of(c, source).iter() {
+      if !has_type(c, &wanted, *part) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if c.types.is(source, TYPE_ENUM_LIKE) && base_of_enum_member(c, source) == target {
+    return true;
+  }
+  return has_type(c, &members_of(c, target), source);
+}
+
+// The enum of a member of it.
+fn base_of_enum_member(c: &mut Checker, t: Type) -> Type {
+  let symbol = c.types.symbol(t);
+  if !c.symbols.has_flag(symbol, SYMBOL_ENUM_MEMBER) {
+    return t;
+  }
+  let parent = parent_symbol(c, symbol);
+  return declared_type_of_symbol(c, parent);
+}
+
+// Unions and intersections.
+
+/// Compares unions and intersections by comparing their types.
+pub fn relate_combined(
+  c: &mut Checker,
+  how: Comparison,
+  source: Type,
+  target: Type,
+  reports: bool
+) -> Answer {
+  // The members of `boolean` or of an enum say nothing that helps.
+  let tells = reports && !c.types.is(source, TYPE_PRIMITIVE);
+  if c.types.is(source, TYPE_UNION) {
+    if c.types.is(target, TYPE_UNION) && comes_from(c, source, target) {
+      return Answer::Yes;
+    }
+    return if how.is_comparable() {
+      relate_some(c, how, source, target, tells)
+    } else {
+      relate_each(c, how, source, target, tells)
+    };
+  }
+  if c.types.is(target, TYPE_UNION) {
+    let regular = regular_object_type(c, source);
+    return relate_to_some(c, how, regular, target, tells && !c.types.is(target, TYPE_PRIMITIVE));
+  }
+  if c.types.is(target, TYPE_INTERSECTION) {
+    return relate_to_each(c, how.within(INSIDE_TARGET), source, target, reports);
+  }
+  // The source is an intersection. If its constraints say that nothing is in it, it fits to nothing.
+  if how.is_comparable() && c.types.is(target, TYPE_PRIMITIVE) {
+    let constraints = constraints_of_parts(c, source);
+    if constraints != source {
+      if c.types.is(constraints, TYPE_NEVER) {
+        return Answer::No;
+      }
+      if !c.types.is(constraints, TYPE_INTERSECTION) {
+        let answer = relate_types(c, how.outside(), constraints, target, SIDE_SOURCE, false);
+        return if answer.holds() {
+          answer
+        } else {
+          relate_types(c, how.outside(), target, constraints, SIDE_SOURCE, false)
+        };
+      }
+      return relate_some(c, how.within(INSIDE_SOURCE), constraints, target, false);
+    }
+  }
+  return relate_some(c, how.within(INSIDE_SOURCE), source, target, false);
+}
+
+// Whether one of the unions was made by adding types to, or by taking types from, the other one.
+fn comes_from(c: &Checker, source: Type, target: Type) -> bool {
+  let origin = c.types.union_of(source).origin;
+  let has_name = c.types.alias(target).exists();
+  if has_name && c.types.is(origin, TYPE_INTERSECTION) && c.lists.has(c.types.types_of(origin), target) {
+    return true;
+  }
+  let target_origin = c.types.union_of(target).origin;
+  let has_source_name = c.types.alias(source).exists();
+  return has_source_name && c.types.is(target_origin, TYPE_UNION) && c.lists.has(c.types.types_of(target_origin), source);
+}
+
+// The intersection with the constraints of its type parameters instead of them.
+fn constraints_of_parts(c: &mut Checker, t: Type) -> Type {
+  let mut parts = members_of(c, t);
+  let mut is_same = true;
+  for i in 0..parts.len() {
+    if !c.types.is(parts[i], TYPE_INSTANTIABLE) {
+      continue;
+    }
+    let constraint = base_constraint_of(c, parts[i]);
+    let part = if constraint.exists() { constraint } else { c.unknown_type };
+    is_same = is_same && part == parts[i];
+    parts[i] = part;
+  }
+  return if is_same { t } else { intersection_type(c, &parts) };
+}
+
+fn relate_some(
+  c: &mut Checker,
+  how: Comparison,
+  source: Type,
+  target: Type,
+  reports: bool
+) -> Answer {
+  let parts = members_of(c, source);
+  if c.types.is(source, TYPE_UNION) && has_type(c, &parts, target) {
+    return Answer::Yes;
+  }
+  for i in 0..parts.len() {
+    let answer = relate_types(c, how, parts[i], target, SIDE_SOURCE, reports && i == parts.len() - 1);
+    if answer.holds() {
+      return answer;
+    }
+  }
+  return Answer::No;
+}
+
+fn relate_each(
+  c: &mut Checker,
+  how: Comparison,
+  source: Type,
+  target: Type,
+  reports: bool
+) -> Answer {
+  let parts = members_of(c, source);
+  let stripped = without_undefined_like(c, source, target);
+  let wanted = if c.types.is(stripped, TYPE_UNION) {
+    members_of(c, stripped)
+  } else {
+    Vec<Type>::new()
+  };
+  // Unions that are made in the same way have their types in the same order.
+  let can_pair = !wanted.is_empty() && parts.len() >= wanted.len() && parts.len() % wanted.len() == 0;
+  let mut result = Answer::Yes;
+  for i in 0..parts.len() {
+    if can_pair {
+      let answer = relate_types(c, how, parts[i], wanted[i % wanted.len()], SIDE_BOTH, false);
+      if answer.holds() {
+        result = result.and(answer);
+        continue;
+      }
+    }
+    let answer = relate_types(c, how, parts[i], target, SIDE_SOURCE, reports);
+    if !answer.holds() {
+      return answer;
+    }
+    result = result.and(answer);
+  }
+  return result;
+}
+
+// The target without `undefined`, if the source does not have it either.
+fn without_undefined_like(c: &mut Checker, source: Type, target: Type) -> Type {
+  if !c.types.is(target, TYPE_UNION) {
+    return target;
+  }
+  let first = c.lists.at(c.types.types_of(source), 0);
+  let other = c.lists.at(c.types.types_of(target), 0);
+  if c.types.is(first, TYPE_UNDEFINED) || !c.types.is(other, TYPE_UNDEFINED) {
+    return target;
+  }
+  return filter_type(c, target, |k: &mut Checker, part: Type| !k.types.is(part, TYPE_UNDEFINED));
+}
+
+/// Whether the source fits to one of the types of a union.
+pub fn relate_to_some(
+  c: &mut Checker,
+  how: Comparison,
+  source: Type,
+  target: Type,
+  reports: bool
+) -> Answer {
+  let wanted = members_of(c, target);
+  if c.types.is(target, TYPE_UNION) {
+    if has_type(c, &wanted, source) {
+      return Answer::Yes;
+    }
+    if !how.is_comparable() && is_found_by_value(c, how, source, target) {
+      return Answer::of(has_other_form(c, &wanted, source));
+    }
+    let candidate = type_by_key(c, target, source);
+    if candidate.exists() {
+      let answer = relate_types(c, how, source, candidate, SIDE_TARGET, false);
+      if answer.holds() {
+        return answer;
+      }
+    }
+  }
+  for i in 0..wanted.len() {
+    let answer = relate_types(c, how, source, wanted[i], SIDE_TARGET, false);
+    if answer.holds() {
+      return answer;
+    }
+  }
+  if reports {
+    // The types that the source is closest to make the best message.
+    let best = best_matching_type(c, how.outside(), source, target);
+    if best.exists() {
+      relate_types(c, how, source, best, SIDE_TARGET, true);
+    }
+  }
+  return Answer::No;
+}
+
+// A literal fits to a union of literals if it is one of them, so there is no need to compare it with each.
+fn is_found_by_value(c: &Checker, how: Comparison, source: Type, target: Type) -> bool {
+  if !c.types.has(target, OBJECT_PRIMITIVE_UNION) || c.types.is(source, TYPE_ENUM_LITERAL) {
+    return false;
+  }
+  return c.types.is(source, TYPE_STRING_LITERAL | TYPE_BOOLEAN_LITERAL | TYPE_BIGINT_LITERAL) || how.is_any_subtype() && c.types.is(source, TYPE_NUMBER_LITERAL);
+}
+
+fn has_other_form(c: &mut Checker, wanted: &Vec<Type>, source: Type) -> bool {
+  let literal = c.types.literal(source);
+  let other = if source == literal.regular { literal.fresh } else { literal.regular };
+  let mut primitive = Type::none();
+  if c.types.is(source, TYPE_STRING_LITERAL) {
+    primitive = c.string_type;
+  } else if c.types.is(source, TYPE_NUMBER_LITERAL) {
+    primitive = c.number_type;
+  } else if c.types.is(source, TYPE_BIGINT_LITERAL) {
+    primitive = c.bigint_type;
+  }
+  return primitive.exists() && has_type(c, wanted, primitive) || other.exists() && has_type(c, wanted, other);
+}
+
+fn relate_to_each(
+  c: &mut Checker,
+  how: Comparison,
+  source: Type,
+  target: Type,
+  reports: bool
+) -> Answer {
+  let mut result = Answer::Yes;
+  for part in members_of(c, target).iter() {
+    let answer = relate_types(c, how, source, *part, SIDE_TARGET, reports);
+    if !answer.holds() {
+      return answer;
+    }
+    result = result.and(answer);
+  }
+  return result;
+}
+
+/// Whether each type of the source is one of the types of the target.
+pub fn relate_each_to_some(c: &mut Checker, how: Comparison, source: Type, target: Type) -> Answer {
+  let mut result = Answer::Yes;
+  for part in members_of(c, source).iter() {
+    let answer = relate_to_some(c, how.outside(), *part, target, false);
+    if !answer.holds() {
+      return answer;
+    }
+    result = result.and(answer);
+  }
+  return result;
+}
+
+// Types that can contain themselves.
+
+// Compares what is in two types and keeps the answer. When it comes to the same types again, it takes
+// for granted that they fit.
+fn relate_deeply(
+  c: &mut Checker,
+  how: Comparison,
+  source: Type,
+  target: Type,
+  sides: i32,
+  reports: bool
+) -> Answer {
+  if c.runs.get_ref(how.run).is_too_complex {
+    return Answer::No;
+  }
+  let found = answer_key(c, how, source, target, false);
+  let known = c.answers.number(found.key);
+  if known != COMPARED_NONE {
+    let must_explain = reports && known & COMPARED_FAILS != 0 && known & COMPARED_OVERFLOW == 0;
+    if !must_explain {
+      c.reliability |= known & COMPARED_REPORTS;
+      if reports && known & COMPARED_OVERFLOW != 0 {
+        let first = type_text(c, source);
+        let second = type_text(c, target);
+        add_reason(c, how, Message::Excessive_complexity_comparing_types_0_and_1, texts2(first, second));
+      }
+      return Answer::of(known & COMPARED_FITS != 0);
+    }
+  }
+  if c.runs.get_ref(how.run).budget <= 0 {
+    c.runs[how.run].is_too_complex = true;
+    return Answer::No;
+  }
+  if c.runs.get_ref(how.run).is_open.number(found.key) != 0 {
+    return Answer::Maybe;
+  }
+  if found.is_constrained {
+    // The same types for type parameters without constraints are the most general case.
+    let general = answer_key(c, how, source, target, true);
+    if c.runs.get_ref(how.run).is_open.number(general.key) != 0 {
+      return Answer::Maybe;
+    }
+  }
+  if c.runs.get_ref(how.run).sources.len() == DEEPEST_COMPARISON || c.runs.get_ref(how.run).targets.len() == DEEPEST_COMPARISON {
+    return Answer::Maybe;
+  }
+  let start = c.runs.get_ref(how.run).open.len();
+  c.runs[how.run].open.push(found.key);
+  c.runs[how.run].is_open.put_number(found.key, 1);
+  let expanding = c.runs.get_ref(how.run).expanding;
+  if sides & SIDE_SOURCE != 0 {
+    c.runs[how.run].sources.push(source);
+    if expanding & SIDE_SOURCE == 0 && is_deeply_nested(c, how, source, true, DEEP_NESTING) {
+      c.runs[how.run].expanding |= SIDE_SOURCE;
+    }
+  }
+  if sides & SIDE_TARGET != 0 {
+    c.runs[how.run].targets.push(target);
+    if expanding & SIDE_TARGET == 0 && is_deeply_nested(c, how, target, false, DEEP_NESTING) {
+      c.runs[how.run].expanding |= SIDE_TARGET;
+    }
+  }
+  let outer_reliability = c.reliability;
+  c.reliability = 0;
+  // Two types that both go on for ever are taken to fit.
+  let answer = if c.runs.get_ref(how.run).expanding == SIDE_BOTH {
+    Answer::Maybe
+  } else {
+    relate_structure(c, how, source, target, reports)
+  };
+  let reliability = c.reliability;
+  c.reliability |= outer_reliability;
+  if sides & SIDE_SOURCE != 0 {
+    c.runs[how.run].sources.pop();
+  }
+  if sides & SIDE_TARGET != 0 {
+    c.runs[how.run].targets.pop();
+  }
+  c.runs[how.run].expanding = expanding;
+  if !answer.holds() {
+    c.answers.put_number(found.key, COMPARED_FAILS | reliability);
+    c.runs[how.run].budget -= 1;
+    close_since(c, how, start, reliability, false);
+    return answer;
+  }
+  let is_last = c.runs.get_ref(how.run).sources.is_empty() && c.runs.get_ref(how.run).targets.is_empty();
+  if answer.is_yes() || is_last {
+    close_since(c, how, start, reliability, answer.is_yes() || answer.is_maybe());
+  }
+  return answer;
+}
+
+// Ends the work on the types from place `start` on in the list of open ones. If all is fine, all of them
+// fit, because nothing spoke against it.
+fn close_since(
+  c: &mut Checker,
+  how: Comparison,
+  start: i32,
+  reliability: i32,
+  is_fine: bool
+) -> void {
+  for i in start..c.runs.get_ref(how.run).open.len() {
+    let key = open_key(c, how, i);
+    c.runs[how.run].is_open.put_number(key, 0);
+    if is_fine {
+      c.answers.put_number(key, COMPARED_FITS | reliability);
+      c.runs[how.run].budget -= 1;
+    }
+  }
+  c.runs[how.run].open.truncate(start);
+}

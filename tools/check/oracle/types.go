@@ -1,7 +1,9 @@
 // Writes the types that TypeScript itself finds for the types in the files of programs, in the format of
 // tests/types.vx.
 //
-// Use: types <list> <folder with the library>
+// Use: types <list> <folder with the library> [library | relations]
+//
+// It needs checker_export.go in internal/checker.
 package main
 
 import (
@@ -9,6 +11,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/internal/ast"
@@ -16,6 +19,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/internal/collections"
 	"github.com/microsoft/TypeScript/tsc/internal/compiler"
 	"github.com/microsoft/TypeScript/tsc/internal/core"
+	"github.com/microsoft/TypeScript/tsc/internal/locale"
 	"github.com/microsoft/TypeScript/tsc/internal/tsoptions"
 	"github.com/microsoft/TypeScript/tsc/internal/tspath"
 	"github.com/microsoft/TypeScript/tsc/internal/vfs/osvfs"
@@ -68,6 +72,61 @@ func visit(c *checker.Checker, node *ast.Node) bool {
 	return node.ForEachChild(func(child *ast.Node) bool { return visit(c, child) })
 }
 
+const mostCompared = 14
+
+// The types that are declared or written in a file, without those that are there already.
+func collect(c *checker.Checker, node *ast.Node, types []*checker.Type) []*checker.Type {
+	var t *checker.Type
+	switch node.Kind {
+	case ast.KindInterfaceDeclaration, ast.KindClassDeclaration, ast.KindTypeAliasDeclaration, ast.KindEnumDeclaration:
+		if symbol := c.GetSymbolOfDeclaration(node); symbol != nil {
+			t = c.GetDeclaredTypeOfSymbol(symbol)
+		}
+	default:
+		if ast.IsTypeNode(node) && node.Kind != ast.KindExpressionWithTypeArguments {
+			t = c.GetTypeFromTypeNode(node)
+		}
+	}
+	if t != nil && len(types) < mostCompared && !slices.Contains(types, t) {
+		types = append(types, t)
+	}
+	node.ForEachChild(func(child *ast.Node) bool {
+		types = collect(c, child, types)
+		return false
+	})
+	return types
+}
+
+func showError(problem *ast.Diagnostic, depth int) {
+	fmt.Fprintf(out, "%s%d %s\n", strings.Repeat("  ", depth), problem.Code(), problem.Localize(locale.Default))
+	for _, detail := range problem.MessageChain() {
+		showError(detail, depth+1)
+	}
+	if depth > 1 {
+		return // They are the same as those of the whole.
+	}
+	for _, related := range problem.RelatedInformation() {
+		fmt.Fprintf(out, "@%d ", related.Pos())
+		showError(related, 0)
+	}
+}
+
+func showRelations(c *checker.Checker, file *ast.Node) {
+	types := collect(c, file, nil)
+	for i, source := range types {
+		for j, target := range types {
+			if i == j {
+				continue
+			}
+			answers, errors := c.Relations(source, target, file)
+			fmt.Fprintf(out, "%d %d %s\n", i, j, answers)
+			for _, problem := range errors {
+				showError(problem, 1)
+			}
+		}
+	}
+}
+
 func show(folder tspath.RootedDirectoryPath, arguments []string, library string) {
 	defer func() {
 		if problem := recover(); problem != nil {
@@ -84,11 +143,18 @@ func show(folder tspath.RootedDirectoryPath, arguments []string, library string)
 	}
 	c, done := program.GetTypeChecker(context.Background())
 	defer done()
-	showsLibrary := len(os.Args) > 3
+	mode := ""
+	if len(os.Args) > 3 {
+		mode = os.Args[3]
+	}
 	for _, file := range program.SourceFiles() {
-		if program.IsSourceFileDefaultLibrary(file.PathKey()) == showsLibrary {
+		if program.IsSourceFileDefaultLibrary(file.PathKey()) == (mode == "library") {
 			fmt.Fprintln(out, "file", file.FileName())
-			visit(c, file.AsNode())
+			if mode == "relations" {
+				showRelations(c, file.AsNode())
+			} else {
+				visit(c, file.AsNode())
+			}
 		}
 	}
 }

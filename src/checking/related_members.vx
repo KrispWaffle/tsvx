@@ -1,0 +1,1066 @@
+// Compares the properties, signatures and index signatures of two object types.
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::arrays;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::class_bases;
+import tsvx::checking::comparison;
+import tsvx::checking::declared_types;
+import tsvx::checking::each_type;
+import tsvx::checking::facts_of_types;
+import tsvx::checking::generic_types;
+import tsvx::checking::global_types;
+import tsvx::checking::index_infos;
+import tsvx::checking::keys;
+import tsvx::checking::late_members;
+import tsvx::checking::literals;
+import tsvx::checking::mapped_types;
+import tsvx::checking::matching_types;
+import tsvx::checking::merge_symbols;
+import tsvx::checking::module_values;
+import tsvx::checking::optional_types;
+import tsvx::checking::properties;
+import tsvx::checking::related_signatures;
+import tsvx::checking::related_types;
+import tsvx::checking::relation_errors;
+import tsvx::checking::same_signatures;
+import tsvx::checking::signature_instances;
+import tsvx::checking::signatures;
+import tsvx::checking::symbol_types;
+import tsvx::checking::tuples;
+import tsvx::checking::type_text;
+import tsvx::checking::widening;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::declarations;
+import tsvx::syntax::kind;
+import tsvx::syntax::modifier_flags;
+import tsvx::text::bytes;
+import tsvx::text::names;
+import tsvx::text::number;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+import tsvx::types::type_facts;
+import tsvx::types::type_flags;
+
+/// Whether the source has the properties of the target, with types that fit. Properties whose names are
+/// in `excluded` do not count, and with `only_optional` only those of the target that are optional do.
+pub fn relate_properties(
+  c: &mut Checker,
+  how: Comparison,
+  source: Type,
+  target: Type,
+  reports: bool,
+  excluded: &Vec<Name>,
+  only_optional: bool
+) -> Answer {
+  if how.is_identity() {
+    return compare_same_properties(c, how, source, target, excluded);
+  }
+  if is_tuple_type(c, target) {
+    if is_array_or_tuple_type(c, source) {
+      return relate_tuples(c, how, source, target, reports, excluded);
+    }
+    if tuple_of(c, target).combined_flags & ELEMENT_VARIABLE != 0 {
+      return Answer::No;
+    }
+  }
+  let is_literal = c.types.is_object(source, OBJECT_OBJECT_LITERAL);
+  let needs_optional = how.is_any_subtype() && !is_literal && !is_empty_array_literal_type(c, source) && !is_tuple_type(c, source);
+  let missing = first_missing_property(c, source, target, needs_optional);
+  if missing.exists() {
+    if reports && is_worth_a_message(c, source, target) {
+      report_missing_properties(c, how, source, target, missing, needs_optional);
+    }
+    return Answer::No;
+  }
+  if c.types.is_object(target, OBJECT_OBJECT_LITERAL) {
+    let own = properties_of_type(c, source);
+    for i in 0..c.symbol_lists.count(own) {
+      let property = c.symbol_lists.at(own, i);
+      let name = c.symbols.name(property);
+      if has_name(excluded, name) || property_of_object(c, target, name).exists() {
+        continue;
+      }
+      if reports {
+        let first = symbol_text(c, property);
+        let second = type_text(c, target);
+        report_reason(c, how, Message::Property_0_does_not_exist_on_type_1, texts2(first, second));
+      }
+      return Answer::No;
+    }
+  }
+  let mut result = Answer::Yes;
+  let only_numbers = is_tuple_type(c, source) && is_tuple_type(c, target);
+  let properties = properties_of_type(c, target);
+  for i in 0..c.symbol_lists.count(properties) {
+    let property = c.symbol_lists.at(properties, i);
+    let name = c.symbols.name(property);
+    if has_name(excluded, name) || c.symbols.has_flag(property, SYMBOL_PROTOTYPE) || only_optional && !c.symbols.has_flag(property, SYMBOL_OPTIONAL) {
+      continue;
+    }
+    if only_numbers && !is_element_name(c, name) {
+      continue;
+    }
+    let own = property_of_type(c, source, name);
+    if !own.exists() || own == property {
+      continue;
+    }
+    let t = present_type_of_symbol(c, own);
+    let answer = relate_property(c, how, source, target, own, property, t, reports, how.is_comparable());
+    if !answer.holds() {
+      return answer;
+    }
+    result = result.and(answer);
+  }
+  return result;
+}
+
+fn has_name(names: &Vec<Name>, name: Name) -> bool {
+  for own in names.iter() {
+    if *own == name {
+      return true;
+    }
+  }
+  return false;
+}
+
+// `0`, `1` and so on, or `length`.
+fn is_element_name(c: &Checker, name: Name) -> bool {
+  let text = c.names.bytes(name);
+  return is_number_name(&text) || is_text(&text, "length");
+}
+
+// Properties that are not there.
+
+/// The first property of the target that the source does not have, or none.
+pub fn first_missing_property(
+  c: &mut Checker,
+  source: Type,
+  target: Type,
+  needs_optional: bool
+) -> Symbol {
+  let missing = missing_properties(c, source, target, needs_optional, false, true);
+  return if missing.is_empty() { Symbol::none() } else { missing[0] };
+}
+
+/// The properties of the target that the source does not have. With `compares_values`, those count too
+/// that have another literal type in the source.
+pub fn missing_properties(
+  c: &mut Checker,
+  source: Type,
+  target: Type,
+  needs_optional: bool,
+  compares_values: bool,
+  only_first: bool
+) -> Vec<Symbol> {
+  let mut missing = Vec<Symbol>::new();
+  let properties = properties_of_type(c, target);
+  for i in 0..c.symbol_lists.count(properties) {
+    let property = c.symbol_lists.at(properties, i);
+    let node = c.symbols.value_declaration(property);
+    if node.exists() && c.tree.is(c.tree.name(node), SyntaxKind::PrivateIdentifier) && is_static(&c.tree, node) {
+      continue;
+    }
+    if !needs_optional && (c.symbols.has_flag(property, SYMBOL_OPTIONAL) || made_flags(c, property) & MADE_PARTIAL != 0) {
+      continue;
+    }
+    let own = property_of_type(c, source, c.symbols.name(property));
+    if !own.exists() || compares_values && has_other_value(c, own, property) {
+      missing.push(property);
+      if only_first {
+        return missing;
+      }
+    }
+  }
+  return missing;
+}
+
+fn has_other_value(c: &mut Checker, own: Symbol, property: Symbol) -> bool {
+  let wanted = type_of_symbol(c, property);
+  if !c.types.is(wanted, TYPE_UNIT) {
+    return false;
+  }
+  let t = type_of_symbol(c, own);
+  return !c.types.is(t, TYPE_ANY) && regular_type(c, t) != regular_type(c, wanted);
+}
+
+// A function without properties of its own that does not fit is better explained by its signatures.
+fn is_worth_a_message(c: &mut Checker, source: Type, target: Type) -> bool {
+  let calls = signatures_of_structured(c, source, false);
+  let constructs = signatures_of_structured(c, source, true);
+  let has_calls = !c.signature_lists.is_empty(calls);
+  let has_constructs = !c.signature_lists.is_empty(constructs);
+  let properties = properties_of_object(c, source);
+  if !has_calls && !has_constructs || !c.symbol_lists.is_empty(properties) {
+    return true;
+  }
+  let wanted_calls = signatures_of_type(c, target, false);
+  let wanted_constructs = signatures_of_type(c, target, true);
+  return has_calls && !c.signature_lists.is_empty(wanted_calls) || has_constructs && !c.signature_lists.is_empty(wanted_constructs);
+}
+
+// One property.
+
+/// Whether a property with the type `t` can stand for a property of the target.
+pub fn relate_property(
+  c: &mut Checker,
+  how: Comparison,
+  source: Type,
+  target: Type,
+  own: Symbol,
+  property: Symbol,
+  t: Type,
+  reports: bool,
+  skips_optional: bool
+) -> Answer {
+  if !has_fitting_access(c, how, source, target, own, property, reports) {
+    return Answer::No;
+  }
+  if how.is_strict_subtype() && is_readonly_symbol(c, own) && !is_readonly_symbol(c, property) {
+    return Answer::No;
+  }
+  let answer = relate_property_types(c, how, t, property, reports);
+  if !answer.holds() {
+    if reports {
+      let text = symbol_text(c, property);
+      report_reason(c, how, Message::Types_of_property_0_are_incompatible, texts1(text));
+    }
+    return answer;
+  }
+  let is_required = c.symbols.has_flag(property, SYMBOL_CLASS_MEMBER) && !c.symbols.has_flag(property, SYMBOL_OPTIONAL);
+  if !skips_optional && is_required && c.symbols.has_flag(own, SYMBOL_OPTIONAL) {
+    if reports {
+      report_property(c, how, Message::Property_0_is_optional_in_type_1_but_required_in_type_2, property, source, target);
+    }
+    return Answer::No;
+  }
+  return answer;
+}
+
+fn report_property(
+  c: &mut Checker,
+  how: Comparison,
+  message: Message,
+  property: Symbol,
+  first: Type,
+  second: Type
+) -> void {
+  let name = symbol_text(c, property);
+  let first_text = type_text(c, first);
+  let second_text = type_text(c, second);
+  report_reason(c, how, message, texts3(name, first_text, second_text));
+}
+
+// Private and protected properties only fit to themselves.
+fn has_fitting_access(
+  c: &mut Checker,
+  how: Comparison,
+  source: Type,
+  target: Type,
+  own: Symbol,
+  property: Symbol,
+  reports: bool
+) -> bool {
+  let own_modifiers = modifiers_of_symbol(c, own);
+  let modifiers = modifiers_of_symbol(c, property);
+  let is_own_private = own_modifiers & MODIFIER_PRIVATE != 0;
+  let is_private = modifiers & MODIFIER_PRIVATE != 0;
+  if is_own_private || is_private {
+    if c.symbols.value_declaration(own) == c.symbols.value_declaration(property) {
+      return true;
+    }
+    if reports {
+      if is_own_private && is_private {
+        let text = symbol_text(c, property);
+        report_reason(c, how, Message::Types_have_separate_declarations_of_a_private_property_0, texts1(text));
+      } else {
+        let first = if is_own_private { source } else { target };
+        let second = if is_own_private { target } else { source };
+        report_property(c, how, Message::Property_0_is_private_in_type_1_but_not_in_type_2, property, first, second);
+      }
+    }
+    return false;
+  }
+  if modifiers & MODIFIER_PROTECTED != 0 {
+    if can_override(c, own, property) {
+      return true;
+    }
+    if reports {
+      let own_class = class_of_property(c, own);
+      let class = class_of_property(c, property);
+      let first = if own_class.exists() { own_class } else { source };
+      let second = if class.exists() { class } else { target };
+      report_property(c, how, Message::Property_0_is_protected_but_type_1_is_not_a_class_derived_from_2, property, first, second);
+    }
+    return false;
+  }
+  if own_modifiers & MODIFIER_PROTECTED != 0 {
+    if reports {
+      report_property(c, how, Message::Property_0_is_protected_in_type_1_but_public_in_type_2, property, source, target);
+    }
+    return false;
+  }
+  return true;
+}
+
+/// The class that declares the property, or none.
+pub fn class_of_property(c: &mut Checker, property: Symbol) -> Type {
+  let parent = c.symbols.parent(property);
+  if !c.symbols.has_flag(parent, SYMBOL_CLASS) {
+    return Type::none();
+  }
+  return declared_type_of_symbol(c, parent_symbol(c, property));
+}
+
+/// The properties that a property of a union or an intersection stands for, or the property itself.
+pub fn all_properties_of(c: &mut Checker, property: Symbol) -> Vec<Symbol> {
+  let mut found = Vec<Symbol>::new();
+  add_all_properties(c, property, &mut found);
+  return found;
+}
+
+fn add_all_properties(c: &mut Checker, property: Symbol, found: &mut Vec<Symbol>) -> void {
+  if made_flags(c, property) & MADE_SYNTHETIC == 0 {
+    found.push(property);
+    return;
+  }
+  let containing = c.values.get(property).containing;
+  for part in members_of(c, containing).iter() {
+    let own = property_of_type(c, *part, c.symbols.name(property));
+    if own.exists() {
+      add_all_properties(c, own, found);
+    }
+  }
+}
+
+/// Whether a property can take the place of a protected one, because its class comes from the class of
+/// that one.
+pub fn can_override(c: &mut Checker, own: Symbol, property: Symbol) -> bool {
+  let own_properties = all_properties_of(c, own);
+  for one in all_properties_of(c, property).iter() {
+    if modifiers_of_symbol(c, *one) & MODIFIER_PROTECTED == 0 {
+      continue;
+    }
+    let class = class_of_property(c, *one);
+    let mut comes_from_class = false;
+    for i in 0..own_properties.len() {
+      let own_class = class_of_property(c, own_properties[i]);
+      comes_from_class = comes_from_class || own_class.exists() && has_base_type(c, own_class, class);
+    }
+    if !comes_from_class {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn relate_property_types(
+  c: &mut Checker,
+  how: Comparison,
+  source: Type,
+  property: Symbol,
+  reports: bool
+) -> Answer {
+  let is_partial = c.strict_null_checks && made_flags(c, property) & MADE_PARTIAL != 0;
+  let present = present_type_of_symbol(c, property);
+  let target = add_optionality(c, present, false, is_partial);
+  let everything = if how.is_strict_subtype() { TYPE_ANY } else { TYPE_ANY_OR_UNKNOWN };
+  if c.types.is(target, everything) {
+    return Answer::Yes;
+  }
+  return relate_types(c, how, source, target, SIDE_BOTH, reports);
+}
+
+fn compare_same_properties(
+  c: &mut Checker,
+  how: Comparison,
+  source: Type,
+  target: Type,
+  excluded: &Vec<Name>
+) -> Answer {
+  if !c.types.is(source, TYPE_OBJECT) || !c.types.is(target, TYPE_OBJECT) {
+    return Answer::No;
+  }
+  let own = without_names(c, properties_of_object(c, source), excluded);
+  let wanted = without_names(c, properties_of_object(c, target), excluded);
+  if own.len() != wanted.len() {
+    return Answer::No;
+  }
+  let mut result = Answer::Yes;
+  for property in own.iter() {
+    let other = property_of_object(c, target, c.symbols.name(*property));
+    if !other.exists() || !are_same_properties(c, *property, other) {
+      return Answer::No;
+    }
+    if *property == other {
+      continue;
+    }
+    let first = present_type_of_symbol(c, *property);
+    let second = present_type_of_symbol(c, other);
+    let answer = relate_parts(c, how, first, second);
+    if !answer.holds() {
+      return answer;
+    }
+    result = result.and(answer);
+  }
+  return result;
+}
+
+fn without_names(c: &Checker, properties: SymbolList, excluded: &Vec<Name>) -> Vec<Symbol> {
+  let mut kept = Vec<Symbol>::new();
+  for i in 0..c.symbol_lists.count(properties) {
+    let property = c.symbol_lists.at(properties, i);
+    if !has_name(excluded, c.symbols.name(property)) {
+      kept.push(property);
+    }
+  }
+  return kept;
+}
+
+// Tuples.
+
+fn report_numbers(
+  c: &mut Checker,
+  how: Comparison,
+  message: Message,
+  first: i32,
+  second: i32
+) -> void {
+  report_reason(c, how, message, texts2(decimal_text(first), decimal_text(second)));
+}
+
+// The kind of an element. An array is like a tuple with one element of any count.
+fn flags_of_element(c: &Checker, t: Type, index: i32) -> i32 {
+  if !is_tuple_type(c, t) {
+    return ELEMENT_REST;
+  }
+  return c.types.tuple_element(tuple_of(c, t), index).flags;
+}
+
+fn relate_tuples(
+  c: &mut Checker,
+  how: Comparison,
+  source: Type,
+  target: Type,
+  reports: bool,
+  excluded: &Vec<Name>
+) -> Answer {
+  let wanted = tuple_of(c, target);
+  let is_tuple = is_tuple_type(c, source);
+  let is_readonly = if is_tuple {
+    tuple_of(c, source).is_readonly
+  } else {
+    is_readonly_array_type(c, source)
+  };
+  if !wanted.is_readonly && is_readonly {
+    return Answer::No;
+  }
+  let count = arity_of(c, source);
+  let wanted_count = arity_of(c, target);
+  let has_rest = !is_tuple || tuple_of(c, source).combined_flags & ELEMENT_REST != 0;
+  let least = if is_tuple { tuple_of(c, source).min_length } else { 0 };
+  let takes_any = wanted.combined_flags & ELEMENT_VARIABLE != 0;
+  if !has_rest && count < wanted.min_length {
+    if reports {
+      report_numbers(c, how, Message::Source_has_0_element_s_but_target_requires_1, count, wanted.min_length);
+    }
+    return Answer::No;
+  }
+  if !takes_any && wanted_count < least {
+    if reports {
+      report_numbers(c, how, Message::Source_has_0_element_s_but_target_allows_only_1, least, wanted_count);
+    }
+    return Answer::No;
+  }
+  if !takes_any && (has_rest || wanted_count < count) {
+    if reports {
+      if least < wanted.min_length {
+        report_reason(c, how, Message::Target_requires_0_element_s_but_source_may_have_fewer, texts1(decimal_text(wanted.min_length)));
+      } else {
+        report_reason(c, how, Message::Target_allows_only_0_element_s_but_source_may_have_more, texts1(decimal_text(wanted_count)));
+      }
+    }
+    return Answer::No;
+  }
+  let pair = Tuples {
+    source: source,
+    target: target,
+    sources: element_types(c, source),
+    targets: element_types(c, target),
+    count: count,
+    wanted_count: wanted_count,
+    has_rest: wanted.combined_flags & ELEMENT_REST != 0,
+    start: start_count(c, wanted, ELEMENT_NON_REST),
+    end: end_count(c, wanted, ELEMENT_NON_REST)
+  };
+  let mut can_exclude = !excluded.is_empty();
+  let mut result = Answer::Yes;
+  for i in 0..count {
+    let place = pair.place_for(i);
+    if place < 0 {
+      if reports {
+        report_reason(c, how, Message::Target_allows_only_0_element_s_but_source_may_have_more, texts1(decimal_text(wanted_count)));
+      }
+      return Answer::No;
+    }
+    let flags = flags_of_element(c, source, i);
+    let wanted_flags = flags_of_element(c, target, place);
+    if !can_match_elements(c, how, flags, wanted_flags, i, place, reports) {
+      return Answer::No;
+    }
+    if can_exclude {
+      can_exclude = (flags | wanted_flags) & ELEMENT_VARIABLE == 0;
+      if can_exclude && has_name(excluded, name_of_index(c, i)) {
+        continue;
+      }
+    }
+    let answer = relate_elements(c, how, &pair, i, place, flags, wanted_flags, reports);
+    if !answer.holds() {
+      return answer;
+    }
+    result = result.and(answer);
+  }
+  return result;
+}
+
+// Two tuples, or an array and a tuple, that are compared element by element.
+struct Tuples {
+  source: Type,
+  target: Type,
+  sources: Vec<Type>,
+  targets: Vec<Type>,
+  count: i32,
+  wanted_count: i32,
+  // Whether the target has an element `...T[]`, and how many are before and after it.
+  has_rest: bool,
+  start: i32,
+  end: i32,
+}
+
+impl Tuples {
+  // The place in the target that an element of the source stands for, or -1.
+  fn place_for(self: &Tuples, i: i32) -> i32 {
+    if self.has_rest && i >= self.start {
+      let from_end = self.count - 1 - i;
+      return self.wanted_count - 1 - if from_end < self.end {
+        from_end
+      } else {
+        self.end
+      };
+    }
+    return if i < self.wanted_count { i } else { -1 };
+  }
+}
+
+// Whether the two kinds of elements go together, whatever their types are.
+fn can_match_elements(
+  c: &mut Checker,
+  how: Comparison,
+  flags: i32,
+  wanted: i32,
+  i: i32,
+  place: i32,
+  reports: bool
+) -> bool {
+  if wanted & ELEMENT_VARIADIC != 0 && flags & ELEMENT_VARIADIC == 0 {
+    if reports {
+      report_reason(c, how, Message::Source_provides_no_match_for_variadic_element_at_position_0_in_target, texts1(decimal_text(place)));
+    }
+    return false;
+  }
+  if flags & ELEMENT_VARIADIC != 0 && wanted & ELEMENT_VARIABLE == 0 {
+    if reports {
+      report_numbers(c, how, Message::Variadic_element_at_position_0_in_source_does_not_match_element_at_position_1_in_target, i, place);
+    }
+    return false;
+  }
+  if wanted & ELEMENT_REQUIRED != 0 && flags & ELEMENT_REQUIRED == 0 {
+    if reports {
+      report_reason(c, how, Message::Source_provides_no_match_for_required_element_at_position_0_in_target, texts1(decimal_text(place)));
+    }
+    return false;
+  }
+  return true;
+}
+
+fn relate_elements(
+  c: &mut Checker,
+  how: Comparison,
+  pair: &Tuples,
+  i: i32,
+  place: i32,
+  flags: i32,
+  wanted_flags: i32,
+  reports: bool
+) -> Answer {
+  let own = remove_missing_type(c, pair.sources[i], flags & wanted_flags & ELEMENT_OPTIONAL != 0);
+  let wanted = if flags & ELEMENT_VARIADIC != 0 && wanted_flags & ELEMENT_REST != 0 {
+    array_type(c, pair.targets[place])
+  } else {
+    remove_missing_type(c, pair.targets[place], wanted_flags & ELEMENT_OPTIONAL != 0)
+  };
+  let answer = relate_types(c, how, own, wanted, SIDE_BOTH, reports);
+  if answer.holds() || !reports || pair.count < 2 && pair.wanted_count < 2 {
+    return answer;
+  }
+  let last = pair.count - pair.end - 1;
+  if pair.has_rest && i >= pair.start && pair.count - 1 - i >= pair.end && pair.start != last {
+    let texts = texts3(decimal_text(pair.start), decimal_text(last), decimal_text(place));
+    report_reason(c, how, Message::Type_at_positions_0_through_1_in_source_is_not_compatible_with_type_at_position_2_in_target, texts);
+  } else {
+    report_numbers(c, how, Message::Type_at_position_0_in_source_is_not_compatible_with_type_at_position_1_in_target, i, place);
+  }
+  return answer;
+}
+
+// Signatures.
+
+/// Whether the source has a signature for each one of the target.
+pub fn relate_signatures(
+  c: &mut Checker,
+  how: Comparison,
+  source: Type,
+  target: Type,
+  is_construct: bool,
+  reports: bool
+) -> Answer {
+  if how.is_identity() {
+    return compare_same_signature_lists(c, how, source, target, is_construct);
+  }
+  if source == c.any_function_type {
+    return Answer::Yes;
+  }
+  if target == c.any_function_type {
+    return Answer::No;
+  }
+  let own_list = signatures_of_type(c, source, is_construct);
+  let wanted_list = signatures_of_type(c, target, is_construct);
+  let own = c.signature_lists.elements(own_list);
+  let wanted = c.signature_lists.elements(wanted_list);
+  if is_construct && !own.is_empty() && !wanted.is_empty() {
+    if c.types.signature_has(own[0], SIGNATURE_ABSTRACT) && !c.types.signature_has(wanted[0], SIGNATURE_ABSTRACT) {
+      if reports {
+        report_reason(c, how, Message::Cannot_assign_an_abstract_constructor_type_to_a_non_abstract_constructor_type, Vec<Vec<u8>>::new());
+      }
+      return Answer::No;
+    }
+    if !has_fitting_constructor_access(c, how, own[0], wanted[0], reports) {
+      return Answer::No;
+    }
+  }
+  let mut result = Answer::Yes;
+  if are_same_instances(c, source, target) {
+    // Both have the same signatures with other types in them, in the same order.
+    for i in 0..wanted.len() {
+      let answer = relate_signature(c, how, own[i], wanted[i], true, reports);
+      if !answer.holds() {
+        return answer;
+      }
+      result = result.and(answer);
+    }
+    return result;
+  }
+  if own.len() == 1 && wanted.len() == 1 {
+    return relate_signature(c, how, own[0], wanted[0], how.is_comparable(), reports);
+  }
+  for i in 0..wanted.len() {
+    let before = reasons_of(c, how);
+    let mut tells = reports;
+    let mut found = Answer::No;
+    for j in 0..own.len() {
+      found = relate_signature(c, how, own[j], wanted[i], true, tells);
+      if found.holds() {
+        break;
+      }
+      tells = false;
+    }
+    if !found.holds() {
+      if tells {
+        let first = type_text(c, source);
+        let second = signature_text(c, wanted[i]);
+        report_reason(c, how, Message::Type_0_provides_no_match_for_the_signature_1, texts2(first, second));
+      }
+      return found;
+    }
+    result = result.and(found);
+    go_back(c, how, before);
+  }
+  return result;
+}
+
+fn are_same_instances(c: &Checker, source: Type, target: Type) -> bool {
+  if c.types.is_object(source, OBJECT_INSTANTIATED) && c.types.is_object(target, OBJECT_INSTANTIATED) && c.types.symbol(source) == c.types.symbol(target) {
+    return true;
+  }
+  return c.types.is_object(source, OBJECT_REFERENCE) && c.types.is_object(target, OBJECT_REFERENCE) && reference_target(c, source) == reference_target(c, target);
+}
+
+fn has_fitting_constructor_access(
+  c: &mut Checker,
+  how: Comparison,
+  own: Signature,
+  wanted: Signature,
+  reports: bool
+) -> bool {
+  let node = c.types.signature(own).declaration;
+  let other = c.types.signature(wanted).declaration;
+  if !node.exists() || !other.exists() {
+    return true;
+  }
+  let hidden = MODIFIER_PRIVATE | MODIFIER_PROTECTED;
+  let access = modifiers_of(&c.tree, node) & hidden;
+  let wanted_access = modifiers_of(&c.tree, other) & hidden;
+  let fits = wanted_access == MODIFIER_PRIVATE || wanted_access == MODIFIER_PROTECTED && access != MODIFIER_PRIVATE || wanted_access != MODIFIER_PROTECTED && access == 0;
+  if !fits && reports {
+    let texts = texts2(access_word(access), access_word(wanted_access));
+    report_reason(c, how, Message::Cannot_assign_a_0_constructor_type_to_a_1_constructor_type, texts);
+  }
+  return fits;
+}
+
+/// `private`, `protected` or `public`
+pub fn access_word(modifiers: i32) -> Vec<u8> {
+  if modifiers == MODIFIER_PRIVATE {
+    return bytes_of("private");
+  }
+  return bytes_of(if modifiers == MODIFIER_PROTECTED { "protected" } else { "public" });
+}
+
+fn relate_signature(
+  c: &mut Checker,
+  how: Comparison,
+  source: Signature,
+  target: Signature,
+  erases: bool,
+  reports: bool
+) -> Answer {
+  let mut flags = 0;
+  if how.is_strict_subtype() {
+    flags = SIGNATURES_STRICT_TOP | SIGNATURES_STRICT_COUNT;
+  } else if how.is_any_subtype() {
+    flags = SIGNATURES_STRICT_TOP;
+  }
+  let own = if erases { erased_signature(c, source) } else { source };
+  let wanted = if erases { erased_signature(c, target) } else { target };
+  let marker = c.report_unreliable_mapper;
+  return compare_signatures(c, how, own, wanted, flags, reports, marker);
+}
+
+fn compare_same_signature_lists(
+  c: &mut Checker,
+  how: Comparison,
+  source: Type,
+  target: Type,
+  is_construct: bool
+) -> Answer {
+  let own_list = signatures_of_type(c, source, is_construct);
+  let wanted_list = signatures_of_type(c, target, is_construct);
+  let own = c.signature_lists.elements(own_list);
+  let wanted = c.signature_lists.elements(wanted_list);
+  if own.len() != wanted.len() {
+    return Answer::No;
+  }
+  let mut result = Answer::Yes;
+  for i in 0..own.len() {
+    let answer = compare_same_signatures(c, how.outside(), own[i], wanted[i], MATCH_ALL);
+    if !answer.holds() {
+      return answer;
+    }
+    result = result.and(answer);
+  }
+  return result;
+}
+
+// Index signatures.
+
+/// Whether the source has what the index signatures of the target say about it.
+pub fn relate_index_infos(
+  c: &mut Checker,
+  how: Comparison,
+  source: Type,
+  target: Type,
+  is_primitive: bool,
+  reports: bool
+) -> Answer {
+  let list = infos_of_type(c, target);
+  let infos = c.info_lists.elements(list);
+  if how.is_identity() {
+    return compare_same_infos(c, how, source, &infos);
+  }
+  let string = c.string_type;
+  let has_string = info_with_key(c, list, string).exists();
+  let mut result = Answer::Yes;
+  for info in infos.iter() {
+    let value = c.types.info(*info).value;
+    let answer = if !how.is_strict_subtype() && !is_primitive && has_string && c.types.is(value, TYPE_ANY) {
+      // Every object fits to `{ [name: string]: any }`.
+      Answer::Yes
+    } else if has_string && is_generic_mapped_type(c, source) {
+      let template = template_of_mapped_type(c, source);
+      relate_types(c, how.outside(), template, value, SIDE_BOTH, reports)
+    } else {
+      relate_to_info(c, how, source, *info, reports)
+    };
+    if !answer.holds() {
+      return answer;
+    }
+    result = result.and(answer);
+  }
+  return result;
+}
+
+fn compare_same_infos(
+  c: &mut Checker,
+  how: Comparison,
+  source: Type,
+  wanted: &Vec<IndexInfo>
+) -> Answer {
+  let own_list = infos_of_type(c, source);
+  if c.info_lists.count(own_list) != wanted.len() {
+    return Answer::No;
+  }
+  for info in wanted.iter() {
+    let record = c.types.info(*info);
+    let own = info_with_key(c, own_list, record.key);
+    if !own.exists() || c.types.info(own).is_readonly != record.is_readonly || !relate_parts(c, how, c.types.info(own).value, record.value).holds() {
+      return Answer::No;
+    }
+  }
+  return Answer::Yes;
+}
+
+fn relate_to_info(
+  c: &mut Checker,
+  how: Comparison,
+  source: Type,
+  info: IndexInfo,
+  reports: bool
+) -> Answer {
+  let key = c.types.info(info).key;
+  let own = info_for_key(c, source, key);
+  if own.exists() {
+    return relate_infos(c, how, own, info, reports);
+  }
+  let counts = !how.is_strict_subtype() || c.types.has(source, OBJECT_FRESH_LITERAL);
+  if how.inside & INSIDE_SOURCE == 0 && counts && can_infer_index(c, source) {
+    return relate_members_to_info(c, how, source, info, reports);
+  }
+  if reports {
+    let first = type_text(c, key);
+    let second = type_text(c, source);
+    report_reason(c, how, Message::Index_signature_for_type_0_is_missing_in_type_1, texts2(first, second));
+  }
+  return Answer::No;
+}
+
+/// Whether all properties of the type are known, so that it fits to an index signature if they do. More
+/// can be added to an interface later, so interfaces do not count.
+pub fn can_infer_index(c: &mut Checker, t: Type) -> bool {
+  if c.types.is(t, TYPE_INTERSECTION) {
+    for part in members_of(c, t).iter() {
+      if !can_infer_index(c, *part) {
+        return false;
+      }
+    }
+    return true;
+  }
+  let symbol = c.types.symbol(t);
+  let is_closed = SYMBOL_OBJECT_LITERAL | SYMBOL_TYPE_LITERAL | SYMBOL_ENUM | SYMBOL_VALUE_MODULE;
+  if c.symbols.has_flag(symbol, is_closed) && !c.symbols.has_flag(symbol, SYMBOL_CLASS) && !has_signatures(c, t) {
+    return true;
+  }
+  if !c.types.is(t, TYPE_OBJECT) {
+    return false;
+  }
+  if c.types.has(t, OBJECT_JS_LITERAL | OBJECT_OBJECT_REST_TYPE) {
+    return true;
+  }
+  return c.types.has(t, OBJECT_REVERSE_MAPPED) && can_infer_index(c, c.types.reverse_mapped(t).source);
+}
+
+fn relate_members_to_info(
+  c: &mut Checker,
+  how: Comparison,
+  source: Type,
+  info: IndexInfo,
+  reports: bool
+) -> Answer {
+  let record = c.types.info(info);
+  let properties = if c.types.is(source, TYPE_INTERSECTION) {
+    properties_of_combined(c, source)
+  } else {
+    properties_of_object(c, source)
+  };
+  let mut result = Answer::Yes;
+  for i in 0..c.symbol_lists.count(properties) {
+    let property = c.symbol_lists.at(properties, i);
+    if is_ignored_in_jsx(c, source, c.symbols.name(property)) {
+      continue;
+    }
+    let key = key_of_property(c, property, TYPE_STRING_OR_NUMBER_LITERAL_OR_UNIQUE, false);
+    if !fits_index_key(c, key, record.key) {
+      continue;
+    }
+    let mut t = present_type_of_symbol(c, property);
+    let is_exact = c.exact_optional_property_types || c.types.is(t, TYPE_UNDEFINED) || record.key == c.number_type;
+    if !is_exact && c.symbols.has_flag(property, SYMBOL_OPTIONAL) {
+      t = type_with_facts(c, t, FACTS_NE_UNDEFINED);
+    }
+    let answer = relate_types(c, how, t, record.value, SIDE_BOTH, reports);
+    if !answer.holds() {
+      if reports {
+        let text = symbol_text(c, property);
+        report_reason(c, how, Message::Property_0_is_incompatible_with_index_signature, texts1(text));
+      }
+      return answer;
+    }
+    result = result.and(answer);
+  }
+  let own_infos = infos_of_type(c, source);
+  for i in 0..c.info_lists.count(own_infos) {
+    let own = c.info_lists.at(own_infos, i);
+    let key = c.types.info(own).key;
+    if !fits_index_key(c, key, record.key) {
+      continue;
+    }
+    let answer = relate_infos(c, how, own, info, reports);
+    if !answer.holds() {
+      return answer;
+    }
+    result = result.and(answer);
+  }
+  return result;
+}
+
+fn relate_infos(
+  c: &mut Checker,
+  how: Comparison,
+  source: IndexInfo,
+  target: IndexInfo,
+  reports: bool
+) -> Answer {
+  let own = c.types.info(source);
+  let wanted = c.types.info(target);
+  let answer = relate_types(c, how, own.value, wanted.value, SIDE_BOTH, reports);
+  if !answer.holds() && reports {
+    let first = type_text(c, own.key);
+    if own.key == wanted.key {
+      report_reason(c, how, Message::X_0_index_signatures_are_incompatible, texts1(first));
+    } else {
+      let second = type_text(c, wanted.key);
+      report_reason(c, how, Message::X_0_and_1_index_signatures_are_incompatible, texts2(first, second));
+    }
+  }
+  return answer;
+}
+
+// Unions of objects that a property tells apart.
+
+const MOST_COMBINATIONS : i32 = 25;
+
+/// Whether an object fits to a union although it fits to none of its types. `{ kind: "a" | "b" }` fits to
+/// `{ kind: "a" } | { kind: "b" }`, because it fits for each value of `kind`.
+pub fn relate_by_discriminants(
+  c: &mut Checker,
+  how: Comparison,
+  source: Type,
+  target: Type
+) -> Answer {
+  let own = discriminants_of(c, source, target);
+  if own.is_empty() {
+    return Answer::No;
+  }
+  let mut names = Vec<Name>::with_capacity(own.len());
+  let mut combinations = 1;
+  for property in own.iter() {
+    let t = present_type_of_symbol(c, *property);
+    combinations *= count_types(c, t);
+    if combinations > MOST_COMBINATIONS || combinations == 0 {
+      return Answer::No;
+    }
+    names.push(c.symbols.name(*property));
+  }
+  let mut matching = Vec<Type>::new();
+  for i in 0..combinations {
+    let mut rest = i;
+    let mut values = Vec<Type>::with_capacity(own.len());
+    for j in 0..own.len() {
+      let last = own.len() - 1 - j;
+      let t = present_type_of_symbol(c, own[last]);
+      let parts = parts_of(c, t);
+      values.push(parts[rest % parts.len()]);
+      rest = rest / parts.len();
+    }
+    let mut has_match = false;
+    for part in members_of(c, target).iter() {
+      if fits_with_values(c, how, source, target, *part, &own, &values) {
+        has_match = true;
+        if !has_type_in(&matching, *part) {
+          matching.push(*part);
+        }
+      }
+    }
+    if !has_match {
+      return Answer::No;
+    }
+  }
+  // The rest of the object must fit to all types that a combination needs.
+  let mut result = Answer::Yes;
+  let plain = how.outside();
+  for i in 0..matching.len() {
+    let part = matching[i];
+    result = result.and(relate_properties(c, plain, source, part, false, &names, false));
+    if result.holds() {
+      result = result.and(relate_signatures(c, plain, source, part, false, false));
+    }
+    if result.holds() {
+      result = result.and(relate_signatures(c, plain, source, part, true, false));
+    }
+    if result.holds() && !(is_tuple_type(c, source) && is_tuple_type(c, part)) {
+      result = result.and(relate_index_infos(c, plain, source, part, false, false));
+    }
+    if !result.holds() {
+      return result;
+    }
+  }
+  return result;
+}
+
+fn has_type_in(types: &Vec<Type>, t: Type) -> bool {
+  for own in types.iter() {
+    if *own == t {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Whether the properties fit when they have these values, which are in the opposite order.
+fn fits_with_values(
+  c: &mut Checker,
+  how: Comparison,
+  source: Type,
+  target: Type,
+  part: Type,
+  own: &Vec<Symbol>,
+  values: &Vec<Type>
+) -> bool {
+  let skips_optional = c.strict_null_checks || how.is_comparable();
+  for i in 0..own.len() {
+    let property = property_of_type(c, part, c.symbols.name(own[i]));
+    if !property.exists() {
+      return false;
+    }
+    if property == own[i] {
+      continue;
+    }
+    let value = values[own.len() - 1 - i];
+    let answer = relate_property(c, how.outside(), source, target, own[i], property, value, false, skips_optional);
+    if !answer.holds() {
+      return false;
+    }
+  }
+  return true;
+}

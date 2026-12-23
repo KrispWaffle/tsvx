@@ -1,0 +1,620 @@
+// Says why a type does not fit to another one.
+//
+// The reasons are found from the inside out: first that `number` does not fit to `string`, then that
+// the types of the property `a` do not fit, then those of `b`. The last two become "The types of 'b.a'
+// are incompatible between these types".
+import core::option;
+import std::string;
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::access_errors;
+import tsvx::checking::arrays;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::compare_types;
+import tsvx::checking::comparison;
+import tsvx::checking::constraints;
+import tsvx::checking::each_type;
+import tsvx::checking::global_types;
+import tsvx::checking::instances;
+import tsvx::checking::instantiate;
+import tsvx::checking::intersections;
+import tsvx::checking::later;
+import tsvx::checking::literals;
+import tsvx::checking::mappers;
+import tsvx::checking::properties;
+import tsvx::checking::reduced_types;
+import tsvx::checking::related_members;
+import tsvx::checking::related_types;
+import tsvx::checking::relations;
+import tsvx::checking::simplified_types;
+import tsvx::checking::symbol_types;
+import tsvx::checking::type_text;
+import tsvx::checking::type_writer;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::kind;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::text::bytes;
+import tsvx::text::characters;
+import tsvx::text::spelling;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+
+fn is_reason(c: &Checker, how: Comparison, number: i32, message: Message) -> bool {
+  return code_of_reason(c, how, number) == message.code();
+}
+
+/// Adds a reason. One about a property is joined with the reason for it if that is about a property too.
+pub fn report_reason(
+  c: &mut Checker,
+  how: Comparison,
+  message: Message,
+  texts: Vec<Vec<u8>>
+) -> void {
+  if message.code() == Message::Types_of_property_0_are_incompatible.code() {
+    report_property_types(c, how, message, copy_bytes(texts.get_ref(0)));
+  } else {
+    add_reason(c, how, message, texts);
+  }
+}
+
+fn report_property_types(c: &mut Checker, how: Comparison, first: Message, name: Vec<u8>) -> void {
+  let last = last_reason(c, how);
+  if is_about_unknown_property(c, how, last) {
+    return;
+  }
+  let mut message = first;
+  let mut text = name;
+  let below = reason_below(c, how, 1);
+  let code = code_of_reason(c, how, below);
+  if code >= CODE_OF_CALL_RESULTS && code <= CODE_OF_NEW_RESULTS_WITHOUT_ARGUMENTS {
+    let is_call = code == CODE_OF_CALL_RESULTS || code == CODE_OF_CALL_RESULTS_WITHOUT_ARGUMENTS;
+    let has_arguments = code == CODE_OF_CALL_RESULTS || code == CODE_OF_NEW_RESULTS;
+    let mut call = if is_call { Vec<u8>::new() } else { bytes_of("new ") };
+    push_all(&mut call, &in_brackets(&text));
+    push_all(&mut call, &bytes_of(if has_arguments { "(...)" } else { "()" }));
+    text = call;
+    message = Message::The_types_returned_by_0_are_incompatible_between_these_types;
+    let next = reason_below(c, how, 2);
+    set_last_reason(c, how, next);
+  }
+  let inner = reason_below(c, how, 1);
+  let is_result = is_reason(c, how, inner, Message::The_types_returned_by_0_are_incompatible_between_these_types);
+  let is_path = is_reason(c, how, inner, Message::The_types_of_0_are_incompatible_between_these_types);
+  if is_result || is_path || is_reason(c, how, inner, Message::Types_of_property_0_are_incompatible) {
+    let tail = in_brackets(&text_of_reason(c, how, inner, 0));
+    let path = joined_path(in_brackets(&text), &tail);
+    let next = reason_below(c, how, 2);
+    set_last_reason(c, how, next);
+    if message.code() == Message::Types_of_property_0_are_incompatible.code() {
+      message = Message::The_types_of_0_are_incompatible_between_these_types;
+    }
+    text = path;
+  }
+  add_reason(c, how, message, texts1(text));
+}
+
+// Whether the reason is that an object literal has a property that the target does not have.
+fn is_about_unknown_property(c: &Checker, how: Comparison, number: i32) -> bool {
+  return is_reason(c, how, number, Message::Object_literal_may_only_specify_known_properties_and_0_does_not_exist_in_type_1) || is_reason(c, how, number, Message::Object_literal_may_only_specify_known_properties_but_0_does_not_exist_in_type_1_Did_you_mean_to_write_2);
+}
+
+// `["a b"]` for `"a b"`, and a name as it is.
+fn in_brackets(name: &Vec<u8>) -> Vec<u8> {
+  let first = code_at(name, 0);
+  if first != DOUBLE_QUOTE && first != SINGLE_QUOTE && first != BACKTICK {
+    return copy_bytes(name);
+  }
+  let mut text = bytes_of("[");
+  push_all(&mut text, name);
+  text.push(CLOSE_BRACKET as u8);
+  return text;
+}
+
+// `a.b` for `a` and `b`, and `new a.b()` for `a` and `new b()`.
+fn joined_path(first: Vec<u8>, tail: &Vec<u8>) -> Vec<u8> {
+  let mut head = first;
+  if starts_with(&head, 0, &String::from_literal("new ")) {
+    let mut around = bytes_of("(");
+    push_all(&mut around, &head);
+    around.push(CLOSE_PAREN as u8);
+    head = around;
+  }
+  let mut at = 0;
+  loop {
+    if code_at(tail, at) == OPEN_PAREN {
+      at += 1;
+    } else if starts_with(tail, at, &String::from_literal("new ")) {
+      at += 4;
+    } else {
+      break;
+    }
+  }
+  let mut path = part_of(tail, 0, at);
+  push_all(&mut path, &head);
+  if code_at(tail, at) != OPEN_BRACKET {
+    path.push(DOT as u8);
+  }
+  push_all(&mut path, &part_of(tail, at, tail.len()));
+  return path;
+}
+
+// The names of the two types.
+
+/// How messages call two types: with the modules they are in if they have the same name otherwise.
+pub fn two_type_texts(c: &mut Checker, left: Type, right: Type) -> (Vec<u8>, Vec<u8>) {
+  let first = text_where_written(c, left);
+  let second = text_where_written(c, right);
+  if first == second {
+    return (full_type_text(c, left), full_type_text(c, right));
+  }
+  return (first, second);
+}
+
+// The type of an expression such as a class is named as it is called at that place.
+fn text_where_written(c: &mut Checker, t: Type) -> Vec<u8> {
+  let node = c.symbols.value_declaration(c.types.symbol(t));
+  if node.exists() && is_expression_declaration(c.tree.kind(node)) && !is_context_sensitive(c, node) {
+    return type_text_at(c, t, node, WRITE_UNIQUE_SYMBOLS | WRITE_HIDDEN_ALIASES);
+  }
+  return type_text(c, t);
+}
+
+fn is_expression_declaration(kind: SyntaxKind) -> bool {
+  let is_literal = is_function_value(kind) || kind == SyntaxKind::ClassExpression || kind == SyntaxKind::ObjectLiteralExpression;
+  return is_literal || is_access(kind) || kind == SyntaxKind::BinaryExpression || kind == SyntaxKind::CallExpression;
+}
+
+// The message for the whole.
+
+/// Reports that a type does not fit to another one. The first two are the types as they were at the
+/// start of the comparison.
+pub fn report_difference(
+  c: &mut Checker,
+  how: Comparison,
+  original_source: Type,
+  original_target: Type,
+  simple_source: Type,
+  simple_target: Type,
+  message: Option<Message>
+) -> void {
+  let source = if is_named(c, original_source) { original_source } else { simple_source };
+  let target = if is_named(c, original_target) { original_target } else { simple_target };
+  let is_object = c.types.is(source, TYPE_OBJECT);
+  if is_object && c.types.is(target, TYPE_OBJECT) {
+    can_explain_by_members(c, how, source, target, true);
+  }
+  if is_object && c.types.is(target, TYPE_PRIMITIVE) {
+    report_wrapper(c, how, source, target);
+  } else if is_object && source == c.global_object_type {
+    let hint = Message::The_Object_type_is_assignable_to_very_few_other_types_Did_you_mean_to_use_the_any_type_instead;
+    report_reason(c, how, hint, Vec<Vec<u8>>::new());
+  } else if c.types.is(original_target, TYPE_INTERSECTION) && c.types.has(original_target, OBJECT_IS_NEVER_INTERSECTION) {
+    report_impossible(c, how, original_target);
+  }
+  report_relation(c, how, message, source, target);
+  report_missing_constraint(c, how, source, target);
+}
+
+// Whether the type was written with a name.
+fn is_named(c: &mut Checker, t: Type) -> bool {
+  return c.types.alias(t).exists() || base_with_same_members(c, t).exists();
+}
+
+// Whether the members say more than that arrays and tuples do not fit. With `reports` it says that a
+// readonly one can not be changed.
+fn can_explain_by_members(
+  c: &mut Checker,
+  how: Comparison,
+  source: Type,
+  target: Type,
+  reports: bool
+) -> bool {
+  let is_tuple = is_tuple_type(c, source);
+  let is_readonly = if is_tuple {
+    tuple_of(c, source).is_readonly
+  } else {
+    is_readonly_array_type(c, source)
+  };
+  if is_readonly && is_mutable_array_or_tuple(c, target) {
+    if reports {
+      let texts = texts2(type_text(c, source), type_text(c, target));
+      report_reason(c, how, Message::The_type_0_is_readonly_and_cannot_be_assigned_to_the_mutable_type_1, texts);
+    }
+    return false;
+  }
+  if is_tuple {
+    return is_array_or_tuple_type(c, target);
+  }
+  return !is_tuple_type(c, target) || is_array_type(c, source);
+}
+
+// `String` does not fit to `string`.
+fn report_wrapper(c: &mut Checker, how: Comparison, source: Type, target: Type) -> void {
+  let is_wrapper = source == c.global_string_type && target == c.string_type || source == c.global_number_type && target == c.number_type || source == c.global_boolean_type && target == c.boolean_type || target == c.symbol_type && source == library_type(c, "Symbol");
+  if is_wrapper {
+    let texts = texts2(type_text(c, target), type_text(c, source));
+    report_reason(c, how, Message::X_0_is_a_primitive_but_1_is_a_wrapper_object_Prefer_using_0_when_possible, texts);
+  }
+}
+
+// Says which property makes an intersection impossible.
+fn report_impossible(c: &mut Checker, how: Comparison, t: Type) -> void {
+  let properties = properties_of_combined(c, t);
+  let mut message = Message::The_intersection_0_was_reduced_to_never_because_property_1_has_conflicting_types_in_some_constituents;
+  let mut found = Symbol::none();
+  for i in 0..c.symbol_lists.count(properties) {
+    let property = c.symbol_lists.at(properties, i);
+    if !found.exists() && is_never_discriminant(c, property) {
+      found = property;
+    }
+  }
+  if !found.exists() {
+    message = Message::The_intersection_0_was_reduced_to_never_because_property_1_exists_in_multiple_constituents_and_is_private_in_some;
+    for i in 0..c.symbol_lists.count(properties) {
+      let property = c.symbol_lists.at(properties, i);
+      if !found.exists() && is_private_conflict(c, property) {
+        found = property;
+      }
+    }
+  }
+  if found.exists() {
+    let texts = texts2(unreduced_type_text(c, t), symbol_text(c, found));
+    report_reason(c, how, message, texts);
+  }
+}
+
+// A type parameter without a constraint may need one.
+fn report_missing_constraint(c: &mut Checker, how: Comparison, source: Type, target: Type) -> void {
+  let node = c.symbols.first_declaration(c.types.symbol(source));
+  if !c.types.is(source, TYPE_TYPE_PARAMETER) || !node.exists() || constraint_of_type(c, source).exists() {
+    return;
+  }
+  // The target can not be the constraint if it uses the type parameter in a circle.
+  let trial = clone_type_parameter(c, source);
+  let from = c.lists.one(source);
+  let to = c.lists.one(trial);
+  let mapper = type_mapper(c, from, to);
+  let constraint = instantiate_type(c, target, mapper);
+  let edited_trial = c.types.edit_parameter(trial);
+  edited_trial.constraint = constraint;
+  if has_fine_constraint(c, trial) {
+    let text = type_text(c, target);
+    let hint = message_at(c, node, Message::This_type_parameter_might_need_an_extends_0_constraint, texts1(text));
+    relate_to_reason(c, how, hint);
+  }
+}
+
+/// Reports that the source does not fit to the target, unless the last reason says so already.
+pub fn report_relation(
+  c: &mut Checker,
+  how: Comparison,
+  given: Option<Message>,
+  source: Type,
+  target: Type
+) -> void {
+  let (source_text, target_text) = two_type_texts(c, source, target);
+  let mut general = source;
+  let mut general_text = copy_bytes(&source_text);
+  if !c.types.is(target, TYPE_NEVER) && is_literal_type(c, source) && !can_be_one_value(c, target) {
+    general = base_type_of_literal(c, source);
+    general_text = full_type_text(c, general);
+  }
+  report_type_parameter(c, how, source, target, general, &source_text, &target_text, &general_text);
+  let argument = Message::Argument_of_type_0_is_not_assignable_to_parameter_of_type_1;
+  let message = match given {
+    Option::Some(own) => {
+      if own.code() == argument.code() && has_inexact_property(c, source, target) {
+        Message::Argument_of_type_0_is_not_assignable_to_parameter_of_type_1_with_exactOptionalPropertyTypes_Colon_true_Consider_adding_undefined_to_the_types_of_the_target_s_properties
+      } else {
+        own
+      }
+    },
+    Option::None => {
+      if how.is_comparable() {
+        Message::Type_0_is_not_comparable_to_type_1
+      } else if source_text == target_text {
+        Message::Type_0_is_not_assignable_to_type_1_Two_different_types_with_this_name_exist_but_they_are_unrelated
+      } else if has_inexact_property(c, source, target) {
+        Message::Type_0_is_not_assignable_to_type_1_with_exactOptionalPropertyTypes_Colon_true_Consider_adding_undefined_to_the_types_of_the_target_s_properties
+      } else {
+        let similar = similar_literal(c, source, target);
+        if similar.exists() {
+          let texts = texts3(general_text, target_text, type_text(c, similar));
+          report_reason(c, how, Message::Type_0_is_not_assignable_to_type_1_Did_you_mean_2, texts);
+          return;
+        }
+        Message::Type_0_is_not_assignable_to_type_1
+      }
+    }
+  };
+  if !is_said_already(c, how, message, &general_text, &target_text) {
+    report_reason(c, how, message, texts2(general_text, target_text));
+  }
+}
+
+// Why something does not fit to a type parameter, or to a member of one.
+fn report_type_parameter(
+  c: &mut Checker,
+  how: Comparison,
+  source: Type,
+  target: Type,
+  general: Type,
+  source_text: &Vec<u8>,
+  target_text: &Vec<u8>,
+  general_text: &Vec<u8>
+) -> void {
+  let is_access = c.types.is(target, TYPE_INDEXED_ACCESS) && !c.types.is(source, TYPE_INDEXED_ACCESS);
+  let about = if is_access { c.types.access(target).object } else { target };
+  if !c.types.is(about, TYPE_TYPE_PARAMETER) || target == c.marker_super_type_for_check || target == c.marker_sub_type_for_check {
+    return;
+  }
+  if c.types.is(target, TYPE_TYPE_PARAMETER) && c.types.parameter(target).is_distributed {
+    if is_type_assignable_to(c, general, c.types.parameter(target).constraint) {
+      let texts = texts2(copy_bytes(general_text), copy_bytes(target_text));
+      report_reason(c, how, Message::X_0_is_only_assignable_to_the_non_distributed_1_but_1_has_been_distributed_here, texts);
+      return;
+    }
+  }
+  let constraint = base_constraint_of(c, target);
+  if constraint.exists() {
+    let fits_in_general = is_type_assignable_to(c, general, constraint);
+    if fits_in_general || is_type_assignable_to(c, source, constraint) {
+      let own = if fits_in_general { general_text } else { source_text };
+      let texts = texts3(copy_bytes(own), copy_bytes(target_text), type_text(c, constraint));
+      report_reason(c, how, Message::X_0_is_assignable_to_the_constraint_of_type_1_but_1_could_be_instantiated_with_a_different_subtype_of_constraint_2, texts);
+      return;
+    }
+  }
+  // This says it all.
+  set_last_reason(c, how, 0);
+  let texts = texts2(copy_bytes(target_text), copy_bytes(general_text));
+  report_reason(c, how, Message::X_0_could_be_instantiated_with_an_arbitrary_type_which_could_be_unrelated_to_1, texts);
+}
+
+// Whether the last reason already names the two types, or a better reason was found.
+fn is_said_already(
+  c: &Checker,
+  how: Comparison,
+  message: Message,
+  source: &Vec<u8>,
+  target: &Vec<u8>
+) -> bool {
+  let last = last_reason(c, how);
+  if is_about_unknown_property(c, how, last) {
+    return true;
+  }
+  if is_reason(c, how, last, Message::Excessive_complexity_comparing_types_0_and_1) || is_reason(c, how, last, Message::The_type_0_is_readonly_and_cannot_be_assigned_to_the_mutable_type_1) {
+    return names_types(c, how, last, 0, source, target);
+  }
+  if is_about_classes(message) {
+    return false;
+  }
+  if is_reason(c, how, last, Message::Property_0_is_missing_in_type_1_but_required_in_type_2) {
+    return names_types(c, how, last, 1, source, target);
+  }
+  let has_several = is_reason(c, how, last, Message::Type_0_is_missing_the_following_properties_from_type_1_Colon_2_and_3_more) || is_reason(c, how, last, Message::Type_0_is_missing_the_following_properties_from_type_1_Colon_2);
+  return has_several && names_types(c, how, last, 0, source, target);
+}
+
+fn names_types(
+  c: &Checker,
+  how: Comparison,
+  number: i32,
+  first: i32,
+  source: &Vec<u8>,
+  target: &Vec<u8>
+) -> bool {
+  return text_of_reason(c, how, number, first) == *source && text_of_reason(c, how, number, first + 1) == *target;
+}
+
+// Whether the message is about more than two types, so that it is needed in any case.
+fn is_about_classes(message: Message) -> bool {
+  let code = message.code();
+  return code == Message::Class_0_incorrectly_implements_interface_1.code() || code == Message::Class_0_incorrectly_implements_class_1_Did_you_mean_to_extend_1_and_inherit_its_members_as_a_subclass.code() || code == Message::Conversion_of_type_0_to_type_1_may_be_a_mistake_because_neither_type_sufficiently_overlaps_with_the_other_If_this_was_intentional_convert_the_expression_to_unknown_first.code() || code == Message::Its_instance_type_0_is_not_a_valid_JSX_element.code() || code == Message::Its_return_type_0_is_not_a_valid_JSX_element.code() || code == Message::Its_element_type_0_is_not_a_valid_JSX_element.code();
+}
+
+// Whether the type can have a type with only one value in it, so that it matters which value the source
+// has.
+fn can_be_one_value(c: &mut Checker, t: Type) -> bool {
+  if c.types.is(t, TYPE_BOOLEAN) {
+    return false;
+  }
+  if c.types.is(t, TYPE_UNION_OR_INTERSECTION) {
+    for part in members_of(c, t).iter() {
+      if can_be_one_value(c, *part) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if c.types.is(t, TYPE_INSTANTIABLE) {
+    let constraint = constraint_of_type(c, t);
+    if constraint.exists() && constraint != t {
+      return can_be_one_value(c, constraint);
+    }
+  }
+  return is_unit_type(c, t) || c.types.is(t, TYPE_TEMPLATE_LITERAL | TYPE_STRING_MAPPING);
+}
+
+// Whether an optional property gets `undefined` although it may only be missing.
+fn has_inexact_property(c: &mut Checker, source: Type, target: Type) -> bool {
+  if !c.exact_optional_property_types || is_tuple_type(c, source) && is_tuple_type(c, target) {
+    return false;
+  }
+  let properties = properties_of_type(c, target);
+  for i in 0..c.symbol_lists.count(properties) {
+    let property = c.symbol_lists.at(properties, i);
+    let own = type_of_property(c, source, c.symbols.name(property));
+    if own.exists() && may_be(c, own, TYPE_UNDEFINED) {
+      let wanted = type_of_symbol(c, property);
+      if contains_missing_type(c, wanted) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+const MOST_LITERALS : i32 = 1000;
+
+// The literal type of the union that the source may have been meant to be, or none.
+fn similar_literal(c: &Checker, source: Type, target: Type) -> Type {
+  let mut best = Type::none();
+  if !c.types.is(source, TYPE_STRING_LITERAL) || !c.types.is(target, TYPE_UNION) {
+    return best;
+  }
+  let mut speller = Speller::new(&c.names.bytes(c.types.literal(source).value.name()));
+  let mut count = 0;
+  for part in members_of(c, target).iter() {
+    if !c.types.is(*part, TYPE_STRING_LITERAL) {
+      continue;
+    }
+    count += 1;
+    if count > MOST_LITERALS {
+      return Type::none();
+    }
+    match speller.try_word(&c.names.bytes(c.types.literal(*part).value.name())) {
+      Fit::Better => {
+        best = *part;
+      },
+      Fit::Same => {
+        if compare_types(c, *part, best) < 0 {
+          best = *part;
+        }
+      },
+      Fit::Worse => {}
+    }
+  }
+  return best;
+}
+
+// Properties.
+
+/// Reports the properties of the target that the source does not have. `property` is the first one.
+pub fn report_missing_properties(
+  c: &mut Checker,
+  how: Comparison,
+  source: Type,
+  target: Type,
+  property: Symbol,
+  needs_optional: bool
+) -> void {
+  if report_other_private(c, how, source, target, property) {
+    return;
+  }
+  let missing = missing_properties(c, source, target, needs_optional, false, false);
+  let is_one = missing.len() == 1;
+  if !is_one && !can_explain_by_members(c, how, source, target, false) {
+    return;
+  }
+  let (source_text, target_text) = two_type_texts(c, source, target);
+  if is_one {
+    let name = symbol_text(c, property);
+    let texts = texts3(copy_bytes(&name), source_text, target_text);
+    report_reason(c, how, Message::Property_0_is_missing_in_type_1_but_required_in_type_2, texts);
+    let node = c.symbols.first_declaration(property);
+    if node.exists() {
+      let place = message_at(c, node, Message::X_0_is_declared_here, texts1(name));
+      relate_to_reason(c, how, place);
+    }
+    return;
+  }
+  let has_more = missing.len() > MOST_MISSING;
+  let shown = if has_more { MOST_MISSING - 1 } else { missing.len() };
+  let mut names = Vec<u8>::new();
+  for i in 0..shown {
+    if i > 0 {
+      push_all(&mut names, &bytes_of(", "));
+    }
+    push_all(&mut names, &symbol_text(c, missing[i]));
+  }
+  let mut texts = texts3(source_text, target_text, names);
+  if has_more {
+    texts.push(decimal_text(missing.len() - shown));
+    report_reason(c, how, Message::Type_0_is_missing_the_following_properties_from_type_1_Colon_2_and_3_more, texts);
+  } else {
+    report_reason(c, how, Message::Type_0_is_missing_the_following_properties_from_type_1_Colon_2, texts);
+  }
+}
+
+const MOST_MISSING : i32 = 5;
+
+// `#a` of one class is another property than `#a` of a second class.
+fn report_other_private(
+  c: &mut Checker,
+  how: Comparison,
+  source: Type,
+  target: Type,
+  property: Symbol
+) -> bool {
+  let name = c.tree.name(c.symbols.value_declaration(property));
+  let class = c.types.symbol(source);
+  if !c.tree.is(name, SyntaxKind::PrivateIdentifier) || !c.symbols.has_flag(class, SYMBOL_CLASS) {
+    return false;
+  }
+  let properties = properties_of_type(c, source);
+  for i in 0..c.symbol_lists.count(properties) {
+    let own = c.symbol_lists.at(properties, i);
+    let own_name = c.tree.name(c.symbols.value_declaration(own));
+    if c.symbols.parent(own) == class && c.tree.is(own_name, SyntaxKind::PrivateIdentifier) && c.tree.text(own_name) == c.tree.text(name) {
+      let texts = texts3(c.names.bytes(c.tree.text(name)), symbol_text(c, class), symbol_text(c, c.types.symbol(target)));
+      report_reason(c, how, Message::Property_0_in_type_1_refers_to_a_different_member_that_cannot_be_accessed_from_within_type_2, texts);
+      return true;
+    }
+  }
+  return false;
+}
+
+/// Reports a property of an object literal that the target does not have. The error is about the name of
+/// the property then, if it is in the same file.
+pub fn report_unknown_property(
+  c: &mut Checker,
+  how: Comparison,
+  source: Type,
+  target: Type,
+  property: Symbol
+) -> void {
+  let shown = filter_type(c, target, |k: &mut Checker, part: Type| can_check_properties(k, part));
+  let node = node_of_run(c, how);
+  let written = c.symbols.value_declaration(property);
+  let name = c.tree.name(written);
+  let own_text = symbol_text(c, property);
+  let target_text = type_text(c, shown);
+  if is_jsx_place(&c.tree, node) {
+    if c.tree.is(written, SyntaxKind::JsxAttribute) && file_of(c, node) == file_of(c, name) {
+      c.runs[how.run].node = name;
+    }
+    report_reason(c, how, Message::Property_0_does_not_exist_on_type_1, texts2(own_text, target_text));
+    return;
+  }
+  let literal = c.symbols.first_declaration(c.types.symbol(source));
+  let mut similar = Symbol::none();
+  if literal.exists() && is_object_member(c.tree.kind(written)) && is_inside(&c.tree, written, literal) && file_of(c, literal) == file_of(c, node) {
+    c.runs[how.run].node = name;
+    if c.tree.is(name, SyntaxKind::Identifier) {
+      similar = similar_property(c, shown, c.tree.text(name));
+    }
+  }
+  if similar.exists() {
+    let texts = texts3(own_text, target_text, c.names.bytes(c.symbols.name(similar)));
+    report_reason(c, how, Message::Object_literal_may_only_specify_known_properties_but_0_does_not_exist_in_type_1_Did_you_mean_to_write_2, texts);
+  } else {
+    let texts = texts2(own_text, target_text);
+    report_reason(c, how, Message::Object_literal_may_only_specify_known_properties_and_0_does_not_exist_in_type_1, texts);
+  }
+}
+
+fn is_jsx_place(tree: &Tree, node: Node) -> bool {
+  return tree.is(node, SyntaxKind::JsxAttributes) || is_jsx_opening(tree.kind(node)) || is_jsx_opening(tree.kind(tree.parent(node)));
+}
+
+fn is_jsx_opening(kind: SyntaxKind) -> bool {
+  return kind == SyntaxKind::JsxOpeningElement || kind == SyntaxKind::JsxSelfClosingElement;
+}
+
+fn is_object_member(kind: SyntaxKind) -> bool {
+  return kind == SyntaxKind::PropertyAssignment || kind == SyntaxKind::ShorthandPropertyAssignment || kind == SyntaxKind::SpreadAssignment || is_method_or_accessor(kind);
+}

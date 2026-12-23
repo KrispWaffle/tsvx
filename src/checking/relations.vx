@@ -1,10 +1,76 @@
-// Compares types: whether a value of one type can go where another type is expected.
+// Says whether a value of one type can go where another type is expected.
+//
+// Most questions are easy: `string` does not fit to `number`. They are answered here. The others need a
+// comparison of all members, and the answers to those are kept.
+import core::marker;
+import core::option;
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
 import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::comparison;
+import tsvx::checking::constants;
+import tsvx::checking::constraints;
+import tsvx::checking::declared_types;
+import tsvx::checking::each_type;
+import tsvx::checking::empty_types;
+import tsvx::checking::late_members;
+import tsvx::checking::literals;
+import tsvx::checking::properties;
+import tsvx::checking::related_types;
+import tsvx::checking::symbol_to_node;
+import tsvx::checking::symbol_types;
+import tsvx::checking::type_text;
+import tsvx::diagnostics::diagnostic;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::kind;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::numbered;
+import tsvx::syntax::tree;
+import tsvx::text::bytes;
+import tsvx::text::number;
+import tsvx::types::cache;
 import tsvx::types::numbers;
 import tsvx::types::relation;
+import tsvx::types::type_flags;
+import tsvx::types::types;
 
-pub fn is_related_to(_c: &mut Checker, source: Type, target: Type, _relation: Relation) -> bool {
-  return source == target;
+/// Whether the types have this relation to each other.
+pub fn is_related_to(c: &mut Checker, first: Type, second: Type, relation: Relation) -> bool {
+  let source = if is_fresh(c, first) { c.types.literal(first).regular } else { first };
+  let target = if is_fresh(c, second) { c.types.literal(second).regular } else { second };
+  if source == target {
+    return true;
+  }
+  let how = Comparison::by(relation);
+  let source_flags = c.types.flags(source);
+  let target_flags = c.types.flags(target);
+  if how.is_identity() {
+    let has_forms = TYPE_UNION_OR_INTERSECTION | TYPE_INDEXED_ACCESS | TYPE_CONDITIONAL | TYPE_SUBSTITUTION;
+    if (source_flags | target_flags) & has_forms == 0 {
+      if source_flags != target_flags {
+        return false;
+      }
+      if source_flags & TYPE_SINGLETON != 0 {
+        return true;
+      }
+    }
+  } else if is_simply_related_either_way(c, how, source, target, false) {
+    return true;
+  }
+  if source_flags & target_flags & TYPE_OBJECT != 0 {
+    let key = answer_key(c, how, source, target, false).key;
+    let known = c.answers.number(key);
+    if known != COMPARED_NONE {
+      c.reliability |= known & COMPARED_REPORTS;
+      return known & COMPARED_FITS != 0;
+    }
+  }
+  if (source_flags | target_flags) & TYPE_STRUCTURED_OR_INSTANTIABLE != 0 {
+    return check_related_to(c, source, target, relation, Node::none());
+  }
+  return false;
 }
 
 pub fn is_type_assignable_to(c: &mut Checker, source: Type, target: Type) -> bool {
@@ -21,4 +87,580 @@ pub fn is_type_strict_subtype_of(c: &mut Checker, source: Type, target: Type) ->
 
 pub fn is_type_identical_to(c: &mut Checker, source: Type, target: Type) -> bool {
   return is_related_to(c, source, target, Relation::Identity);
+}
+
+pub fn is_type_comparable_to(c: &mut Checker, source: Type, target: Type) -> bool {
+  return is_related_to(c, source, target, Relation::Comparable);
+}
+
+/// Whether values of the two types can be equal.
+pub fn are_types_comparable(c: &mut Checker, a: Type, b: Type) -> bool {
+  return is_type_comparable_to(c, a, b) || is_type_comparable_to(c, b, a);
+}
+
+/// Compares two types as a part of the comparison `how`, if that one is going on.
+pub fn compare_types_in(
+  c: &mut Checker,
+  how: Comparison,
+  source: Type,
+  target: Type,
+  reports: bool
+) -> Answer {
+  if how.run == 0 {
+    return Answer::of(is_related_to(c, source, target, how.relation));
+  }
+  return relate_types(c, how, source, target, SIDE_BOTH, reports);
+}
+
+// Comparisons with errors.
+
+/// Whether the types have the relation. If they do not and there is a node, it reports why.
+pub fn check_related_to(
+  c: &mut Checker,
+  source: Type,
+  target: Type,
+  relation: Relation,
+  node: Node
+) -> bool {
+  return check_related_with(c, source, target, relation, node, Option<Message>::None);
+}
+
+/// The same with a message for the whole.
+pub fn check_related_with(
+  c: &mut Checker,
+  source: Type,
+  target: Type,
+  relation: Relation,
+  node: Node,
+  message: Option<Message>
+) -> bool {
+  let mut errors = Vec<Diagnostic>::new();
+  let fits = compare_and_explain(c, source, target, relation, node, message, &mut errors);
+  add_errors(c, &errors);
+  return fits;
+}
+
+pub fn check_assignable_to(c: &mut Checker, source: Type, target: Type, node: Node) -> bool {
+  return check_related_to(c, source, target, Relation::Assignable, node);
+}
+
+/// Whether `source` can be assigned to `target`. If not, it reports that with this message.
+pub fn check_assignable_with(
+  c: &mut Checker,
+  source: Type,
+  target: Type,
+  node: Node,
+  message: Message
+) -> bool {
+  return check_related_with(c, source, target, Relation::Assignable, node, Option<Message>::Some(message));
+}
+
+/// Reports all errors of a list.
+pub fn add_errors(c: &mut Checker, errors: &Vec<Diagnostic>) -> void {
+  for i in 0..errors.len() {
+    add_error(c, errors.get_ref(i).copy());
+  }
+}
+
+/// Whether the types have the relation. If they do not and there is a node, the reason is added to
+/// `errors`.
+pub fn compare_and_explain(
+  c: &mut Checker,
+  source: Type,
+  target: Type,
+  relation: Relation,
+  node: Node,
+  message: Option<Message>,
+  errors: &mut Vec<Diagnostic>
+) -> bool {
+  let how = start_run(c, relation, node);
+  let answer = relate_with(c, how, source, target, SIDE_BOTH, node.exists(), message);
+  if c.runs.get_ref(how.run).is_too_complex {
+    let key = answer_key(c, how, source, target, false).key;
+    c.answers.put_number(key, COMPARED_FAILS | COMPARED_OVERFLOW);
+    let place = if node.exists() { node } else { c.current_node };
+    let first = type_text(c, source);
+    let second = type_text(c, target);
+    let error = message_at(c, place, Message::Excessive_complexity_comparing_types_0_and_1, texts2(first, second));
+    errors.push(error);
+  } else {
+    if message.is_some() && node.exists() && !answer.holds() {
+      explain_import(c, how, source, target);
+    }
+    let last = last_reason(c, how);
+    match explained(c, how, last) {
+      Option::Some(explanation) => {
+        errors.push(at_node(c, how, explanation));
+      },
+      Option::None => {
+      }
+    }
+  }
+  end_run(c);
+  return answer.holds();
+}
+
+// Puts the explanation to the node that the comparison is about.
+fn at_node(c: &mut Checker, how: Comparison, explanation: Diagnostic) -> Diagnostic {
+  let node = c.runs.get_ref(how.run).node;
+  let mut texts = Vec<Vec<u8>>::with_capacity(explanation.arguments.len());
+  for i in 0..explanation.arguments.len() {
+    texts.push(copy_bytes(explanation.arguments.get_ref(i)));
+  }
+  let mut error = message_at(c, node, explanation.message, texts);
+  for i in 0..explanation.details.len() {
+    error.explain(explanation.details.get_ref(i).copy());
+  }
+  error.set_related(take_related(c, how));
+  return error;
+}
+
+// `import * as f from "f"` cannot be called, even if `f` is a function. If that is the reason, it says so.
+fn explain_import(c: &mut Checker, how: Comparison, source: Type, target: Type) -> void {
+  let symbol = c.types.symbol(source);
+  if last_reason(c, how) == 0 || !symbol.exists() || !c.export_types.has(symbol) {
+    return;
+  }
+  let links = c.export_types.get(symbol);
+  let node = links.import_node;
+  if !node.exists() || is_import_call(&c.tree, node) {
+    return;
+  }
+  let actual = type_of_symbol(c, links.target);
+  if check_related_to(c, actual, target, how.relation, Node::none()) {
+    let message = Message::Type_originates_at_this_import_A_namespace_style_import_cannot_be_called_or_constructed_and_will_cause_a_failure_at_runtime_Consider_using_a_default_import_or_import_require_here_instead;
+    let place = message_at(c, node, message, Vec<Vec<u8>>::new());
+    relate_to_reason(c, how, place);
+  }
+}
+
+// Types without members.
+
+/// Whether the types have the relation, as far as it can be told without looking into them. For
+/// "comparable" it is enough that the target fits to the source.
+pub fn is_simply_related_either_way(
+  c: &mut Checker,
+  how: Comparison,
+  source: Type,
+  target: Type,
+  reports: bool
+) -> bool {
+  if how.is_comparable() && !c.types.is(target, TYPE_NEVER) && is_simply_related(c, how, target, source, false) {
+    return true;
+  }
+  return is_simply_related(c, how, source, target, reports);
+}
+
+fn is_simply_related(
+  c: &mut Checker,
+  how: Comparison,
+  source: Type,
+  target: Type,
+  reports: bool
+) -> bool {
+  let s = c.types.flags(source);
+  let t = c.types.flags(target);
+  // Two objects or generic types are never related in a simple way.
+  let source_rest = s & !TYPE_STRUCTURED_OR_INSTANTIABLE;
+  let target_rest = t & (!TYPE_STRUCTURED_OR_INSTANTIABLE | TYPE_UNION);
+  if source_rest | target_rest == 0 {
+    return false;
+  }
+  if s == t && (s == TYPE_NUMBER_LITERAL | TYPE_ENUM_LITERAL || s == TYPE_STRING_LITERAL | TYPE_ENUM_LITERAL) {
+    return have_same_value(c, source, target) && are_enums_related(c, how, source, target, reports);
+  }
+  if (s | t) & !TYPE_STRUCTURED_OR_INSTANTIABLE == 0 {
+    return t & TYPE_UNION != 0 && how.is_loose() && is_unknown_like(c, target);
+  }
+  if t & TYPE_ANY != 0 || s & TYPE_NEVER != 0 || source == c.wildcard_type {
+    return true;
+  }
+  if t & TYPE_UNKNOWN != 0 && !(how.is_strict_subtype() && s & TYPE_ANY != 0) {
+    return true;
+  }
+  if t & TYPE_NEVER != 0 {
+    return false;
+  }
+  if fits_to_primitive(s, t) {
+    return true;
+  }
+  let is_plain_target = t & TYPE_ENUM_LITERAL == 0;
+  if s & TYPE_ENUM_LITERAL != 0 && is_plain_target && s & t & (TYPE_STRING_LITERAL | TYPE_NUMBER_LITERAL) != 0 && have_same_value(c, source, target) {
+    return true;
+  }
+  if s & t & TYPE_ENUM != 0 {
+    let is_same_name = c.symbols.name(c.types.symbol(source)) == c.symbols.name(c.types.symbol(target));
+    if is_same_name && are_enums_related(c, how, source, target, reports) {
+      return true;
+    }
+  }
+  if s & t & TYPE_ENUM_LITERAL != 0 {
+    if s & t & TYPE_UNION != 0 && are_enums_related(c, how, source, target, reports) {
+      return true;
+    }
+    let are_values = s & TYPE_LITERAL != 0 && t & TYPE_LITERAL != 0;
+    if are_values && have_same_value(c, source, target) && are_enums_related(c, how, source, target, reports) {
+      return true;
+    }
+  }
+  let is_lenient = !c.strict_null_checks && t & TYPE_UNION_OR_INTERSECTION == 0;
+  if s & TYPE_UNDEFINED != 0 && (is_lenient || t & (TYPE_UNDEFINED | TYPE_VOID) != 0) {
+    return true;
+  }
+  if s & TYPE_NULL != 0 && (is_lenient || t & TYPE_NULL != 0) {
+    return true;
+  }
+  if s & TYPE_OBJECT != 0 && t & TYPE_NON_PRIMITIVE != 0 {
+    let is_weak = how.is_strict_subtype() && is_empty_anonymous(c, source) && !c.types.has(source, OBJECT_FRESH_LITERAL);
+    if !is_weak {
+      return true;
+    }
+  }
+  return how.is_loose() && fits_loosely(c, source, target);
+}
+
+// `"a"` fits to `string`, and so on.
+fn fits_to_primitive(s: i32, t: i32) -> bool {
+  return s & TYPE_STRING_LIKE != 0 && t & TYPE_STRING != 0 || s & TYPE_NUMBER_LIKE != 0 && t & TYPE_NUMBER != 0 || s & TYPE_BIGINT_LIKE != 0 && t & TYPE_BIGINT != 0 || s & TYPE_BOOLEAN_LIKE != 0 && t & TYPE_BOOLEAN != 0 || s & TYPE_SYMBOL_LIKE != 0 && t & TYPE_SYMBOL != 0;
+}
+
+// `any` fits to everything, and numbers to enums.
+fn fits_loosely(c: &mut Checker, source: Type, target: Type) -> bool {
+  let s = c.types.flags(source);
+  let t = c.types.flags(target);
+  if s & TYPE_ANY != 0 {
+    return true;
+  }
+  let is_enum_value = t & TYPE_NUMBER_LITERAL != 0 && t & TYPE_ENUM_LITERAL != 0;
+  if s & TYPE_NUMBER != 0 && (t & TYPE_ENUM != 0 || is_enum_value) {
+    return true;
+  }
+  if s & TYPE_NUMBER_LITERAL != 0 && s & TYPE_ENUM_LITERAL == 0 {
+    if t & TYPE_ENUM != 0 || is_enum_value && have_same_value(c, source, target) {
+      return true;
+    }
+  }
+  return is_unknown_like(c, target);
+}
+
+fn have_same_value(c: &Checker, a: Type, b: Type) -> bool {
+  let first = c.types.literal(a).value;
+  let second = c.types.literal(b).value;
+  return match first {
+    LiteralValue::Number(number) => {
+      match second {
+        LiteralValue::Number(other) => {
+          number == other
+        },
+        _ => {
+          false
+        }
+      }
+    },
+    _ => {
+      first.name() == second.name()
+    }
+  };
+}
+
+/// Whether the type is `{} | null | undefined`, to which every value fits.
+pub fn is_unknown_like(c: &mut Checker, t: Type) -> bool {
+  if !c.strict_null_checks || !c.types.is(t, TYPE_UNION) {
+    return false;
+  }
+  if !c.types.has(t, OBJECT_IS_UNKNOWN_LIKE_UNION_COMPUTED) {
+    c.types.add_object_flags(t, OBJECT_IS_UNKNOWN_LIKE_UNION_COMPUTED);
+    let parts = members_of(c, t);
+    if parts.len() >= 3 && c.types.is(parts[0], TYPE_UNDEFINED) && c.types.is(parts[1], TYPE_NULL) {
+      for i in 0..parts.len() {
+        if is_empty_anonymous(c, parts[i]) {
+          c.types.add_object_flags(t, OBJECT_IS_UNKNOWN_LIKE_UNION);
+          return true;
+        }
+      }
+    }
+  }
+  return c.types.has(t, OBJECT_IS_UNKNOWN_LIKE_UNION);
+}
+
+// Enums.
+
+// Two enums with the same name are related if one has all members of the other. That happens when a
+// program has two versions of a library.
+fn are_enums_related(
+  c: &mut Checker,
+  how: Comparison,
+  source: Type,
+  target: Type,
+  reports: bool
+) -> bool {
+  let from = enum_symbol(c, c.types.symbol(source));
+  let to = enum_symbol(c, c.types.symbol(target));
+  if from == to {
+    return true;
+  }
+  if c.symbols.name(from) != c.symbols.name(to) || !c.symbols.has_flag(from, SYMBOL_REGULAR_ENUM) || !c.symbols.has_flag(to, SYMBOL_REGULAR_ENUM) {
+    return false;
+  }
+  let key = key2(CACHED_ENUM_COMPARISON, from.index(), to.index());
+  let known = c.cache.number(key);
+  if known != COMPARED_NONE && !(known & COMPARED_FAILS != 0 && reports) {
+    return known & COMPARED_FITS != 0;
+  }
+  let fits = has_all_members(c, how, from, to, reports);
+  c.cache.put_number(key, if fits { COMPARED_FITS } else { COMPARED_FAILS });
+  return fits;
+}
+
+fn enum_symbol(c: &mut Checker, symbol: Symbol) -> Symbol {
+  return if c.symbols.has_flag(symbol, SYMBOL_ENUM_MEMBER) {
+    parent_symbol(c, symbol)
+  } else {
+    symbol
+  };
+}
+
+fn has_all_members(
+  c: &mut Checker,
+  how: Comparison,
+  from: Symbol,
+  to: Symbol,
+  reports: bool
+) -> bool {
+  let source = type_of_symbol(c, from);
+  let target = type_of_symbol(c, to);
+  let members = properties_of_type(c, source);
+  for i in 0..c.symbol_lists.count(members) {
+    let member = c.symbol_lists.at(members, i);
+    if !c.symbols.has_flag(member, SYMBOL_ENUM_MEMBER) {
+      continue;
+    }
+    let other = property_of_type(c, target, c.symbols.name(member));
+    if !c.symbols.has_flag(other, SYMBOL_ENUM_MEMBER) {
+      if reports {
+        let declared = declared_type_of_symbol(c, to);
+        let first = symbol_text(c, member);
+        let second = full_type_text(c, declared);
+        add_reason(c, how, Message::Property_0_is_missing_in_type_1, texts2(first, second));
+      }
+      return false;
+    }
+    if !has_same_constant(c, how, member, other, to, reports) {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn has_same_constant(
+  c: &mut Checker,
+  how: Comparison,
+  member: Symbol,
+  other: Symbol,
+  other_enum: Symbol,
+  reports: bool
+) -> bool {
+  let source = value_of_member(c, declaration_of_kind(c, member, SyntaxKind::EnumMember));
+  let target = value_of_member(c, declaration_of_kind(c, other, SyntaxKind::EnumMember));
+  if is_same_constant(source.value, target.value) {
+    return true;
+  }
+  let is_text = is_text_constant(source.value) || is_text_constant(target.value);
+  let are_known = source.is_known() && target.is_known();
+  if !are_known && !is_text {
+    return true;
+  }
+  if reports {
+    let mut texts = texts2(symbol_text(c, other_enum), symbol_text(c, other));
+    if are_known {
+      texts.push(constant_text(c, target.value));
+      texts.push(constant_text(c, source.value));
+      add_reason(c, how, Message::Each_declaration_of_0_1_differs_in_its_value_where_2_was_expected_but_3_was_given, texts);
+    } else {
+      texts.push(constant_text(c, if source.is_known() { source.value } else { target.value }));
+      add_reason(c, how, Message::One_value_of_0_1_is_the_string_2_and_the_other_is_assumed_to_be_an_unknown_numeric_value, texts);
+    }
+  }
+  return false;
+}
+
+fn is_same_constant(a: ConstantValue, b: ConstantValue) -> bool {
+  return match a {
+    ConstantValue::Unknown => {
+      match b {
+        ConstantValue::Unknown => {
+          true
+        },
+        _ => {
+          false
+        }
+      }
+    },
+    ConstantValue::Number(number) => {
+      match b {
+        ConstantValue::Number(other) => {
+          number == other
+        },
+        _ => {
+          false
+        }
+      }
+    },
+    ConstantValue::Text(text) => {
+      match b {
+        ConstantValue::Text(other) => {
+          text == other
+        },
+        _ => {
+          false
+        }
+      }
+    }
+  };
+}
+
+fn is_text_constant(value: ConstantValue) -> bool {
+  return match value {
+    ConstantValue::Text(_text) => {
+      true
+    },
+    _ => {
+      false
+    }
+  };
+}
+
+// The value as it is written in a program.
+fn constant_text(c: &Checker, value: ConstantValue) -> Vec<u8> {
+  return match value {
+    ConstantValue::Text(text) => {
+      quoted_text(&c.names.bytes(text))
+    },
+    ConstantValue::Number(number) => {
+      let mut written = Vec<u8>::new();
+      push_number(&mut written, number);
+      written
+    },
+    ConstantValue::Unknown => {
+      Vec<u8>::new()
+    }
+  };
+}
+
+// Keys of answers.
+
+/// The key of an answer in the table of answers.
+pub struct AnswerKey {
+  pub key: Key,
+  // Whether a type parameter with a constraint is in it.
+  pub is_constrained: bool,
+}
+
+impl Copy for AnswerKey {}
+
+const KEYS_OF_GENERIC_TYPES : i32 = 10;
+// In a list for a key: a type parameter by its place, the start and the end of type arguments, and the
+// end of the source. Types have numbers above 0.
+const KEY_PARAMETER : i32 = -10;
+const KEY_START : i32 = -1;
+const KEY_END : i32 = -2;
+const KEY_TARGET : i32 = -3;
+const DEEPEST_KEY : i32 = 4;
+
+/// The key for the answer to whether the source has the relation to the target.
+///
+/// `Array<T>` has the same relation to `Array<T | U>` for all type parameters `T` and `U`, so those only
+/// count by the order in which they come.
+pub fn answer_key(
+  c: &mut Checker,
+  how: Comparison,
+  source: Type,
+  target: Type,
+  ignores_constraints: bool
+) -> AnswerKey {
+  let mut from = source;
+  let mut to = target;
+  if how.is_identity() && from.number() > to.number() {
+    from = target;
+    to = source;
+  }
+  if !has_generic_arguments(c, from) || !has_generic_arguments(c, to) {
+    return AnswerKey {
+      key: key3(how.relation.number(), from, to, how.inside),
+      is_constrained: false
+    };
+  }
+  let mut writer = KeyWriter {
+    numbers: Vec<i32>::new(),
+    parameters: Vec<Type>::new(),
+    ignores_constraints: ignores_constraints,
+    is_constrained: false
+  };
+  write_reference_key(c, &mut writer, from, 0);
+  writer.numbers.push(KEY_TARGET);
+  write_reference_key(c, &mut writer, to, 0);
+  let list = c.number_lists.list(&writer.numbers);
+  let kind = how.relation.number() + KEYS_OF_GENERIC_TYPES;
+  return AnswerKey {
+    key: key2(kind, list, how.inside),
+    is_constrained: writer.is_constrained
+  };
+}
+
+struct KeyWriter {
+  numbers: Vec<i32>,
+  parameters: Vec<Type>,
+  ignores_constraints: bool,
+  is_constrained: bool,
+}
+
+fn is_plain_reference(c: &Checker, t: Type) -> bool {
+  return c.types.is_object(t, OBJECT_REFERENCE) && !c.types.shape(t).node.exists();
+}
+
+// Whether the type is an instance of a generic type with a type parameter as a type argument.
+fn has_generic_arguments(c: &Checker, t: Type) -> bool {
+  if !is_plain_reference(c, t) {
+    return false;
+  }
+  let arguments = c.types.shape(t).arguments;
+  for i in 0..c.lists.count(arguments) {
+    let argument = c.lists.at(arguments, i);
+    if c.types.is(argument, TYPE_TYPE_PARAMETER) || has_generic_arguments(c, argument) {
+      return true;
+    }
+  }
+  return false;
+}
+
+fn write_reference_key(c: &mut Checker, writer: &mut KeyWriter, t: Type, depth: i32) -> void {
+  let shape = c.types.shape(t);
+  writer.numbers.push(shape.target.number());
+  for i in 0..c.lists.count(shape.arguments) {
+    let argument = c.lists.at(shape.arguments, i);
+    if c.types.is(argument, TYPE_TYPE_PARAMETER) {
+      if writer.ignores_constraints || !constraint_of_type_parameter(c, argument).exists() {
+        let place = place_in_key(writer, argument);
+        writer.numbers.push(KEY_PARAMETER - place);
+        continue;
+      }
+      writer.is_constrained = true;
+    } else if depth < DEEPEST_KEY && has_generic_arguments(c, argument) {
+      writer.numbers.push(KEY_START);
+      write_reference_key(c, writer, argument, depth + 1);
+      writer.numbers.push(KEY_END);
+      continue;
+    }
+    writer.numbers.push(argument.number());
+  }
+}
+
+fn place_in_key(writer: &mut KeyWriter, parameter: Type) -> i32 {
+  for i in 0..writer.parameters.len() {
+    if writer.parameters[i] == parameter {
+      return i;
+    }
+  }
+  writer.parameters.push(parameter);
+  return writer.parameters.len() - 1;
 }

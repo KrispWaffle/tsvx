@@ -1,0 +1,382 @@
+// Finds the type of a union that a value is most likely meant to be.
+//
+// Messages about a union are only useful if they speak about one of its types. And in a union such as
+// `{ kind: "a"; x: number } | { kind: "b"; y: string }` the value of `kind` tells which type it is.
+import core::marker;
+import std::vec;
+import tsvx::binding::symbols;
+import tsvx::checking::arrays;
+import tsvx::checking::checker;
+import tsvx::checking::combined_properties;
+import tsvx::checking::comparison;
+import tsvx::checking::each_type;
+import tsvx::checking::index_infos;
+import tsvx::checking::intersections;
+import tsvx::checking::keys;
+import tsvx::checking::literals;
+import tsvx::checking::optional_types;
+import tsvx::checking::properties;
+import tsvx::checking::reduced_types;
+import tsvx::checking::relations;
+import tsvx::checking::signatures;
+import tsvx::checking::symbol_types;
+import tsvx::checking::unions;
+import tsvx::text::names;
+import tsvx::types::cache;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+
+/// The type of the union `target` that `source` is the most like, or none.
+pub fn best_matching_type(c: &mut Checker, how: Comparison, source: Type, target: Type) -> Type {
+  let by_value = type_by_discriminants(c, how, source, target);
+  if by_value.exists() {
+    return by_value;
+  }
+  let same = type_with_same_name(c, source, target);
+  if same.exists() {
+    return same;
+  }
+  let parts = members_of(c, target);
+  if c.types.is_object(source, OBJECT_OBJECT_LITERAL) {
+    let mut other = Type::none();
+    let mut has_array = false;
+    for i in 0..parts.len() {
+      if is_array_like_type(c, parts[i]) {
+        has_array = true;
+      } else if !other.exists() {
+        other = parts[i];
+      }
+    }
+    if has_array && other.exists() {
+      return other;
+    }
+  }
+  let callable = type_with_signatures(c, source, &parts, false);
+  if callable.exists() {
+    return callable;
+  }
+  let constructor = type_with_signatures(c, source, &parts, true);
+  if constructor.exists() {
+    return constructor;
+  }
+  return type_with_most_keys(c, source, &parts);
+}
+
+// Another instance of the same generic type or alias.
+fn type_with_same_name(c: &Checker, source: Type, target: Type) -> Type {
+  if !c.types.is(target, TYPE_UNION) {
+    return Type::none();
+  }
+  for part in members_of(c, target).iter() {
+    let are_references = c.types.is_object(source, OBJECT_REFERENCE) && c.types.is_object(*part, OBJECT_REFERENCE);
+    if are_references && reference_target(c, source) == reference_target(c, *part) {
+      return *part;
+    }
+    if c.types.is_object(source, OBJECT_ANONYMOUS) && c.types.is_object(*part, OBJECT_ANONYMOUS) {
+      let first = c.types.alias(source);
+      let second = c.types.alias(*part);
+      if first.exists() && second.exists() && c.types.alias_symbol(first) == c.types.alias_symbol(second) {
+        return *part;
+      }
+    }
+  }
+  return Type::none();
+}
+
+fn type_with_signatures(
+  c: &mut Checker,
+  source: Type,
+  parts: &Vec<Type>,
+  is_construct: bool
+) -> Type {
+  let own = signatures_of_type(c, source, is_construct);
+  if c.signature_lists.is_empty(own) {
+    return Type::none();
+  }
+  for part in parts.iter() {
+    let signatures = signatures_of_type(c, *part, is_construct);
+    if !c.signature_lists.is_empty(signatures) {
+      return *part;
+    }
+  }
+  return Type::none();
+}
+
+fn type_with_most_keys(c: &mut Checker, source: Type, parts: &Vec<Type>) -> Type {
+  let simple = TYPE_PRIMITIVE | TYPE_INSTANTIABLE_PRIMITIVE;
+  let mut best = Type::none();
+  if c.types.is(source, simple) {
+    return best;
+  }
+  let mut most = 0;
+  for part in parts.iter() {
+    if c.types.is(*part, simple) {
+      continue;
+    }
+    let own = index_type(c, source);
+    let wanted = index_type(c, *part);
+    let common = intersection_of_two(c, own, wanted);
+    if c.types.is(common, TYPE_INDEX) {
+      return *part;
+    }
+    let mut count = if is_unit_type(c, common) { 1 } else { -1 };
+    if c.types.is(common, TYPE_UNION) {
+      count = 0;
+      for key in members_of(c, common).iter() {
+        count += if is_unit_type(c, *key) {
+          1
+        } else {
+          0
+        };
+      }
+    }
+    if count >= most {
+      best = *part;
+      most = count;
+    }
+  }
+  return best;
+}
+
+// Properties that tell the types of a union apart.
+
+/// A property and the type that a value has for it.
+pub struct Discriminant {
+  pub name: Name,
+  pub value: Type,
+}
+
+impl Copy for Discriminant {}
+
+/// The types of a union that the properties of the source allow, or none if they do not tell anything.
+pub fn type_by_discriminants(c: &mut Checker, how: Comparison, source: Type, target: Type) -> Type {
+  if !c.types.is(target, TYPE_UNION) || !c.types.is(source, TYPE_INTERSECTION | TYPE_OBJECT) {
+    return Type::none();
+  }
+  let by_key = type_by_key(c, target, source);
+  if by_key.exists() {
+    return by_key;
+  }
+  let mut discriminants = Vec<Discriminant>::new();
+  for property in discriminants_of(c, source, target).iter() {
+    let value = type_of_symbol(c, *property);
+    discriminants.push(Discriminant {
+      name: c.symbols.name(*property),
+      value: value
+    });
+  }
+  if discriminants.is_empty() {
+    return Type::none();
+  }
+  let found = types_with_discriminants(c, how, target, &discriminants);
+  return if found == target { Type::none() } else { found };
+}
+
+/// The properties of the source that tell the types of the union `target` apart.
+pub fn discriminants_of(c: &mut Checker, source: Type, target: Type) -> Vec<Symbol> {
+  let mut found = Vec<Symbol>::new();
+  let properties = properties_of_type(c, source);
+  for i in 0..c.symbol_lists.count(properties) {
+    let property = c.symbol_lists.at(properties, i);
+    if is_discriminant(c, target, c.symbols.name(property)) {
+      found.push(property);
+    }
+  }
+  return found;
+}
+
+// What is known about a type of a union.
+const LEFT_OUT : i32 = 0;
+const KEPT : i32 = 1;
+const DOUBTFUL : i32 = 2;
+
+/// The types of a union that allow these values. A property that fits to no type at all says nothing.
+pub fn types_with_discriminants(
+  c: &mut Checker,
+  how: Comparison,
+  target: Type,
+  discriminants: &Vec<Discriminant>
+) -> Type {
+  let parts = members_of(c, target);
+  let mut states = Vec<i32>::with_capacity(parts.len());
+  for i in 0..parts.len() {
+    let is_possible = !c.types.is(parts[i], TYPE_PRIMITIVE) && !is_reduced_to_never(c, parts[i]);
+    states.push(if is_possible { KEPT } else { LEFT_OUT });
+  }
+  for i in 0..discriminants.len() {
+    let discriminant = discriminants[i];
+    let mut has_match = false;
+    for j in 0..parts.len() {
+      if states[j] == LEFT_OUT {
+        continue;
+      }
+      let wanted = property_or_index_type(c, parts[j], discriminant.name);
+      if !wanted.exists() {
+        continue;
+      }
+      if fits_for_a_value(c, how, discriminant.value, wanted) {
+        has_match = true;
+      } else {
+        states.set(j, DOUBTFUL);
+      }
+    }
+    for j in 0..parts.len() {
+      if states[j] == DOUBTFUL {
+        states.set(j, if has_match { LEFT_OUT } else { KEPT });
+      }
+    }
+  }
+  let mut kept = Vec<Type>::new();
+  for i in 0..parts.len() {
+    if states[i] == KEPT {
+      kept.push(parts[i]);
+    }
+  }
+  if kept.len() == parts.len() || kept.is_empty() {
+    return target;
+  }
+  return union_with(c, &kept, REDUCE_NOTHING, TypeAlias::none(), Type::none());
+}
+
+fn is_reduced_to_never(c: &mut Checker, t: Type) -> bool {
+  let reduced = reduced_type(c, t);
+  return c.types.is(reduced, TYPE_NEVER);
+}
+
+fn fits_for_a_value(c: &mut Checker, how: Comparison, values: Type, wanted: Type) -> bool {
+  for value in parts_of(c, values).iter() {
+    if compare_types_in(c, how, *value, wanted, false).holds() {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// The type of the property, or what an index signature says about it, or none.
+pub fn property_or_index_type(c: &mut Checker, t: Type, name: Name) -> Type {
+  let property = type_of_property(c, t, name);
+  if property.exists() {
+    return property;
+  }
+  let info = info_for_name(c, t, name);
+  if !info.exists() {
+    return Type::none();
+  }
+  return add_optionality(c, c.types.info(info).value, true, true);
+}
+
+/// The types of the union that are not `string`, `number` and so on, if it has `object` in it.
+pub fn without_primitives(c: &mut Checker, t: Type) -> Type {
+  if may_be(c, t, TYPE_NON_PRIMITIVE) {
+    let rest = filter_type(c, t, |k: &mut Checker, part: Type| !k.types.is(part, TYPE_PRIMITIVE));
+    if !c.types.is(rest, TYPE_NEVER) {
+      return rest;
+    }
+  }
+  return t;
+}
+
+// Large unions.
+
+const MANY_TYPES : i32 = 10;
+
+/// The type of a large union that has the same value as `t` for the property that tells its types apart,
+/// or none.
+pub fn type_by_key(c: &mut Checker, target: Type, t: Type) -> Type {
+  let name = key_property_name(c, target);
+  if name == Name::empty() {
+    return Type::none();
+  }
+  let value = type_of_property(c, t, name);
+  return if value.exists() { type_with_key(c, target, value) } else { Type::none() };
+}
+
+/// The only type of the union for which the key property has this value, or none.
+pub fn type_with_key(c: &mut Checker, target: Type, value: Type) -> Type {
+  let key = regular_type(c, value);
+  let found = c.cache.get(key2(CACHED_TYPE_WITH_KEY, target, key));
+  return if found == c.unknown_type { Type::none() } else { found };
+}
+
+/// The name of the property that tells the types of a large union apart, or an empty name.
+pub fn key_property_name(c: &mut Checker, t: Type) -> Name {
+  let known = c.types.union_of(t);
+  if known.has_key_property {
+    return known.key_property;
+  }
+  let name = find_key_property(c, t);
+  let edited_union = c.types.edit_union(t);
+  edited_union.has_key_property = true;
+  edited_union.key_property = name;
+  return name;
+}
+
+fn find_key_property(c: &mut Checker, t: Type) -> Name {
+  let parts = members_of(c, t);
+  let mut count = 0;
+  for part in parts.iter() {
+    count += if c.types.is(*part, TYPE_OBJECT | TYPE_INSTANTIABLE_NON_PRIMITIVE) {
+      1
+    } else {
+      0
+    };
+  }
+  if count < MANY_TYPES || c.types.has(t, OBJECT_PRIMITIVE_UNION) {
+    return Name::empty();
+  }
+  let name = first_unit_property(c, &parts);
+  if name == Name::empty() || !note_types_by_key(c, t, &parts, name) {
+    return Name::empty();
+  }
+  return name;
+}
+
+fn first_unit_property(c: &mut Checker, parts: &Vec<Type>) -> Name {
+  for part in parts.iter() {
+    if !c.types.is(*part, TYPE_OBJECT | TYPE_INSTANTIABLE_NON_PRIMITIVE) {
+      continue;
+    }
+    let properties = properties_of_type(c, *part);
+    for i in 0..c.symbol_lists.count(properties) {
+      let property = c.symbol_lists.at(properties, i);
+      let t = type_of_symbol(c, property);
+      if is_unit_type(c, t) {
+        return c.symbols.name(property);
+      }
+    }
+  }
+  return Name::empty();
+}
+
+// Notes for each value of the property which type has it, or `unknown` if several have. It is only
+// worth it if that is so for most types.
+fn note_types_by_key(c: &mut Checker, t: Type, parts: &Vec<Type>, name: Name) -> bool {
+  let mut count = 0;
+  for part in parts.iter() {
+    if !c.types.is(*part, TYPE_OBJECT | TYPE_INTERSECTION | TYPE_INSTANTIABLE_NON_PRIMITIVE) {
+      continue;
+    }
+    let value = type_of_property(c, *part, name);
+    if !value.exists() || !is_literal_type(c, value) {
+      return false;
+    }
+    let mut is_only_one = true;
+    for one in parts_of(c, value).iter() {
+      let key = key2(CACHED_TYPE_WITH_KEY, t, regular_type(c, *one));
+      let known = c.cache.get(key);
+      if !known.exists() {
+        c.cache.put(key, *part);
+      } else if known != c.unknown_type {
+        let several = c.unknown_type;
+        c.cache.put(key, several);
+        is_only_one = false;
+      }
+    }
+    count += if is_only_one {
+      1
+    } else {
+      0
+    };
+  }
+  return count >= MANY_TYPES && count * 2 >= parts.len();
+}

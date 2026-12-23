@@ -8,6 +8,7 @@ import tsvx::binding::symbol_flags;
 import tsvx::binding::symbols;
 import tsvx::checking::arrays;
 import tsvx::checking::checker;
+import tsvx::checking::comparison;
 import tsvx::checking::each_type;
 import tsvx::checking::mapped_types;
 import tsvx::syntax::numbered;
@@ -41,8 +42,13 @@ fn of_type(t: Type) -> Identity {
   return Identity { kind: 3, number: t.number() };
 }
 
+/// Where the type comes from.
 pub fn recursion_identity(c: &mut Checker, t: Type) -> Identity {
   let source = recursion_source(c, t);
+  return identity_of(c, source);
+}
+
+fn identity_of(c: &Checker, source: Type) -> Identity {
   let flags = c.types.object_flags(source);
   let symbol = c.types.symbol(source);
   let is_literal = c.types.is_object(source, OBJECT_OBJECT_LITERAL | OBJECT_ARRAY_LITERAL);
@@ -75,12 +81,77 @@ fn recursion_source(c: &mut Checker, t: Type) -> Type {
   let is_instance = c.types.is(t, TYPE_OBJECT) && c.types.object_flags(t) & OBJECT_INSTANTIATED_MAPPED == OBJECT_INSTANTIATED_MAPPED;
   if is_instance {
     let target = modifiers_type_of(c, t);
-    for part in members_of(c, target).iter() {
-      let counts = c.types.symbol(*part).exists() && !c.types.is(target, TYPE_UNION);
-      if counts {
-        return recursion_source(c, target);
+    let mut has_symbol = c.types.symbol(target).exists();
+    if c.types.is(target, TYPE_INTERSECTION) {
+      for part in members_of(c, target).iter() {
+        has_symbol = has_symbol || c.types.symbol(*part).exists();
       }
+    }
+    if has_symbol {
+      return recursion_source(c, target);
     }
   }
   return t;
+}
+
+/// Whether the sources of a comparison that contain this one, or the targets, go on for ever with types
+/// like it: `depth` of them come from the same place.
+pub fn is_deeply_nested(
+  c: &mut Checker,
+  how: Comparison,
+  t: Type,
+  is_source: bool,
+  depth: i32
+) -> bool {
+  let count = nested_count(c, how, is_source);
+  if count < depth {
+    return false;
+  }
+  let source = recursion_source(c, t);
+  if c.types.is(source, TYPE_INTERSECTION) {
+    for part in members_of(c, source).iter() {
+      if is_deeply_nested(c, how, *part, is_source, depth) {
+        return true;
+      }
+    }
+    return false;
+  }
+  let identity = identity_of(c, source);
+  let mut same = 0;
+  let mut last = 0;
+  for i in 0..count {
+    let run = c.runs.get_ref(how.run);
+    let outer = if is_source { run.sources[i] } else { run.targets[i] };
+    if !comes_from_there(c, outer, identity) {
+      continue;
+    }
+    // Types that go on for ever are made one after the other. An older type inside of a newer one was
+    // written by someone.
+    if outer.number() >= last {
+      same += 1;
+      if same >= depth {
+        return true;
+      }
+    }
+    last = outer.number();
+  }
+  return false;
+}
+
+fn nested_count(c: &Checker, how: Comparison, is_source: bool) -> i32 {
+  let run = c.runs.get_ref(how.run);
+  return if is_source { run.sources.len() } else { run.targets.len() };
+}
+
+fn comes_from_there(c: &mut Checker, t: Type, identity: Identity) -> bool {
+  let source = recursion_source(c, t);
+  if c.types.is(source, TYPE_INTERSECTION) {
+    for part in members_of(c, source).iter() {
+      if comes_from_there(c, *part, identity) {
+        return true;
+      }
+    }
+    return false;
+  }
+  return identity_of(c, source) == identity;
 }

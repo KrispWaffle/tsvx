@@ -6,6 +6,7 @@ import tsvx::checking::arrays;
 import tsvx::checking::checker;
 import tsvx::checking::checker_errors;
 import tsvx::checking::combined_properties;
+import tsvx::checking::comparison;
 import tsvx::checking::constraints;
 import tsvx::checking::instantiate;
 import tsvx::checking::intersections;
@@ -41,18 +42,27 @@ pub fn are_same_signatures(
   c: &mut Checker,
   source: Signature,
   target: Signature,
-  how: i32
+  flags: i32
 ) -> bool {
+  let relation = if flags & MATCH_PARTIAL != 0 { Relation::Subtype } else { Relation::Identity };
+  return compare_same_signatures(c, Comparison::by(relation), source, target, flags).holds();
+}
+
+/// The same as a part of the comparison `how`.
+pub fn compare_same_signatures(
+  c: &mut Checker,
+  how: Comparison,
+  source: Signature,
+  target: Signature,
+  flags: i32
+) -> Answer {
   if source == target {
-    return true;
-  }
-  if !has_same_counts(c, source, target, how & MATCH_PARTIAL != 0) {
-    return false;
+    return Answer::Yes;
   }
   let sources = type_parameters_of(c, source);
   let targets = type_parameters_of(c, target);
-  if sources.len() != targets.len() {
-    return false;
+  if !has_same_counts(c, source, target, flags & MATCH_PARTIAL != 0) || sources.len() != targets.len() {
+    return Answer::No;
   }
   let mut own = source;
   if !targets.is_empty() {
@@ -60,67 +70,78 @@ pub fn are_same_signatures(
     let to = c.lists.list(&targets);
     let mapper = type_mapper(c, from, to);
     for i in 0..targets.len() {
-      if sources[i] != targets[i] && !are_same_parameters(c, sources[i], targets[i], mapper, how) {
-        return false;
+      if sources[i] != targets[i] && !are_same_parameters(c, how, sources[i], targets[i], mapper) {
+        return Answer::No;
       }
     }
     own = instantiate_signature_with(c, source, mapper, true);
   }
-  if how & MATCH_WITHOUT_THIS == 0 {
+  let mut result = Answer::Yes;
+  if flags & MATCH_WITHOUT_THIS == 0 {
     let source_this = this_type_of_signature(c, own);
     let target_this = this_type_of_signature(c, target);
-    if source_this.exists() && target_this.exists() && !fits(c, source_this, target_this, how) {
-      return false;
+    if source_this.exists() && target_this.exists() {
+      result = compare_types_in(c, how, source_this, target_this, false);
     }
   }
   for i in 0..parameter_count(c, target) {
+    if !result.holds() {
+      return result;
+    }
     let source_type = type_at(c, own, i);
     let target_type = type_at(c, target, i);
-    if !fits(c, target_type, source_type, how) {
-      return false;
-    }
+    result = result.and(compare_types_in(c, how, target_type, source_type, false));
   }
-  return how & MATCH_WITHOUT_RESULT != 0 || have_same_results(c, own, target, how);
+  if result.holds() && flags & MATCH_WITHOUT_RESULT == 0 {
+    result = result.and(compare_same_results(c, how, own, target));
+  }
+  return result;
 }
 
-fn fits(c: &mut Checker, source: Type, target: Type, how: i32) -> bool {
-  let relation = if how & MATCH_PARTIAL != 0 { Relation::Subtype } else { Relation::Identity };
-  return is_related_to(c, source, target, relation);
-}
-
-fn have_same_results(c: &mut Checker, source: Signature, target: Signature, how: i32) -> bool {
+fn compare_same_results(
+  c: &mut Checker,
+  how: Comparison,
+  source: Signature,
+  target: Signature
+) -> Answer {
   let first = predicate_of(c, source);
   let second = predicate_of(c, target);
   if !first.exists() && !second.exists() {
     let source_result = return_type_of(c, source);
     let target_result = return_type_of(c, target);
-    return fits(c, source_result, target_result, how);
+    return compare_types_in(c, how, source_result, target_result, false);
   }
   if !first.exists() || !second.exists() || !are_same_kind(c, first, second) {
-    return false;
+    return Answer::No;
   }
   let source_type = c.types.predicate(first).is_type;
   let target_type = c.types.predicate(second).is_type;
-  return source_type == target_type || source_type.exists() && target_type.exists() && fits(c, source_type, target_type, how);
+  if source_type == target_type {
+    return Answer::Yes;
+  }
+  if !source_type.exists() || !target_type.exists() {
+    return Answer::No;
+  }
+  return compare_types_in(c, how, source_type, target_type, false);
 }
 
 fn are_same_parameters(
   c: &mut Checker,
+  how: Comparison,
   source: Type,
   target: Type,
-  mapper: Mapper,
-  how: i32
+  mapper: Mapper
 ) -> bool {
   let source_constraint = constraint_or_unknown(c, source);
   let target_constraint = constraint_or_unknown(c, target);
   let instance = instantiate_type(c, source_constraint, mapper);
-  if !fits(c, instance, target_constraint, how) {
+  if !compare_types_in(c, how, instance, target_constraint, false).holds() {
     return false;
   }
   let source_default = default_or_unknown(c, source);
   let target_default = default_or_unknown(c, target);
   let default_instance = instantiate_type(c, source_default, mapper);
-  return fits(c, default_instance, target_default, how);
+  return compare_types_in(c, how, default_instance, target_default, false).holds();
 }
 
 fn default_or_unknown(c: &mut Checker, t: Type) -> Type {

@@ -15,11 +15,13 @@ import tsvx::binding::bound_file;
 import tsvx::binding::flow;
 import tsvx::binding::node_tables;
 import tsvx::binding::symbols;
+import tsvx::checking::comparison;
 import tsvx::checking::constants;
 import tsvx::checking::find_name;
 import tsvx::checking::late_members;
 import tsvx::checking::resolve_alias;
 import tsvx::checking::resolve_name;
+import tsvx::checking::variances;
 import tsvx::checking::whole_program;
 import tsvx::diagnostics::diagnostic;
 import tsvx::options::compiler_options;
@@ -132,8 +134,8 @@ pub struct Checker {
   pub export_types: Links<ExportTypeLinks>,
   pub member_tables: Links<MemberLinks>,
   pub declared: Links<DeclaredLinks>,
-  // The `VARIANCE_..` flags for each type parameter of a type, as if they were types.
-  pub variances: Links<TypeList>,
+  // For generic types and aliases the list of `VARIANCE_..` flags of their type parameters.
+  pub variances: Links<i32>,
   pub assignments: Links<AssignmentLinks>,
   // The `SYMBOL_..` flags of the meanings in which a symbol was used.
   pub references: Links<i32>,
@@ -282,12 +284,24 @@ pub struct Checker {
   pub conditional_depth: i32,
   // How many types are being written for messages, one because of another.
   pub writing_depth: i32,
-  // The statement or expression that is being checked.
+  // The comparisons of types that are going on, which start at 1, and records that are not in use.
+  pub runs: Vec<Run>,
+  pub run_count: i32,
+  // What the comparisons have found out, as `COMPARED_..` flags.
+  pub answers: Cache,
+  // Lists of numbers: keys of answers about generic types, and lists of `VARIANCE_..` flags.
+  pub number_lists: Lists<i32, i32>,
+  // The generic types and aliases for which it finds out how they depend on their type parameters.
+  pub variance_stack: Vec<VarianceQuestion>,
+  // Where the questions start that count now.
+  pub variance_start: i32,
   // Patterns such as `{ a, b }` whose values are being checked.
   pub contextual_patterns: Vec<Node>,
   // The pattern that a type was made for.
   pub type_patterns: Links<Node>,
+  // The statement or expression that is being checked.
   pub current_node: Node,
+  // `COMPARED_..` flags for whether the last answers say something about all instances of a type.
   pub reliability: i32,
 }
 
@@ -331,7 +345,7 @@ pkg fn empty_checker(program: Program) -> Checker {
       members: Scope::none()
     }),
     declared: Links<DeclaredLinks>::new(no_declared_links()),
-    variances: Links<TypeList>::new(TypeList::none()),
+    variances: Links<i32>::new(0),
     assignments: Links<AssignmentLinks>::new(AssignmentLinks { last: 0, is_definite: false }),
     references: Links<i32>::new(0),
     merged: Links<Symbol>::new(Symbol::none()),
@@ -468,6 +482,12 @@ pkg fn empty_checker(program: Program) -> Checker {
     active_mapper_count: 0,
     conditional_depth: 0,
     writing_depth: 0,
+    runs: Vec<Run>::new(),
+    run_count: 0,
+    answers: Cache::new(),
+    number_lists: Lists<i32, i32>::new(),
+    variance_stack: Vec<VarianceQuestion>::new(),
+    variance_start: 0,
     contextual_patterns: Vec<Node>::new(),
     type_patterns: Links<Node>::new(Node::none()),
     current_node: Node::none(),

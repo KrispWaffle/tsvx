@@ -1,0 +1,215 @@
+// Finds out how a generic type uses its type parameters.
+//
+// `List<Dog>` fits to `List<Animal>` if a `List` only gives its elements away. To see that, the checker
+// makes two instances with types that stand for a type and a smaller one, and compares them once. After
+// that it is enough to compare the type arguments of two lists.
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::checker;
+import tsvx::checking::compare_types;
+import tsvx::checking::declared_types;
+import tsvx::checking::identifiers;
+import tsvx::checking::relations;
+import tsvx::checking::type_references;
+import tsvx::syntax::declarations;
+import tsvx::syntax::modifier_flags;
+import tsvx::types::cache;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+import tsvx::types::relation;
+import tsvx::types::type_flags;
+
+/// A generic type whose variances are being found out.
+pub struct VarianceQuestion {
+  symbol: Symbol,
+  parameters: Vec<Type>,
+}
+
+/// How a generic class or interface uses each of its type parameters, as `VARIANCE_..` flags. Nothing if
+/// that is being found out.
+pub fn variances_of(c: &mut Checker, t: Type) -> Vec<i32> {
+  if t == c.global_array_type || t == c.global_readonly_array_type || c.types.is_object(t, OBJECT_TUPLE) {
+    let mut one = Vec<i32>::new();
+    one.push(VARIANCE_COVARIANT);
+    return one;
+  }
+  let parameters = parameters_of(c, t);
+  let symbol = c.types.symbol(t);
+  return variances_of_symbol(c, symbol, parameters);
+}
+
+/// The same for a type alias.
+pub fn alias_variances(c: &mut Checker, symbol: Symbol) -> Vec<i32> {
+  let parameters = c.lists.elements(c.declared.get(symbol).parameters);
+  return variances_of_symbol(c, symbol, parameters);
+}
+
+fn variances_of_symbol(c: &mut Checker, symbol: Symbol, parameters: Vec<Type>) -> Vec<i32> {
+  let known = c.variances.get(symbol);
+  if known != 0 {
+    return c.number_lists.elements(known);
+  }
+  let place = place_of_question(c, symbol);
+  if place < 0 {
+    find_variances(c, symbol, parameters);
+  } else {
+    ask_first_question_first(c, place);
+    if c.variances.get(symbol) == 0 {
+      note_variances(c, symbol, &Vec<i32>::new());
+    }
+  }
+  return c.number_lists.elements(c.variances.get(symbol));
+}
+
+// Notes what was found, unless something was found in the meantime.
+fn note_variances(c: &mut Checker, symbol: Symbol, variances: &Vec<i32>) -> void {
+  if has_variances(c, symbol) {
+    return;
+  }
+  let list = c.number_lists.list(variances);
+  let edited = c.variances.edit(symbol);
+  *edited = list;
+}
+
+fn has_variances(c: &Checker, symbol: Symbol) -> bool {
+  let known = c.variances.get(symbol);
+  return known != 0 && !c.number_lists.is_empty(known);
+}
+
+fn place_of_question(c: &Checker, symbol: Symbol) -> i32 {
+  for i in c.variance_start..c.variance_stack.len() {
+    if c.variance_stack.get_ref(i).symbol == symbol {
+      return i;
+    }
+  }
+  return -1;
+}
+
+// Several types that use each other are always asked in the same order, so that the answer does not
+// depend on which one the program uses first.
+fn ask_first_question_first(c: &mut Checker, place: i32) -> void {
+  let mut first = place;
+  for i in place + 1..c.variance_stack.len() {
+    if compare_symbols(c, c.variance_stack.get_ref(i).symbol, c.variance_stack.get_ref(first).symbol) < 0 {
+      first = i;
+    }
+  }
+  if first == place {
+    return;
+  }
+  let symbol = c.variance_stack.get_ref(first).symbol;
+  let mut parameters = Vec<Type>::new();
+  for parameter in c.variance_stack.get_ref(first).parameters.iter() {
+    parameters.push(*parameter);
+  }
+  let start = c.variance_start;
+  c.variance_start = c.variance_stack.len();
+  find_variances(c, symbol, parameters);
+  c.variance_start = start;
+}
+
+fn find_variances(c: &mut Checker, symbol: Symbol, parameters: Vec<Type>) -> void {
+  let start = c.resolution_start;
+  let is_first = c.variance_stack.len() == c.variance_start;
+  if is_first {
+    c.resolution_start = c.resolutions.len();
+  }
+  let count = parameters.len();
+  let mut variances = Vec<i32>::with_capacity(count);
+  let mut own = Vec<Type>::with_capacity(count);
+  for parameter in parameters.iter() {
+    own.push(*parameter);
+  }
+  c.variance_stack.push(VarianceQuestion { symbol: symbol, parameters: parameters });
+  for i in 0..count {
+    let variance = variance_of_parameter(c, symbol, own[i]);
+    if has_variances(c, symbol) {
+      break;
+    }
+    variances.push(variance);
+  }
+  note_variances(c, symbol, &variances);
+  c.variance_stack.pop();
+  if is_first {
+    c.resolution_start = start;
+  }
+}
+
+fn variance_of_parameter(c: &mut Checker, symbol: Symbol, parameter: Type) -> i32 {
+  let modifiers = modifiers_of_parameter(c, parameter);
+  if modifiers & (MODIFIER_IN | MODIFIER_OUT) != 0 {
+    if modifiers & MODIFIER_OUT == 0 {
+      return VARIANCE_CONTRAVARIANT;
+    }
+    return if modifiers & MODIFIER_IN != 0 { VARIANCE_INVARIANT } else { VARIANCE_COVARIANT };
+  }
+  let before = c.reliability;
+  c.reliability = 0;
+  let super_type = c.marker_super_type;
+  let sub_type = c.marker_sub_type;
+  let with_super = marker_instance(c, symbol, parameter, super_type);
+  let with_sub = marker_instance(c, symbol, parameter, sub_type);
+  let mut variance = VARIANCE_INVARIANT;
+  if is_type_assignable_to(c, with_sub, with_super) {
+    variance |= VARIANCE_COVARIANT;
+  }
+  if is_type_assignable_to(c, with_super, with_sub) {
+    variance |= VARIANCE_CONTRAVARIANT;
+  }
+  if variance == VARIANCE_BIVARIANT {
+    let other = c.marker_other_type;
+    let with_other = marker_instance(c, symbol, parameter, other);
+    if is_type_assignable_to(c, with_other, with_super) {
+      variance = VARIANCE_INDEPENDENT;
+    }
+  }
+  if c.reliability & COMPARED_UNMEASURABLE != 0 {
+    variance |= VARIANCE_UNMEASURABLE;
+  }
+  if c.reliability & COMPARED_UNRELIABLE != 0 {
+    variance |= VARIANCE_UNRELIABLE;
+  }
+  c.reliability = before;
+  return variance;
+}
+
+/// The words `in`, `out` and `const` before a type parameter.
+pub fn modifiers_of_parameter(c: &Checker, parameter: Type) -> i32 {
+  let mut modifiers = 0;
+  for node in c.symbols.all_declarations(c.types.symbol(parameter)) {
+    modifiers |= modifiers_of(&c.tree, node);
+  }
+  return modifiers & (MODIFIER_IN | MODIFIER_OUT | MODIFIER_CONST);
+}
+
+/// The generic type with `marker` for one of its type parameters.
+pub fn marker_instance(c: &mut Checker, symbol: Symbol, parameter: Type, marker: Type) -> Type {
+  let declared = declared_type_of_symbol(c, symbol);
+  if is_error_type(c, declared) {
+    return declared;
+  }
+  let is_alias = c.symbols.has_flag(symbol, SYMBOL_TYPE_ALIAS);
+  let mut arguments = if is_alias {
+    c.lists.elements(c.declared.get(symbol).parameters)
+  } else {
+    parameters_of(c, declared)
+  };
+  for i in 0..arguments.len() {
+    if arguments[i] == parameter {
+      arguments.set(i, marker);
+    }
+  }
+  let instance = if is_alias {
+    alias_instance(c, symbol, &arguments, TypeAlias::none())
+  } else {
+    type_reference(c, declared, &arguments)
+  };
+  c.cache.put(key1(CACHED_MARKER, instance), instance);
+  return instance;
+}
+
+/// Whether the type was only made to find out variances.
+pub fn is_marker_type(c: &Checker, t: Type) -> bool {
+  return c.cache.has(key1(CACHED_MARKER, t));
+}

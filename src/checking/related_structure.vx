@@ -1,0 +1,1128 @@
+// Compares what types are made of, when they have to be looked into.
+//
+// Generic types come first. `T[K]`, conditional types and mapped types can often be compared by their
+// parts or by what is known about their type parameters. Two instances of the same generic type are
+// compared by their type arguments. Only what is left is compared member by member.
+import core::option;
+import std::vec;
+import tsvx::binding::symbols;
+import tsvx::checking::arrays;
+import tsvx::checking::checker;
+import tsvx::checking::comparison;
+import tsvx::checking::conditional_types;
+import tsvx::checking::constraints;
+import tsvx::checking::each_type;
+import tsvx::checking::empty_types;
+import tsvx::checking::generic_types;
+import tsvx::checking::index_infos;
+import tsvx::checking::indexed_access;
+import tsvx::checking::inference;
+import tsvx::checking::instances;
+import tsvx::checking::instantiate;
+import tsvx::checking::intersections;
+import tsvx::checking::keys;
+import tsvx::checking::mapped_types;
+import tsvx::checking::outer_parameters;
+import tsvx::checking::recursion;
+import tsvx::checking::reduced_types;
+import tsvx::checking::related_members;
+import tsvx::checking::related_types;
+import tsvx::checking::relations;
+import tsvx::checking::simplified_types;
+import tsvx::checking::template_types;
+import tsvx::checking::tuples;
+import tsvx::checking::type_references;
+import tsvx::checking::unions;
+import tsvx::checking::variances;
+import tsvx::checking::widening;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::tree;
+import tsvx::text::names;
+import tsvx::types::cache;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+
+// Conditional types can be nested deeper than other types before they are taken to go on for ever.
+const DEEP_CONDITIONS : i32 = 10;
+
+/// Compares two types that are not simple.
+pub fn relate_structure(
+  c: &mut Checker,
+  how: Comparison,
+  source: Type,
+  target: Type,
+  reports: bool
+) -> Answer {
+  let before = reasons_of(c, how);
+  let mut answer = relate_forms(c, how, source, target, reports);
+  if !how.is_identity() {
+    let is_target_union = c.types.is(target, TYPE_UNION);
+    let is_intersection = c.types.is(source, TYPE_INTERSECTION);
+    if !answer.holds() && (is_intersection || is_target_union && c.types.is(source, TYPE_TYPE_PARAMETER)) {
+      // Together, the constraints of the types can say more than each of them. `T & U` is never a
+      // string if `T extends string` and `U extends number`.
+      let parts = if is_intersection { members_of(c, source) } else { one_type(source) };
+      let constraint = constraint_of_intersection(c, &parts, is_target_union);
+      if constraint.exists() && !has_part(c, constraint, source) {
+        answer = relate_types(c, how, constraint, target, SIDE_SOURCE, false);
+      }
+    }
+    // Each type of the target fits. But the types of a property in the intersection can say more than
+    // each of them, as in `{ a: string | number } & { a: string | boolean }`.
+    if answer.holds() && how.inside & INSIDE_TARGET == 0 && c.types.is(target, TYPE_INTERSECTION) && !is_generic_object_type(c, target) && c.types.is(source, TYPE_OBJECT | TYPE_INTERSECTION) {
+      let nothing = Vec<Name>::new();
+      answer = answer.and(relate_properties(c, how.outside(), source, target, reports, &nothing, false));
+      if answer.holds() && c.types.has(source, OBJECT_FRESH_LITERAL) && c.types.is_object(source, OBJECT_OBJECT_LITERAL) {
+        answer = answer.and(relate_index_infos(c, how.outside(), source, target, false, reports));
+      }
+    } else if answer.holds() && needs_optional_check(c, source, target) {
+      let nothing = Vec<Name>::new();
+      answer = answer.and(relate_properties(c, how, source, target, reports, &nothing, true));
+    }
+  }
+  if answer.holds() {
+    go_back(c, how, before);
+  }
+  return answer;
+}
+
+fn one_type(t: Type) -> Vec<Type> {
+  let mut types = Vec<Type>::with_capacity(1);
+  types.push(t);
+  return types;
+}
+
+fn has_part(c: &Checker, t: Type, part: Type) -> bool {
+  for own in parts_of(c, t).iter() {
+    if *own == part {
+      return true;
+    }
+  }
+  return false;
+}
+
+// `{ a: string } & { b: number }` fits to `{ a: string, b?: string }` when only its first type is
+// compared. So the optional properties are compared again with all types together.
+fn needs_optional_check(c: &mut Checker, source: Type, target: Type) -> bool {
+  if !c.types.is(target, TYPE_OBJECT) || !c.types.is(source, TYPE_INTERSECTION) || is_array_or_tuple_type(c, target) || is_generic_mapped_type(c, target) {
+    return false;
+  }
+  let apparent = apparent_type(c, source);
+  if !c.types.is(apparent, TYPE_STRUCTURED_TYPE) {
+    return false;
+  }
+  for part in members_of(c, source).iter() {
+    if *part == target || c.types.has(*part, OBJECT_NON_INFERRABLE_TYPE) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/// The intersection of the constraints of these types, or none if it does not say more than the types.
+pub fn constraint_of_intersection(
+  c: &mut Checker,
+  parts: &Vec<Type>,
+  is_target_union: bool
+) -> Type {
+  let mut constraints = Vec<Type>::new();
+  let mut others = Vec<Type>::new();
+  for part in parts.iter() {
+    if c.types.is(*part, TYPE_INSTANTIABLE) {
+      let mut constraint = constraint_of_type(c, *part);
+      while c.types.is(constraint, TYPE_TYPE_PARAMETER | TYPE_INDEX | TYPE_CONDITIONAL) {
+        constraint = constraint_of_type(c, constraint);
+      }
+      if constraint.exists() {
+        constraints.push(constraint);
+        if is_target_union {
+          constraints.push(*part);
+        }
+      }
+    } else if c.types.is(*part, TYPE_DISJOINT_DOMAINS) || is_empty_anonymous(c, *part) {
+      others.push(*part);
+    }
+  }
+  if constraints.is_empty() || !is_target_union && others.is_empty() {
+    return Type::none();
+  }
+  push_all_types(&mut constraints, &others);
+  let both = intersection_with(c, &constraints, KEEP_CONSTRAINTS, TypeAlias::none());
+  return normalized_type(c, both, false);
+}
+
+// The comparison of two types that is going on.
+struct Forms {
+  how: Comparison,
+  reports: bool,
+  before: Reasons,
+  // Whether type arguments do not fit, so that the types cannot fit, whatever their members are.
+  is_ruled_out: bool,
+  // A reason that is better than one that is found later, or 0.
+  reason: i32,
+}
+
+fn relate_forms(
+  c: &mut Checker,
+  how: Comparison,
+  source: Type,
+  target: Type,
+  reports: bool
+) -> Answer {
+  let mut forms = Forms {
+    how: how,
+    reports: reports,
+    before: reasons_of(c, how),
+    is_ruled_out: false,
+    reason: 0
+  };
+  if how.is_identity() {
+    if !c.types.is(source, TYPE_OBJECT) {
+      return compare_same_forms(c, how, source, target);
+    }
+  } else if c.types.is(source, TYPE_UNION_OR_INTERSECTION) || c.types.is(target, TYPE_UNION_OR_INTERSECTION) {
+    let answer = relate_combined(c, how, source, target, reports);
+    if answer.holds() {
+      return answer;
+    }
+    // What is left are cases in which the types have to be seen as a whole.
+    let can_go_on = c.types.is(source, TYPE_INSTANTIABLE) || c.types.is(source, TYPE_OBJECT) && c.types.is(target, TYPE_UNION) || c.types.is(source, TYPE_INTERSECTION) && c.types.is(target, TYPE_OBJECT | TYPE_UNION | TYPE_INSTANTIABLE);
+    if !can_go_on {
+      return Answer::No;
+    }
+  }
+  match relate_same_aliases(c, &mut forms, source, target) {
+    Option::Some(answer) => {
+      return answer;
+    },
+    Option::None => {
+    }
+  }
+  // `[...T]` is `T` for all arrays.
+  if is_single_generic_tuple(c, source) && !tuple_of(c, source).is_readonly {
+    let element = element_types(c, source)[0];
+    let answer = relate_types(c, how.outside(), element, target, SIDE_SOURCE, false);
+    if answer.holds() {
+      return answer;
+    }
+  }
+  if is_single_generic_tuple(c, target) {
+    let constraint = base_constraint_or_type(c, source);
+    if tuple_of(c, target).is_readonly || is_mutable_array_or_tuple(c, constraint) {
+      let element = element_types(c, target)[0];
+      let answer = relate_types(c, how.outside(), source, element, SIDE_TARGET, false);
+      if answer.holds() {
+        return answer;
+      }
+    }
+  }
+  match relate_to_generic(c, &mut forms, source, target) {
+    Option::Some(answer) => {
+      return answer;
+    },
+    Option::None => {
+    }
+  }
+  return relate_from_generic(c, &mut forms, source, target);
+}
+
+fn is_single_generic_tuple(c: &Checker, t: Type) -> bool {
+  return is_generic_tuple_type(c, t) && arity_of(c, t) == 1;
+}
+
+// Identity.
+
+// Two types that are not objects are the same if they are made in the same way from the same types.
+fn compare_same_forms(c: &mut Checker, how: Comparison, source: Type, target: Type) -> Answer {
+  let flags = c.types.flags(source);
+  if flags & TYPE_UNION_OR_INTERSECTION != 0 {
+    let answer = relate_each_to_some(c, how, source, target);
+    return if answer.holds() {
+      answer.and(relate_each_to_some(c, how, target, source))
+    } else {
+      answer
+    };
+  }
+  if flags & TYPE_INDEX != 0 {
+    return relate_parts(c, how, c.types.index(source).target, c.types.index(target).target);
+  }
+  if flags & TYPE_INDEXED_ACCESS != 0 {
+    let first = c.types.access(source);
+    let second = c.types.access(target);
+    let answer = relate_parts(c, how, first.object, second.object);
+    return if answer.holds() {
+      answer.and(relate_parts(c, how, first.index, second.index))
+    } else {
+      answer
+    };
+  }
+  if flags & TYPE_CONDITIONAL != 0 {
+    return compare_same_conditions(c, how, source, target);
+  }
+  if flags & TYPE_SUBSTITUTION != 0 {
+    let first = c.types.substitution(source);
+    let second = c.types.substitution(target);
+    let answer = relate_parts(c, how, first.base, second.base);
+    return if answer.holds() {
+      answer.and(relate_parts(c, how, first.constraint, second.constraint))
+    } else {
+      answer
+    };
+  }
+  if flags & TYPE_TEMPLATE_LITERAL != 0 {
+    let first = c.types.template(source);
+    let second = c.types.template(target);
+    if first.texts != second.texts {
+      return Answer::No;
+    }
+    let mut result = Answer::Yes;
+    for i in 0..c.lists.count(first.types) {
+      let answer = relate_parts(c, how, c.lists.at(first.types, i), c.lists.at(second.types, i));
+      if !answer.holds() {
+        return answer;
+      }
+      result = result.and(answer);
+    }
+    return result;
+  }
+  if flags & TYPE_STRING_MAPPING != 0 && c.types.symbol(source) == c.types.symbol(target) {
+    return relate_parts(c, how, c.types.target(source), c.types.target(target));
+  }
+  return Answer::No;
+}
+
+fn compare_same_conditions(c: &mut Checker, how: Comparison, source: Type, target: Type) -> Answer {
+  let source_root = c.types.root(c.types.conditional(source).root);
+  let target_root = c.types.root(c.types.conditional(target).root);
+  if source_root.is_distributive != target_root.is_distributive {
+    return Answer::No;
+  }
+  let first = undistributed(c, source);
+  let second = undistributed(c, target);
+  let mut result = relate_parts(c, how, c.types.conditional(first).check, c.types.conditional(second).check);
+  if result.holds() {
+    let answer = relate_parts(c, how, c.types.conditional(first).extended, c.types.conditional(second).extended);
+    result = result.and(answer);
+  }
+  if result.holds() {
+    let own = true_type_of(c, first);
+    let other = true_type_of(c, second);
+    result = result.and(relate_parts(c, how, own, other));
+  }
+  if result.holds() {
+    let own = false_type_of(c, first);
+    let other = false_type_of(c, second);
+    result = result.and(relate_parts(c, how, own, other));
+  }
+  return result;
+}
+
+// The conditional type with the type parameter itself where it has one type of a union.
+fn undistributed(c: &mut Checker, t: Type) -> Type {
+  let check = c.types.conditional(t).check;
+  let parameter = plain_parameter(c, check);
+  if parameter == check {
+    return t;
+  }
+  let key = key1(CACHED_UNDISTRIBUTED, t);
+  let known = c.cache.get(key);
+  if known.exists() {
+    return known;
+  }
+  let mapper = c.types.map_one(parameter, parameter);
+  let made = instantiate_type(c, t, mapper);
+  c.cache.put(key, made);
+  return made;
+}
+
+// Type arguments.
+
+// Two instances of the same alias.
+fn relate_same_aliases(
+  c: &mut Checker,
+  forms: &mut Forms,
+  source: Type,
+  target: Type
+) -> Option<Answer> {
+  let own = c.types.alias(source);
+  let other = c.types.alias(target);
+  if !c.types.is(source, TYPE_OBJECT | TYPE_CONDITIONAL) || !own.exists() || !other.exists() || c.lists.is_empty(c.types.alias_arguments(own)) {
+    return Option<Answer>::None;
+  }
+  let symbol = c.types.alias_symbol(own);
+  if symbol != c.types.alias_symbol(other) || is_marker_type(c, source) || is_marker_type(c, target) {
+    return Option<Answer>::None;
+  }
+  let variances = alias_variances(c, symbol);
+  if variances.is_empty() {
+    return Option<Answer>::Some(Answer::Unknown);
+  }
+  let parameters = c.lists.elements(c.declared.get(symbol).parameters);
+  let is_javascript = is_javascript_symbol(c, symbol);
+  let sources = c.lists.elements(c.types.alias_arguments(own));
+  let targets = c.lists.elements(c.types.alias_arguments(other));
+  let filled_sources = fill_type_arguments(c, &sources, &parameters, is_javascript);
+  let filled_targets = fill_type_arguments(c, &targets, &parameters, is_javascript);
+  return relate_by_variances(c, forms, &filled_sources, &filled_targets, &variances);
+}
+
+fn is_javascript_symbol(c: &Checker, symbol: Symbol) -> bool {
+  let node = c.symbols.value_declaration(symbol);
+  return node.exists() && c.tree.has_flag(node, NODE_JAVASCRIPT_FILE);
+}
+
+// Compares two instances of a type by their type arguments. Nothing if the members must be compared.
+fn relate_by_variances(
+  c: &mut Checker,
+  forms: &mut Forms,
+  sources: &Vec<Type>,
+  targets: &Vec<Type>,
+  variances: &Vec<i32>
+) -> Option<Answer> {
+  let how = forms.how;
+  let answer = relate_arguments(c, how, sources, targets, variances, forms.reports);
+  if answer.holds() {
+    return Option<Answer>::Some(answer);
+  }
+  let mut is_invariant = false;
+  let mut allows_members = false;
+  for variance in variances.iter() {
+    is_invariant = is_invariant || *variance & VARIANCE_VARIANCE_MASK == VARIANCE_INVARIANT;
+    allows_members = allows_members || *variance & VARIANCE_ALLOWS_STRUCTURAL_FALLBACK != 0;
+  }
+  if allows_members {
+    // How the type depends on its type parameters could not be told exactly, so the arguments do not
+    // rule out that the types fit.
+    forms.reason = 0;
+    go_back(c, how, forms.before);
+    return Option<Answer>::None;
+  }
+  let has_void = has_void_argument(c, targets, variances);
+  forms.is_ruled_out = !has_void;
+  if !variances.is_empty() && !has_void {
+    // The types do not fit. The members are only compared to find a better message.
+    if !(forms.reports && is_invariant) {
+      return Option<Answer>::Some(Answer::No);
+    }
+    forms.reason = last_reason(c, how);
+    go_back(c, how, forms.before);
+  }
+  return Option<Answer>::None;
+}
+
+// `Promise<number>` is not a `Promise<void>`, but a function that gives one can be used as a function that
+// gives the other. So `void` in such a place does not rule out that the types fit.
+fn has_void_argument(c: &Checker, arguments: &Vec<Type>, variances: &Vec<i32>) -> bool {
+  for i in 0..variances.len() {
+    if variances[i] & VARIANCE_VARIANCE_MASK == VARIANCE_COVARIANT && c.types.is(arguments[i], TYPE_VOID) {
+      return true;
+    }
+  }
+  return false;
+}
+
+fn relate_arguments(
+  c: &mut Checker,
+  how: Comparison,
+  sources: &Vec<Type>,
+  targets: &Vec<Type>,
+  variances: &Vec<i32>,
+  reports: bool
+) -> Answer {
+  if sources.len() != targets.len() && how.is_identity() {
+    return Answer::No;
+  }
+  let count = if sources.len() < targets.len() { sources.len() } else { targets.len() };
+  let mut result = Answer::Yes;
+  for i in 0..count {
+    let flags = if i < variances.len() { variances[i] } else { VARIANCE_COVARIANT };
+    if flags & VARIANCE_VARIANCE_MASK == VARIANCE_INDEPENDENT {
+      continue;
+    }
+    let answer = relate_argument(c, how, sources[i], targets[i], flags, reports);
+    if !answer.holds() {
+      return answer;
+    }
+    result = result.and(answer);
+  }
+  return result;
+}
+
+fn relate_argument(
+  c: &mut Checker,
+  how: Comparison,
+  source: Type,
+  target: Type,
+  flags: i32,
+  reports: bool
+) -> Answer {
+  if flags & VARIANCE_UNMEASURABLE != 0 {
+    // Only types that are the same are safe.
+    return if how.is_identity() {
+      relate_parts(c, how, source, target)
+    } else {
+      Answer::of(is_type_identical_to(c, source, target))
+    };
+  }
+  if flags & VARIANCE_UNRELIABLE != 0 && !c.variance_stack.is_empty() {
+    // What is found out about the outer type is not reliable either.
+    let mapper = c.report_unreliable_mapper;
+    instantiate_type(c, source, mapper);
+  }
+  let variance = flags & VARIANCE_VARIANCE_MASK;
+  if variance == VARIANCE_COVARIANT {
+    return relate_types(c, how, source, target, SIDE_BOTH, reports);
+  }
+  if variance == VARIANCE_CONTRAVARIANT {
+    return relate_types(c, how, target, source, SIDE_BOTH, reports);
+  }
+  if variance == VARIANCE_BIVARIANT {
+    let answer = relate_parts(c, how, target, source);
+    return if answer.holds() {
+      answer
+    } else {
+      relate_types(c, how, source, target, SIDE_BOTH, reports)
+    };
+  }
+  let answer = relate_types(c, how, source, target, SIDE_BOTH, reports);
+  return if answer.holds() {
+    answer.and(relate_types(c, how, target, source, SIDE_BOTH, reports))
+  } else {
+    answer
+  };
+}
+
+// Generic targets.
+
+// Compares with a target that is a type parameter, `T[K]`, `keyof T` and so on. Nothing if the source
+// has to be looked at.
+fn relate_to_generic(
+  c: &mut Checker,
+  forms: &mut Forms,
+  source: Type,
+  target: Type
+) -> Option<Answer> {
+  let how = forms.how;
+  let flags = c.types.flags(target);
+  if flags & TYPE_TYPE_PARAMETER != 0 {
+    return relate_to_parameter(c, forms, source, target);
+  }
+  if flags & TYPE_INDEXED_ACCESS != 0 {
+    return relate_to_access(c, forms, source, target);
+  }
+  if flags & TYPE_INDEX != 0 {
+    return relate_to_keys(c, forms, source, target);
+  }
+  if flags & TYPE_CONDITIONAL != 0 {
+    return relate_to_condition(c, how, source, target);
+  }
+  if flags & TYPE_TEMPLATE_LITERAL != 0 {
+    if c.types.is(source, TYPE_TEMPLATE_LITERAL) {
+      if how.is_comparable() {
+        return Option<Answer>::Some(Answer::of(!are_different_templates(c, source, target)));
+      }
+      // Two templates can fit for some types and not for others.
+      let mapper = c.report_unreliable_mapper;
+      instantiate_type(c, source, mapper);
+    }
+    if matches_template(c, source, target, how.outside()) {
+      return Option<Answer>::Some(Answer::Yes);
+    }
+    return Option<Answer>::None;
+  }
+  if flags & TYPE_STRING_MAPPING != 0 {
+    if !c.types.is(source, TYPE_STRING_MAPPING) && is_in_string_mapping(c, source, target) {
+      return Option<Answer>::Some(Answer::Yes);
+    }
+    return Option<Answer>::None;
+  }
+  if !how.is_identity() && is_generic_mapped_type(c, target) {
+    return relate_to_mapped_type(c, forms, source, target);
+  }
+  return Option<Answer>::None;
+}
+
+fn if_holds(answer: Answer) -> Option<Answer> {
+  return if answer.holds() { Option<Answer>::Some(answer) } else { Option<Answer>::None };
+}
+
+fn relate_to_parameter(
+  c: &mut Checker,
+  forms: &mut Forms,
+  source: Type,
+  target: Type
+) -> Option<Answer> {
+  let how = forms.how.outside();
+  // `{ [P in keyof T]: T[P] }` fits to `T`.
+  if c.types.is_object(source, OBJECT_MAPPED) && !c.tree.name_type(c.types.mapped(source).declaration).exists() {
+    let wanted_keys = index_type(c, target);
+    let keys = keys_of_mapped_type(c, source);
+    let has_keys = relate_parts(c, how, wanted_keys, keys).holds();
+    if has_keys && mapped_modifiers(c, source) & MAPPED_INCLUDE_OPTIONAL == 0 {
+      let template = template_of_mapped_type(c, source);
+      let parameter = parameter_of_mapped_type(c, source);
+      let access = indexed_access_type(c, target, parameter);
+      let answer = relate_types(c, how, template, access, SIDE_BOTH, forms.reports);
+      if answer.holds() {
+        return Option<Answer>::Some(answer);
+      }
+    }
+  }
+  if how.is_comparable() && c.types.is(source, TYPE_TYPE_PARAMETER) {
+    // Two type parameters are comparable only if one is a constraint of the other.
+    let constraint = constraint_of_type_parameter(c, source);
+    let mut has_parameter = false;
+    for part in parts_of(c, constraint).iter() {
+      has_parameter = has_parameter || c.types.is(*part, TYPE_TYPE_PARAMETER);
+    }
+    if constraint.exists() && has_parameter {
+      return Option<Answer>::Some(relate_types(c, how, constraint, target, SIDE_SOURCE, false));
+    }
+    return Option<Answer>::Some(Answer::No);
+  }
+  return Option<Answer>::None;
+}
+
+fn relate_to_access(
+  c: &mut Checker,
+  forms: &mut Forms,
+  source: Type,
+  target: Type
+) -> Option<Answer> {
+  let how = forms.how.outside();
+  let reports = forms.reports;
+  let wanted = c.types.access(target);
+  let mut first_reason = 0;
+  if c.types.is(source, TYPE_INDEXED_ACCESS) {
+    let own = c.types.access(source);
+    let mut answer = relate_types(c, how, own.object, wanted.object, SIDE_BOTH, reports);
+    if answer.holds() {
+      answer = answer.and(relate_types(c, how, own.index, wanted.index, SIDE_BOTH, reports));
+    }
+    if answer.holds() {
+      return Option<Answer>::Some(answer);
+    }
+    if reports {
+      first_reason = last_reason(c, how);
+    }
+  }
+  if !how.is_loose() {
+    return Option<Answer>::None;
+  }
+  // The source fits to `T[K]` if it fits to `C[D]`, where these are the constraints of `T` and `K`. That
+  // is not safe, but nothing could be assigned to `T[K]` otherwise.
+  let object = base_constraint_or_type(c, wanted.object);
+  let index = base_constraint_or_type(c, wanted.index);
+  if is_generic_object_type(c, object) || is_generic_index_type(c, index) {
+    return Option<Answer>::None;
+  }
+  let flags = ACCESS_WRITING | if object != wanted.object {
+    ACCESS_NO_INDEX_SIGNATURES
+  } else {
+    0
+  };
+  let constraint = indexed_access_or_none(c, object, index, flags, Node::none(), TypeAlias::none());
+  if !constraint.exists() {
+    return Option<Answer>::None;
+  }
+  if first_reason != 0 {
+    go_back(c, how, forms.before);
+  }
+  let answer = relate_types(c, forms.how, source, constraint, SIDE_TARGET, reports);
+  if answer.holds() {
+    return Option<Answer>::Some(answer);
+  }
+  // The shorter one of the two explanations is the better one.
+  let last = last_reason(c, how);
+  if first_reason != 0 && last != 0 && depth_of_reason(c, how, first_reason) <= depth_of_reason(c, how, last) {
+    set_last_reason(c, how, first_reason);
+  }
+  return Option<Answer>::None;
+}
+
+fn relate_to_keys(
+  c: &mut Checker,
+  forms: &mut Forms,
+  source: Type,
+  target: Type
+) -> Option<Answer> {
+  let how = forms.how.outside();
+  let reports = forms.reports;
+  let wanted = c.types.index(target);
+  // `keyof S` fits to `keyof T` if `T` fits to `S`.
+  if c.types.is(source, TYPE_INDEX) {
+    let answer = relate_parts(c, how, wanted.target, c.types.index(source).target);
+    if answer.holds() {
+      return Option<Answer>::Some(answer);
+    }
+  }
+  if is_tuple_type(c, wanted.target) {
+    let keys = known_keys_of_tuple(c, wanted.target);
+    return if_holds(relate_types(c, how, source, keys, SIDE_TARGET, reports));
+  }
+  let mut constraint = simplified_type(c, wanted.target, false);
+  if constraint == wanted.target {
+    constraint = constraint_of_type(c, wanted.target);
+  }
+  let mut keys = Type::none();
+  if constraint.exists() {
+    // The keys of a constraint are keys of `T` too, but only "yes" is an answer here: what fits to the
+    // keys of `T` for the time being need not fit to those of the constraint.
+    keys = index_type_with(c, constraint, wanted.flags | INDEX_NO_REDUCIBLE_CHECK);
+  } else if is_generic_mapped_type(c, wanted.target) {
+    keys = full_keys_of_mapped_type(c, wanted.target, true);
+  }
+  if keys.exists() && relate_types(c, how, source, keys, SIDE_TARGET, reports).is_yes() {
+    return Option<Answer>::Some(Answer::Yes);
+  }
+  return Option<Answer>::None;
+}
+
+// The keys of the properties that a generic mapped type has, as far as they are known.
+fn full_keys_of_mapped_type(c: &mut Checker, t: Type, adds_name: bool) -> Type {
+  let name = name_of_mapped_type(c, t);
+  if !name.exists() {
+    return keys_of_mapped_type(c, t);
+  }
+  if !is_over_keys(c, t) {
+    return name;
+  }
+  let keys = renamed_keys(c, name, t);
+  return if adds_name { union_type(c, &both_types(keys, name)) } else { keys };
+}
+
+fn relate_to_condition(
+  c: &mut Checker,
+  how: Comparison,
+  source: Type,
+  target: Type
+) -> Option<Answer> {
+  // A type that goes on for ever by itself is taken to fit.
+  if is_deeply_nested(c, how, target, false, DEEP_CONDITIONS) {
+    return Option<Answer>::Some(Answer::Maybe);
+  }
+  let conditional = c.types.conditional(target);
+  let root = c.types.root(conditional.root);
+  let is_same_source = c.types.is(source, TYPE_CONDITIONAL) && c.types.conditional(source).root == conditional.root;
+  if !c.lists.is_empty(root.infer_parameters) || is_distribution_dependent(c, conditional.root) || is_same_source {
+    return Option<Answer>::None;
+  }
+  // The source fits if it fits to both results, or to the only one that is possible.
+  let permissive_check = permissive_instance(c, conditional.check);
+  let permissive_extended = permissive_instance(c, conditional.extended);
+  let is_never_true = !is_type_assignable_to(c, permissive_check, permissive_extended);
+  let mut is_always_true = false;
+  if !is_never_true {
+    let strict_check = restrictive_instance(c, conditional.check);
+    let strict_extended = restrictive_instance(c, conditional.extended);
+    is_always_true = is_type_assignable_to(c, strict_check, strict_extended);
+  }
+  let mut answer = Answer::Yes;
+  if !is_never_true {
+    let result = true_type_of(c, target);
+    answer = relate_types(c, how, source, result, SIDE_TARGET, false);
+  }
+  if answer.holds() && !is_always_true {
+    let result = false_type_of(c, target);
+    answer = answer.and(relate_types(c, how, source, result, SIDE_TARGET, false));
+  }
+  return if_holds(answer);
+}
+
+/// Whether the results of a conditional type use its type parameter, so that they are different for the
+/// types of a union.
+pub fn is_distribution_dependent(c: &mut Checker, root: ConditionalRoot) -> bool {
+  let record = c.types.root(root);
+  if !record.is_distributive {
+    return false;
+  }
+  let first = c.tree.true_type(record.node);
+  let second = c.tree.false_type(record.node);
+  return can_be_used_in(c, record.check, first) || can_be_used_in(c, record.check, second);
+}
+
+fn relate_to_mapped_type(
+  c: &mut Checker,
+  forms: &mut Forms,
+  source: Type,
+  target: Type
+) -> Option<Answer> {
+  let how = forms.how.outside();
+  let reports = forms.reports;
+  let has_name = c.tree.name_type(c.types.mapped(target).declaration).exists();
+  let template = template_of_mapped_type(c, target);
+  let modifiers = mapped_modifiers(c, target);
+  if modifiers & MAPPED_EXCLUDE_OPTIONAL != 0 {
+    return Option<Answer>::None;
+  }
+  let parameter = parameter_of_mapped_type(c, target);
+  // `T` fits to `{ [P in X]: T[P] }`.
+  if !has_name && c.types.is(template, TYPE_INDEXED_ACCESS) {
+    let access = c.types.access(template);
+    if access.object == source && access.index == parameter {
+      return Option<Answer>::Some(Answer::Yes);
+    }
+  }
+  if is_generic_mapped_type(c, source) {
+    return Option<Answer>::None;
+  }
+  // The source must have all keys of the target, unless they are optional. Then only the types of those
+  // that it has count.
+  let wanted = if has_name {
+    name_of_mapped_type(c, target)
+  } else {
+    keys_of_mapped_type(c, target)
+  };
+  let keys = index_type_with(c, source, INDEX_NO_INDEX_SIGNATURES);
+  let is_optional = modifiers & MAPPED_INCLUDE_OPTIONAL != 0;
+  let common = if is_optional { intersection_of_two(c, wanted, keys) } else { Type::none() };
+  let has_keys = if is_optional {
+    !c.types.is(common, TYPE_NEVER)
+  } else {
+    relate_parts(c, how, wanted, keys).holds()
+  };
+  if has_keys {
+    let present = filter_type(c, template, |k: &mut Checker, part: Type| !k.types.is(part, TYPE_NULLABLE));
+    let is_access = !has_name && c.types.is(present, TYPE_INDEXED_ACCESS) && c.types.access(present).index == parameter;
+    let answer = if is_access {
+      relate_types(c, how, source, c.types.access(present).object, SIDE_TARGET, reports)
+    } else {
+      let mut index = parameter;
+      if has_name {
+        index = if common.exists() { common } else { wanted };
+      } else if common.exists() {
+        index = intersection_of_two(c, common, parameter);
+      }
+      let own = indexed_access_type(c, source, index);
+      relate_types(c, how, own, template, SIDE_BOTH, reports)
+    };
+    if answer.holds() {
+      return Option<Answer>::Some(answer);
+    }
+  }
+  go_back(c, how, forms.before);
+  return Option<Answer>::None;
+}
+
+// Generic sources.
+
+fn relate_from_generic(c: &mut Checker, forms: &mut Forms, source: Type, target: Type) -> Answer {
+  let flags = c.types.flags(source);
+  if flags & TYPE_TYPE_VARIABLE != 0 {
+    return relate_variable(c, forms, source, target);
+  }
+  if flags & TYPE_INDEX != 0 {
+    return relate_keys(c, forms, source, target);
+  }
+  if flags & TYPE_CONDITIONAL != 0 {
+    return relate_condition(c, forms, source, target);
+  }
+  let how = forms.how.outside();
+  if flags & TYPE_TEMPLATE_LITERAL != 0 && !c.types.is(target, TYPE_OBJECT) {
+    if c.types.is(target, TYPE_TEMPLATE_LITERAL) {
+      return Answer::No;
+    }
+    let constraint = base_constraint_of(c, source);
+    if !constraint.exists() || constraint == source {
+      return Answer::No;
+    }
+    return relate_types(c, how, constraint, target, SIDE_SOURCE, forms.reports);
+  }
+  if flags & TYPE_STRING_MAPPING != 0 {
+    if c.types.is(target, TYPE_STRING_MAPPING) {
+      if c.types.symbol(source) != c.types.symbol(target) {
+        return Answer::No;
+      }
+      return relate_types(c, how, c.types.target(source), c.types.target(target), SIDE_BOTH, forms.reports);
+    }
+    let constraint = base_constraint_of(c, source);
+    if !constraint.exists() {
+      return Answer::No;
+    }
+    return relate_types(c, how, constraint, target, SIDE_SOURCE, forms.reports);
+  }
+  return relate_objects(c, forms, source, target);
+}
+
+// `T` and `T[K]` fit to what their constraint fits to.
+fn relate_variable(c: &mut Checker, forms: &mut Forms, source: Type, target: Type) -> Answer {
+  if c.types.is(source, TYPE_INDEXED_ACCESS) && c.types.is(target, TYPE_INDEXED_ACCESS) {
+    return Answer::No;
+  }
+  let known = constraint_of_type(c, source);
+  let constraint = if known.exists() { known } else { c.unknown_type };
+  let how = forms.how;
+  let answer = relate_types(c, how, constraint, target, SIDE_SOURCE, false);
+  if answer.holds() {
+    return answer;
+  }
+  // The same with the type itself for `this`, and with a message.
+  let with_this = with_this_type(c, constraint, source, false);
+  let are_parameters = c.types.is(source, TYPE_TYPE_PARAMETER) && c.types.is(target, TYPE_TYPE_PARAMETER);
+  let tells = forms.reports && constraint != c.unknown_type && !are_parameters;
+  let second = relate_types(c, how, with_this, target, SIDE_SOURCE, tells);
+  if second.holds() || !is_access_of_mapped_type(c, source) {
+    return second;
+  }
+  // `M[K]` for a mapped type `M` fits if `M[C]` does for the constraint `C` of `K`.
+  let access = c.types.access(source);
+  let index = constraint_of_type(c, access.index);
+  if !index.exists() {
+    return Answer::No;
+  }
+  let broader = indexed_access_type(c, access.object, index);
+  return relate_types(c, how.outside(), broader, target, SIDE_SOURCE, forms.reports);
+}
+
+fn relate_keys(c: &mut Checker, forms: &mut Forms, source: Type, target: Type) -> Answer {
+  let how = forms.how.outside();
+  let keys = c.types.index(source);
+  let is_mapped = c.types.is_object(keys.target, OBJECT_MAPPED) && must_wait_for_keys(c, keys.target, keys.flags);
+  let any_key = c.string_number_symbol_type;
+  let answer = relate_types(c, how, any_key, target, SIDE_SOURCE, forms.reports && !is_mapped);
+  if answer.holds() || !is_mapped {
+    return answer;
+  }
+  let own = full_keys_of_mapped_type(c, keys.target, false);
+  return relate_types(c, how, own, target, SIDE_SOURCE, forms.reports);
+}
+
+fn relate_condition(c: &mut Checker, forms: &mut Forms, source: Type, target: Type) -> Answer {
+  let how = forms.how.outside();
+  let reports = forms.reports;
+  if is_deeply_nested(c, how, source, true, DEEP_CONDITIONS) {
+    return Answer::Maybe;
+  }
+  if c.types.is(target, TYPE_CONDITIONAL) {
+    let answer = relate_conditions(c, how, source, target, reports);
+    if answer.holds() {
+      return answer;
+    }
+  }
+  // Both results fit, or what can be told from the constraint of the type that is tested.
+  let default = default_constraint(c, source);
+  if default.exists() {
+    let answer = relate_types(c, how, default, target, SIDE_SOURCE, reports);
+    if answer.holds() {
+      return answer;
+    }
+  }
+  if !c.types.is(target, TYPE_CONDITIONAL) && has_fine_constraint(c, source) {
+    let distributive = distributive_constraint(c, source);
+    if distributive.exists() {
+      go_back(c, how, forms.before);
+      return relate_types(c, how, distributive, target, SIDE_SOURCE, reports);
+    }
+  }
+  return Answer::No;
+}
+
+// `T1 extends U1 ? X1 : Y1` fits to `T2 extends U2 ? X2 : Y2` if one of the types that are tested fits to
+// the other, `U1` and `U2` are the same, and the results fit.
+fn relate_conditions(
+  c: &mut Checker,
+  how: Comparison,
+  source: Type,
+  target: Type,
+  reports: bool
+) -> Answer {
+  let first = undistributed(c, source);
+  let second = undistributed(c, target);
+  let own = c.types.conditional(first);
+  let other = c.types.conditional(second);
+  let parameters = c.types.root(own.root).infer_parameters;
+  let mut extended = own.extended;
+  let mut mapper = Mapper::none();
+  if !c.lists.is_empty(parameters) {
+    let context = new_inference_in(c, parameters, Signature::none(), how);
+    infer_types(c, context, other.extended, extended, PRIORITY_NO_CONSTRAINTS | PRIORITY_ALWAYS_STRICT);
+    mapper = fixing_mapper(c, context);
+    extended = instantiate_type(c, extended, mapper);
+  }
+  if !is_type_identical_to(c, extended, other.extended) {
+    return Answer::No;
+  }
+  if !relate_parts(c, how, own.check, other.check).holds() && !relate_parts(c, how, other.check, own.check).holds() {
+    return Answer::No;
+  }
+  let own_true = true_type_of(c, first);
+  let instance = instantiate_type(c, own_true, mapper);
+  let other_true = true_type_of(c, second);
+  let answer = relate_types(c, how, instance, other_true, SIDE_BOTH, reports);
+  if !answer.holds() {
+    return answer;
+  }
+  let own_false = false_type_of(c, first);
+  let other_false = false_type_of(c, second);
+  return answer.and(relate_types(c, how, own_false, other_false, SIDE_BOTH, reports));
+}
+
+// Objects.
+
+fn relate_objects(c: &mut Checker, forms: &mut Forms, whole: Type, target: Type) -> Answer {
+  let how = forms.how;
+  let mut source = whole;
+  if !how.is_any_subtype() && c.types.is_object(target, OBJECT_MAPPED) && mapped_modifiers(c, target) & MAPPED_INCLUDE_OPTIONAL != 0 && is_empty_object_type(c, source) {
+    return Answer::Yes;
+  }
+  if is_generic_mapped_type(c, target) {
+    if is_generic_mapped_type(c, source) {
+      return relate_mapped_types(c, how, source, target, forms.reports);
+    }
+    return Answer::No;
+  }
+  let is_primitive = c.types.is(source, TYPE_PRIMITIVE);
+  if !how.is_identity() {
+    source = apparent_type(c, source);
+  } else if is_generic_mapped_type(c, source) {
+    return Answer::No;
+  }
+  if c.types.is_object(source, OBJECT_REFERENCE) && c.types.is_object(target, OBJECT_REFERENCE) && reference_target(c, source) == reference_target(c, target) && !is_tuple_type(c, source) && !is_marker_type(c, source) && !is_marker_type(c, target) {
+    // `never[]` for `[]` fits to all arrays.
+    if is_empty_array_literal_type(c, source) {
+      return Answer::Yes;
+    }
+    let variances = variances_of(c, reference_target(c, source));
+    if variances.is_empty() {
+      return Answer::Unknown;
+    }
+    let source_list = type_arguments_of(c, source);
+    let target_list = type_arguments_of(c, target);
+    let sources = c.lists.elements(source_list);
+    let targets = c.lists.elements(target_list);
+    match relate_by_variances(c, forms, &sources, &targets, &variances) {
+      Option::Some(answer) => {
+        return answer;
+      },
+      Option::None => {
+      }
+    }
+  } else if is_array_type(c, target) && fits_to_array_kind(c, source, is_readonly_array_type(c, target)) {
+    if how.is_identity() {
+      return Answer::No;
+    }
+    let number = c.number_type;
+    let any = c.any_type;
+    let own = type_of_index(c, source, number);
+    let wanted = type_of_index(c, target, number);
+    return relate_types(c, how.outside(), if own.exists() {
+      own
+    } else {
+      any
+    }, if wanted.exists() { wanted } else { any }, SIDE_BOTH, forms.reports);
+  } else if is_generic_tuple_type(c, source) && is_tuple_type(c, target) && !is_generic_tuple_type(c, target) {
+    let constraint = base_constraint_or_type(c, source);
+    if constraint != source {
+      return relate_types(c, how.outside(), constraint, target, SIDE_SOURCE, forms.reports);
+    }
+  } else if how.is_any_subtype() && c.types.has(target, OBJECT_FRESH_LITERAL) && is_empty_object_type(c, target) && !is_empty_object_type(c, source) {
+    // An object is not a subtype of `{}` that was written as a value. Otherwise `[{ a: 1 }, {}]` would
+    // lose its `a`.
+    return Answer::No;
+  }
+  let is_object = c.types.is(source, TYPE_OBJECT | TYPE_INTERSECTION);
+  if is_object && c.types.is(target, TYPE_OBJECT) {
+    let answer = relate_members(c, forms, source, target, is_primitive);
+    if answer.holds() {
+      return answer;
+    }
+  }
+  if is_object && c.types.is(target, TYPE_UNION) {
+    let objects = filter_type(
+      c,
+      target,
+      |k: &mut Checker, part: Type| k.types.is(part, TYPE_OBJECT | TYPE_INTERSECTION | TYPE_SUBSTITUTION)
+    );
+    if c.types.is(objects, TYPE_UNION) {
+      return relate_by_discriminants(c, how, source, objects);
+    }
+  }
+  return Answer::No;
+}
+
+// Whether all types of the source are arrays or tuples, and mutable ones if the target is mutable.
+fn fits_to_array_kind(c: &Checker, source: Type, is_readonly: bool) -> bool {
+  for part in parts_of(c, source).iter() {
+    let fits = if is_readonly {
+      is_array_or_tuple_type(c, *part)
+    } else {
+      is_tuple_type(c, *part) && !tuple_of(c, *part).is_readonly
+    };
+    if !fits {
+      return false;
+    }
+  }
+  return true;
+}
+
+fn relate_members(
+  c: &mut Checker,
+  forms: &mut Forms,
+  source: Type,
+  target: Type,
+  is_primitive: bool
+) -> Answer {
+  let how = forms.how;
+  let before = reason_then(forms.before);
+  let tells = forms.reports && last_reason(c, how) == before && !is_primitive;
+  let nothing = Vec<Name>::new();
+  let mut answer = relate_properties(c, how, source, target, tells, &nothing, false);
+  if answer.holds() {
+    answer = answer.and(relate_signatures(c, how, source, target, false, tells));
+  }
+  if answer.holds() {
+    answer = answer.and(relate_signatures(c, how, source, target, true, tells));
+  }
+  if answer.holds() {
+    answer = answer.and(relate_index_infos(c, how, source, target, is_primitive, tells));
+  }
+  if !answer.holds() || !forms.is_ruled_out {
+    return answer;
+  }
+  // The members fit, but the type arguments do not. So that is what the message has to say.
+  if forms.reason != 0 {
+    set_last_reason(c, how, forms.reason);
+  } else if last_reason(c, how) == 0 {
+    set_last_reason(c, how, before);
+  }
+  return Answer::No;
+}
+
+fn relate_mapped_types(
+  c: &mut Checker,
+  how: Comparison,
+  source: Type,
+  target: Type,
+  reports: bool
+) -> Answer {
+  let own_optionality = full_optionality(c, source);
+  let fits = how.is_comparable() || how.is_identity() && mapped_modifiers(c, source) == mapped_modifiers(c, target) || !how.is_identity() && own_optionality <= full_optionality(c, target);
+  if !fits {
+    return Answer::No;
+  }
+  let wanted = keys_of_mapped_type(c, target);
+  let own_keys = keys_of_mapped_type(c, source);
+  let marker = if own_optionality < 0 {
+    c.report_unmeasurable_mapper
+  } else {
+    c.report_unreliable_mapper
+  };
+  let keys = instantiate_type(c, own_keys, marker);
+  let answer = relate_types(c, how.outside(), wanted, keys, SIDE_BOTH, reports);
+  if !answer.holds() {
+    return answer;
+  }
+  let own_parameter = parameter_of_mapped_type(c, source);
+  let parameter = parameter_of_mapped_type(c, target);
+  let mapper = c.types.map_one(own_parameter, parameter);
+  let own_name = name_of_mapped_type(c, source);
+  let name = name_of_mapped_type(c, target);
+  if instantiate_type(c, own_name, mapper) != instantiate_type(c, name, mapper) {
+    return Answer::No;
+  }
+  let own_template = template_of_mapped_type(c, source);
+  let instance = instantiate_type(c, own_template, mapper);
+  let template = template_of_mapped_type(c, target);
+  return answer.and(relate_types(c, how.outside(), instance, template, SIDE_BOTH, reports));
+}

@@ -6,6 +6,7 @@ import std::vec;
 import tsvx::binding::symbols;
 import tsvx::checking::checker;
 import tsvx::checking::checker_errors;
+import tsvx::checking::comparison;
 import tsvx::checking::constraints;
 import tsvx::checking::each_type;
 import tsvx::checking::generic_types;
@@ -340,7 +341,7 @@ fn mapped_template(c: &mut Checker, symbol: Symbol, template: TemplateType) -> T
 /// Whether a string literal type is one of the strings of a pattern.
 pub fn is_string_matched(c: &mut Checker, t: Type, pattern: Type) -> bool {
   if c.types.is(pattern, TYPE_TEMPLATE_LITERAL) {
-    return matches_template(c, t, pattern, Relation::Assignable);
+    return matches_template(c, t, pattern, Comparison::by(Relation::Assignable));
   }
   return is_in_string_mapping(c, t, pattern);
 }
@@ -372,14 +373,14 @@ fn apply_mappings(c: &mut Checker, source: Type, target: Type) -> (Type, Type) {
 }
 
 /// Whether a string or a template has the form of the template `target`.
-pub fn matches_template(c: &mut Checker, source: Type, target: Type, relation: Relation) -> bool {
-  let found = parts_for_template(c, source, target, relation);
+pub fn matches_template(c: &mut Checker, source: Type, target: Type, how: Comparison) -> bool {
+  let found = parts_for_template(c, source, target, how);
   let wanted = c.lists.elements(c.types.types_of(target));
   if found.len() != wanted.len() {
     return false;
   }
   for i in 0..found.len() {
-    if !fits_in_template(c, found[i], wanted[i], relation) {
+    if !fits_in_template(c, found[i], wanted[i], how) {
       return false;
     }
   }
@@ -392,7 +393,7 @@ pub fn parts_for_template(
   c: &mut Checker,
   source: Type,
   target: Type,
-  relation: Relation
+  how: Comparison
 ) -> Vec<Type> {
   let template = c.types.template(target);
   if c.types.is(source, TYPE_STRING_LITERAL) {
@@ -412,7 +413,7 @@ pub fn parts_for_template(
   for i in 0..types.len() {
     let constraint = base_constraint_or_type(c, types[i]);
     let wanted = base_constraint_or_type(c, c.lists.at(template.types, i));
-    if !is_related_to(c, constraint, wanted, relation) {
+    if !compare_types_in(c, how, constraint, wanted, false).holds() {
       types[i] = string_like_type(c, types[i]);
     }
   }
@@ -506,22 +507,22 @@ fn add_match(c: &mut Checker, m: &mut Matching, types: &Vec<Type>, text: i32, at
 }
 
 /// Whether a part of a string can stand for the type `target` in a template: `12` for `${number}`.
-pub fn fits_in_template(c: &mut Checker, source: Type, target: Type, relation: Relation) -> bool {
+pub fn fits_in_template(c: &mut Checker, source: Type, target: Type, how: Comparison) -> bool {
   let flags = c.types.flags(target);
   if flags & TYPE_INTERSECTION != 0 {
     for part in c.lists.elements(c.types.types_of(target)).iter() {
-      if *part != c.empty_type_literal_type && !fits_in_template(c, source, *part, relation) {
+      if *part != c.empty_type_literal_type && !fits_in_template(c, source, *part, how) {
         return false;
       }
     }
     return true;
   }
-  if flags & TYPE_STRING != 0 || is_related_to(c, source, target, relation) {
+  if flags & TYPE_STRING != 0 || compare_types_in(c, how, source, target, false).holds() {
     return true;
   }
   if c.types.is(source, TYPE_TEMPLATE_LITERAL) {
     let own = c.types.template(source);
-    return c.text_lists.count(own.texts) == 2 && has_only_types(&c.text_lists.elements(own.texts)) && is_related_to(c, c.lists.at(own.types, 0), target, relation);
+    return c.text_lists.count(own.texts) == 2 && has_only_types(&c.text_lists.elements(own.texts)) && compare_types_in(c, how, c.lists.at(own.types, 0), target, false).holds();
   }
   if !c.types.is(source, TYPE_STRING_LITERAL) {
     return false;
@@ -533,5 +534,71 @@ pub fn fits_in_template(c: &mut Checker, source: Type, target: Type, relation: R
   if flags & (TYPE_BOOLEAN_LITERAL | TYPE_NULLABLE) != 0 {
     return text == text_of_part(c, target);
   }
-  return flags & TYPE_STRING_MAPPING != 0 && is_in_string_mapping(c, source, target) || flags & TYPE_TEMPLATE_LITERAL != 0 && matches_template(c, source, target, relation);
+  return flags & TYPE_STRING_MAPPING != 0 && is_in_string_mapping(c, source, target) || flags & TYPE_TEMPLATE_LITERAL != 0 && matches_template(c, source, target, how);
+}
+
+/// Whether the texts of a template already show that no string or template like `source` fits to it.
+pub fn can_never_match_template(
+  c: &mut Checker,
+  source: Type,
+  target: Type,
+  how: Comparison
+) -> bool {
+  let is_template = c.types.is(source, TYPE_TEMPLATE_LITERAL);
+  if is_template && how.is_comparable() {
+    return are_different_templates(c, source, target);
+  }
+  let wanted = c.text_lists.elements(c.types.template(target).texts);
+  let last = wanted.len() - 1;
+  let start = c.names.bytes(wanted[0]);
+  let end = c.names.bytes(wanted[last]);
+  if is_template {
+    let own = c.types.template(source);
+    let own_start = c.names.bytes(c.text_lists.at(own.texts, 0));
+    let own_end = c.names.bytes(c.text_lists.last(own.texts));
+    if find_text(&own_start, &start, 0) == 0 && has_end(&own_end, &end) {
+      return false;
+    }
+    for t in c.lists.elements(own.types).iter() {
+      if !c.types.is(*t, TYPE_PRIMITIVE) || c.types.is(*t, TYPE_INSTANTIABLE) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if !c.types.is(source, TYPE_STRING_LITERAL) {
+    return false;
+  }
+  let text = c.names.bytes(c.types.literal(source).value.name());
+  if text.len() < start.len() + end.len() || find_text(&text, &start, 0) != 0 || !has_end(&text, &end) {
+    return true;
+  }
+  let middle = part_of(&text, 0, text.len() - end.len());
+  let mut at = start.len();
+  for i in 1..last {
+    let between = c.names.bytes(wanted[i]);
+    at = find_text(&middle, &between, at);
+    if at < 0 {
+      return true;
+    }
+    at += between.len();
+  }
+  return false;
+}
+
+fn has_end(text: &Vec<u8>, end: &Vec<u8>) -> bool {
+  return text.len() >= end.len() && part_of(text, text.len() - end.len(), text.len()) == *end;
+}
+
+/// Whether two templates start or end with different texts, so that no string has both forms.
+pub fn are_different_templates(c: &Checker, source: Type, target: Type) -> bool {
+  let own = c.types.template(source).texts;
+  let wanted = c.types.template(target).texts;
+  let start = c.names.bytes(c.text_lists.at(own, 0));
+  let wanted_start = c.names.bytes(c.text_lists.at(wanted, 0));
+  let end = c.names.bytes(c.text_lists.last(own));
+  let wanted_end = c.names.bytes(c.text_lists.last(wanted));
+  let starts_alike = find_text(&start, &wanted_start, 0) == 0 || find_text(&wanted_start, &start, 0) == 0;
+  let ends_alike = has_end(&end, &wanted_end) || has_end(&wanted_end, &end);
+  return !starts_alike || !ends_alike;
 }
