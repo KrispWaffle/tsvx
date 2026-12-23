@@ -1,0 +1,260 @@
+// The modules that a source file names, in `import`, `export .. from`, `require` and `declare module`.
+import std::vec;
+import tsvx::modules::resolver;
+import tsvx::options::compiler_options;
+import tsvx::output::file_format;
+import tsvx::syntax::assigned_members;
+import tsvx::syntax::declarations;
+import tsvx::syntax::keywords;
+import tsvx::syntax::kind;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::source_file;
+import tsvx::syntax::tree;
+import tsvx::text::bytes;
+
+pub struct ModuleUses {
+  // The strings that name the modules.
+  pub imports: Vec<Node>,
+  // The names of the `declare module` that add something to another module.
+  pub additions: Vec<Node>,
+  // The names of the modules that the file itself declares.
+  pub declared: Vec<Vec<u8>>,
+}
+
+/// Finds them all, those of the statements first.
+pub fn find_module_uses(file: &SourceFile) -> ModuleUses {
+  let mut uses = ModuleUses {
+    imports: Vec<Node>::new(),
+    additions: Vec<Node>::new(),
+    declared: Vec<Vec<u8>>::new()
+  };
+  if file.options.script.is_json() {
+    return uses;
+  }
+  let tree = &file.tree;
+  for statement in tree.items(tree.statements(file.root)) {
+    add_statement(file, statement, false, &mut uses);
+  }
+  if file.options.script.is_javascript() || tree.has_flag(file.root, NODE_POSSIBLY_CONTAINS_DYNAMIC_IMPORT) {
+    add_inner_imports(file, &mut uses.imports);
+  }
+  return uses;
+}
+
+/// The string after `from`, or the one in `import a = require("b")`. None for other statements.
+fn module_name(tree: &Tree, node: Node) -> Node {
+  return match tree.kind(node) {
+    SyntaxKind::ImportDeclaration => {
+      tree.module_specifier(node)
+    },
+    SyntaxKind::JSImportDeclaration => {
+      tree.module_specifier(node)
+    },
+    SyntaxKind::ExportDeclaration => {
+      tree.module_specifier(node)
+    },
+    SyntaxKind::ImportEqualsDeclaration => {
+      let reference = tree.module_reference(node);
+      if tree.is(reference, SyntaxKind::ExternalModuleReference) {
+        tree.expression(reference)
+      } else {
+        Node::none()
+      }
+    },
+    _ => {
+      Node::none()
+    }
+  };
+}
+
+fn add_statement(file: &SourceFile, node: Node, is_in_module: bool, uses: &mut ModuleUses) -> void {
+  let tree = &file.tree;
+  let name = module_name(tree, node);
+  if tree.is(name, SyntaxKind::StringLiteral) {
+    let text = file.names.bytes(tree.text(name));
+    // Inside `declare module`, a name such as `./a` would not mean anything.
+    if text.len() > 0 && (!is_in_module || !is_relative_name(&text)) {
+      uses.imports.push(name);
+    }
+    return;
+  }
+  if !is_ambient_module(tree, node) || !is_in_module && !file.options.is_declaration && !has_modifier(tree, node, MODIFIER_AMBIENT) {
+    return;
+  }
+  let own_name = tree.name(node);
+  let text = file.names.bytes(tree.text(own_name));
+  if file.module_mark.exists() || is_in_module && !is_relative_name(&text) {
+    if tree.is(own_name, SyntaxKind::StringLiteral) {
+      uses.additions.push(own_name);
+    }
+    return;
+  }
+  if is_in_module {
+    return;
+  }
+  uses.declared.push(text);
+  let body = tree.body(node);
+  if !body.exists() {
+    return;
+  }
+  for statement in tree.items(tree.statements(body)) {
+    add_statement(file, statement, true, uses);
+  }
+}
+
+/// The name in `import("a")`, in the type `import("a").B` or, in JavaScript, in `require("a")`.
+fn name_in_expression(tree: &Tree, node: Node, is_javascript: bool) -> Node {
+  if tree.is(node, SyntaxKind::ImportType) {
+    let argument = tree.argument(node);
+    if tree.is(argument, SyntaxKind::LiteralType) && tree.is(tree.literal(argument), SyntaxKind::StringLiteral) {
+      return tree.literal(argument);
+    }
+    return Node::none();
+  }
+  if !tree.is(node, SyntaxKind::CallExpression) {
+    return Node::none();
+  }
+  let is_require = is_javascript && is_require_of_literal(tree, node);
+  let arguments = tree.arguments(node);
+  if !is_require && !is_import_call(tree, node) || tree.count(arguments) == 0 {
+    return Node::none();
+  }
+  let first = tree.item(arguments, 0);
+  return if is_string_literal(tree.kind(first)) { first } else { Node::none() };
+}
+
+/// Adds the names in expressions and types, in the order of the text.
+fn add_inner_imports(file: &SourceFile, imports: &mut Vec<Node>) -> void {
+  let tree = &file.tree;
+  let is_javascript = file.options.script.is_javascript();
+  let first = imports.len();
+  let nodes = tree.nodes_in(file.root);
+  for i in 0..nodes.len() {
+    let name = name_in_expression(tree, nodes[i], is_javascript);
+    if !name.exists() {
+      continue;
+    }
+    // The types from JSDoc comments do not come in the order of the text, and some come twice.
+    let start = tree.start(name);
+    let mut at = imports.len();
+    while at > first && tree.start(imports[at - 1]) > start {
+      at -= 1;
+    }
+    if at > first && tree.start(imports[at - 1]) == start {
+      continue;
+    }
+    imports.push(name);
+    let mut last = imports.len() - 1;
+    while last > at {
+      imports.swap(last, last - 1);
+      last -= 1;
+    }
+  }
+}
+
+/// Whether the name is from `import source a from "b"`, which only a WebAssembly file can answer.
+pub fn is_source_import(tree: &Tree, name: Node) -> bool {
+  let parent = tree.parent(name);
+  if tree.is(parent, SyntaxKind::ImportDeclaration) {
+    let clause = tree.import_clause(parent);
+    return clause.exists() && tree.token(clause) == SyntaxKind::SourceKeyword;
+  }
+  return is_source_call(tree, parent);
+}
+
+/// Whether a call is `import.source(..)`.
+fn is_source_call(tree: &Tree, node: Node) -> bool {
+  if !tree.is(node, SyntaxKind::CallExpression) || !is_import_call(tree, node) {
+    return false;
+  }
+  let function = tree.expression(node);
+  return tree.is(function, SyntaxKind::MetaProperty) && tree.text(tree.name(function)) == name_of_keyword(SyntaxKind::SourceKeyword);
+}
+
+/// What `with { "resolution-mode": .. }` says, or `Unset`.
+fn written_mode(file: &SourceFile, attributes: Node) -> ImportMode {
+  if !attributes.exists() {
+    return ImportMode::Unset;
+  }
+  let tree = &file.tree;
+  for attribute in tree.items(tree.attribute_list(attributes)) {
+    if !is_text(&file.names.bytes(tree.text(tree.name(attribute))), "resolution-mode") {
+      continue;
+    }
+    let value = tree.value(attribute);
+    if !is_string_literal(tree.kind(value)) {
+      return ImportMode::Unset;
+    }
+    let word = file.names.bytes(tree.text(value));
+    if is_text(&word, "import") {
+      return ImportMode::EsModule;
+    }
+    return if is_text(&word, "require") { ImportMode::CommonJs } else { ImportMode::Unset };
+  }
+  return ImportMode::Unset;
+}
+
+/// Whether a statement has `import type` or `export type`.
+fn is_type_only(tree: &Tree, node: Node) -> bool {
+  if tree.is(node, SyntaxKind::ExportDeclaration) {
+    return tree.has_detail(node, TYPE_ONLY);
+  }
+  let clause = tree.import_clause(node);
+  return clause.exists() && tree.token(clause) == SyntaxKind::TypeKeyword;
+}
+
+/// How the statement or expression around `name` imports the module. That says which file of a package
+/// it means.
+pub fn mode_of_import(
+  file: &SourceFile,
+  name: Node,
+  options: CompilerOptions,
+  format: FileFormat
+) -> ImportMode {
+  let tree = &file.tree;
+  let parent = tree.parent(name);
+  let kind = tree.kind(parent);
+  if kind == SyntaxKind::ImportDeclaration || kind == SyntaxKind::JSImportDeclaration || kind == SyntaxKind::ExportDeclaration {
+    let written = if is_type_only(tree, parent) {
+      written_mode(file, tree.attributes(parent))
+    } else {
+      ImportMode::Unset
+    };
+    if !written.is_unset() {
+      return written;
+    }
+  }
+  if kind == SyntaxKind::LiteralType && tree.is(tree.parent(parent), SyntaxKind::ImportType) {
+    let written = written_mode(file, tree.attributes(tree.parent(parent)));
+    if !written.is_unset() {
+      return written;
+    }
+  }
+  if is_require_call(tree, parent) || kind == SyntaxKind::ExternalModuleReference {
+    return ImportMode::CommonJs;
+  }
+  let mut call = parent;
+  while tree.is(call, SyntaxKind::ParenthesizedExpression) {
+    call = tree.parent(call);
+  }
+  if tree.is(call, SyntaxKind::CallExpression) && is_import_call(tree, call) {
+    let stays = is_source_call(tree, call) || options.has_node_formats() || options.module_kind() == MODULE_PRESERVE;
+    return if stays || format.is_es_module() { ImportMode::EsModule } else { ImportMode::CommonJs };
+  }
+  return mode_of_statements(format);
+}
+
+/// How the `import` statements of a file work.
+pub fn mode_of_statements(format: FileFormat) -> ImportMode {
+  if format.module == MODULE_COMMONJS {
+    return ImportMode::CommonJs;
+  }
+  let is_fixed = format.module >= MODULE_ES2015 && format.module <= MODULE_ESNEXT;
+  return if is_fixed || format.module == MODULE_PRESERVE {
+    ImportMode::EsModule
+  } else {
+    ImportMode::Unset
+  };
+}

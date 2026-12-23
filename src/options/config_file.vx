@@ -30,19 +30,35 @@ import tsvx::text::characters;
 import tsvx::text::number;
 
 /// Another project that a project needs.
-pub struct Reference {
+pub struct ProjectReference {
   pub path: Vec<u8>,
   // The path as the user wrote it.
   pub written: Vec<u8>,
   pub is_circular: bool,
 }
 
-/// What `tsconfig.json` says.
-pub struct ConfigFile {
+/// `tsconfig.json`, or a file that it extends, as it is written.
+pub struct ConfigSource {
+  pub json: SourceFile,
+  // Its number among the sources.
+  number: i32,
+  text: Vec<u8>,
   pub path: Vec<u8>,
+  pub folder: Vec<u8>,
+}
+
+/// What such a file says, together with the files that it extends.
+struct ConfigContents {
+  settings: Settings,
+  patterns: ConfigPatterns,
+}
+
+/// A project.
+pub struct ConfigFile {
+  pub source: ConfigSource,
   pub settings: Settings,
   pub patterns: ConfigPatterns,
-  pub references: Vec<Reference>,
+  pub references: Vec<ProjectReference>,
   // The source files of the project.
   pub files: Vec<Vec<u8>>,
 }
@@ -53,17 +69,6 @@ struct ConfigReader {
   errors: Vec<Diagnostic>,
   // The files that are being read, each extended by the one before it.
   open: Vec<Vec<u8>>,
-}
-
-/// One of the files, when it is being read.
-struct OpenConfig {
-  json: SourceFile,
-  // Its number among the sources.
-  number: i32,
-  text: Vec<u8>,
-  path: Vec<u8>,
-  folder: Vec<u8>,
-  extended: Vec<Vec<u8>>,
 }
 
 /// What an option of `tsconfig.json` belongs to.
@@ -100,29 +105,52 @@ pub fn read_config_file(
   };
   let open = open_config(path, text, sources);
   reader.take_syntax_errors(&open);
-  let mut config = reader.read(files, &open, sources);
+  let contents = reader.read(files, &open, sources);
+  let mut config = ConfigFile {
+    source: open,
+    settings: contents.settings,
+    patterns: contents.patterns,
+    references: Vec<ProjectReference>::new(),
+    files: Vec<Vec<u8>>::new()
+  };
   config.settings.take_from(command_line);
   config.settings.config_file = copy_bytes(path);
-  let folder = &open.folder;
-  fill_in_folder(&mut config.settings, &reader.table, folder);
-  config.references = reader.read_references(&open);
-  reader.finish_patterns(files, &mut config, &open);
+  fill_in_folder(&mut config.settings, &reader.table, &config.source.folder);
+  config.references = reader.read_references(&config.source);
+  reader.finish_patterns(files, &mut config);
   for i in 0..reader.errors.len() {
     errors.push(reader.errors.get_ref(i).copy());
   }
   return Option<ConfigFile>::Some(config);
 }
 
-fn open_config(path: &Vec<u8>, text: Vec<u8>, sources: &mut Sources) -> OpenConfig {
+fn open_config(path: &Vec<u8>, text: Vec<u8>, sources: &mut Sources) -> ConfigSource {
   let json = parse_json_file(&text);
-  return OpenConfig {
+  return ConfigSource {
     json: json,
     number: sources.add(copy_bytes(path), copy_bytes(&text)),
     text: text,
     path: copy_bytes(path),
-    folder: folder_of(path),
-    extended: Vec<Vec<u8>>::new()
+    folder: folder_of(path)
   };
+}
+
+impl ConfigSource {
+  /// A message about a node of the file.
+  pub fn about(
+    self: &ConfigSource,
+    node: Node,
+    message: Message,
+    arguments: Vec<Vec<u8>>
+  ) -> Diagnostic {
+    let end = self.json.tree.end(node);
+    // The parser makes up what is missing, and that has no characters.
+    let is_missing = self.json.tree.start(node) == end;
+    let start = if is_missing { end } else { skip_trivia(&self.text, self.json.tree.start(node)) };
+    let mut placed = Diagnostic::with(message, start, end - start, arguments);
+    placed.file = self.number;
+    return placed;
+  }
 }
 
 /// The file in a package that `extends` names, or nothing.
@@ -247,7 +275,7 @@ impl ConfigReader {
   /// Adds an error about a node of the file, or about no place when there is no node.
   fn report(
     self: &mut ConfigReader,
-    open: &OpenConfig,
+    open: &ConfigSource,
     node: Node,
     message: Message,
     arguments: Vec<Vec<u8>>
@@ -255,24 +283,23 @@ impl ConfigReader {
     self.report_all(open, node, Diagnostic::general(message, arguments));
   }
 
-  fn report_all(self: &mut ConfigReader, open: &OpenConfig, node: Node, error: Diagnostic) -> void {
+  fn report_all(
+    self: &mut ConfigReader,
+    open: &ConfigSource,
+    node: Node,
+    error: Diagnostic
+  ) -> void {
     if !node.exists() {
       self.errors.push(error);
       return;
     }
-    let end = open.json.tree.end(node);
-    // The parser makes up what is missing, and that has no characters.
-    let is_missing = open.json.tree.start(node) == end;
-    let start = if is_missing { end } else { skip_trivia(&open.text, open.json.tree.start(node)) };
-    let mut placed = Diagnostic::with(error.message, start, end - start, copy_texts(&error.arguments));
-    placed.file = open.number;
-    self.errors.push(placed);
+    self.errors.push(open.about(node, error.message, copy_texts(&error.arguments)));
   }
 
   /// Adds an error about something that JSON does not have.
   fn report_code(
     self: &mut ConfigReader,
-    open: &OpenConfig,
+    open: &ConfigSource,
     node: Node,
     message: Message,
     arguments: Vec<Vec<u8>>
@@ -285,7 +312,7 @@ impl ConfigReader {
 
   fn report_type(
     self: &mut ConfigReader,
-    open: &OpenConfig,
+    open: &ConfigSource,
     value: Node,
     name: Vec<u8>,
     type_text: Vec<u8>
@@ -298,7 +325,7 @@ impl ConfigReader {
     }
   }
 
-  fn take_syntax_errors(self: &mut ConfigReader, open: &OpenConfig) -> void {
+  fn take_syntax_errors(self: &mut ConfigReader, open: &ConfigSource) -> void {
     for i in 0..open.json.errors.len() {
       let mut error = open.json.errors.get(i).copy();
       error.file = open.number;
@@ -310,15 +337,12 @@ impl ConfigReader {
   fn read(
     self: &mut ConfigReader,
     files: &Files,
-    open: &OpenConfig,
+    open: &ConfigSource,
     sources: &mut Sources
-  ) -> ConfigFile {
-    let mut config = ConfigFile {
-      path: copy_bytes(&open.path),
+  ) -> ConfigContents {
+    let mut config = ConfigContents {
       settings: first_settings(&open.path),
-      patterns: ConfigPatterns::new(),
-      references: Vec<Reference>::new(),
-      files: Vec<Vec<u8>>::new()
+      patterns: ConfigPatterns::new()
     };
     let mut extended = Vec<Vec<u8>>::new();
     let root = self.root_object(open);
@@ -344,7 +368,7 @@ impl ConfigReader {
   }
 
   /// The object that the file has to be. After an error it can be in an array.
-  fn root_object(self: &mut ConfigReader, open: &OpenConfig) -> Node {
+  fn root_object(self: &mut ConfigReader, open: &ConfigSource) -> Node {
     let json = &open.json;
     let root = json_root(json);
     if !root.exists() || is_json_object(json, root) {
@@ -373,9 +397,9 @@ impl ConfigReader {
   fn read_root(
     self: &mut ConfigReader,
     files: &Files,
-    open: &OpenConfig,
+    open: &ConfigSource,
     root: Node,
-    config: &mut ConfigFile,
+    config: &mut ConfigContents,
     extended: &mut Vec<Vec<u8>>
   ) -> Node {
     let json = &open.json;
@@ -424,7 +448,7 @@ impl ConfigReader {
 
   fn read_section(
     self: &mut ConfigReader,
-    open: &OpenConfig,
+    open: &ConfigSource,
     value: Node,
     section: Section,
     settings: &mut Settings
@@ -464,7 +488,7 @@ impl ConfigReader {
   }
 
   /// Only editors use this section. The compiler checks that it has no mistakes.
-  fn check_type_acquisition(self: &mut ConfigReader, open: &OpenConfig, property: Node) -> void {
+  fn check_type_acquisition(self: &mut ConfigReader, open: &ConfigSource, property: Node) -> void {
     let json = &open.json;
     let key = json_key(json, property);
     let value = json.tree.initializer(property);
@@ -486,7 +510,7 @@ impl ConfigReader {
   /// Reads one of the options of the compiler.
   fn read_option(
     self: &mut ConfigReader,
-    open: &OpenConfig,
+    open: &ConfigSource,
     property: Node,
     settings: &mut Settings
   ) -> void {
@@ -526,7 +550,7 @@ impl ConfigReader {
 
   fn report_unknown(
     self: &mut ConfigReader,
-    open: &OpenConfig,
+    open: &ConfigSource,
     name: Node,
     key: Vec<u8>,
     found: i32
@@ -542,7 +566,7 @@ impl ConfigReader {
 
   fn read_value(
     self: &mut ConfigReader,
-    open: &OpenConfig,
+    open: &ConfigSource,
     value: Node,
     option: i32,
     kind: OptionKind,
@@ -587,7 +611,7 @@ impl ConfigReader {
 
   fn read_list(
     self: &mut ConfigReader,
-    open: &OpenConfig,
+    open: &ConfigSource,
     value: Node,
     option: i32,
     kind: OptionKind,
@@ -650,7 +674,7 @@ impl ConfigReader {
   /// Reads `files`, `include` or `exclude`.
   fn read_patterns(
     self: &mut ConfigReader,
-    open: &OpenConfig,
+    open: &ConfigSource,
     value: Node,
     name: Vec<u8>,
     list: &mut PatternList
@@ -683,7 +707,12 @@ impl ConfigReader {
     }
   }
 
-  fn check_objects(self: &mut ConfigReader, open: &OpenConfig, value: Node, name: Vec<u8>) -> void {
+  fn check_objects(
+    self: &mut ConfigReader,
+    open: &ConfigSource,
+    value: Node,
+    name: Vec<u8>
+  ) -> void {
     let json = &open.json;
     if is_null_value(json, value) {
       return;
@@ -705,7 +734,7 @@ impl ConfigReader {
   fn read_extends(
     self: &mut ConfigReader,
     files: &Files,
-    open: &OpenConfig,
+    open: &ConfigSource,
     value: Node,
     extended: &mut Vec<Vec<u8>>
   ) -> void {
@@ -732,7 +761,7 @@ impl ConfigReader {
   fn find_extended(
     self: &mut ConfigReader,
     files: &Files,
-    open: &OpenConfig,
+    open: &ConfigSource,
     value: Node,
     extended: &mut Vec<Vec<u8>>
   ) -> void {
@@ -813,9 +842,9 @@ impl ConfigReader {
   }
 
   /// Reads the projects that the first file needs. They are not taken over from other files.
-  fn read_references(self: &mut ConfigReader, open: &OpenConfig) -> Vec<Reference> {
+  fn read_references(self: &mut ConfigReader, open: &ConfigSource) -> Vec<ProjectReference> {
     let json = &open.json;
-    let mut references = Vec<Reference>::new();
+    let mut references = Vec<ProjectReference>::new();
     let list = json_field(json, json_root(json), "references");
     if !is_json_array(json, list) {
       return references;
@@ -840,7 +869,7 @@ impl ConfigReader {
         if circular.exists() && !has_kind(json, circular, OptionKind::Flag) {
           self.report_type(open, circular, bytes_of("reference.circular"), bytes_of("boolean"));
         }
-        references.push(Reference {
+        references.push(ProjectReference {
           path: absolute(&written, &open.folder),
           written: written,
           is_circular: json.tree.is(circular, SyntaxKind::TrueKeyword)
@@ -851,12 +880,8 @@ impl ConfigReader {
   }
 
   /// Checks which files the project has, and finds them.
-  fn finish_patterns(
-    self: &mut ConfigReader,
-    files: &Files,
-    config: &mut ConfigFile,
-    open: &OpenConfig
-  ) -> void {
+  fn finish_patterns(self: &mut ConfigReader, files: &Files, config: &mut ConfigFile) -> void {
+    let open = &config.source;
     let json = &open.json;
     let root = json_root(json);
     let references = json_field(json, root, "references");

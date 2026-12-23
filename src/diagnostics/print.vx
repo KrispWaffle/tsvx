@@ -1,0 +1,401 @@
+// The text of messages, as the user sees them.
+import core::convert;
+import std::string;
+import std::vec;
+import tsvx::diagnostics::diagnostic;
+import tsvx::diagnostics::messages;
+import tsvx::diagnostics::sources;
+import tsvx::files::path;
+import tsvx::output::writer;
+import tsvx::text::bytes;
+import tsvx::text::characters;
+import tsvx::text::lines;
+import tsvx::text::number;
+
+// The colors of a terminal, as the numbers after `ESC [`.
+const GREY : i32 = 90;
+const RED : i32 = 91;
+const YELLOW : i32 = 93;
+const BLUE : i32 = 94;
+const CYAN : i32 = 96;
+const REVERSED : i32 = 7;
+const PLAIN : i32 = 0;
+
+const ESCAPE : i32 = 27;
+
+/// More lines than this are not all shown, only the first two and the last two.
+const MOST_LINES : i32 = 4;
+
+/// Writes the text of a message with its arguments in it.
+pub fn push_message(out: &mut Vec<u8>, message: Message, arguments: &Vec<Vec<u8>>) -> void {
+  let text = message.text().to_bytes();
+  let mut at = 0;
+  while at < text.len() {
+    let is_hole = i32::from(text[at]) == OPEN_BRACE && at + 2 < text.len() && i32::from(text[at + 2]) == CLOSE_BRACE;
+    let number = if is_hole { i32::from(text[at + 1]) - DIGIT_0 } else { -1 };
+    if number >= 0 && number < arguments.len() {
+      push_all(out, arguments.get_ref(number));
+      at += 3;
+    } else {
+      out.push(text[at]);
+      at += 1;
+    }
+  }
+}
+
+/// Writes the messages that say more, each on a line of its own.
+fn push_details(out: &mut Vec<u8>, details: &Vec<Diagnostic>, depth: i32) -> void {
+  for i in 0..details.len() {
+    let detail = details.get_ref(i);
+    out.push(LINE_FEED as u8);
+    for _ in 0..depth {
+      push_all(out, &bytes_of("  "));
+    }
+    push_message(out, detail.message, &detail.arguments);
+    push_details(out, &detail.details, depth + 1);
+  }
+}
+
+fn push_words(out: &mut Vec<u8>, error: &Diagnostic) -> void {
+  push_message(out, error.message, &error.arguments);
+  push_details(out, &error.details, 1);
+}
+
+fn category_name(category: Category) -> Vec<u8> {
+  return match category {
+    Category::Error => {
+      bytes_of("error")
+    },
+    Category::Warning => {
+      bytes_of("warning")
+    },
+    Category::Suggestion => {
+      bytes_of("suggestion")
+    },
+    Category::Message => {
+      bytes_of("message")
+    }
+  };
+}
+
+fn category_color(category: Category) -> i32 {
+  return match category {
+    Category::Error => {
+      RED
+    },
+    Category::Warning => {
+      YELLOW
+    },
+    Category::Suggestion => {
+      GREY
+    },
+    Category::Message => {
+      BLUE
+    }
+  };
+}
+
+fn push_whole(out: &mut Vec<u8>, number: i32) -> void {
+  push_decimal(out, number as u64, 1);
+}
+
+/// Writes an error on one line, such as `src/a.ts(1,5): error TS2322: ..`. Paths are seen from `folder`.
+pub fn push_plain(
+  out: &mut Vec<u8>,
+  error: &Diagnostic,
+  sources: &Sources,
+  folder: &Vec<u8>
+) -> void {
+  if error.file != NO_FILE {
+    let text = sources.text(error.file);
+    let lines = Lines::new(text);
+    let line = lines.line_of(error.start);
+    push_all(out, &relative_path(sources.path(error.file), folder));
+    push_all(out, &bytes_of("("));
+    push_whole(out, line + 1);
+    push_all(out, &bytes_of(","));
+    push_whole(out, utf16_length(text, lines.start(line), error.start) + 1);
+    push_all(out, &bytes_of("): "));
+  }
+  push_all(out, &category_name(error.message.category()));
+  push_all(out, &bytes_of(" TS"));
+  push_whole(out, error.message.code());
+  push_all(out, &bytes_of(": "));
+  push_words(out, error);
+  out.push(LINE_FEED as u8);
+}
+
+fn push_color(out: &mut Vec<u8>, color: i32) -> void {
+  out.push(ESCAPE as u8);
+  push_all(out, &bytes_of("["));
+  push_whole(out, color);
+  push_all(out, &bytes_of("m"));
+}
+
+fn push_colored(out: &mut Vec<u8>, text: &Vec<u8>, color: i32) -> void {
+  push_color(out, color);
+  push_all(out, text);
+  push_color(out, PLAIN);
+}
+
+fn push_colored_number(out: &mut Vec<u8>, number: i32, color: i32) -> void {
+  push_color(out, color);
+  push_whole(out, number);
+  push_color(out, PLAIN);
+}
+
+fn push_place(out: &mut Vec<u8>, error: &Diagnostic, sources: &Sources, folder: &Vec<u8>) -> void {
+  let text = sources.text(error.file);
+  let lines = Lines::new(text);
+  let line = lines.line_of(error.start);
+  push_colored(out, &relative_path(sources.path(error.file), folder), CYAN);
+  push_all(out, &bytes_of(":"));
+  push_colored_number(out, line + 1, YELLOW);
+  push_all(out, &bytes_of(":"));
+  push_colored_number(out, utf16_length(text, lines.start(line), error.start) + 1, YELLOW);
+}
+
+fn push_times(out: &mut Vec<u8>, code: i32, count: i32) -> void {
+  for _ in 0..count {
+    out.push(code as u8);
+  }
+}
+
+/// Writes what stands before each line of the source: its number, or `text` when there is none.
+fn push_margin(out: &mut Vec<u8>, indent: *const i8, text: &Vec<u8>, width: i32) -> void {
+  push_all(out, &bytes_of(indent));
+  push_color(out, REVERSED);
+  push_times(out, SPACE, width - text.len());
+  push_all(out, text);
+  push_color(out, PLAIN);
+  out.push(SPACE as u8);
+}
+
+/// A line of the source, without the space at its end and with a space for each tab.
+fn shown_line(text: &Vec<u8>, lines: &Lines, line: i32) -> Vec<u8> {
+  let end = if line + 1 < lines.len() { lines.start(line + 1) } else { text.len() };
+  let mut last = end;
+  let start = lines.start(line);
+  while last > start {
+    let found = character_before(text, last);
+    if !is_white_space(found.code) && !is_line_break(found.code) {
+      break;
+    }
+    last -= found.size;
+  }
+  let mut shown = Vec<u8>::new();
+  for i in start..last {
+    shown.push(if i32::from(text[i]) == TAB { SPACE as u8 } else { text[i] });
+  }
+  return shown;
+}
+
+fn whole_text(number: i32) -> Vec<u8> {
+  let mut text = Vec<u8>::new();
+  push_whole(&mut text, number);
+  return text;
+}
+
+/// Writes the lines of the source that an error is about, with `~` under the wrong part.
+fn push_source(
+  out: &mut Vec<u8>,
+  error: &Diagnostic,
+  sources: &Sources,
+  color: i32,
+  indent: *const i8
+) -> void {
+  let text = sources.text(error.file);
+  let lines = Lines::new(text);
+  let end = error.start + error.length;
+  let first_line = lines.line_of(error.start);
+  let last_line = lines.line_of(end);
+  let first_column = utf16_length(text, lines.start(first_line), error.start);
+  let mut last_column = utf16_length(text, lines.start(last_line), end);
+  if error.length == 0 {
+    last_column += 1;
+  }
+  let skips = last_line - first_line >= MOST_LINES;
+  let mut width = whole_text(last_line + 1).len();
+  if skips && width < 3 {
+    width = 3;
+  }
+  let mut line = first_line;
+  while line <= last_line {
+    out.push(LINE_FEED as u8);
+    if skips && first_line + 1 < line && line < last_line - 1 {
+      push_margin(out, indent, &bytes_of("..."), width);
+      out.push(LINE_FEED as u8);
+      line = last_line - 1;
+    }
+    let shown = shown_line(text, &lines, line);
+    push_margin(out, indent, &whole_text(line + 1), width);
+    push_all(out, &shown);
+    out.push(LINE_FEED as u8);
+    push_margin(out, indent, &Vec<u8>::new(), width);
+    push_color(out, color);
+    let from = if line == first_line { first_column } else { 0 };
+    let to = if line == last_line { last_column } else { utf16_length(&shown, 0, shown.len()) };
+    push_times(out, SPACE, from);
+    push_times(out, TILDE, to - from);
+    push_color(out, PLAIN);
+    line += 1;
+  }
+}
+
+/// Writes an error with colors and the lines of the source, for a terminal.
+pub fn push_pretty(
+  out: &mut Vec<u8>,
+  error: &Diagnostic,
+  sources: &Sources,
+  folder: &Vec<u8>
+) -> void {
+  let color = category_color(error.message.category());
+  if error.file != NO_FILE {
+    push_place(out, error, sources, folder);
+    push_all(out, &bytes_of(" - "));
+  }
+  push_colored(out, &category_name(error.message.category()), color);
+  push_color(out, GREY);
+  push_all(out, &bytes_of(" TS"));
+  push_whole(out, error.message.code());
+  push_all(out, &bytes_of(": "));
+  push_color(out, PLAIN);
+  push_words(out, error);
+  if error.file != NO_FILE && error.message.code() != Message::File_appears_to_be_binary.code() {
+    out.push(LINE_FEED as u8);
+    push_source(out, error, sources, color, "");
+    out.push(LINE_FEED as u8);
+  }
+  for i in 0..error.related.len() {
+    let related = error.related.get_ref(i);
+    if related.file != NO_FILE {
+      push_all(out, &bytes_of("\n  "));
+      push_place(out, related, sources, folder);
+      push_all(out, &bytes_of(" - "));
+      push_words(out, related);
+      push_source(out, related, sources, CYAN, "    ");
+    }
+    out.push(LINE_FEED as u8);
+  }
+  out.push(LINE_FEED as u8);
+}
+
+/// The errors of one file.
+struct FileErrors {
+  file: i32,
+  // Where the first one is.
+  start: i32,
+  count: i32,
+}
+
+/// Writes a path with the line of the first error, such as `src/a.ts:3`.
+fn push_first_place(
+  out: &mut Vec<u8>,
+  errors: &FileErrors,
+  sources: &Sources,
+  folder: &Vec<u8>
+) -> void {
+  push_all(out, &relative_path(sources.path(errors.file), folder));
+  push_color(out, GREY);
+  push_all(out, &bytes_of(":"));
+  push_whole(out, Lines::new(sources.text(errors.file)).line_of(errors.start) + 1);
+  push_color(out, PLAIN);
+}
+
+/// Writes how many errors there are, and in which files. The errors are sorted.
+pub fn push_summary(
+  out: &mut Vec<u8>,
+  errors: &Vec<Diagnostic>,
+  sources: &Sources,
+  folder: &Vec<u8>
+) -> void {
+  let mut files = Vec<FileErrors>::new();
+  let mut count = 0;
+  for i in 0..errors.len() {
+    let error = errors.get_ref(i);
+    if category_color(error.message.category()) != RED {
+      continue;
+    }
+    count += 1;
+    if error.file == NO_FILE {
+      continue;
+    }
+    let last = files.len() - 1;
+    if last >= 0 && files.get_ref(last).file == error.file {
+      files[last].count += 1;
+    } else {
+      files.push(FileErrors {
+        file: error.file,
+        start: error.start,
+        count: 1
+      });
+    }
+  }
+  if count == 0 {
+    return;
+  }
+  let mut arguments = Vec<Vec<u8>>::new();
+  let mut first_place = Vec<u8>::new();
+  if files.len() > 0 {
+    push_first_place(&mut first_place, files.get_ref(0), sources, folder);
+  }
+  out.push(LINE_FEED as u8);
+  if count == 1 {
+    arguments.push(first_place);
+    push_message(out, if files.len() == 0 {
+      Message::Found_1_error
+    } else {
+      Message::Found_1_error_in_0
+    }, &arguments);
+  } else if files.len() < 2 {
+    arguments.push(whole_text(count));
+    arguments.push(first_place);
+    push_message(
+      out,
+      if files.len() == 0 {
+        Message::Found_0_errors
+      } else {
+        Message::Found_0_errors_in_the_same_file_starting_at_Colon_1
+      },
+      &arguments
+    );
+  } else {
+    arguments.push(whole_text(count));
+    arguments.push(whole_text(files.len()));
+    push_message(out, Message::Found_0_errors_in_1_files, &arguments);
+  }
+  push_all(out, &bytes_of("\n\n"));
+  if files.len() > 1 {
+    push_file_table(out, &files, sources, folder);
+  }
+}
+
+/// Writes how many errors each file has.
+fn push_file_table(
+  out: &mut Vec<u8>,
+  files: &Vec<FileErrors>,
+  sources: &Sources,
+  folder: &Vec<u8>
+) -> void {
+  let mut most = 0;
+  for i in 0..files.len() {
+    let length = whole_text(files.get_ref(i).count).len();
+    most = if length > most { length } else { most };
+  }
+  let mut title = Vec<u8>::new();
+  push_message(&mut title, Message::Errors_Files, &Vec<Vec<u8>>::new());
+  let title_width = find_code(&title, 0, SPACE);
+  let width = if most > title_width { most } else { title_width };
+  push_times(out, SPACE, width - title_width);
+  push_all(out, &title);
+  out.push(LINE_FEED as u8);
+  for i in 0..files.len() {
+    let count = whole_text(files.get_ref(i).count);
+    push_times(out, SPACE, width - count.len());
+    push_all(out, &count);
+    push_all(out, &bytes_of("  "));
+    push_first_place(out, files.get_ref(i), sources, folder);
+    out.push(LINE_FEED as u8);
+  }
+  out.push(LINE_FEED as u8);
+}

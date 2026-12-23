@@ -1,0 +1,85 @@
+// Reads one file of a program: the syntax tree, the names, and which modules it uses.
+import std::vec;
+import tsvx::binding::bound_file;
+import tsvx::files::kinds;
+import tsvx::modules::resolver;
+import tsvx::options::compiler_options;
+import tsvx::output::file_format;
+import tsvx::program::module_uses;
+import tsvx::program::program;
+import tsvx::program::reason;
+import tsvx::syntax::jsx_settings;
+import tsvx::syntax::source_file;
+import tsvx::text::bytes;
+
+/// The kind of package that a file is in.
+fn package_type(package: &PackageAround) -> PackageType {
+  if is_text(&package.format, "module") {
+    return PackageType::Module;
+  }
+  return if is_text(&package.format, "commonjs") {
+    PackageType::CommonJs
+  } else {
+    PackageType::Unknown
+  };
+}
+
+/// The module with the functions for the JSX in a file, or nothing when the code does not import them.
+fn jsx_module_of(
+  text: &Vec<u8>,
+  file: &mut SourceFile,
+  options: CompilerOptions,
+  jsx_names: &JsxNames
+) -> Vec<u8> {
+  if !file.options.script.is_javascript() && !file.options.script.has_jsx() {
+    return Vec<u8>::new();
+  }
+  let jsx = JsxSettings::of(text, &file.comments, options, jsx_names, &mut file.names);
+  let mut module = jsx.import_source;
+  if module.len() > 0 {
+    push_all(&mut module, &if options.is_jsx_development() {
+      bytes_of("/jsx-dev-runtime")
+    } else {
+      bytes_of("/jsx-runtime")
+    });
+  }
+  return module;
+}
+
+/// Reads the file with this text. It does not depend on any other file.
+pub fn read_program_file(
+  path: Vec<u8>,
+  text: Vec<u8>,
+  package: PackageAround,
+  options: CompilerOptions,
+  jsx_names: &JsxNames
+) -> ProgramFile {
+  let kind = package_type(&package);
+  let mut file = parse_source_file(
+    &text,
+    ParseOptions {
+      script: script_kind_of(&path),
+      is_declaration: is_declaration_file(&path),
+      is_always_module: is_always_module(&path, options, kind),
+      is_module_with_jsx: options.detection() == DETECTION_AUTO && options.imports_jsx_functions()
+    }
+  );
+  let uses = find_module_uses(&file);
+  let jsx_module = jsx_module_of(&text, &mut file, options, jsx_names);
+  let format = FileFormat::of(&file, &path, options, kind);
+  let bound = bind_source_file(&text, &path, file);
+  return ProgramFile {
+    path: path,
+    text: text,
+    bound: bound,
+    format: format,
+    package: package,
+    uses: uses,
+    jsx_module: jsx_module,
+    is_library: false,
+    is_from_packages: false,
+    modules: Vec<ResolvedName>::new(),
+    types: Vec<ResolvedName>::new(),
+    reasons: Vec<Reason>::new()
+  };
+}

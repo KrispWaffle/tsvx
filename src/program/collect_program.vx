@@ -1,0 +1,325 @@
+// Puts the files that the loader found in their order, and makes them a program.
+import core::option;
+import std::hash_map;
+import std::vec;
+import tsvx::diagnostics::diagnostic;
+import tsvx::diagnostics::messages;
+import tsvx::files::path;
+import tsvx::modules::found;
+import tsvx::options::library_names;
+import tsvx::options::option_table;
+import tsvx::options::settings;
+import tsvx::program::loader;
+import tsvx::program::program;
+import tsvx::program::reason;
+import tsvx::text::bytes;
+
+/// What was found on the walk from the files that the user names to all others. The files are the
+/// numbers of their places.
+struct Walk {
+  is_seen: Vec<bool>,
+  // The places by their paths in small letters.
+  small_paths: HashMap<Vec<u8>, i32>,
+  // The places by the versions of their packages.
+  versions: HashMap<Vec<u8>, i32>,
+  libraries: Vec<i32>,
+  files: Vec<i32>,
+  reasons: Vec<Vec<Reason>>,
+  // The files that are left out, and those that are there for them.
+  left_out: Vec<i32>,
+  kept: Vec<i32>,
+  positions: Vec<i32>,
+  problems: Vec<FileProblem>,
+  traces: Vec<Diagnostic>,
+}
+
+fn known(numbers: &HashMap<Vec<u8>, i32>, key: &Vec<u8>) -> i32 {
+  return match numbers.get(key) {
+    Option::Some(number) => {
+      *number
+    },
+    Option::None => {
+      -1
+    }
+  };
+}
+
+impl Walk {
+  /// Reports two paths that are only different in small and capital letters.
+  fn check_letters(self: &mut Walk, places: &Vec<FilePlace>, place: i32, reason: &Reason) -> void {
+    let path = &places.get_ref(place).path;
+    let small = lower_case(path);
+    let other = known(&self.small_paths, &small);
+    if other < 0 {
+      let _old = self.small_paths.insert(small, place);
+      return;
+    }
+    let other_path = &places.get_ref(other).path;
+    let mut arguments = Vec<Vec<u8>>::new();
+    let mut is_included = false;
+    if !reason.is_written() {
+      let reasons = self.reasons.get_ref(other);
+      for i in 0..reasons.len() {
+        is_included = is_included || reasons.get_ref(i).is_written();
+      }
+    }
+    arguments.push(copy_bytes(if is_included { other_path } else { path }));
+    arguments.push(copy_bytes(if is_included { path } else { other_path }));
+    self.problems.push(FileProblem {
+      message: if is_included {
+        Message::Already_included_file_name_0_differs_from_file_name_1_only_in_casing
+      } else {
+        Message::File_name_0_differs_from_already_included_file_name_1_only_in_casing
+      },
+      arguments: arguments,
+      file: other,
+      reason: Option<Reason>::Some(reason.copy()),
+      is_short: false
+    });
+  }
+
+  /// Leaves a file out when the same file of the same version of its package is there. Says whether it
+  /// did.
+  fn leave_out(self: &mut Walk, place: &FilePlace, number: i32) -> bool {
+    if place.version.name.len() == 0 {
+      return false;
+    }
+    let version = place.version.text();
+    let other = known(&self.versions, &version);
+    if other < 0 {
+      if place.file != NO_FILE {
+        let _old = self.versions.insert(version, number);
+      }
+      return false;
+    }
+    self.positions.push(self.files.len() + self.left_out.len());
+    self.left_out.push(number);
+    self.kept.push(other);
+    return true;
+  }
+
+  /// Takes the files that a place leads to, each after those that it leads to itself.
+  fn follow(self: &mut Walk, places: &Vec<FilePlace>, from: i32, leaves_out: bool) -> void {
+    let links = &places.get_ref(from).links;
+    for i in 0..links.len() {
+      let link = links.get_ref(i);
+      let number = link.target;
+      let place = places.get_ref(number);
+      if !place.is_loaded {
+        continue;
+      }
+      if place.path.len() > 0 {
+        self.reasons[number].push(link.reason.copy());
+      }
+      if self.is_seen[number] {
+        continue;
+      }
+      self.is_seen[number] = true;
+      if place.path.len() > 0 {
+        self.check_letters(places, number, &link.reason);
+      }
+      for j in 0..place.traces.len() {
+        self.traces.push(place.traces.get_ref(j).copy());
+      }
+      if leaves_out && self.leave_out(place, number) {
+        continue;
+      }
+      self.follow(places, number, leaves_out);
+      for j in 0..place.problems.len() {
+        self.problems.push(place.problems.get_ref(j).copy());
+      }
+      if place.file == NO_FILE {
+        continue;
+      }
+      if place.is_library {
+        self.libraries.push(number);
+      } else {
+        self.files.push(number);
+      }
+    }
+  }
+}
+
+/// Where a part of the library comes among the others.
+fn library_rank(path: &Vec<u8>, folder: &Vec<u8>, names: &Vec<LibraryName>) -> i32 {
+  let file = base_name(path);
+  if folder_of(path) != *folder {
+    return names.len() + 2;
+  }
+  if is_text(&file, "lib.d.ts") || is_text(&file, "lib.es6.d.ts") {
+    return 0;
+  }
+  // The name is between `lib.` and `.d.ts`.
+  let name = part_of(&file, 4, file.len() - 5);
+  for i in 0..names.len() {
+    if names.get_ref(i).name == name {
+      return i + 1;
+    }
+  }
+  return names.len() + 2;
+}
+
+/// Sorts the parts of the library. Those with the same rank stay in their order.
+fn sort_libraries(
+  places: &Vec<FilePlace>,
+  folder: &Vec<u8>,
+  names: &Vec<LibraryName>,
+  list: &mut Vec<i32>
+) -> void {
+  let mut ranks = Vec<i32>::new();
+  for i in 0..list.len() {
+    ranks.push(library_rank(&places.get_ref(list[i]).path, folder, names));
+    let mut at = i;
+    while at > 0 && ranks[at - 1] > ranks[at] {
+      ranks.swap(at, at - 1);
+      list.swap(at, at - 1);
+      at -= 1;
+    }
+  }
+}
+
+/// Puts the reason in terms of the files of the program.
+fn renumber(reason: &mut Reason, file_of_place: &Vec<i32>) -> void {
+  if reason.file != NO_FILE {
+    reason.file = file_of_place[reason.file];
+  }
+}
+
+fn take_reasons(walk: &mut Walk, place: i32, file_of_place: &Vec<i32>) -> Vec<Reason> {
+  let mut reasons = Vec<Reason>::new();
+  for i in 0..walk.reasons.get_ref(place).len() {
+    let mut reason = walk.reasons.get_ref(place).get_ref(i).copy();
+    renumber(&mut reason, file_of_place);
+    reasons.push(reason);
+  }
+  return reasons;
+}
+
+/// Brings the files into the order in `order`, which has their numbers in `files`. Files that are not
+/// in it go away.
+fn put_in_order(files: &mut Vec<ProgramFile>, order: &Vec<i32>) -> void {
+  // Where each file is, and which file is at each place.
+  let mut position = Vec<i32>::new();
+  let mut content = Vec<i32>::new();
+  for i in 0..files.len() {
+    position.push(i);
+    content.push(i);
+  }
+  for i in 0..order.len() {
+    let from = position[order[i]];
+    let other = content[i];
+    files.swap(i, from);
+    content[from] = other;
+    position[other] = from;
+    content[i] = order[i];
+    position[order[i]] = i;
+  }
+  files.truncate(order.len());
+}
+
+/// Makes the program out of what the loader found.
+pkg fn collect_program(loader: Loader) -> Program {
+  let count = loader.places.len();
+  let mut walk = Walk {
+    is_seen: Vec<bool>::new(),
+    small_paths: HashMap<Vec<u8>, i32>::new(),
+    versions: HashMap<Vec<u8>, i32>::new(),
+    libraries: Vec<i32>::new(),
+    files: Vec<i32>::new(),
+    reasons: Vec<Vec<Reason>>::new(),
+    left_out: Vec<i32>::new(),
+    kept: Vec<i32>::new(),
+    positions: Vec<i32>::new(),
+    problems: Vec<FileProblem>::new(),
+    traces: Vec<Diagnostic>::new()
+  };
+  for _ in 0..count {
+    walk.is_seen.push(false);
+    walk.reasons.push(Vec<Reason>::new());
+  }
+  walk.follow(&loader.places, 0, !loader.settings.is_off(OPTION_DEDUPLICATE_PACKAGES));
+  sort_libraries(&loader.places, &loader.library_folder, &loader.library_names, &mut walk.libraries);
+  let mut file_of_place = Vec<i32>::new();
+  for _ in 0..count {
+    file_of_place.push(NO_FILE);
+  }
+  let mut order = Vec<i32>::new();
+  let mut taken = Vec<i32>::new();
+  let library_count = walk.libraries.len();
+  for i in 0..library_count + walk.files.len() {
+    let place = if i < library_count { walk.libraries[i] } else { walk.files[i - library_count] };
+    file_of_place[place] = i;
+    taken.push(place);
+    order.push(loader.places.get_ref(place).file);
+  }
+  let mut numbers = HashMap<Vec<u8>, i32>::new();
+  let mut same = Vec<SameFile>::new();
+  for i in 0..walk.left_out.len() {
+    let place = walk.left_out[i];
+    let file = file_of_place[walk.kept[i]];
+    file_of_place[place] = file;
+    let _old = numbers.insert(copy_bytes(&loader.places.get_ref(place).path), file);
+    same.push(SameFile {
+      path: copy_bytes(&loader.places.get_ref(place).path),
+      file: file,
+      position: library_count + walk.positions[i],
+      reasons: take_reasons(&mut walk, place, &file_of_place)
+    });
+  }
+  let mut files = loader.files;
+  put_in_order(&mut files, &order);
+  for i in 0..files.len() {
+    let place = taken[i];
+    let _old = numbers.insert(copy_bytes(&files.get_ref(i).path), i);
+    files[i].is_from_packages = loader.places.get_ref(place).depth > 0;
+    files[i].reasons = take_reasons(&mut walk, place, &file_of_place);
+  }
+  let mut problems = Vec<FileProblem>::new();
+  for i in 0..walk.problems.len() {
+    let mut problem = walk.problems.get_ref(i).copy();
+    if problem.file != NO_FILE {
+      problem.file = file_of_place[problem.file];
+    }
+    match &mut problem.reason {
+      Option::Some(reason) => {
+        renumber(reason, &file_of_place);
+      },
+      Option::None => {}
+    }
+    problems.push(problem);
+  }
+  let mut traces = walk.traces;
+  add_library_traces(&loader.libraries, &mut traces);
+  return Program {
+    settings: loader.settings,
+    options: loader.options,
+    folder: loader.folder,
+    files: files,
+    numbers: numbers,
+    same: same,
+    problems: problems,
+    traces: traces
+  };
+}
+
+/// The messages about packages for parts of the library come last, in the order of the names.
+fn add_library_traces(libraries: &Vec<Library>, traces: &mut Vec<Diagnostic>) -> void {
+  let mut paths = Vec<Vec<u8>>::new();
+  for i in 0..libraries.len() {
+    if libraries.get_ref(i).lookup_path.len() > 0 {
+      paths.push(copy_bytes(&libraries.get_ref(i).lookup_path));
+    }
+  }
+  sort_texts(&mut paths);
+  for i in 0..paths.len() {
+    for j in 0..libraries.len() {
+      let library = libraries.get_ref(j);
+      if &library.lookup_path != paths.get_ref(i) {
+        continue;
+      }
+      for k in 0..library.traces.len() {
+        traces.push(library.traces.get_ref(k).copy());
+      }
+    }
+  }
+}

@@ -1,0 +1,159 @@
+// Lists the files of programs, for tools/check/oracle/programs.go, which does the same with TypeScript
+// itself.
+//
+// Use: programs <list> <folder with the library>
+//
+// A line of the list has a folder and the arguments of the compiler, with tabs between them.
+import core::convert;
+import core::option;
+import core::result;
+import std::fs;
+import std::io;
+import std::root;
+import std::string;
+import std::vec;
+import tsvx::diagnostics::diagnostic;
+import tsvx::diagnostics::messages;
+import tsvx::diagnostics::sources;
+import tsvx::files::path;
+import tsvx::files::read;
+import tsvx::modules::found;
+import tsvx::modules::resolver;
+import tsvx::options::command_line;
+import tsvx::options::config_file;
+import tsvx::options::option_table;
+import tsvx::options::settings;
+import tsvx::program::loader;
+import tsvx::program::program;
+import tsvx::text::bytes;
+import tsvx::text::characters;
+import tsvx::text::number;
+
+fn wish_for(files: &Files, parts: &Vec<Vec<u8>>) -> Wish {
+  let mut arguments = Vec<Vec<u8>>::new();
+  for i in 1..parts.len() {
+    arguments.push(copy_bytes(parts.get_ref(i)));
+  }
+  let folder = copy_bytes(parts.get_ref(0));
+  let command = read_command_line(files, &arguments, copy_bytes(&folder));
+  if !command.settings.has_text(OPTION_PROJECT) {
+    let mut paths = Vec<Vec<u8>>::new();
+    for i in 0..command.files.len() {
+      paths.push(absolute(command.files.get_ref(i), &folder));
+    }
+    let written = copy_texts(&command.files);
+    return Wish {
+      settings: command.settings,
+      folder: folder,
+      files: paths,
+      written: written
+    };
+  }
+  let project = command.settings.text(OPTION_PROJECT);
+  let mut sources = Sources::new();
+  let mut errors = Vec<Diagnostic>::new();
+  let config = read_config_file(files, &project, &command.settings, &mut sources, &mut errors).expect("cannot read the project");
+  return Wish {
+    settings: config.settings,
+    folder: config.source.folder,
+    files: copy_texts(&config.files),
+    written: config.files
+  };
+}
+
+fn push_part(out: &mut Vec<u8>, part: &Vec<u8>) -> void {
+  out.push(SPACE as u8);
+  if part.len() == 0 {
+    out.push(MINUS as u8);
+    return;
+  }
+  push_all(out, part);
+}
+
+fn push_names(out: &mut Vec<u8>, kind: *const i8, names: &Vec<ResolvedName>) -> void {
+  let mut lines = Vec<Vec<u8>>::new();
+  for i in 0..names.len() {
+    let name = names.get_ref(i);
+    let mut line = bytes_of("  ");
+    push_all(&mut line, &bytes_of(kind));
+    push_part(&mut line, &name.name);
+    let mode = if name.mode.is_unset() {
+      bytes_of("-")
+    } else if name.mode.is_es_module() {
+      bytes_of("esm")
+    } else {
+      bytes_of("cjs")
+    };
+    push_part(&mut line, &mode);
+    push_part(&mut line, &name.answer.found.path);
+    line.push(LINE_FEED as u8);
+    lines.push(line);
+  }
+  sort_texts(&mut lines);
+  for i in 0..lines.len() {
+    push_all(out, lines.get_ref(i));
+  }
+}
+
+fn push_program(out: &mut Vec<u8>, program: &Program) -> void {
+  for i in 0..program.traces.len() {
+    let trace = program.traces.get_ref(i);
+    push_all(out, &bytes_of("  "));
+    push_decimal(out, trace.message.code() as u64, 1);
+    for j in 0..trace.arguments.len() {
+      push_all(out, &bytes_of(" | "));
+      push_all(out, trace.arguments.get_ref(j));
+    }
+    out.push(LINE_FEED as u8);
+  }
+  for i in 0..program.files.len() {
+    let file = program.files.get_ref(i);
+    push_all(out, &if file.is_library {
+      bytes_of("library ")
+    } else {
+      bytes_of("file ")
+    });
+    push_all(out, &if file.is_library {
+      base_name(&file.path)
+    } else {
+      copy_bytes(&file.path)
+    });
+    push_all(out, &if file.is_from_packages {
+      bytes_of(" package ")
+    } else {
+      bytes_of(" ")
+    });
+    push_decimal(out, file.reasons.len() as u64, 1);
+    push_all(out, &if file.format.is_module || file.format.is_commonjs {
+      bytes_of(" module")
+    } else {
+      Vec<u8>::new()
+    });
+    out.push(LINE_FEED as u8);
+    push_names(out, "import", &file.modules);
+  }
+}
+
+fn main(root: Root, args: Vec<String>) -> i32 {
+  if args.len() < 3 {
+    eprintln!("Use: programs <list> <folder with the library>");
+    return 2;
+  }
+  let list = read_file(&root.files, args.get_ref(1)).expect("cannot read the list");
+  let library = args.get_ref(2).to_bytes();
+  let lines = split_at_code(&list, LINE_FEED);
+  let mut output = root.stdout;
+  for i in 0..lines.len() {
+    if lines.get_ref(i).len() == 0 {
+      continue;
+    }
+    let parts = split_at_code(lines.get_ref(i), TAB);
+    let mut out = bytes_of("== ");
+    push_all(&mut out, lines.get_ref(i));
+    out.push(LINE_FEED as u8);
+    let program = load_program(&root.files, wish_for(&root.files, &parts), copy_bytes(&library));
+    push_program(&mut out, &program);
+    output.write_all(&out).expect("cannot write the output");
+  }
+  return 0;
+}

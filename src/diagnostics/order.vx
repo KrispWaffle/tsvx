@@ -1,0 +1,190 @@
+// The order in which the user sees messages. It does not depend on when the compiler finds them.
+import std::vec;
+import tsvx::diagnostics::diagnostic;
+import tsvx::diagnostics::sources;
+import tsvx::text::bytes;
+
+fn compare_bytes(a: &Vec<u8>, b: &Vec<u8>) -> i32 {
+  if a == b {
+    return 0;
+  }
+  return if is_before(a, b) { -1 } else { 1 };
+}
+
+fn compare_arguments(a: &Vec<Vec<u8>>, b: &Vec<Vec<u8>>) -> i32 {
+  for i in 0..a.len() {
+    if i == b.len() {
+      return 1;
+    }
+    let order = compare_bytes(a.get_ref(i), b.get_ref(i));
+    if order != 0 {
+      return order;
+    }
+  }
+  return a.len() - b.len();
+}
+
+/// Messages with more details come first.
+fn compare_detail_counts(a: &Vec<Diagnostic>, b: &Vec<Diagnostic>) -> i32 {
+  if a.len() != b.len() {
+    return b.len() - a.len();
+  }
+  for i in 0..a.len() {
+    let order = compare_detail_counts(&a.get_ref(i).details, &b.get_ref(i).details);
+    if order != 0 {
+      return order;
+    }
+  }
+  return 0;
+}
+
+fn compare_details(a: &Vec<Diagnostic>, b: &Vec<Diagnostic>) -> i32 {
+  for i in 0..a.len() {
+    let order = compare_arguments(&a.get_ref(i).arguments, &b.get_ref(i).arguments);
+    if order != 0 {
+      return order;
+    }
+    let inner_order = compare_details(&a.get_ref(i).details, &b.get_ref(i).details);
+    if inner_order != 0 {
+      return inner_order;
+    }
+  }
+  return 0;
+}
+
+fn compare_places(a: &Diagnostic, b: &Diagnostic, sources: &Sources) -> i32 {
+  if a.file != b.file {
+    if a.file == NO_FILE {
+      return -1;
+    }
+    if b.file == NO_FILE {
+      return 1;
+    }
+    let order = compare_bytes(sources.path(a.file), sources.path(b.file));
+    if order != 0 {
+      return order;
+    }
+  }
+  return if a.start != b.start { a.start - b.start } else { a.length - b.length };
+}
+
+/// Which message comes first, without a look at the related places. Below 0, it is `a`.
+fn compare_messages(a: &Diagnostic, b: &Diagnostic, sources: &Sources) -> i32 {
+  let place = compare_places(a, b, sources);
+  if place != 0 {
+    return place;
+  }
+  if a.message.code() != b.message.code() {
+    return a.message.code() - b.message.code();
+  }
+  let order = compare_arguments(&a.arguments, &b.arguments);
+  if order != 0 {
+    return order;
+  }
+  let count = compare_detail_counts(&a.details, &b.details);
+  return if count != 0 { count } else { compare_details(&a.details, &b.details) };
+}
+
+fn compare(a: &Diagnostic, b: &Diagnostic, sources: &Sources) -> i32 {
+  let order = compare_messages(a, b, sources);
+  if order != 0 {
+    return order;
+  }
+  if a.related.len() != b.related.len() {
+    return b.related.len() - a.related.len();
+  }
+  for i in 0..a.related.len() {
+    let related = compare(a.related.get_ref(i), b.related.get_ref(i), sources);
+    if related != 0 {
+      return related;
+    }
+  }
+  return 0;
+}
+
+/// Puts two sorted parts of `order` together: from `start` to `middle`, and from there to `end`.
+fn join_parts(
+  list: &Vec<Diagnostic>,
+  sources: &Sources,
+  order: &mut Vec<i32>,
+  start: i32,
+  middle: i32,
+  end: i32
+) -> void {
+  let mut joined = Vec<i32>::with_capacity(end - start);
+  let mut first = start;
+  let mut second = middle;
+  while first < middle || second < end {
+    let takes_first = second == end || first < middle && compare(list.get_ref(order[first]), list.get_ref(order[second]), sources) <= 0;
+    if takes_first {
+      joined.push(order[first]);
+      first += 1;
+    } else {
+      joined.push(order[second]);
+      second += 1;
+    }
+  }
+  for i in 0..joined.len() {
+    order[start + i] = joined[i];
+  }
+}
+
+/// The places in the list, in the order in which they should be.
+fn sorted_places(list: &Vec<Diagnostic>, sources: &Sources) -> Vec<i32> {
+  let mut order = Vec<i32>::with_capacity(list.len());
+  for i in 0..list.len() {
+    order.push(i);
+  }
+  let mut size = 1;
+  while size < order.len() {
+    let mut start = 0;
+    while start + size < order.len() {
+      let end = if start + 2 * size < order.len() { start + 2 * size } else { order.len() };
+      join_parts(list, sources, &mut order, start, start + size, end);
+      start = end;
+    }
+    size *= 2;
+  }
+  return order;
+}
+
+/// Sorts places that have to do with a message, and takes those out that are there twice.
+fn sorted_related(list: Vec<Diagnostic>, sources: &Sources) -> Vec<Diagnostic> {
+  let order = sorted_places(&list, sources);
+  let mut sorted = Vec<Diagnostic>::new();
+  for i in 0..order.len() {
+    if i == 0 || compare(list.get_ref(order[i - 1]), list.get_ref(order[i]), sources) != 0 {
+      sorted.push(list.get_ref(order[i]).copy());
+    }
+  }
+  return sorted;
+}
+
+/// Sorts messages by their files and places. Of the same message at the same place, only one stays, with
+/// the related places of all.
+pub fn sorted_messages(list: &Vec<Diagnostic>, sources: &Sources) -> Vec<Diagnostic> {
+  let order = sorted_places(list, sources);
+  let mut sorted = Vec<Diagnostic>::new();
+  let mut at = 0;
+  while at < order.len() {
+    let mut message = list.get_ref(order[at]).copy();
+    let first = at;
+    at += 1;
+    let mut related = Vec<Diagnostic>::new();
+    while at < order.len() && compare_messages(&message, list.get_ref(order[at]), sources) == 0 {
+      let other = list.get_ref(order[at]);
+      for i in 0..other.related.len() {
+        related.push(other.related.get_ref(i).copy());
+      }
+      at += 1;
+    }
+    if at > first + 1 {
+      for i in 0..message.related.len() {
+        related.push(message.related.get_ref(i).copy());
+      }
+      message.set_related(sorted_related(related, sources));
+    }
+    sorted.push(message);
+  }
+  return sorted;
+}
