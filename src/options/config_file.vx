@@ -34,6 +34,38 @@ pub struct ProjectReference {
   // The path as the user wrote it.
   pub written: Vec<u8>,
   pub is_circular: bool,
+  // Where the reference is in its file.
+  file: i32,
+  start: i32,
+  length: i32,
+}
+
+impl ProjectReference {
+  pub fn copy(self: &ProjectReference) -> ProjectReference {
+    return ProjectReference {
+      path: copy_bytes(&self.path),
+      written: copy_bytes(&self.written),
+      is_circular: self.is_circular,
+      file: self.file,
+      start: self.start,
+      length: self.length
+    };
+  }
+
+  /// A message about the reference.
+  pub fn about(self: &ProjectReference, message: Message, arguments: Vec<Vec<u8>>) -> Diagnostic {
+    let mut error = Diagnostic::with(message, self.start, self.length, arguments);
+    error.file = self.file;
+    return error;
+  }
+}
+
+pub fn copy_references(references: &Vec<ProjectReference>) -> Vec<ProjectReference> {
+  let mut copies = Vec<ProjectReference>::with_capacity(references.len());
+  for i in 0..references.len() {
+    copies.push(references.get_ref(i).copy());
+  }
+  return copies;
 }
 
 /// `tsconfig.json`, or a file that it extends, as it is written.
@@ -60,6 +92,8 @@ pub struct Project {
   pub patterns: ConfigPatterns,
   pub references: Vec<ProjectReference>,
   pub compiles_on_save: bool,
+  // The paths of the files that it extends, also through others.
+  pub extended: Vec<Vec<u8>>,
 }
 
 pub struct ConfigFile {
@@ -75,6 +109,8 @@ struct ConfigReader {
   errors: Vec<Diagnostic>,
   // The files that are being read, each extended by the one before it.
   open: Vec<Vec<u8>>,
+  // All files that were read because another one extends them.
+  extended: Vec<Vec<u8>>,
 }
 
 /// What an option of `tsconfig.json` belongs to.
@@ -98,7 +134,8 @@ pub fn read_config_file(
     table: all_options(),
     libraries: library_names(),
     errors: Vec<Diagnostic>::new(),
-    open: Vec<Vec<u8>>::new()
+    open: Vec<Vec<u8>>::new(),
+    extended: Vec<Vec<u8>>::new()
   };
   let text = match read_source(files, path) {
     Result::Ok(text) => {
@@ -135,7 +172,8 @@ pub fn read_config_file(
       source: open,
       patterns: patterns,
       references: references,
-      compiles_on_save: compiles_on_save
+      compiles_on_save: compiles_on_save,
+      extended: copy_texts(&reader.extended)
     },
     settings: settings,
     files: listed
@@ -161,13 +199,19 @@ impl ConfigSource {
     message: Message,
     arguments: Vec<Vec<u8>>
   ) -> Diagnostic {
+    let (start, length) = self.range_of(node);
+    let mut placed = Diagnostic::with(message, start, length, arguments);
+    placed.file = self.number;
+    return placed;
+  }
+
+  /// Where a node of the file starts, and how long it is.
+  fn range_of(self: &ConfigSource, node: Node) -> (i32, i32) {
     let end = self.json.tree.end(node);
     // The parser makes up what is missing, and that has no characters.
     let is_missing = self.json.tree.start(node) == end;
     let start = if is_missing { end } else { skip_trivia(&self.text, self.json.tree.start(node)) };
-    let mut placed = Diagnostic::with(message, start, end - start, arguments);
-    placed.file = self.number;
-    return placed;
+    return (start, end - start);
   }
 }
 
@@ -448,7 +492,11 @@ impl ConfigReader {
         self.check_objects(open, value, key);
       } else if is_text(&key, "compileOnSave") {
         if has_kind(json, value, OptionKind::Flag) {
-          config.compile_on_save = if json.tree.is(value, SyntaxKind::TrueKeyword) { Choice::On } else { Choice::Off };
+          config.compile_on_save = if json.tree.is(value, SyntaxKind::TrueKeyword) {
+            Choice::On
+          } else {
+            Choice::Off
+          };
         } else if !is_null_value(json, value) {
           self.report_type(open, value, key, bytes_of("boolean"));
         }
@@ -839,6 +887,9 @@ impl ConfigReader {
         return;
       }
     };
+    if !has_text(&self.extended, path) {
+      self.extended.push(copy_bytes(path));
+    }
     let open = open_config(path, text, sources);
     if open.json.errors.len() > 0 {
       self.take_syntax_errors(&open);
@@ -906,10 +957,14 @@ impl ConfigReader {
         if circular.exists() && !has_kind(json, circular, OptionKind::Flag) {
           self.report_type(open, circular, bytes_of("reference.circular"), bytes_of("boolean"));
         }
+        let (start, length) = open.range_of(element);
         references.push(ProjectReference {
           path: absolute(&written, &open.folder),
           written: written,
-          is_circular: json.tree.is(circular, SyntaxKind::TrueKeyword)
+          is_circular: json.tree.is(circular, SyntaxKind::TrueKeyword),
+          file: open.number,
+          start: start,
+          length: length
         });
       }
     }

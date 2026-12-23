@@ -280,6 +280,20 @@ pub fn push_pretty(
   out.push(LINE_FEED as u8);
 }
 
+/// Writes what the compiler does at a time.
+pub fn push_status(out: &mut Vec<u8>, time: &Vec<u8>, message: &Diagnostic, has_colors: bool) -> void {
+  if has_colors {
+    push_all(out, &bytes_of("["));
+    push_colored(out, time, GREY);
+    push_all(out, &bytes_of("] "));
+  } else {
+    push_all(out, time);
+    push_all(out, &bytes_of(" - "));
+  }
+  push_words(out, message);
+  push_all(out, &bytes_of("\n\n"));
+}
+
 /// The errors of one file.
 struct FileErrors {
   file: i32,
@@ -302,7 +316,27 @@ fn push_first_place(
   push_color(out, PLAIN);
 }
 
-/// Writes how many errors there are, and in which files. The errors are sorted.
+/// The place of a file in the list, or -1.
+fn place_among(files: &Vec<FileErrors>, file: i32) -> i32 {
+  // Most errors are in the same file as the one before.
+  let mut place = files.len() - 1;
+  while place >= 0 && files.get_ref(place).file != file {
+    place -= 1;
+  }
+  return place;
+}
+
+fn sort_by_path(files: &mut Vec<FileErrors>, sources: &Sources) -> void {
+  for i in 1..files.len() {
+    let mut at = i;
+    while at > 0 && is_before(sources.path(files.get_ref(at).file), sources.path(files.get_ref(at - 1).file)) {
+      files.swap(at, at - 1);
+      at -= 1;
+    }
+  }
+}
+
+/// Writes how many errors there are, and in which files. The errors of one file are sorted.
 pub fn push_summary(
   out: &mut Vec<u8>,
   errors: &Vec<Diagnostic>,
@@ -320,9 +354,9 @@ pub fn push_summary(
     if error.file == NO_FILE {
       continue;
     }
-    let last = files.len() - 1;
-    if last >= 0 && files.get_ref(last).file == error.file {
-      files[last].count += 1;
+    let place = place_among(&files, error.file);
+    if place >= 0 {
+      files[place].count += 1;
     } else {
       files.push(FileErrors {
         file: error.file,
@@ -334,6 +368,7 @@ pub fn push_summary(
   if count == 0 {
     return;
   }
+  sort_by_path(&mut files, sources);
   let mut arguments = Vec<Vec<u8>>::new();
   let mut first_place = Vec<u8>::new();
   if files.len() > 0 {

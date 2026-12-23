@@ -1,0 +1,83 @@
+// The errors in all projects of a build, for the summary at its end.
+import core::option;
+import std::hash_map;
+import std::string;
+import std::vec;
+import tsvx::diagnostics::diagnostic;
+import tsvx::diagnostics::sources;
+import tsvx::files::kinds;
+import tsvx::text::bytes;
+
+pub struct BuildReport {
+  // The highest number for the system of all projects.
+  pub code: i32,
+  pub get errors: Vec<Diagnostic>,
+  // The files that the errors are in. Each project counts its files from 0 on, so here they have other numbers.
+  pub get sources: Sources,
+  // The numbers of the files that count only once, however many projects have errors in them.
+  shared: HashMap<Vec<u8>, i32>,
+}
+
+impl BuildReport {
+  pub fn new() -> BuildReport {
+    return BuildReport {
+      code: 0,
+      errors: Vec<Diagnostic>::new(),
+      sources: Sources::new(),
+      shared: HashMap<Vec<u8>, i32>::new()
+    };
+  }
+
+  /// Takes over how a project ended.
+  pub fn raise_code(self: &mut BuildReport, code: i32) -> void {
+    if code > self.code {
+      self.code = code;
+    }
+  }
+
+  /// Adds the errors in a project.
+  pub fn add(self: &mut BuildReport, errors: &Vec<Diagnostic>, sources: &Sources) -> void {
+    let mut numbers = HashMap<i32, i32>::new();
+    for i in 0..errors.len() {
+      let mut error = errors.get_ref(i).copy();
+      if error.file != NO_FILE {
+        error.file = self.number_of(error.file, sources, &mut numbers);
+      }
+      self.errors.push(error);
+    }
+  }
+
+  /// The number that a file of a project has here. `numbers` are those of the project that are known.
+  fn number_of(self: &mut BuildReport, file: i32, sources: &Sources, numbers: &mut HashMap<i32, i32>) -> i32 {
+    match numbers.get(&file) {
+      Option::Some(number) => {
+        return *number;
+      },
+      Option::None => {}
+    }
+    let path = sources.path(file);
+    let is_shared = is_declaration_file(path) || has_ending(path, String::from_literal(".json"));
+    let known = if is_shared { self.shared_number(path) } else { NO_FILE };
+    let number = if known != NO_FILE {
+      known
+    } else {
+      self.sources.add(copy_bytes(path), copy_bytes(sources.text(file)))
+    };
+    if is_shared {
+      let _old = self.shared.insert(copy_bytes(path), number);
+    }
+    let _none = numbers.insert(file, number);
+    return number;
+  }
+
+  fn shared_number(self: &BuildReport, path: &Vec<u8>) -> i32 {
+    return match self.shared.get(path) {
+      Option::Some(number) => {
+        *number
+      },
+      Option::None => {
+        NO_FILE
+      }
+    };
+  }
+}

@@ -1,0 +1,211 @@
+// What `--build` knows about a project: whether there is something to do, and why.
+import core::option;
+import std::vec;
+import tsvx::diagnostics::diagnostic;
+import tsvx::diagnostics::messages;
+import tsvx::files::path;
+import tsvx::incremental::write_state;
+import tsvx::text::bytes;
+
+/// The newest input and the oldest output of a project that is up to date.
+pub struct Span {
+  pub input: Vec<u8>,
+  pub input_time: i64,
+  pub output: Vec<u8>,
+  pub output_time: i64,
+}
+
+/// An input that is the reason to build a project, and the output that does not fit to it.
+pub struct Mismatch {
+  pub input: Vec<u8>,
+  pub output: Vec<u8>,
+}
+
+pub enum ProjectStatus {
+  // Nobody has looked at the project yet.
+  Unknown,
+  // There is no `tsconfig.json`.
+  ConfigMissing,
+  HasErrors,
+  // A project that this one needs has errors, or was not built because of such a one. Has its path.
+  NeedHasErrors(Vec<u8>),
+  NeedNotBuilt(Vec<u8>),
+  // The project has no files, only other projects.
+  OnlyReferences,
+  // The project was just built.
+  Built,
+  UpToDate(Span),
+  // Only the times have to change, because the text of all input is what it was.
+  SameDeclarations(Span),
+  SameText(Span),
+  // The rest are reasons to build the project.
+  InputMissing(Vec<u8>),
+  OutputMissing(Vec<u8>),
+  InputNewer(Mismatch),
+  RootGone(Mismatch),
+  // These have the path of the `.tsbuildinfo` file that says so.
+  WorkLeft(Vec<u8>),
+  ErrorsLeft(Vec<u8>),
+  OtherOptions(Vec<u8>),
+  // The output is from this version of the compiler.
+  OtherVersion(Vec<u8>),
+  Forced,
+}
+
+impl ProjectStatus {
+  /// Whether projects that need this one cannot be built with `stopBuildOnErrors`.
+  pub fn is_wrong(self: &ProjectStatus) -> bool {
+    return match self {
+      ProjectStatus::ConfigMissing => {
+        true
+      },
+      ProjectStatus::HasErrors => {
+        true
+      },
+      ProjectStatus::NeedHasErrors(_) => {
+        true
+      },
+      ProjectStatus::NeedNotBuilt(_) => {
+        true
+      },
+      _ => {
+        false
+      }
+    };
+  }
+
+  /// Whether the project was not built because of another one.
+  pub fn is_not_built(self: &ProjectStatus) -> bool {
+    return match self {
+      ProjectStatus::NeedHasErrors(_) => {
+        true
+      },
+      ProjectStatus::NeedNotBuilt(_) => {
+        true
+      },
+      _ => {
+        false
+      }
+    };
+  }
+
+  pub fn has_only_references(self: &ProjectStatus) -> bool {
+    return match self {
+      ProjectStatus::OnlyReferences => {
+        true
+      },
+      _ => {
+        false
+      }
+    };
+  }
+
+  /// Whether the project is only built to show its errors.
+  pub fn has_errors_left(self: &ProjectStatus) -> bool {
+    return match self {
+      ProjectStatus::ErrorsLeft(_) => {
+        true
+      },
+      _ => {
+        false
+      }
+    };
+  }
+
+  /// When the newest input was changed, or 0 when the project was built since then.
+  pub fn input_time(self: &ProjectStatus) -> i64 {
+    return match self {
+      ProjectStatus::UpToDate(span) => {
+        span.input_time
+      },
+      _ => {
+        0i64
+      }
+    };
+  }
+}
+
+/// The message with the reason why the project at `path` is built or not, or none when there is nothing to say.
+pub fn message_about_status(
+  status: &ProjectStatus,
+  path: &Vec<u8>,
+  folder: &Vec<u8>
+) -> Option<Diagnostic> {
+  let mut arguments = Vec<Vec<u8>>::new();
+  arguments.push(relative_path(path, folder));
+  let message = match status {
+    ProjectStatus::Unknown => {
+      return Option<Diagnostic>::None;
+    },
+    ProjectStatus::Built => {
+      return Option<Diagnostic>::None;
+    },
+    ProjectStatus::OnlyReferences => {
+      return Option<Diagnostic>::None;
+    },
+    ProjectStatus::ConfigMissing => {
+      Message::Project_0_is_out_of_date_because_config_file_does_not_exist
+    },
+    ProjectStatus::HasErrors => {
+      Message::Project_0_is_out_of_date_because_it_has_errors
+    },
+    ProjectStatus::NeedHasErrors(other) => {
+      arguments.push(relative_path(other, folder));
+      Message::Project_0_can_t_be_built_because_its_dependency_1_has_errors
+    },
+    ProjectStatus::NeedNotBuilt(other) => {
+      arguments.push(relative_path(other, folder));
+      Message::Project_0_can_t_be_built_because_its_dependency_1_was_not_built
+    },
+    ProjectStatus::UpToDate(span) => {
+      arguments.push(relative_path(&span.input, folder));
+      arguments.push(relative_path(&span.output, folder));
+      Message::Project_0_is_up_to_date_because_newest_input_1_is_older_than_output_2
+    },
+    ProjectStatus::SameDeclarations(_) => {
+      Message::Project_0_is_up_to_date_with_d_ts_files_from_its_dependencies
+    },
+    ProjectStatus::SameText(_) => {
+      Message::Project_0_is_up_to_date_but_needs_to_update_timestamps_of_output_files_that_are_older_than_input_files
+    },
+    ProjectStatus::InputMissing(input) => {
+      arguments.push(relative_path(input, folder));
+      Message::Project_0_is_out_of_date_because_input_1_does_not_exist
+    },
+    ProjectStatus::OutputMissing(output) => {
+      arguments.push(relative_path(output, folder));
+      Message::Project_0_is_out_of_date_because_output_file_1_does_not_exist
+    },
+    ProjectStatus::InputNewer(files) => {
+      arguments.push(relative_path(&files.output, folder));
+      arguments.push(relative_path(&files.input, folder));
+      Message::Project_0_is_out_of_date_because_output_1_is_older_than_input_2
+    },
+    ProjectStatus::RootGone(files) => {
+      arguments.push(relative_path(&files.output, folder));
+      arguments.push(relative_path(&files.input, folder));
+      Message::Project_0_is_out_of_date_because_buildinfo_file_1_indicates_that_file_2_was_root_file_of_compilation_but_not_any_more
+    },
+    ProjectStatus::WorkLeft(info) => {
+      arguments.push(relative_path(info, folder));
+      Message::Project_0_is_out_of_date_because_buildinfo_file_1_indicates_that_some_of_the_changes_were_not_emitted
+    },
+    ProjectStatus::ErrorsLeft(info) => {
+      arguments.push(relative_path(info, folder));
+      Message::Project_0_is_out_of_date_because_buildinfo_file_1_indicates_that_program_needs_to_report_errors
+    },
+    ProjectStatus::OtherOptions(info) => {
+      arguments.push(relative_path(info, folder));
+      Message::Project_0_is_out_of_date_because_buildinfo_file_1_indicates_there_is_change_in_compilerOptions
+    },
+    ProjectStatus::OtherVersion(version) => {
+      arguments.push(copy_bytes(version));
+      arguments.push(version_of_language());
+      Message::Project_0_is_out_of_date_because_output_for_it_was_generated_with_version_1_that_differs_with_current_version_2
+    },
+    ProjectStatus::Forced => {
+      Message::Project_0_is_being_forcibly_rebuilt
+    }
+  };
+  return Option<Diagnostic>::Some(Diagnostic::general(message, arguments));
+}

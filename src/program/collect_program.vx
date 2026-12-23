@@ -6,6 +6,7 @@ import std::vec;
 import tsvx::diagnostics::diagnostic;
 import tsvx::diagnostics::messages;
 import tsvx::files::path;
+import tsvx::modules::resolver;
 import tsvx::options::config_file;
 import tsvx::options::library_names;
 import tsvx::options::option_table;
@@ -280,6 +281,12 @@ pkg fn collect_program(
     files[i].is_from_packages = loader.places.get_ref(place).depth > 0;
     files[i].reasons = take_reasons(&mut walk, place, &file_of_place);
   }
+  for i in 0..loader.replaced.len() {
+    let source = loader.replaced.get_ref(i);
+    if file_of_place[source.place] != NO_FILE {
+      let _old = numbers.insert(copy_bytes(&source.path), file_of_place[source.place]);
+    }
+  }
   let mut problems = Vec<FileProblem>::new();
   for i in 0..walk.problems.len() {
     let mut problem = walk.problems.get_ref(i).copy();
@@ -296,13 +303,15 @@ pkg fn collect_program(
   }
   let mut traces = walk.traces;
   add_library_traces(&loader.libraries, &mut traces);
-  let places = find_module_places(disk, loader.resolver, &loader.settings, &files);
+  let resolver = join_resolvers(disk, loader.contexts);
+  let places = find_module_places(disk, resolver, &loader.settings, &loader.referenced, &files);
   return Program {
     settings: loader.settings,
     options: loader.options,
     folder: loader.folder,
     roots: roots,
     project: project,
+    referenced: loader.referenced,
     files: files,
     numbers: numbers,
     same: same,
@@ -310,6 +319,31 @@ pkg fn collect_program(
     traces: traces,
     places: places
   };
+}
+
+/// The resolver of the program, which then knows all packages that those of the referenced projects know.
+fn join_resolvers(files: &Files, contexts: Vec<FileContext>) -> Resolver {
+  let mut folders = Vec<Vec<u8>>::new();
+  let mut places = Vec<Vec<u8>>::new();
+  for i in 1..contexts.len() {
+    let packages = contexts.get_ref(i).resolver.seen_packages();
+    let seen = contexts.get_ref(i).resolver.seen_places();
+    for j in 0..seen.len() {
+      places.push(copy_bytes(seen.get_ref(j)));
+    }
+    for j in 0..packages.len() {
+      folders.push(copy_bytes(&packages.get_ref(j).folder));
+    }
+  }
+  let mut all = contexts;
+  all.truncate(1);
+  let own = all.pop().expect("a program has a context of its own");
+  let mut resolver = own.resolver;
+  for i in 0..folders.len() {
+    resolver.learn_package(files, folders.get_ref(i));
+  }
+  resolver.add_seen_places(&places);
+  return resolver;
 }
 
 /// The messages about packages for parts of the library come last, in the order of the names.

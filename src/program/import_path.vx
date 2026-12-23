@@ -90,16 +90,29 @@ impl Copy for ImportPathRequest {}
 struct FilePath {
   path: Vec<u8>,
   is_in_packages: bool,
+  // The file is a declaration file that a referenced project writes.
+  is_output: bool,
+}
+
+impl FilePath {
+  fn new(path: Vec<u8>, is_output: bool) -> FilePath {
+    let is_in_packages = is_in_node_modules(&path);
+    return FilePath {
+      path: path,
+      is_in_packages: is_in_packages,
+      is_output: is_output
+    };
+  }
 }
 
 /// The text for the import. It is empty when a file of a package cannot be named, which does not happen
 /// for files that the program found by their names.
 pub fn import_path(program: &Program, request: ImportPathRequest) -> Vec<u8> {
-  let known = known_import(program, request);
+  let paths = paths_of_file(program, request);
+  let known = known_import(program, request, &paths);
   if !known.is_empty() {
     return known;
   }
-  let paths = paths_of_file(program, request);
   let endings = path_endings(program, request);
   let mut is_in_packages = false;
   for i in 0..paths.len() {
@@ -107,17 +120,29 @@ pub fn import_path(program: &Program, request: ImportPathRequest) -> Vec<u8> {
   }
   let mut from_packages = Vec<u8>::new();
   let mut relative = Vec<u8>::new();
+  // A name from the option `paths` for the output of a referenced project.
+  let mut to_output = Vec<u8>::new();
   for i in 0..paths.len() {
     let path = paths.get_ref(i);
     let mut name = Vec<u8>::new();
     if path.is_in_packages {
-      name = package_path(program, request, &path.path);
+      name = package_path(program, request, &path.path, path.is_output);
       if from_packages.is_empty() {
         from_packages = copy_bytes(&name);
       }
+      if path.is_output && !name.is_empty() {
+        // It is the name of a whole package, and nothing is better than that.
+        return from_packages;
+      }
     }
-    let local = local_path(program, request, &path.path, &endings, !name.is_empty());
+    let local = local_path(program, request, &path.path, &endings, path.is_output || !name.is_empty());
     if local.is_empty() {
+      continue;
+    }
+    if path.is_output {
+      if to_output.is_empty() {
+        to_output = local;
+      }
       continue;
     }
     let is_bare = !is_relative_name(&local);
@@ -131,26 +156,38 @@ pub fn import_path(program: &Program, request: ImportPathRequest) -> Vec<u8> {
       relative = local;
     }
   }
+  if !to_output.is_empty() {
+    return to_output;
+  }
   return if from_packages.is_empty() { relative } else { from_packages };
 }
 
-/// The text of the import that the file has already for the other file, or nothing.
-fn known_import(program: &Program, request: ImportPathRequest) -> Vec<u8> {
+/// The text of an import that the file has already for one of the paths of the other file, or nothing.
+fn known_import(program: &Program, request: ImportPathRequest, paths: &Vec<FilePath>) -> Vec<u8> {
   let source = program.files.get_ref(request.from);
-  let target = &program.files.get_ref(request.to).path;
-  for i in 0..source.modules.len() {
-    let module = source.modules.get_ref(i);
-    if &module.answer.found.path != target || !is_written_import(source, &module.name) {
+  let mode = import_mode(program, request);
+  for i in 0..paths.len() {
+    let number = first_import_of(source, &paths.get_ref(i).path);
+    if number < 0 {
       continue;
     }
-    let mode = import_mode(program, request);
+    let module = source.modules.get_ref(number);
     if module.mode.is_same(mode) || module.mode.is_unset() || mode.is_unset() {
       return copy_bytes(&module.name);
     }
-    // Only the first import counts.
-    return Vec<u8>::new();
   }
   return Vec<u8>::new();
+}
+
+/// Which name of a module is the first one in the imports of a file that leads to `path`, or -1.
+fn first_import_of(source: &ProgramFile, path: &Vec<u8>) -> i32 {
+  for i in 0..source.modules.len() {
+    let module = source.modules.get_ref(i);
+    if &module.answer.found.path == path && is_written_import(source, &module.name) {
+      return i;
+    }
+  }
+  return -1;
 }
 
 /// Whether a file has an import with this text. `declare module` can use other names.
@@ -176,42 +213,53 @@ pkg fn import_mode(program: &Program, request: ImportPathRequest) -> ImportMode 
 /// All paths of the file that the import leads to, first those that are closest to the file with the import.
 fn paths_of_file(program: &Program, request: ImportPathRequest) -> Vec<FilePath> {
   let from = &program.files.get_ref(request.from).path;
-  let mut targets = Vec<Vec<u8>>::new();
-  targets.push(copy_bytes(&program.files.get_ref(request.to).path));
+  let read = &program.files.get_ref(request.to).path;
+  let written = program.referenced.written_from(read);
+  let mut targets = Vec<FilePath>::new();
+  if &written != read {
+    targets.push(FilePath::new(written, false));
+    targets.push(FilePath::new(copy_bytes(read), true));
+  } else {
+    targets.push(FilePath::new(written, false));
+  }
   for i in 0..program.same.len() {
     if program.same.get_ref(i).file == request.to {
-      targets.push(copy_bytes(&program.same.get_ref(i).path));
+      targets.push(FilePath::new(copy_bytes(&program.same.get_ref(i).path), false));
     }
   }
-  let mut found = Vec<Vec<u8>>::new();
+  let mut found = Vec<FilePath>::new();
   add_linked_paths(program, from, &targets, &mut found);
   let mut skips_hidden = !found.is_empty();
   for i in 0..targets.len() {
-    skips_hidden = skips_hidden || !is_hidden_path(targets.get_ref(i));
+    skips_hidden = skips_hidden || !is_hidden_path(&targets.get_ref(i).path);
   }
   for i in 0..targets.len() {
-    if !skips_hidden || !is_hidden_path(targets.get_ref(i)) {
-      add_path(&mut found, copy_bytes(targets.get_ref(i)));
+    let target = targets.get_ref(i);
+    if !skips_hidden || !is_hidden_path(&target.path) {
+      add_path(&mut found, copy_bytes(&target.path), target.is_output);
     }
   }
   return closest_first(found, from);
 }
 
-fn add_path(paths: &mut Vec<Vec<u8>>, path: Vec<u8>) -> void {
-  if !has_text(paths, &path) {
-    paths.push(path);
+fn add_path(paths: &mut Vec<FilePath>, path: Vec<u8>, is_output: bool) -> void {
+  for i in 0..paths.len() {
+    if paths.get_ref(i).path == path {
+      return;
+    }
   }
+  paths.push(FilePath::new(path, is_output));
 }
 
 /// Adds the paths of the files through links to the folders around them.
 fn add_linked_paths(
   program: &Program,
   from: &Vec<u8>,
-  targets: &Vec<Vec<u8>>,
-  found: &mut Vec<Vec<u8>>
+  targets: &Vec<FilePath>,
+  found: &mut Vec<FilePath>
 ) -> void {
   let links = &program.places.links;
-  let mut folder = folder_of(targets.get_ref(0));
+  let mut folder = folder_of(&targets.get_ref(0).path);
   loop {
     let mut is_linked = false;
     for i in 0..links.len() {
@@ -224,8 +272,9 @@ fn add_linked_paths(
       }
       for i in 0..targets.len() {
         for j in 0..links.len() {
-          if links.get_ref(j).real == folder && is_in_folder(targets.get_ref(i), &folder) {
-            add_path(found, moved_path(targets.get_ref(i), &folder, &links.get_ref(j).link));
+          let target = targets.get_ref(i);
+          if links.get_ref(j).real == folder && is_in_folder(&target.path, &folder) {
+            add_path(found, moved_path(&target.path, &folder, &links.get_ref(j).link), target.is_output);
           }
         }
       }
@@ -239,29 +288,24 @@ fn add_linked_paths(
 }
 
 /// Sorts the paths by how far one has to go up from the file with the import, and then by their depth.
-fn closest_first(paths: Vec<Vec<u8>>, from: &Vec<u8>) -> Vec<FilePath> {
-  let mut sorted = Vec<FilePath>::new();
+fn closest_first(paths: Vec<FilePath>, from: &Vec<u8>) -> Vec<FilePath> {
+  let mut sorted = paths;
   let mut ranks = Vec<i32>::new();
-  for i in 0..paths.len() {
-    let path = paths.get_ref(i);
-    let rank = steps_up(path, from) * DEEPEST_PATH + count_slashes(path);
-    let mut at = sorted.len();
-    while at > 0 && (rank < ranks[at - 1] || rank == ranks[at - 1] && is_before(path, &sorted.get_ref(at - 1).path)) {
+  for i in 0..sorted.len() {
+    let path = &sorted.get_ref(i).path;
+    ranks.push(steps_up(path, from) * DEEPEST_PATH + count_slashes(path));
+    let mut at = i;
+    while at > 0 && comes_before(&sorted, &ranks, at, at - 1) {
+      sorted.swap(at, at - 1);
+      ranks.swap(at, at - 1);
       at -= 1;
-    }
-    sorted.push(FilePath {
-      path: copy_bytes(path),
-      is_in_packages: is_in_node_modules(path)
-    });
-    ranks.push(rank);
-    let mut last = sorted.len() - 1;
-    while last > at {
-      sorted.swap(last, last - 1);
-      ranks.swap(last, last - 1);
-      last -= 1;
     }
   }
   return sorted;
+}
+
+fn comes_before(paths: &Vec<FilePath>, ranks: &Vec<i32>, a: i32, b: i32) -> bool {
+  return ranks[a] < ranks[b] || ranks[a] == ranks[b] && is_before(&paths.get_ref(a).path, &paths.get_ref(b).path);
 }
 
 /// More folders than a path has.
@@ -285,7 +329,11 @@ fn steps_up(path: &Vec<u8>, from: &Vec<u8>) -> i32 {
 fn count_slashes(path: &Vec<u8>) -> i32 {
   let mut count = 0;
   for i in 0..path.len() {
-    count += if i32::from(path[i]) == SLASH { 1 } else { 0 };
+    count += if i32::from(path[i]) == SLASH {
+      1
+    } else {
+      0
+    };
   }
   return count;
 }
@@ -395,7 +443,11 @@ fn script_extension(program: &Program, path: &Vec<u8>) -> Vec<u8> {
     return bytes_of(".js");
   }
   if is_text(&extension, ".tsx") {
-    return if program.settings.number(OPTION_JSX) == JSX_PRESERVE { bytes_of(".jsx") } else { bytes_of(".js") };
+    return if program.settings.number(OPTION_JSX) == JSX_PRESERVE {
+      bytes_of(".jsx")
+    } else {
+      bytes_of(".js")
+    };
   }
   if is_one_of(&extension, ".mts .d.mts") {
     return bytes_of(".mjs");
@@ -511,7 +563,11 @@ fn local_path(
     relative = with_ending(program, dotted_way(file, &folder), file, endings);
   }
   let has_imports = uses_package_imports(settings, program.options);
-  let base = if settings.paths_folder.is_empty() { &program.folder } else { &settings.paths_folder };
+  let base = if settings.paths_folder.is_empty() {
+    &program.folder
+  } else {
+    &settings.paths_folder
+  };
   let from_base = relative_path(file, base);
   if settings.paths.is_empty() && !has_imports || is_rooted(&from_base) {
     return if only_mapped { Vec<u8>::new() } else { relative };
@@ -622,7 +678,11 @@ pkg fn mapped_path(
         if !is_whole {
           one.push(endings[k]);
         }
-        let candidate = if is_whole { copy_bytes(way) } else { with_ending(program, copy_bytes(way), file, &one) };
+        let candidate = if is_whole {
+          copy_bytes(way)
+        } else {
+          with_ending(program, copy_bytes(way), file, &one)
+        };
         if star < 0 {
           if candidate == pattern {
             return copy_bytes(&mapping.pattern);

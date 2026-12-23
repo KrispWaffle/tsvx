@@ -4,6 +4,7 @@ import std::fs;
 import std::root;
 import std::string;
 import std::vec;
+import tsvx::building::build;
 import tsvx::command::compile;
 import tsvx::command::help;
 import tsvx::command::init;
@@ -14,10 +15,13 @@ import tsvx::diagnostics::messages;
 import tsvx::diagnostics::sources;
 import tsvx::files::disk;
 import tsvx::files::path;
+import tsvx::modules::found;
 import tsvx::options::command_line;
 import tsvx::options::config_file;
 import tsvx::options::option_table;
+import tsvx::options::settings;
 import tsvx::program::loader;
+import tsvx::program::referenced_projects;
 import tsvx::text::bytes;
 
 fn no_arguments() -> Vec<Vec<u8>> {
@@ -112,7 +116,8 @@ fn compile_files(
     folder: folder,
     files: paths,
     written: line.files,
-    project: Option<Project>::None
+    project: Option<Project>::None,
+    referenced: ReferencedProjects::new()
   };
   let outcome = compile(files, screen, wish, library_folder, Vec<Diagnostic>::new(), Sources::new(), false);
   return show_outcome(screen, outcome);
@@ -139,12 +144,15 @@ fn compile_project(
         screen.write(&shown_config(&config.settings, &config.files, &Option<Project>::Some(config.project), &folder));
         return ALL_WELL;
       }
+      // The options of the command line are not about the projects that this one needs.
+      let referenced = read_referenced_projects(files, &config.project, &Settings::new(), &mut sources);
       let wish = Wish {
         settings: config.settings,
         folder: copy_bytes(&config.project.source.folder),
         files: copy_texts(&config.files),
         written: config.files,
-        project: Option<Project>::Some(config.project)
+        project: Option<Project>::Some(config.project),
+        referenced: referenced
       };
       let outcome = compile(files, screen, wish, library_folder, errors, sources, false);
       show_outcome(screen, outcome)
@@ -156,11 +164,41 @@ fn compile_project(
   };
 }
 
+/// Whether the first argument asks for the build of projects.
+fn is_build_word(argument: &Vec<u8>) -> bool {
+  return is_one_of(&lower_case(argument), "-b --b -build --build");
+}
+
+/// Where the files with the types of the language are, which is beside the program.
+fn library_folder_of(files: &Files) -> Vec<u8> {
+  return folder_of(&real_path(files, &bytes_of("/proc/self/exe")));
+}
+
+/// Builds projects with the options in the arguments.
+fn build(root: Root, arguments: &Vec<Vec<u8>>, folder: Vec<u8>) -> i32 {
+  let line = read_build_line(&root.files, arguments, copy_bytes(&folder));
+  let mut screen = Screen::new(root.stdout, &root.env, folder);
+  screen.follow(&line.settings);
+  if !line.errors.is_empty() {
+    screen.show(&line.errors, &Sources::new());
+    return ERRORS_WITHOUT_OUTPUT;
+  }
+  if line.settings.is_on(OPTION_HELP) {
+    screen.write(&version_line());
+    screen.write(&build_help(&look_of(&root.env)));
+    return ALL_WELL;
+  }
+  return build_projects(&root.files, &mut screen, line, library_folder_of(&root.files));
+}
+
 fn main(root: Root, args: Vec<String>) -> i32 {
   let folder = current_folder(&root.files);
   let mut arguments = Vec<Vec<u8>>::new();
   for i in 1..args.len() {
     arguments.push(args.get_ref(i).to_bytes());
+  }
+  if !arguments.is_empty() && is_build_word(arguments.get_ref(0)) {
+    return build(root, &arguments, folder);
   }
   let line = read_command_line(&root.files, &arguments, copy_bytes(&folder));
   let mut screen = Screen::new(root.stdout, &root.env, copy_bytes(&folder));
@@ -179,7 +217,11 @@ fn main(root: Root, args: Vec<String>) -> i32 {
     return ALL_WELL;
   }
   if line.settings.is_on(OPTION_HELP) || line.settings.is_on(OPTION_ALL) {
-    screen.write(&(if line.settings.is_on(OPTION_ALL) { whole_help(&look) } else { short_help(&look) }));
+    screen.write(&(if line.settings.is_on(OPTION_ALL) {
+      whole_help(&look)
+    } else {
+      short_help(&look)
+    }));
     return ALL_WELL;
   }
   if line.settings.is_on(OPTION_WATCH) && line.settings.is_on(OPTION_LIST_FILES_ONLY) {
@@ -188,8 +230,7 @@ fn main(root: Root, args: Vec<String>) -> i32 {
     screen.show_general(Message::Options_0_and_1_cannot_be_combined, names);
     return ERRORS_WITHOUT_OUTPUT;
   }
-  // The files with the types of the language are beside the program.
-  let library_folder = folder_of(&real_path(&root.files, &bytes_of("/proc/self/exe")));
+  let library_folder = library_folder_of(&root.files);
   let config = match choose_config(&root.files, &mut screen, &line, &folder) {
     Option::Some(path) => {
       path

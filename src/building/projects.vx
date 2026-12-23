@@ -1,0 +1,238 @@
+// The projects that `--build` builds, and the order in which it does that.
+//
+// A project comes after those that it needs, which its `references` name.
+import core::marker;
+import core::option;
+import std::fs;
+import std::hash_map;
+import std::vec;
+import tsvx::building::project_status;
+import tsvx::diagnostics::diagnostic;
+import tsvx::diagnostics::messages;
+import tsvx::diagnostics::sources;
+import tsvx::options::config_file;
+import tsvx::options::settings;
+import tsvx::program::referenced_projects;
+import tsvx::text::bytes;
+import tsvx::text::characters;
+
+/// A project that another one needs.
+pub struct NeededProject {
+  // Its number.
+  pub project: i32,
+  // Which of the `references` names it.
+  pub reference: i32,
+}
+
+impl Copy for NeededProject {}
+
+/// The `.tsbuildinfo` file of a project, as far as projects that need this one have to know it.
+pub struct BuildInfo {
+  // The path is empty as long as nobody has read or written the file.
+  pub path: Vec<u8>,
+  pub time: i64,
+  // The declaration file that was the last one to change, or empty.
+  pub declaration: Vec<u8>,
+  // When that was in this run, or 0 when the time of the file says it.
+  pub declaration_time: i64,
+}
+
+impl BuildInfo {
+  pub fn copy(self: &BuildInfo) -> BuildInfo {
+    return BuildInfo {
+      path: copy_bytes(&self.path),
+      time: self.time,
+      declaration: copy_bytes(&self.declaration),
+      declaration_time: self.declaration_time
+    };
+  }
+}
+
+pub struct BuildProject {
+  // The path of its `tsconfig.json`.
+  pub path: Vec<u8>,
+  // Whether that file can be read.
+  pub is_there: bool,
+  pub settings: Settings,
+  pub files: Vec<Vec<u8>>,
+  pub references: Vec<ProjectReference>,
+  // The files that `tsconfig.json` extends.
+  pub extended: Vec<Vec<u8>>,
+  // What is wrong with `tsconfig.json`.
+  pub errors: Vec<Diagnostic>,
+  pub needs: Vec<NeededProject>,
+  pub status: ProjectStatus,
+  pub info: BuildInfo,
+  // Whether the project is in the order, or on the way from the first project to the one that is looked at.
+  is_placed: bool,
+  is_on_way: bool,
+}
+
+pub struct BuildGraph {
+  pub projects: Vec<BuildProject>,
+  numbers: HashMap<Vec<u8>, i32>,
+  // The numbers of the projects in the order in which they are built.
+  pub order: Vec<i32>,
+  // The `tsconfig.json` files and what they extend.
+  pub sources: Sources,
+  // The messages about projects that need each other.
+  pub circles: Vec<Diagnostic>,
+}
+
+/// Reads the projects at these paths, and all that they need.
+pub fn read_projects(files: &Files, paths: &Vec<Vec<u8>>, command_line: &Settings) -> BuildGraph {
+  let mut graph = BuildGraph {
+    projects: Vec<BuildProject>::new(),
+    numbers: HashMap<Vec<u8>, i32>::new(),
+    order: Vec<i32>::new(),
+    sources: Sources::new(),
+    circles: Vec<Diagnostic>::new()
+  };
+  let mut way = Vec<Vec<u8>>::new();
+  for i in 0..paths.len() {
+    let _number = graph.place(files, paths.get_ref(i), command_line, false, &mut way);
+  }
+  return graph;
+}
+
+fn read_project(
+  files: &Files,
+  path: &Vec<u8>,
+  command_line: &Settings,
+  sources: &mut Sources
+) -> BuildProject {
+  let mut project = BuildProject {
+    path: copy_bytes(path),
+    is_there: false,
+    settings: Settings::new(),
+    files: Vec<Vec<u8>>::new(),
+    references: Vec<ProjectReference>::new(),
+    extended: Vec<Vec<u8>>::new(),
+    errors: Vec<Diagnostic>::new(),
+    needs: Vec<NeededProject>::new(),
+    status: ProjectStatus::Unknown,
+    info: BuildInfo {
+      path: Vec<u8>::new(),
+      time: 0i64,
+      declaration: Vec<u8>::new(),
+      declaration_time: 0i64
+    },
+    is_placed: false,
+    is_on_way: false
+  };
+  let mut errors = Vec<Diagnostic>::new();
+  match read_config_file(files, path, command_line, sources, &mut errors) {
+    Option::Some(config) => {
+      project.is_there = true;
+      let mut settings = config.settings.copy();
+      settings.is_build = true;
+      project.settings = settings;
+      project.files = copy_texts(&config.files);
+      project.references = copy_references(&config.project.references);
+      project.extended = copy_texts(&config.project.extended);
+      project.errors = errors;
+    },
+    Option::None => {}
+  }
+  return project;
+}
+
+fn joined_lines(lines: &Vec<Vec<u8>>) -> Vec<u8> {
+  let mut text = Vec<u8>::new();
+  for i in 0..lines.len() {
+    if i > 0 {
+      text.push(LINE_FEED as u8);
+    }
+    push_all(&mut text, lines.get_ref(i));
+  }
+  return text;
+}
+
+impl BuildGraph {
+  /// The number of the project with this `tsconfig.json`, which is read when it was not yet.
+  fn number_of(self: &mut BuildGraph, files: &Files, path: &Vec<u8>, command_line: &Settings) -> i32 {
+    match self.numbers.get(path) {
+      Option::Some(number) => {
+        return *number;
+      },
+      Option::None => {}
+    }
+    let number = self.projects.len();
+    self.projects.push(read_project(files, path, command_line, &mut self.sources));
+    let _old = self.numbers.insert(copy_bytes(path), number);
+    return number;
+  }
+
+  /// Puts a project into the order, after those that it needs. `way` has the projects that lead to it, and
+  /// `may_circle` says whether one of the references on the way can lead back. Gives the number of the project,
+  /// or -1 when it is on the way already.
+  fn place(
+    self: &mut BuildGraph,
+    files: &Files,
+    path: &Vec<u8>,
+    command_line: &Settings,
+    may_circle: bool,
+    way: &mut Vec<Vec<u8>>
+  ) -> i32 {
+    let number = self.number_of(files, path, command_line);
+    if self.projects.get_ref(number).is_placed {
+      return number;
+    }
+    if self.projects.get_ref(number).is_on_way {
+      if !may_circle {
+        let message = Message::Project_references_may_not_form_a_circular_graph_Cycle_detected_Colon_0;
+        self.circles.push(Diagnostic::about(message, 0, 0, joined_lines(way)));
+      }
+      return -1;
+    }
+    self.projects[number].is_on_way = true;
+    way.push(copy_bytes(path));
+    let references = copy_references(&self.projects.get_ref(number).references);
+    let mut needs = Vec<NeededProject>::new();
+    for i in 0..references.len() {
+      let reference = references.get_ref(i);
+      let needed_path = path_of_reference(reference);
+      let project = self.place(files, &needed_path, command_line, may_circle || reference.is_circular, way);
+      if project >= 0 {
+        needs.push(NeededProject {
+          project: project,
+          reference: i
+        });
+      }
+    }
+    let _path = way.pop();
+    self.projects[number].needs = needs;
+    self.projects[number].is_placed = true;
+    self.order.push(number);
+    return number;
+  }
+
+  /// What the program of a project has to know about the projects that it needs.
+  pub fn needed_projects(self: &BuildGraph, number: i32) -> ReferencedProjects {
+    let mut found = ReferencedProjects::new();
+    self.add_needed(self.projects.get_ref(number), &self.projects.get_ref(number).path, &mut found);
+    return found;
+  }
+
+  fn add_needed(
+    self: &BuildGraph,
+    project: &BuildProject,
+    own_path: &Vec<u8>,
+    found: &mut ReferencedProjects
+  ) -> void {
+    for i in 0..project.references.len() {
+      let path = path_of_reference(project.references.get_ref(i));
+      if &path == own_path || found.number_of(&path) >= 0 {
+        continue;
+      }
+      let number = *self.numbers.get(&path).expect("all references were read");
+      let needed = self.projects.get_ref(number);
+      if needed.is_there {
+        found.add(&path, needed.settings.copy(), &needed.files, &needed.references);
+        self.add_needed(needed, own_path, found);
+      } else {
+        found.add_missing(&path);
+      }
+    }
+  }
+}

@@ -34,7 +34,10 @@ pub struct CommandLine {
 }
 
 struct Reader {
+  // The options by their numbers. Those that cannot be used here have no name.
   table: Vec<OptionInfo>,
+  // Whether these are the arguments of `--build`.
+  is_build: bool,
   // The folder from which the paths are seen.
   folder: Vec<u8>,
   line: CommandLine,
@@ -44,18 +47,37 @@ struct Reader {
 
 /// Reads the arguments, whose paths are seen from `folder`.
 pub fn read_command_line(files: &Files, arguments: &Vec<Vec<u8>>, folder: Vec<u8>) -> CommandLine {
-  let mut reader = Reader {
-    table: all_options(),
-    folder: folder,
-    line: CommandLine {
-      settings: Settings::new(),
-      files: Vec<Vec<u8>>::new(),
-      chosen: Vec<ChosenOption>::new(),
-      errors: Vec<Diagnostic>::new()
-    },
-    open_files: Vec<Vec<u8>>::new()
-  };
+  let mut reader = Reader::new(all_options(), false, folder);
   reader.read_all(files, arguments);
+  return reader.line;
+}
+
+/// The options that `--build` takes: those that all commands have, and its own.
+fn options_for_build() -> Vec<OptionInfo> {
+  let mut table = all_options();
+  for i in COMMON_OPTION_COUNT..table.len() {
+    table[i].name = Vec<u8>::new();
+    table[i].short = Vec<u8>::new();
+  }
+  // Here `-d` is short for `--dry`.
+  table[OPTION_DECLARATION].short = Vec<u8>::new();
+  for option in build_options() {
+    table.push(option);
+  }
+  return table;
+}
+
+/// Reads the arguments of `--build`. The files of the result are the projects to build.
+pub fn read_build_line(files: &Files, arguments: &Vec<Vec<u8>>, folder: Vec<u8>) -> CommandLine {
+  let mut reader = Reader::new(options_for_build(), true, folder);
+  reader.read_all(files, arguments);
+  if reader.line.files.is_empty() {
+    reader.line.files.push(bytes_of("."));
+  }
+  reader.refuse_both(OPTION_CLEAN, OPTION_FORCE);
+  reader.refuse_both(OPTION_CLEAN, OPTION_VERBOSE);
+  reader.refuse_both(OPTION_CLEAN, OPTION_WATCH);
+  reader.refuse_both(OPTION_WATCH, OPTION_DRY);
   return reader.line;
 }
 
@@ -128,6 +150,30 @@ fn arguments_in(text: &Vec<u8>, name: &Vec<u8>, errors: &mut Vec<Diagnostic>) ->
 }
 
 impl Reader {
+  fn new(table: Vec<OptionInfo>, is_build: bool, folder: Vec<u8>) -> Reader {
+    return Reader {
+      table: table,
+      is_build: is_build,
+      folder: folder,
+      line: CommandLine {
+        settings: Settings::new(),
+        files: Vec<Vec<u8>>::new(),
+        chosen: Vec<ChosenOption>::new(),
+        errors: Vec<Diagnostic>::new()
+      },
+      open_files: Vec<Vec<u8>>::new()
+    };
+  }
+
+  /// Reports two options that cannot be used together.
+  fn refuse_both(self: &mut Reader, first: i32, second: i32) -> void {
+    if self.line.settings.is_on(first) && self.line.settings.is_on(second) {
+      let first_name = copy_bytes(&self.table.get_ref(first).name);
+      let second_name = copy_bytes(&self.table.get_ref(second).name);
+      self.report_two(Message::Options_0_and_1_cannot_be_combined, first_name, second_name);
+    }
+  }
+
   fn read_all(self: &mut Reader, files: &Files, arguments: &Vec<Vec<u8>>) -> void {
     let mut at = 0;
     while at < arguments.len() {
@@ -239,6 +285,10 @@ impl Reader {
   }
 
   fn report_unknown(self: &mut Reader, name: Vec<u8>, argument: &Vec<u8>) -> void {
+    if self.is_build {
+      self.report_unknown_for_build(name, argument);
+      return;
+    }
     if is_text(&lower_case(&name), "build") {
       self.report(Message::Option_build_must_be_the_first_command_line_argument, name);
       return;
@@ -254,6 +304,30 @@ impl Reader {
     } else {
       self.report(Message::Unknown_compiler_option_0, copy_bytes(argument));
     }
+  }
+
+  fn report_unknown_for_build(self: &mut Reader, name: Vec<u8>, argument: &Vec<u8>) -> void {
+    if find_option(&all_options(), &name) >= 0 {
+      self.report(Message::Compiler_option_0_may_not_be_used_with_build, name);
+      return;
+    }
+    let guess = guess_option(&self.table, &name);
+    if guess >= 0 {
+      let better = copy_bytes(&self.table.get_ref(guess).name);
+      self.report_two(Message::Unknown_build_option_0_Did_you_mean_1, copy_bytes(argument), better);
+    } else {
+      self.report(Message::Unknown_build_option_0, copy_bytes(argument));
+    }
+  }
+
+  /// Reports an option without the value that it needs.
+  fn report_missing_value(self: &mut Reader, name: Vec<u8>, kind: OptionKind) -> void {
+    let message = if self.is_build {
+      Message::Build_option_0_requires_a_value_of_type_1
+    } else {
+      Message::Compiler_option_0_expects_an_argument
+    };
+    self.report_two(message, name, kind_text(kind));
   }
 
   /// Here such an option can only take back what the file says.
@@ -298,7 +372,7 @@ impl Reader {
       },
       _ => {}
     }
-    self.report_two(Message::Compiler_option_0_expects_an_argument, name, kind_text(kind));
+    self.report_missing_value(name, kind);
     match kind {
       OptionKind::Choice => {
         self.line.errors.push(wrong_choice(&self.table, option));
@@ -353,7 +427,7 @@ impl Reader {
     let name = copy_bytes(&self.table.get_ref(option).name);
     match whole_number(value) {
       Option::Some(number) => {
-        let minimum = if option == OPTION_CHECKERS { 1 } else { 0 };
+        let minimum = if option == OPTION_CHECKERS || option == OPTION_BUILDERS { 1 } else { 0 };
         if number < minimum {
           let least = if minimum == 1 { bytes_of("1") } else { bytes_of("0") };
           self.report_two(Message::Option_0_requires_value_to_be_greater_than_1, name, least);
@@ -362,7 +436,7 @@ impl Reader {
         }
       },
       Option::None => {
-        self.report_two(Message::Compiler_option_0_expects_an_argument, name, bytes_of("number"));
+        self.report_missing_value(name, OptionKind::Number);
       }
     }
   }

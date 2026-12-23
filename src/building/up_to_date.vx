@@ -1,0 +1,447 @@
+// Finds out whether a project has to be built.
+//
+// The times of the files say it for most projects. The `.tsbuildinfo` file says what the last run left to do,
+// and has the hashes of the texts, so that a file with a new time but the same text is no reason to build.
+import core::option;
+import core::result;
+import std::fs;
+import std::hash_set;
+import std::vec;
+import tsvx::building::output_files;
+import tsvx::building::project_status;
+import tsvx::building::projects;
+import tsvx::files::disk;
+import tsvx::files::path;
+import tsvx::files::read;
+import tsvx::incremental::output_work;
+import tsvx::incremental::read_state;
+import tsvx::incremental::start_state;
+import tsvx::options::option_table;
+import tsvx::options::settings;
+import tsvx::program::output_paths;
+import tsvx::text::bytes;
+import tsvx::text::hash;
+
+/// A file and when it was last changed.
+struct TimedFile {
+  path: Vec<u8>,
+  time: i64,
+}
+
+struct UpToDateCheck {
+  info_path: Vec<u8>,
+  run: EarlierRun,
+  // The oldest output, and the newest input that the user named.
+  oldest: TimedFile,
+  newest: TimedFile,
+  // Whether a newer file has the text that it had.
+  has_same_text: bool,
+  // Whether a project that this one needs is newer, but its declarations are not.
+  has_same_declarations: bool,
+}
+
+/// What a build with these options has to do about a project.
+pub fn find_status(
+  files: &Files,
+  graph: &mut BuildGraph,
+  number: i32,
+  command_line: &Settings,
+  library_folder: &Vec<u8>
+) -> ProjectStatus {
+  match status_without_info(graph, number, command_line) {
+    Option::Some(status) => {
+      return status;
+    },
+    Option::None => {}
+  }
+  let path = build_info_path(&graph.projects.get_ref(number).settings);
+  let run = match read_run(files, &path, library_folder) {
+    Option::Some(run) => {
+      run
+    },
+    Option::None => {
+      return ProjectStatus::OutputMissing(path);
+    }
+  };
+  let time = time_of(files, &path);
+  let info = BuildInfo {
+    path: copy_bytes(&path),
+    time: time,
+    declaration: copy_bytes(&run.state.latest_declaration),
+    declaration_time: 0i64
+  };
+  graph.projects[number].info = info;
+  let mut check = UpToDateCheck {
+    info_path: copy_bytes(&path),
+    run: run,
+    oldest: TimedFile {
+      path: path,
+      time: time
+    },
+    newest: TimedFile {
+      path: Vec<u8>::new(),
+      time: 0i64
+    },
+    has_same_text: false,
+    has_same_declarations: false
+  };
+  return check.find(files, graph, graph.projects.get_ref(number), library_folder);
+}
+
+/// The status of a project whose files do not count for it, or none.
+fn status_without_info(
+  graph: &BuildGraph,
+  number: i32,
+  command_line: &Settings
+) -> Option<ProjectStatus> {
+  let project = graph.projects.get_ref(number);
+  if !project.is_there {
+    return Option<ProjectStatus>::Some(ProjectStatus::ConfigMissing);
+  }
+  if project.files.is_empty() && !project.references.is_empty() {
+    return Option<ProjectStatus>::Some(ProjectStatus::OnlyReferences);
+  }
+  if command_line.is_on(OPTION_STOP_BUILD_ON_ERRORS) {
+    for i in 0..project.needs.len() {
+      let needed = project.needs[i];
+      let status = &graph.projects.get_ref(needed.project).status;
+      if status.is_wrong() {
+        let path = copy_bytes(&project.references.get_ref(needed.reference).path);
+        return Option<ProjectStatus>::Some(if status.is_not_built() {
+          ProjectStatus::NeedNotBuilt(path)
+        } else {
+          ProjectStatus::NeedHasErrors(path)
+        });
+      }
+    }
+  }
+  if command_line.is_on(OPTION_FORCE) {
+    return Option<ProjectStatus>::Some(ProjectStatus::Forced);
+  }
+  return Option<ProjectStatus>::None;
+}
+
+fn read_run(files: &Files, path: &Vec<u8>, library_folder: &Vec<u8>) -> Option<EarlierRun> {
+  return match read_source(files, path) {
+    Result::Ok(text) => {
+      read_state(&text, path, library_folder)
+    },
+    Result::Err(_) => {
+      Option<EarlierRun>::None
+    }
+  };
+}
+
+/// When a declaration file of the project was last changed, as far as other projects see it. 0 when nobody knows.
+fn declaration_time(files: &Files, project: &BuildProject) -> i64 {
+  let info = &project.info;
+  if info.declaration_time != 0 || info.declaration.is_empty() {
+    return info.declaration_time;
+  }
+  return time_of(files, &info.declaration);
+}
+
+fn newer(input: &Vec<u8>, output: &Vec<u8>) -> Option<ProjectStatus> {
+  return Option<ProjectStatus>::Some(ProjectStatus::InputNewer(Mismatch {
+    input: copy_bytes(input),
+    output: copy_bytes(output)
+  }));
+}
+
+fn missing(input: &Vec<u8>) -> Option<ProjectStatus> {
+  return Option<ProjectStatus>::Some(ProjectStatus::InputMissing(copy_bytes(input)));
+}
+
+impl UpToDateCheck {
+  fn find(
+    self: &mut UpToDateCheck,
+    files: &Files,
+    graph: &BuildGraph,
+    project: &BuildProject,
+    library_folder: &Vec<u8>
+  ) -> ProjectStatus {
+    let mut found = self.look_at_info(&project.settings);
+    if found.is_none() {
+      found = self.look_at_roots(files, &project.files);
+    }
+    if found.is_none() {
+      found = if self.run.is_whole {
+        self.look_at_other_files(files, library_folder)
+      } else {
+        Option<ProjectStatus>::None
+      };
+    }
+    if found.is_none() && !keeps_state(&project.settings) {
+      found = self.look_at_output(files, &output_files(&project.settings, &project.files));
+    }
+    if found.is_none() {
+      found = self.look_at_needs(files, graph, project);
+    }
+    if found.is_none() {
+      found = self.look_at_configs(files, project);
+    }
+    if found.is_none() {
+      found = self.look_at_packages(files);
+    }
+    return match found {
+      Option::Some(status) => {
+        status
+      },
+      Option::None => {
+        self.nothing_to_do()
+      }
+    };
+  }
+
+  fn nothing_to_do(self: &UpToDateCheck) -> ProjectStatus {
+    let span = Span {
+      input: copy_bytes(&self.newest.path),
+      input_time: self.newest.time,
+      output: copy_bytes(&self.oldest.path),
+      output_time: self.oldest.time
+    };
+    if self.has_same_declarations {
+      return ProjectStatus::SameDeclarations(span);
+    }
+    return if self.has_same_text { ProjectStatus::SameText(span) } else { ProjectStatus::UpToDate(span) };
+  }
+
+  fn other_options(self: &UpToDateCheck) -> Option<ProjectStatus> {
+    return Option<ProjectStatus>::Some(ProjectStatus::OtherOptions(copy_bytes(&self.info_path)));
+  }
+
+  fn errors_left(self: &UpToDateCheck) -> Option<ProjectStatus> {
+    return Option<ProjectStatus>::Some(ProjectStatus::ErrorsLeft(copy_bytes(&self.info_path)));
+  }
+
+  /// What the last run left to do.
+  fn look_at_info(self: &UpToDateCheck, settings: &Settings) -> Option<ProjectStatus> {
+    let run = &self.run;
+    let state = &run.state;
+    if !run.has_same_version {
+      return Option<ProjectStatus>::Some(ProjectStatus::OtherVersion(copy_bytes(&run.version)));
+    }
+    let checks = !settings.is_on(OPTION_NO_CHECK);
+    if state.has_errors || checks && (state.has_type_errors || state.is_check_pending) {
+      return self.errors_left();
+    }
+    if !keeps_state(settings) {
+      return Option<ProjectStatus>::None;
+    }
+    if !run.is_whole {
+      return self.other_options();
+    }
+    let mut has_changes = false;
+    let mut has_errors = false;
+    let mut has_declaration_errors = false;
+    let mut has_work = false;
+    for i in 0..state.files.len() {
+      let file = state.files.get_ref(i);
+      has_changes = has_changes || file.is_changed;
+      has_errors = has_errors || !file.is_checked || !file.errors.is_empty();
+      has_declaration_errors = has_declaration_errors || !file.declaration_errors.is_empty();
+      has_work = has_work || file.work != WORK_NONE;
+    }
+    if has_declarations(settings) && has_declaration_errors || checks && (has_changes || has_errors) {
+      return self.errors_left();
+    }
+    let is_never_written = settings.is_on(OPTION_NO_EMIT);
+    if !is_never_written && (has_changes || has_work) {
+      return Option<ProjectStatus>::Some(ProjectStatus::WorkLeft(copy_bytes(&self.info_path)));
+    }
+    if is_never_written && !has_declarations(settings) {
+      return Option<ProjectStatus>::None;
+    }
+    let rest = rest_of_work(work_of(settings), work_of(&state.settings));
+    let counted = if is_never_written { rest & WORK_DECLARATION_ERRORS } else { rest };
+    return if counted != WORK_NONE { self.other_options() } else { Option<ProjectStatus>::None };
+  }
+
+  /// Whether a file has the text that has this hash.
+  fn is_same_text(self: &mut UpToDateCheck, files: &Files, path: &Vec<u8>, version: &Vec<u8>) -> bool {
+    if version.is_empty() {
+      return false;
+    }
+    let is_same = match read_source(files, path) {
+      Result::Ok(text) => {
+        &hash_text(&text) == version
+      },
+      Result::Err(_) => {
+        false
+      }
+    };
+    self.has_same_text = self.has_same_text || is_same;
+    return is_same;
+  }
+
+  /// The place of a file among the roots of the last run, or -1.
+  fn earlier_root(self: &UpToDateCheck, path: &Vec<u8>) -> i32 {
+    for i in 0..self.run.roots.len() {
+      let root = self.run.roots.get_ref(i);
+      if &root.path == path || &root.read_path == path {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  /// Looks at the files that belong to the project now, and at those that did in the last run.
+  fn look_at_roots(self: &mut UpToDateCheck, files: &Files, roots: &Vec<Vec<u8>>) -> Option<ProjectStatus> {
+    let mut seen = HashSet<Vec<u8>>::new();
+    for i in 0..roots.len() {
+      let path = roots.get_ref(i);
+      let time = time_of(files, path);
+      if time == 0 {
+        return missing(path);
+      }
+      if time > self.oldest.time {
+        let place = self.earlier_root(path);
+        if place < 0 {
+          return newer(path, &self.info_path);
+        }
+        let read_path = copy_bytes(&self.run.roots.get_ref(place).read_path);
+        let version = copy_bytes(&self.run.roots.get_ref(place).version);
+        if !self.is_same_text(files, &read_path, &version) {
+          return newer(path, &self.info_path);
+        }
+      }
+      if time > self.newest.time {
+        let newest = TimedFile {
+          path: copy_bytes(path),
+          time: time
+        };
+        self.newest = newest;
+      }
+      let _is_new = seen.insert(copy_bytes(path));
+    }
+    for i in 0..self.run.roots.len() {
+      let root = &self.run.roots.get_ref(i).path;
+      if !seen.contains(root) {
+        return Option<ProjectStatus>::Some(ProjectStatus::RootGone(Mismatch {
+          input: copy_bytes(root),
+          output: copy_bytes(&self.info_path)
+        }));
+      }
+    }
+    return Option<ProjectStatus>::None;
+  }
+
+  /// Looks at the files that the roots of the last run led to. Those of the library only change with the compiler.
+  fn look_at_other_files(self: &mut UpToDateCheck, files: &Files, library_folder: &Vec<u8>) -> Option<ProjectStatus> {
+    let mut roots = HashSet<Vec<u8>>::new();
+    for i in 0..self.run.roots.len() {
+      let root = self.run.roots.get_ref(i);
+      let _is_new = roots.insert(copy_bytes(&root.path));
+      let _is_other = roots.insert(copy_bytes(&root.read_path));
+    }
+    for i in 0..self.run.state.files.len() {
+      let path = copy_bytes(self.run.state.paths.get_ref(i));
+      if roots.contains(&path) || &folder_of(&path) == library_folder {
+        continue;
+      }
+      let time = time_of(files, &path);
+      if time == 0 {
+        return missing(&path);
+      }
+      if time > self.oldest.time {
+        let version = copy_bytes(&self.run.state.files.get_ref(i).version);
+        if !self.is_same_text(files, &path, &version) {
+          return newer(&path, &self.info_path);
+        }
+      }
+    }
+    return Option<ProjectStatus>::None;
+  }
+
+  /// Looks at the output of a project that does not keep its state.
+  fn look_at_output(self: &mut UpToDateCheck, files: &Files, output: &Vec<Vec<u8>>) -> Option<ProjectStatus> {
+    for i in 0..output.len() {
+      let path = output.get_ref(i);
+      let time = time_of(files, path);
+      if time == 0 {
+        return Option<ProjectStatus>::Some(ProjectStatus::OutputMissing(copy_bytes(path)));
+      }
+      if time < self.newest.time {
+        return newer(&self.newest.path, path);
+      }
+      if time < self.oldest.time {
+        let oldest = TimedFile {
+          path: copy_bytes(path),
+          time: time
+        };
+        self.oldest = oldest;
+      }
+    }
+    return Option<ProjectStatus>::None;
+  }
+
+  /// Looks at the projects that this one needs.
+  fn look_at_needs(
+    self: &mut UpToDateCheck,
+    files: &Files,
+    graph: &BuildGraph,
+    project: &BuildProject
+  ) -> Option<ProjectStatus> {
+    for i in 0..project.needs.len() {
+      let need = project.needs[i];
+      let needed = graph.projects.get_ref(need.project);
+      if needed.status.has_only_references() {
+        continue;
+      }
+      let input_time = needed.status.input_time();
+      if input_time != 0 && input_time < self.oldest.time {
+        continue;
+      }
+      let time = declaration_time(files, needed);
+      // Two projects with one `.tsbuildinfo` file overwrite what the other one has to know.
+      if needed.info.path != self.info_path && time != 0 && time < self.oldest.time {
+        self.has_same_declarations = true;
+        continue;
+      }
+      return newer(&project.references.get_ref(need.reference).path, &self.oldest.path);
+    }
+    return Option<ProjectStatus>::None;
+  }
+
+  /// The status when an input is newer than the output, or none.
+  fn look_at_input(self: &UpToDateCheck, files: &Files, path: &Vec<u8>) -> Option<ProjectStatus> {
+    return if time_of(files, path) > self.oldest.time {
+      newer(path, &self.oldest.path)
+    } else {
+      Option<ProjectStatus>::None
+    };
+  }
+
+  /// Looks at `tsconfig.json` and the files that it extends.
+  fn look_at_configs(self: &UpToDateCheck, files: &Files, project: &BuildProject) -> Option<ProjectStatus> {
+    let mut found = self.look_at_input(files, &project.path);
+    for i in 0..project.extended.len() {
+      if found.is_none() {
+        found = self.look_at_input(files, project.extended.get_ref(i));
+      }
+    }
+    return found;
+  }
+
+  /// Looks at the `package.json` files, also at the places where there was none.
+  fn look_at_packages(self: &UpToDateCheck, files: &Files) -> Option<ProjectStatus> {
+    let state = &self.run.state;
+    for i in 0..state.packages.len() {
+      let path = state.packages.get_ref(i);
+      let time = time_of(files, path);
+      if time == 0 {
+        return missing(path);
+      }
+      if time > self.oldest.time {
+        return newer(path, &self.oldest.path);
+      }
+    }
+    for i in 0..state.missing_packages.len() {
+      let path = state.missing_packages.get_ref(i);
+      if time_of(files, path) != 0 {
+        return newer(path, &self.oldest.path);
+      }
+    }
+    return Option<ProjectStatus>::None;
+  }
+}

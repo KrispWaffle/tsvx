@@ -1,11 +1,9 @@
 // Checks which options fit together, and whether they fit the files of the program.
 import core::option;
-import std::fs;
 import std::hash_map;
 import std::vec;
 import tsvx::diagnostics::diagnostic;
 import tsvx::diagnostics::messages;
-import tsvx::diagnostics::sources;
 import tsvx::files::path;
 import tsvx::options::compiler_options;
 import tsvx::options::config_file;
@@ -15,6 +13,7 @@ import tsvx::program::explain;
 import tsvx::program::output_paths;
 import tsvx::program::program;
 import tsvx::program::reason;
+import tsvx::program::referenced_projects;
 import tsvx::syntax::json_file;
 import tsvx::syntax::jsx_settings;
 import tsvx::syntax::tree;
@@ -693,56 +692,43 @@ impl OptionErrors {
     }
   }
 
-  /// Checks the projects that `parent` needs, and those that they need.
+  /// Checks the projects in `references`, and those that they need. `has_files` is about the project with
+  /// the references.
   fn check_references(
     self: &mut OptionErrors,
-    files: &Files,
+    program: &Program,
     own_build_info: &Vec<u8>,
-    parent: &Project,
+    references: &Vec<ProjectReference>,
     has_files: bool,
-    seen: &mut Vec<Vec<u8>>,
-    sources: &mut Sources
+    seen: &mut Vec<bool>
   ) -> void {
-    let json = &parent.source.json;
-    let list = json_field(json, json_root(json), "references");
-    for i in 0..parent.references.len() {
-      let reference = parent.references.get_ref(i);
-      let place = json.tree.item(json.tree.elements(list), i);
-      let path = config_path(&reference.path);
-      if has_text(seen, &path) {
+    for i in 0..references.len() {
+      let reference = references.get_ref(i);
+      let number = program.referenced.number_of(&path_of_reference(reference));
+      if number < 0 || seen[number] {
         continue;
       }
-      seen.push(copy_bytes(&path));
-      let mut ignored = Vec<Diagnostic>::new();
-      match read_config_file(files, &path, &Settings::new(), sources, &mut ignored) {
-        Option::None => {
-          self.list.push(parent.source.about(place, Message::File_0_not_found, one(copy_bytes(&reference.path))));
-        },
-        Option::Some(config) => {
-          if has_files && !config.settings.is_on(OPTION_COMPOSITE) {
-            let message = Message::Referenced_project_0_must_have_setting_composite_Colon_true;
-            self.list.push(parent.source.about(place, message, one(copy_bytes(&reference.path))));
-          }
-          if has_files && config.settings.is_on(OPTION_NO_EMIT) {
-            let message = Message::Referenced_project_0_may_not_disable_emit;
-            self.list.push(parent.source.about(place, message, one(copy_bytes(&reference.path))));
-          }
-          if !own_build_info.is_empty() && own_build_info == &build_info_path(&config.settings) {
-            let message = Message::Cannot_write_file_0_because_it_will_overwrite_tsbuildinfo_file_generated_by_referenced_project_1;
-            let error = parent.source.about(place, message, two(copy_bytes(own_build_info), copy_bytes(&reference.path)));
-            self.block(own_build_info, error);
-          }
-          self.check_references(files, own_build_info, &config.project, config.files.len() > 0, seen, sources);
-        }
+      seen[number] = true;
+      let project = program.referenced.projects.get_ref(number);
+      if !project.is_there {
+        self.list.push(reference.about(Message::File_0_not_found, one(copy_bytes(&reference.path))));
+        continue;
       }
+      if has_files && !project.settings.is_on(OPTION_COMPOSITE) {
+        let message = Message::Referenced_project_0_must_have_setting_composite_Colon_true;
+        self.list.push(reference.about(message, one(copy_bytes(&reference.path))));
+      }
+      if has_files && project.settings.is_on(OPTION_NO_EMIT) {
+        let message = Message::Referenced_project_0_may_not_disable_emit;
+        self.list.push(reference.about(message, one(copy_bytes(&reference.path))));
+      }
+      if !own_build_info.is_empty() && own_build_info == &build_info_path(&project.settings) {
+        let message = Message::Cannot_write_file_0_because_it_will_overwrite_tsbuildinfo_file_generated_by_referenced_project_1;
+        self.block(own_build_info, reference.about(message, two(copy_bytes(own_build_info), copy_bytes(&reference.path))));
+      }
+      self.check_references(program, own_build_info, &project.references, project.has_files, seen);
     }
   }
-}
-
-/// The `tsconfig.json` that a reference to a project means.
-fn config_path(path: &Vec<u8>) -> Vec<u8> {
-  let is_file = path.len() > 5 && is_text(&part_of(path, path.len() - 5, path.len()), ".json");
-  return if is_file { copy_bytes(path) } else { joined(path, &bytes_of("tsconfig.json")) };
 }
 
 /// Says what to write instead of the option `baseUrl`.
@@ -763,7 +749,7 @@ fn replacement_for_base(settings: &Settings) -> Diagnostic {
 }
 
 /// Finds everything that is wrong with the options and the list of files.
-pub fn check_options(files: &Files, program: &Program, sources: &mut Sources) -> OptionErrors {
+pub fn check_options(program: &Program) -> OptionErrors {
   let mut errors = OptionErrors {
     list: Vec<Diagnostic>::new(),
     blocked: Vec<Vec<u8>>::new()
@@ -780,7 +766,11 @@ pub fn check_options(files: &Files, program: &Program, sources: &mut Sources) ->
   match &program.project {
     Option::Some(project) => {
       let build_info = build_info_path(&program.settings);
-      errors.check_references(files, &build_info, project, program.roots.len() > 0, &mut Vec<Vec<u8>>::new(), sources);
+      let mut seen = Vec<bool>::new();
+      for _ in 0..program.referenced.projects.len() {
+        seen.push(false);
+      }
+      errors.check_references(program, &build_info, &project.references, program.roots.len() > 0, &mut seen);
     },
     Option::None => {}
   }

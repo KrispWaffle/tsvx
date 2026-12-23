@@ -22,6 +22,8 @@ import tsvx::text::strict_json;
 /// A file that the user named, in the last run.
 pub struct EarlierRoot {
   pub path: Vec<u8>,
+  // The file that was read. It is a declaration file when `path` is in another project.
+  pub read_path: Vec<u8>,
   // The hash of its text, or empty when the file does not have it.
   pub version: Vec<u8>,
 }
@@ -30,7 +32,10 @@ pub struct EarlierRun {
   pub state: BuildState,
   // Whether the file has the whole state, and not only whether there were errors.
   pub is_whole: bool,
-  // Whether this version of the compiler can use it.
+  // The version of the compiler that wrote it, and whether that is this one.
+  pub version: Vec<u8>,
+  pub has_same_version: bool,
+  // Whether this run can start with it.
   pub is_usable: bool,
   pub roots: Vec<EarlierRoot>,
 }
@@ -76,11 +81,14 @@ pub fn read_state(text: &Vec<u8>, path: &Vec<u8>, library_folder: &Vec<u8>) -> O
     let _number = state.add_path(&r.path_of(&r.text(names[i])));
   }
   let is_right = !is_whole || state.paths.len() == names.len() && r.read_files(&mut state);
-  let has_version = r.text(r.field("version")) == version_of_language();
+  let version = r.text(r.field("version"));
+  let has_version = version == version_of_language();
   let roots = r.roots(&state);
   return Option<EarlierRun>::Some(EarlierRun {
     state: state,
     is_whole: is_whole,
+    version: version,
+    has_same_version: has_version,
     is_usable: has_version && is_right,
     roots: roots
   });
@@ -160,7 +168,12 @@ impl StateReader {
     for i in 0..values.len() {
       let value = values[i];
       if is_json_text(&self.json, value) {
-        roots.push(EarlierRoot { path: absolute(&self.text(value), &self.folder), version: Vec<u8>::new() });
+        let path = absolute(&self.text(value), &self.folder);
+        roots.push(EarlierRoot {
+          path: copy_bytes(&path),
+          read_path: path,
+          version: Vec<u8>::new()
+        });
         continue;
       }
       let ends = self.elements(value);
@@ -168,14 +181,33 @@ impl StateReader {
       let end = if ends.len() == 2 { self.number(ends[1]) } else { start };
       for number in start..end + 1 {
         if number >= 1 && number <= state.files.len() {
+          let path = state.paths.get_ref(number - 1);
+          let other = self.named_as(state, number);
+          let named = if other.is_empty() { copy_bytes(path) } else { other };
           roots.push(EarlierRoot {
-            path: copy_bytes(state.paths.get_ref(number - 1)),
+            path: named,
+            read_path: copy_bytes(path),
             version: copy_bytes(&state.files.get_ref(number - 1).version)
           });
         }
       }
     }
     return roots;
+  }
+
+  /// The source file that the user named to have the file with this number read, or nothing when it is the same.
+  fn named_as(self: &StateReader, state: &BuildState, number: i32) -> Vec<u8> {
+    let pairs = self.elements(self.field("resolvedRoot"));
+    for i in 0..pairs.len() {
+      let ends = self.elements(pairs[i]);
+      if ends.len() == 2 && self.number(ends[0]) == number {
+        let source = self.number(ends[1]);
+        if source >= 1 && source <= state.paths.len() {
+          return copy_bytes(state.paths.get_ref(source - 1));
+        }
+      }
+    }
+    return Vec<u8>::new();
   }
 
   fn settings(self: &StateReader) -> Settings {
@@ -249,7 +281,7 @@ impl StateReader {
       let mut file = self.file(infos[i]);
       file.is_checked = true;
       if is_composite {
-        file.written.hash = copy_bytes(&file.signature);
+        file.written = WrittenDeclaration::of(copy_bytes(&file.signature));
       }
       state.files.push(file);
     }
@@ -270,7 +302,8 @@ impl StateReader {
     let mut file = FileState::new(self.text(json_field(&self.json, info, "version")));
     if !self.is_true(json_field(&self.json, info, "noSignature")) {
       let signature = self.text(json_field(&self.json, info, "signature"));
-      file.signature = if signature.is_empty() { copy_bytes(&file.version) } else { signature };
+      let known = if signature.is_empty() { copy_bytes(&file.version) } else { signature };
+      file.signature = known;
     }
     file.is_global = self.is_true(json_field(&self.json, info, "affectsGlobalScope"));
     file.format = self.number(json_field(&self.json, info, "impliedNodeFormat"));

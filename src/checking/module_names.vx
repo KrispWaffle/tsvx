@@ -21,6 +21,7 @@ import tsvx::modules::found;
 import tsvx::modules::resolver;
 import tsvx::options::compiler_options;
 import tsvx::options::option_table;
+import tsvx::options::settings;
 import tsvx::program::loader;
 import tsvx::program::module_uses;
 import tsvx::program::output_paths;
@@ -214,7 +215,12 @@ fn find_module(
 }
 
 /// The module that `import "a"` runs, or none.
-pub fn module_with_effects(c: &mut Checker, place: Node, specifier: Node, attributes: Type) -> Symbol {
+pub fn module_with_effects(
+  c: &mut Checker,
+  place: Node,
+  specifier: Node,
+  attributes: Type
+) -> Symbol {
   if c.program.settings.is_on(OPTION_NO_CHECK) {
     return find_module(c, place, specifier, Option<Message>::None, false, false, attributes);
   }
@@ -469,7 +475,43 @@ fn check_extension(c: &mut Checker, request: &Request, found: &Found, number: i3
     let at = find_last_code(&request.text, request.text.len(), DOT);
     let own = part_of(&request.text, at, request.text.len());
     error1(c, request.specifier, Message::This_import_uses_a_0_extension_to_resolve_to_an_input_TypeScript_file_but_will_not_be_rewritten_during_emit_because_it_is_not_a_relative_path, own);
+  } else if found.uses_ts_extension && is_rewritten && !is_same_way_in_output(c, number) {
+    error(c, request.specifier, Message::This_import_path_is_unsafe_to_rewrite_because_it_resolves_to_another_project_and_the_relative_path_between_the_projects_output_files_is_not_the_same_as_the_relative_path_between_its_input_files);
   }
+}
+
+/// Whether the way to a file of a referenced project is the same between the output of the two projects as
+/// it is between their sources.
+fn is_same_way_in_output(c: &Checker, number: i32) -> bool {
+  let project = c.program.referenced.project_of(&c.program.files.get_ref(number).path);
+  if project < 0 {
+    return true;
+  }
+  let settings = &c.program.referenced.projects.get_ref(project).settings;
+  let own_folder = source_folder(&c.program);
+  let other_folder = chosen_source_folder(settings);
+  let own_output = output_folder(&c.program.settings, &own_folder);
+  let other_output = output_folder(settings, &other_folder);
+  return relative_path(&other_folder, &own_folder) == relative_path(&other_output, &own_output);
+}
+
+/// The folder of the output, or that of the sources when the output is beside them.
+fn output_folder(settings: &Settings, sources: &Vec<u8>) -> Vec<u8> {
+  return if settings.has_text(OPTION_OUT_DIR) {
+    settings.text(OPTION_OUT_DIR)
+  } else {
+    copy_bytes(sources)
+  };
+}
+
+/// Reports an import of a referenced project that is not built. Says whether it is one.
+fn report_unbuilt(c: &mut Checker, request: &Request, found: &Found) -> bool {
+  let declaration = c.program.referenced.read_instead_of(&found.path);
+  if !found.has_file() || declaration == found.path {
+    return false;
+  }
+  error2(c, request.specifier, Message::Output_file_0_has_not_been_built_from_source_file_1, declaration, copy_bytes(&found.path));
+  return true;
 }
 
 /// Reports a CommonJS module that imports an ES module, which Node.js 16 and 18 cannot do.
@@ -595,6 +637,9 @@ fn report_missing(
       return;
     }
   };
+  if report_unbuilt(c, request, found) {
+    return;
+  }
   match problem {
     Option::Some(message) => {
       report(c, request, *message, &found.path);

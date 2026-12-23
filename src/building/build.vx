@@ -1,0 +1,343 @@
+// Builds projects and those that they need, with `--build`.
+import core::option;
+import std::fs;
+import std::vec;
+import tsvx::building::build_report;
+import tsvx::building::output_files;
+import tsvx::building::project_status;
+import tsvx::building::projects;
+import tsvx::building::up_to_date;
+import tsvx::command::compile;
+import tsvx::command::screen;
+import tsvx::diagnostics::diagnostic;
+import tsvx::diagnostics::messages;
+import tsvx::files::disk;
+import tsvx::files::path;
+import tsvx::files::write;
+import tsvx::options::command_line;
+import tsvx::options::config_file;
+import tsvx::options::option_table;
+import tsvx::options::settings;
+import tsvx::program::loader;
+import tsvx::program::output_paths;
+import tsvx::program::referenced_projects;
+import tsvx::text::bytes;
+
+/// The number for the system when projects need each other.
+const HAS_CIRCLE : i32 = 4;
+
+struct Build {
+  graph: BuildGraph,
+  command_line: Settings,
+  library_folder: Vec<u8>,
+  report: BuildReport,
+  // What `--clean` would delete, with `--dry`.
+  to_delete: Vec<Vec<u8>>,
+}
+
+/// Builds the projects that the user names, or deletes their output. Gives the number for the system.
+pub fn build_projects(files: &Files, screen: &mut Screen, line: CommandLine, library_folder: Vec<u8>) -> i32 {
+  let mut paths = Vec<Vec<u8>>::new();
+  for i in 0..line.files.len() {
+    paths.push(config_path_of(&absolute(line.files.get_ref(i), &screen.folder)));
+  }
+  let graph = read_projects(files, &paths, &line.settings);
+  let mut build = Build {
+    graph: graph,
+    command_line: line.settings,
+    library_folder: library_folder,
+    report: BuildReport::new(),
+    to_delete: Vec<Vec<u8>>::new()
+  };
+  build.run(files, screen);
+  return build.report.code;
+}
+
+/// A path for each line of a list in a message.
+fn listed_paths(paths: &Vec<Vec<u8>>, mark: *const i8) -> Vec<u8> {
+  let mut text = Vec<u8>::new();
+  for i in 0..paths.len() {
+    push_all(&mut text, &bytes_of(mark));
+    push_all(&mut text, paths.get_ref(i));
+  }
+  return text;
+}
+
+fn message_about(message: Message, path: Vec<u8>) -> Diagnostic {
+  return Diagnostic::about(message, 0, 0, path);
+}
+
+impl Build {
+  fn is_on(self: &Build, option: i32) -> bool {
+    return self.command_line.is_on(option);
+  }
+
+  fn run(self: &mut Build, files: &Files, screen: &mut Screen) -> void {
+    let cleans = self.is_on(OPTION_CLEAN);
+    if !cleans && self.is_on(OPTION_VERBOSE) {
+      self.show_order(files, screen);
+    }
+    if self.graph.circles.is_empty() {
+      for i in 0..self.graph.order.len() {
+        let number = self.graph.order[i];
+        if cleans {
+          self.clean(files, screen, number);
+        } else {
+          self.build(files, screen, number);
+        }
+      }
+    } else {
+      screen.show(&self.graph.circles, &self.graph.sources);
+      self.report.add(&self.graph.circles, &self.graph.sources);
+      self.report.raise_code(HAS_CIRCLE);
+    }
+    screen.show_summary(&self.report.errors, &self.report.sources);
+    if !self.to_delete.is_empty() {
+      let list = listed_paths(&self.to_delete, "\r\n * ");
+      screen.show_status(files, &message_about(Message::A_non_dry_build_would_delete_the_following_files_Colon_0, list));
+    }
+  }
+
+  fn show_order(self: &Build, files: &Files, screen: &mut Screen) -> void {
+    let mut paths = Vec<Vec<u8>>::new();
+    for i in 0..self.graph.order.len() {
+      paths.push(relative_path(&self.graph.projects.get_ref(self.graph.order[i]).path, &screen.folder));
+    }
+    let list = listed_paths(&paths, "\r\n    * ");
+    screen.show_status(files, &message_about(Message::Projects_in_this_build_Colon_0, list));
+  }
+
+  /// Shows errors that are not from the compiler itself. After them the project counts as not built.
+  fn report_errors(self: &mut Build, screen: &mut Screen, errors: &Vec<Diagnostic>) -> void {
+    if errors.is_empty() {
+      return;
+    }
+    screen.show(errors, &self.graph.sources);
+    self.report.add(errors, &self.graph.sources);
+    self.report.raise_code(ERRORS_WITHOUT_OUTPUT);
+  }
+
+  fn report_error(self: &mut Build, screen: &mut Screen, message: Message, path: &Vec<u8>) -> void {
+    let mut errors = Vec<Diagnostic>::new();
+    errors.push(message_about(message, copy_bytes(path)));
+    self.report_errors(screen, &errors);
+  }
+
+  /// Shows what happens with a project, with the option `verbose`.
+  fn tell(self: &Build, files: &Files, screen: &mut Screen, message: Message, path: &Vec<u8>) -> void {
+    if self.is_on(OPTION_VERBOSE) {
+      let shown = relative_path(path, &screen.folder);
+      screen.show_status(files, &message_about(message, shown));
+    }
+  }
+
+  fn build(self: &mut Build, files: &Files, screen: &mut Screen, number: i32) -> void {
+    let path = copy_bytes(&self.graph.projects.get_ref(number).path);
+    let status = find_status(files, &mut self.graph, number, &self.command_line, &self.library_folder);
+    if self.is_on(OPTION_VERBOSE) {
+      match message_about_status(&status, &path, &screen.folder) {
+        Option::Some(message) => {
+          screen.show_status(files, &message);
+        },
+        Option::None => {}
+      }
+    }
+    let only_shows_errors = status.has_errors_left();
+    match self.finish_without_build(files, screen, number, status, &path) {
+      Option::Some(end) => {
+        self.graph.projects[number].status = end;
+        let mut errors = Vec<Diagnostic>::new();
+        for i in 0..self.graph.projects.get_ref(number).errors.len() {
+          errors.push(self.graph.projects.get_ref(number).errors.get_ref(i).copy());
+        }
+        self.report_errors(screen, &errors);
+      },
+      Option::None => {
+        self.tell(files, screen, Message::Building_project_0, &path);
+        let end = self.compile_project(files, screen, number, &path, only_shows_errors);
+        self.graph.projects[number].status = end;
+      }
+    }
+  }
+
+  /// Does what a project needs that does not have to be compiled, and gives its new status. Gives none for a
+  /// project that does have to.
+  fn finish_without_build(
+    self: &mut Build,
+    files: &Files,
+    screen: &mut Screen,
+    number: i32,
+    status: ProjectStatus,
+    path: &Vec<u8>
+  ) -> Option<ProjectStatus> {
+    let is_dry = self.is_on(OPTION_DRY);
+    return match status {
+      ProjectStatus::UpToDate(span) => {
+        if is_dry {
+          screen.show_status(files, &message_about(Message::Project_0_is_up_to_date, copy_bytes(path)));
+        }
+        Option<ProjectStatus>::Some(ProjectStatus::UpToDate(span))
+      },
+      ProjectStatus::NeedHasErrors(other) => {
+        self.tell_skipped(files, screen, Message::Skipping_build_of_project_0_because_its_dependency_1_has_errors, path, &other);
+        Option<ProjectStatus>::Some(ProjectStatus::NeedHasErrors(other))
+      },
+      ProjectStatus::NeedNotBuilt(other) => {
+        self.tell_skipped(files, screen, Message::Skipping_build_of_project_0_because_its_dependency_1_was_not_built, path, &other);
+        Option<ProjectStatus>::Some(ProjectStatus::NeedNotBuilt(other))
+      },
+      ProjectStatus::OnlyReferences => {
+        Option<ProjectStatus>::Some(ProjectStatus::OnlyReferences)
+      },
+      ProjectStatus::ConfigMissing => {
+        self.report_error(screen, Message::File_0_not_found, path);
+        Option<ProjectStatus>::Some(ProjectStatus::ConfigMissing)
+      },
+      ProjectStatus::SameDeclarations(span) => {
+        Option<ProjectStatus>::Some(self.renew(files, screen, number, span, path))
+      },
+      ProjectStatus::SameText(span) => {
+        Option<ProjectStatus>::Some(self.renew(files, screen, number, span, path))
+      },
+      _ => {
+        if is_dry {
+          screen.show_status(files, &message_about(Message::A_non_dry_build_would_build_project_0, copy_bytes(path)));
+          Option<ProjectStatus>::Some(ProjectStatus::Built)
+        } else {
+          Option<ProjectStatus>::None
+        }
+      }
+    };
+  }
+
+  fn tell_skipped(
+    self: &Build,
+    files: &Files,
+    screen: &mut Screen,
+    message: Message,
+    path: &Vec<u8>,
+    other: &Vec<u8>
+  ) -> void {
+    if !self.is_on(OPTION_VERBOSE) {
+      return;
+    }
+    let mut arguments = Vec<Vec<u8>>::new();
+    arguments.push(relative_path(path, &screen.folder));
+    arguments.push(relative_path(other, &screen.folder));
+    screen.show_status(files, &Diagnostic::general(message, arguments));
+  }
+
+  /// Gives new times to the output of a project that is right as it is.
+  fn renew(
+    self: &mut Build,
+    files: &Files,
+    screen: &mut Screen,
+    number: i32,
+    span: Span,
+    path: &Vec<u8>
+  ) -> ProjectStatus {
+    if self.is_on(OPTION_DRY) {
+      let message = Message::A_non_dry_build_would_update_timestamps_for_output_of_project_0;
+      screen.show_status(files, &message_about(message, copy_bytes(path)));
+      return ProjectStatus::Built;
+    }
+    self.touch(files, screen, number, &Vec<Vec<u8>>::new(), Message::Updating_output_timestamps_of_project_0);
+    return ProjectStatus::UpToDate(span);
+  }
+
+  /// Gives the time now to the output that was not written.
+  fn touch(
+    self: &mut Build,
+    files: &Files,
+    screen: &mut Screen,
+    number: i32,
+    written: &Vec<Vec<u8>>,
+    message: Message
+  ) -> void {
+    let project = self.graph.projects.get_ref(number);
+    let paths = files_to_touch(project, written);
+    if paths.is_empty() {
+      return;
+    }
+    self.tell(files, screen, message, &project.path);
+    let mut info = project.info.copy();
+    let now = time_now(files);
+    for i in 0..paths.len() {
+      let path = paths.get_ref(i);
+      if set_time(files, path, now) && path == &info.path {
+        info.time = now;
+      }
+    }
+    self.graph.projects[number].info = info;
+  }
+
+  fn compile_project(
+    self: &mut Build,
+    files: &Files,
+    screen: &mut Screen,
+    number: i32,
+    path: &Vec<u8>,
+    only_shows_errors: bool
+  ) -> ProjectStatus {
+    let mut sources = self.graph.sources.copy();
+    let mut errors = Vec<Diagnostic>::new();
+    let config = match read_config_file(files, path, &self.command_line, &mut sources, &mut errors) {
+      Option::Some(config) => {
+        config
+      },
+      Option::None => {
+        self.report_error(screen, Message::File_0_not_found, path);
+        return ProjectStatus::ConfigMissing;
+      }
+    };
+    let mut settings = config.settings;
+    settings.is_build = true;
+    let skips_wrong = settings.is_on(OPTION_NO_EMIT_ON_ERROR);
+    let info_path = build_info_path(&settings);
+    let wish = Wish {
+      settings: settings,
+      folder: copy_bytes(&config.project.source.folder),
+      files: copy_texts(&config.files),
+      written: config.files,
+      project: Option<Project>::Some(config.project),
+      referenced: self.graph.needed_projects(number)
+    };
+    let forces = self.is_on(OPTION_FORCE);
+    let outcome = compile(files, screen, wish, copy_bytes(&self.library_folder), errors, sources, forces);
+    self.report.add(&outcome.messages, &outcome.sources);
+    self.report.raise_code(outcome.code);
+    if has_text(&outcome.written, &info_path) {
+      let now = time_now(files);
+      let mut info = self.graph.projects.get_ref(number).info.copy();
+      info.path = info_path;
+      info.time = now;
+      if outcome.has_new_declaration {
+        info.declaration_time = now;
+      }
+      self.graph.projects[number].info = info;
+    }
+    let is_written = !outcome.written.is_empty() || !only_shows_errors;
+    if is_written && (!skips_wrong || outcome.messages.is_empty()) {
+      self.touch(files, screen, number, &outcome.written, Message::Updating_unchanged_output_timestamps_of_project_0);
+    }
+    return if outcome.code == ALL_WELL { ProjectStatus::Built } else { ProjectStatus::HasErrors };
+  }
+
+  /// Deletes the output of a project.
+  fn clean(self: &mut Build, files: &Files, screen: &mut Screen, number: i32) -> void {
+    if !self.graph.projects.get_ref(number).is_there {
+      let path = copy_bytes(&self.graph.projects.get_ref(number).path);
+      self.report_error(screen, Message::File_0_not_found, &path);
+      return;
+    }
+    let paths = files_to_delete(files, self.graph.projects.get_ref(number));
+    for i in 0..paths.len() {
+      let path = paths.get_ref(i);
+      if self.is_on(OPTION_DRY) {
+        self.to_delete.push(copy_bytes(path));
+      } else if !delete_file(files, path) {
+        self.report_error(screen, Message::Failed_to_delete_file_0, path);
+      }
+    }
+  }
+}
