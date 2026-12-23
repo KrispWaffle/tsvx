@@ -1,0 +1,861 @@
+// The types of expressions. `check_expression` also reports what is wrong in them.
+import std::vec;
+
+/// The type of an expression. A literal such as `"a"` has a type of its own.
+pub fn check_expression(c: &mut Checker, node: Node) -> Type {
+  return check_expression_with(c, node, MODE_NORMAL);
+}
+
+/// The same. `mode` are `MODE_..` flags.
+pub fn check_expression_with(c: &mut Checker, node: Node, mode: i32) -> Type {
+  let outer = c.current_node;
+  c.current_node = node;
+  c.instantiation_count = 0;
+  let own = type_by_kind(c, node, mode);
+  let t = instance_for_context(c, node, own, mode);
+  if is_const_enum_object(c, t) {
+    check_const_enum_use(c, node, t);
+  }
+  c.current_node = outer;
+  return t;
+}
+
+/// The type of an expression that needs to be known more than once.
+pub fn check_expression_cached(c: &mut Checker, node: Node) -> Type {
+  return check_expression_cached_with(c, node, MODE_NORMAL);
+}
+
+pub fn check_expression_cached_with(c: &mut Checker, node: Node, mode: i32) -> Type {
+  if mode != MODE_NORMAL {
+    return check_expression_with(c, node, mode);
+  }
+  let known = c.node_links.get(node).resolved;
+  if known.exists() {
+    return known;
+  }
+  let t = check_expression_outside_loops(c, node);
+  c.node_links.edit(node).set_resolved(t);
+  return t;
+}
+
+/// The type of an expression where `wanted` is expected, and in the search for type arguments `context`
+/// if that is not none.
+pub fn check_expression_in_context(
+  c: &mut Checker,
+  node: Node,
+  wanted: Type,
+  context: InferenceContext,
+  mode: i32
+) -> Type {
+  let parent = c.tree.parent(node);
+  let is_of_element = c.tree.is(node, SyntaxKind::JsxAttributes) && !c.tree.is(parent, SyntaxKind::JsxSelfClosingElement);
+  let place = if is_of_element { c.tree.parent(parent) } else { node };
+  expect_type(c, place, wanted);
+  start_inference_at(c, place, context);
+  let more = if context.exists() { MODE_CONTEXTUAL | MODE_INFERENTIAL } else { MODE_CONTEXTUAL };
+  let mut t = check_expression_with(c, node, mode | more);
+  if context.exists() {
+    forget_inference_sites(c, context);
+  }
+  if may_be(c, t, TYPE_LITERAL) {
+    let expected = contextual_instance(c, wanted, node, CONTEXT_NONE);
+    if expected.exists() && is_literal_of_context(c, t, expected) {
+      t = regular_type(c, t);
+    }
+  }
+  end_inference_at(c);
+  stop_expecting(c);
+  return t;
+}
+
+/// The type of an expression without errors for what is wrong in it.
+pub fn type_of_expression(c: &mut Checker, node: Node) -> Type {
+  let quick = quick_type_of_expression(c, node);
+  return if quick.exists() { quick } else { check_expression_for_type(c, node) };
+}
+
+/// The type of an expression, if it can be found out without checking the parts of the expression, or
+/// none.
+pub fn quick_type_of_expression(c: &mut Checker, node: Node) -> Type {
+  let inner = skip_parentheses(&c.tree, node);
+  let kind = c.tree.kind(inner);
+  if kind == SyntaxKind::AwaitExpression {
+    let t = quick_type_of_expression(c, c.tree.expression(inner));
+    return if t.exists() { awaited_type(c, t) } else { t };
+  }
+  if kind == SyntaxKind::CallExpression {
+    let called = c.tree.expression(inner);
+    let is_plain = !c.tree.is(called, SyntaxKind::SuperKeyword) && !is_import_call(&c.tree, inner) && !is_require_of_literal(&c.tree, inner);
+    if is_plain && !is_symbol_call(c, inner) {
+      if is_optional_chain(&c.tree, inner) {
+        return quick_type_of_optional_call(c, inner);
+      }
+      let function = check_non_null_expression(c, called);
+      return result_of_only_signature(c, function, false);
+    }
+  }
+  if kind == SyntaxKind::NewExpression {
+    let class = check_non_null_expression(c, c.tree.expression(inner));
+    return result_of_only_signature(c, class, true);
+  }
+  if is_type_assertion(kind) && !is_const_reference(&c.tree, c.tree.type_node(inner)) {
+    return type_from_node(c, c.tree.type_node(inner));
+  }
+  let own = c.tree.kind(node);
+  return if is_literal(own) || is_boolean_literal(own) { check_expression(c, node) } else { Type::none() };
+}
+
+/// `a as T` or `<T>a`
+pub fn is_type_assertion(kind: SyntaxKind) -> bool {
+  return kind == SyntaxKind::AsExpression || kind == SyntaxKind::TypeAssertionExpression;
+}
+
+// The result of a function with one signature that is not generic, or none.
+fn result_of_only_signature(c: &mut Checker, function: Type, is_construct: bool) -> Type {
+  let signature = single_signature(c, function, is_construct, true);
+  let is_plain = signature.exists() && !is_generic_signature(c, signature);
+  return if is_plain { return_type_of(c, signature) } else { Type::none() };
+}
+
+fn quick_type_of_optional_call(c: &mut Checker, call: Node) -> Type {
+  let called = c.tree.expression(call);
+  let function = check_expression(c, called);
+  let present = type_in_chain(c, function, called);
+  let result = result_of_only_signature(c, function, false);
+  return if result.exists() { type_after_chain(c, result, call, present != function) } else { result };
+}
+
+/// The type of `a` in `a?.b`, and of `a?.b` in `a?.b.c`, when the chain goes on after it.
+pub fn type_in_chain(c: &mut Checker, t: Type, node: Node) -> Type {
+  if is_before_question_dot(&c.tree, node) {
+    return non_nullable_type(c, t);
+  }
+  return if is_optional_chain(&c.tree, node) { remove_chain_mark(c, t) } else { t };
+}
+
+/// The type of a part of a chain, which is `undefined` too if the chain can end before it.
+pub fn type_after_chain(c: &mut Checker, t: Type, node: Node, can_end: bool) -> Type {
+  if !can_end {
+    return t;
+  }
+  return if is_outermost_optional_chain(&c.tree, node) { optional_type(c, t, false) } else { add_chain_mark(c, t) };
+}
+
+/// The type of an expression when nothing is known about what is expected of it. Functions that would
+/// take types from there are left out.
+pub fn context_free_type(c: &mut Checker, node: Node) -> Type {
+  let known = c.context_free_types.get(node);
+  if known.exists() {
+    return known;
+  }
+  let any = c.any_type;
+  expect_type(c, node, any);
+  let t = check_expression_with(c, node, MODE_SKIP_CONTEXT_SENSITIVE);
+  let edited = c.context_free_types.edit(node);
+  *edited = t;
+  stop_expecting(c);
+  return t;
+}
+
+/// Whether it is a call of `Symbol` or `Symbol.for`.
+pub fn is_symbol_call(c: &mut Checker, node: Node) -> bool {
+  if !c.tree.is(node, SyntaxKind::CallExpression) {
+    return false;
+  }
+  let mut called = c.tree.expression(node);
+  let known_name = name_of(c, "Symbol");
+  let for_name = name_of(c, "for");
+  if c.tree.is(called, SyntaxKind::PropertyAccessExpression) && c.tree.text(c.tree.name(called)) == for_name {
+    called = c.tree.expression(called);
+  }
+  if !c.tree.is(called, SyntaxKind::Identifier) || c.tree.text(called) != known_name {
+    return false;
+  }
+  let symbol = global_value(c, known_name, false);
+  return symbol.exists() && find_name(c, called, known_name, SYMBOL_VALUE) == symbol;
+}
+
+fn type_by_kind(c: &mut Checker, node: Node, mode: i32) -> Type {
+  return match c.tree.kind(node) {
+    SyntaxKind::Identifier => {
+      check_identifier(c, node, mode)
+    },
+    SyntaxKind::PrivateIdentifier => {
+      check_private_name(c, node)
+    },
+    SyntaxKind::ThisKeyword => {
+      check_this(c, node)
+    },
+    SyntaxKind::SuperKeyword => {
+      check_super(c, node)
+    },
+    SyntaxKind::TemplateExpression => {
+      check_template(c, node)
+    },
+    SyntaxKind::RegularExpressionLiteral => {
+      check_regular_expression(c, node);
+      c.global_regexp_type
+    },
+    SyntaxKind::ArrayLiteralExpression => {
+      check_array_literal(c, node, mode)
+    },
+    SyntaxKind::ObjectLiteralExpression => {
+      check_object_literal(c, node, mode)
+    },
+    SyntaxKind::PropertyAccessExpression => {
+      check_property_access(c, node, mode, false)
+    },
+    SyntaxKind::QualifiedName => {
+      check_qualified_name(c, node, mode)
+    },
+    SyntaxKind::ElementAccessExpression => {
+      check_element_access(c, node, mode)
+    },
+    SyntaxKind::CallExpression => {
+      if is_import_call(&c.tree, node) { check_import_call(c, node) } else { check_call(c, node, mode) }
+    },
+    SyntaxKind::NewExpression => {
+      check_call(c, node, mode)
+    },
+    SyntaxKind::TaggedTemplateExpression => {
+      check_tagged_template(c, node)
+    },
+    SyntaxKind::ParenthesizedExpression => {
+      check_expression_with(c, c.tree.expression(node), mode)
+    },
+    SyntaxKind::ClassExpression => {
+      check_class_expression(c, node)
+    },
+    SyntaxKind::FunctionExpression => {
+      check_function(c, node, mode)
+    },
+    SyntaxKind::ArrowFunction => {
+      check_function(c, node, mode)
+    },
+    SyntaxKind::TypeAssertionExpression => {
+      check_assertion(c, node, mode)
+    },
+    SyntaxKind::AsExpression => {
+      check_assertion(c, node, mode)
+    },
+    SyntaxKind::SatisfiesExpression => {
+      check_satisfies(c, node)
+    },
+    SyntaxKind::TypeOfExpression => {
+      check_expression(c, c.tree.expression(node));
+      c.typeof_type
+    },
+    SyntaxKind::NonNullExpression => {
+      check_non_null_assertion(c, node)
+    },
+    SyntaxKind::ExpressionWithTypeArguments => {
+      check_with_type_arguments(c, node)
+    },
+    SyntaxKind::MetaProperty => {
+      check_meta_property(c, node)
+    },
+    SyntaxKind::DeleteExpression => {
+      check_delete(c, node)
+    },
+    SyntaxKind::VoidExpression => {
+      check_later(c, node);
+      c.undefined_widening_type
+    },
+    SyntaxKind::AwaitExpression => {
+      check_await(c, node)
+    },
+    SyntaxKind::PrefixUnaryExpression => {
+      check_prefix(c, node)
+    },
+    SyntaxKind::PostfixUnaryExpression => {
+      check_postfix(c, node)
+    },
+    SyntaxKind::BinaryExpression => {
+      check_binary(c, node, mode)
+    },
+    SyntaxKind::ConditionalExpression => {
+      check_conditional(c, node, mode)
+    },
+    SyntaxKind::SpreadElement => {
+      let value = c.tree.expression(node);
+      let t = check_expression_with(c, value, mode);
+      let sent = c.undefined_type;
+      check_iterated_type(c, ITERATION_SPREAD, t, sent, value)
+    },
+    SyntaxKind::OmittedExpression => {
+      c.undefined_widening_type
+    },
+    SyntaxKind::YieldExpression => {
+      check_yield(c, node)
+    },
+    SyntaxKind::SyntheticExpression => {
+      let t = c.made_argument_types.get(node);
+      let number = c.number_type;
+      if is_spread_argument(&c.tree, node) { indexed_access_type(c, t, number) } else { t }
+    },
+    SyntaxKind::JsxExpression => {
+      check_jsx_expression(c, node, mode)
+    },
+    SyntaxKind::JsxElement => {
+      check_jsx_element(c, node, mode)
+    },
+    SyntaxKind::JsxSelfClosingElement => {
+      check_jsx_element(c, node, mode)
+    },
+    SyntaxKind::JsxFragment => {
+      check_jsx_fragment(c, node)
+    },
+    SyntaxKind::JsxAttributes => {
+      check_jsx_attributes(c, node, mode)
+    },
+    _ => {
+      check_literal(c, node)
+    }
+  };
+}
+
+fn check_literal(c: &mut Checker, node: Node) -> Type {
+  check_number_grammar(c, node);
+  let t = literal_expression_type(c, node);
+  return if t.exists() { t } else { c.error_type };
+}
+
+// Enums.
+
+// A `const enum` has no object, so only its members can be used.
+fn check_const_enum_use(c: &mut Checker, node: Node, t: Type) -> void {
+  let parent = c.tree.parent(node);
+  let kind = c.tree.kind(node);
+  let is_object = is_access(c.tree.kind(parent)) && c.tree.expression(parent) == node;
+  let is_name = kind == SyntaxKind::Identifier || kind == SyntaxKind::QualifiedName;
+  let is_in_query = c.tree.is(parent, SyntaxKind::TypeQuery) && c.tree.expr_name(parent) == node;
+  let can_use = is_object || is_name && is_assigned_to_import_or_export(&c.tree, node) || is_in_query || c.tree.is(parent, SyntaxKind::ExportSpecifier);
+  if !can_use {
+    error(c, node, Message::const_enums_can_only_be_used_in_property_or_index_access_expressions_or_the_right_hand_side_of_an_import_declaration_or_export_assignment_or_type_query);
+  }
+  let keeps_imports = c.options.verbatim_module_syntax;
+  let is_alone = c.isolated_modules || keeps_imports && can_use && !is_imported(c, first_name(&c.tree, node));
+  let declaration = c.symbols.value_declaration(c.types.symbol(t));
+  if is_alone && c.tree.has_flag(declaration, NODE_AMBIENT) && !can_be_type_only(&c.tree, node) {
+    let option = bytes_of(if keeps_imports { "verbatimModuleSyntax" } else { "isolatedModules" });
+    error1(c, node, Message::Cannot_access_ambient_const_enums_when_0_is_enabled, option);
+  }
+}
+
+fn is_imported(c: &mut Checker, name: Node) -> bool {
+  let found = resolve_name(c, name, c.tree.text(name), SYMBOL_ALIAS);
+  return found.symbol.exists();
+}
+
+/// Whether the name is all that comes after the `=` of an `import` or an `export`.
+pub fn is_assigned_to_import_or_export(tree: &Tree, name: Node) -> bool {
+  let mut whole = name;
+  while tree.is(tree.parent(whole), SyntaxKind::QualifiedName) {
+    whole = tree.parent(whole);
+  }
+  let parent = tree.parent(whole);
+  return tree.is(parent, SyntaxKind::ImportEqualsDeclaration) && tree.module_reference(parent) == whole || tree.is(parent, SyntaxKind::ExportAssignment) && tree.expression(parent) == whole;
+}
+
+// Null.
+
+/// The type of an expression of which something is used, which is an error if it can be `undefined` or
+/// `null`.
+pub fn check_non_null_expression(c: &mut Checker, node: Node) -> Type {
+  let t = check_expression(c, node);
+  return check_non_null_type(c, t, node);
+}
+
+/// The type without `undefined` and `null`. It is an error if it has them.
+pub fn check_non_null_type(c: &mut Checker, t: Type, node: Node) -> Type {
+  return check_non_null_with(c, t, node, NullReport::Object);
+}
+
+/// What the message is about when something can be `undefined` or `null`.
+pub enum NullReport {
+  Object,
+  Function,
+}
+
+impl Copy for NullReport {}
+
+pub fn check_non_null_with(c: &mut Checker, t: Type, node: Node, report: NullReport) -> Type {
+  if c.strict_null_checks && c.types.is(t, TYPE_UNKNOWN) {
+    let text = short_name_of(c, node);
+    if text.is_empty() {
+      error(c, node, Message::Object_is_of_type_unknown);
+    } else {
+      error1(c, node, Message::X_0_is_of_type_unknown, text);
+    }
+    return c.error_type;
+  }
+  let facts = facts_of_type(c, t, FACTS_IS_UNDEFINED_OR_NULL);
+  if facts & FACTS_IS_UNDEFINED_OR_NULL == 0 {
+    return t;
+  }
+  match report {
+    NullReport::Object => {
+      report_nullable_object(c, node, facts);
+    },
+    NullReport::Function => {
+      report_nullable_function(c, node, facts);
+    }
+  }
+  let present = non_nullable_type(c, t);
+  return if c.types.is(present, TYPE_NULLABLE | TYPE_NEVER) { c.error_type } else { present };
+}
+
+/// The same for a value that must not be `void` either.
+pub fn check_non_null_non_void_type(c: &mut Checker, t: Type, node: Node) -> Type {
+  let present = check_non_null_type(c, t, node);
+  if c.types.is(present, TYPE_VOID) {
+    let text = short_name_of(c, node);
+    if text.is_empty() {
+      error(c, node, Message::Object_is_possibly_undefined);
+    } else if c.tree.is(node, SyntaxKind::Identifier) && is_text(&text, "undefined") {
+      error1(c, node, Message::The_value_0_cannot_be_used_here, text);
+    } else {
+      error1(c, node, Message::X_0_is_possibly_undefined, text);
+    }
+  }
+  return present;
+}
+
+// `a.b.c` if the expression is such a name and not too long for a message, and otherwise nothing.
+fn short_name_of(c: &Checker, node: Node) -> Vec<u8> {
+  if is_entity_name(&c.tree, node) {
+    let text = dotted_text(c, node);
+    if text.len() < 100 {
+      return text;
+    }
+  }
+  return Vec<u8>::new();
+}
+
+fn report_nullable_object(c: &mut Checker, node: Node, facts: i32) -> void {
+  if c.tree.is(node, SyntaxKind::NullKeyword) {
+    error1(c, node, Message::The_value_0_cannot_be_used_here, bytes_of("null"));
+    return;
+  }
+  let can_be_undefined = facts & FACTS_IS_UNDEFINED != 0;
+  let can_be_null = facts & FACTS_IS_NULL != 0;
+  let text = short_name_of(c, node);
+  if text.is_empty() {
+    let message = if can_be_undefined && can_be_null {
+      Message::Object_is_possibly_null_or_undefined
+    } else if can_be_undefined {
+      Message::Object_is_possibly_undefined
+    } else {
+      Message::Object_is_possibly_null
+    };
+    error(c, node, message);
+    return;
+  }
+  if c.tree.is(node, SyntaxKind::Identifier) && is_text(&text, "undefined") {
+    error1(c, node, Message::The_value_0_cannot_be_used_here, text);
+    return;
+  }
+  let message = if can_be_undefined && can_be_null {
+    Message::X_0_is_possibly_null_or_undefined
+  } else if can_be_undefined {
+    Message::X_0_is_possibly_undefined
+  } else {
+    Message::X_0_is_possibly_null
+  };
+  error1(c, node, message, text);
+}
+
+fn report_nullable_function(c: &mut Checker, node: Node, facts: i32) -> void {
+  let can_be_undefined = facts & FACTS_IS_UNDEFINED != 0;
+  let can_be_null = facts & FACTS_IS_NULL != 0;
+  let message = if can_be_undefined && can_be_null {
+    Message::Cannot_invoke_an_object_which_is_possibly_null_or_undefined
+  } else if can_be_undefined {
+    Message::Cannot_invoke_an_object_which_is_possibly_undefined
+  } else {
+    Message::Cannot_invoke_an_object_which_is_possibly_null
+  };
+  error(c, node, message);
+}
+
+// `a!`
+fn check_non_null_assertion(c: &mut Checker, node: Node) -> Type {
+  let value = c.tree.expression(node);
+  let t = check_expression(c, value);
+  if !c.tree.has_flag(node, NODE_OPTIONAL_CHAIN) {
+    return non_nullable_type(c, t);
+  }
+  let present = type_in_chain(c, t, value);
+  let result = non_nullable_type(c, present);
+  return type_after_chain(c, result, node, present != t);
+}
+
+// Types in expressions.
+
+fn check_assertion(c: &mut Checker, node: Node, mode: i32) -> Type {
+  check_assertion_grammar(c, node);
+  let written = c.tree.type_node(node);
+  let value = c.tree.expression(node);
+  let t = check_expression_with(c, value, mode);
+  check_element(c, written);
+  if is_const_reference(&c.tree, written) {
+    if !can_be_const(c, value) {
+      error(c, value, Message::A_const_assertion_can_only_be_applied_to_references_to_enum_members_or_string_number_boolean_array_or_object_literals);
+    }
+    return regular_type(c, t);
+  }
+  let edited = c.assertion_types.edit(node);
+  *edited = t;
+  check_later(c, node);
+  return type_from_node(c, written);
+}
+
+/// Checks whether the value of `a as T` can be a `T`, after the type of the assertion is known.
+pub fn check_asserted_value(c: &mut Checker, node: Node) -> void {
+  let written = c.tree.type_node(node);
+  let known = c.assertion_types.get(node);
+  let base = base_type_of_literal(c, known);
+  let own = regular_object_type(c, base);
+  let target = type_from_node(c, written);
+  if is_error_type(c, target) {
+    return;
+  }
+  let widened = widened_type(c, own);
+  if is_type_comparable_to(c, target, widened) {
+    return;
+  }
+  let place = if c.tree.has_flag(written, NODE_REPARSED) { written } else { node };
+  let message = Message::Conversion_of_type_0_to_type_1_may_be_a_mistake_because_neither_type_sufficiently_overlaps_with_the_other_If_this_was_intentional_convert_the_expression_to_unknown_first;
+  check_related_with(c, own, target, Relation::Comparable, place, Option<Message>::Some(message));
+}
+
+/// Whether `as const` can come after the expression.
+fn can_be_const(c: &mut Checker, node: Node) -> bool {
+  let kind = c.tree.kind(node);
+  if is_string_or_number(kind) || is_boolean_literal(kind) || kind == SyntaxKind::NoSubstitutionTemplateLiteral || kind == SyntaxKind::BigIntLiteral || kind == SyntaxKind::ArrayLiteralExpression || kind == SyntaxKind::ObjectLiteralExpression || kind == SyntaxKind::TemplateExpression {
+    return true;
+  }
+  if kind == SyntaxKind::ParenthesizedExpression {
+    return can_be_const(c, c.tree.expression(node));
+  }
+  if kind == SyntaxKind::PrefixUnaryExpression {
+    let operator = c.tree.token(node);
+    let operand = c.tree.kind(c.tree.operand(node));
+    return operand == SyntaxKind::NumericLiteral && (operator == SyntaxKind::MinusToken || operator == SyntaxKind::PlusToken) || operand == SyntaxKind::BigIntLiteral && operator == SyntaxKind::MinusToken;
+  }
+  if is_access(kind) {
+    let object = skip_parentheses(&c.tree, c.tree.expression(node));
+    if is_entity_name(&c.tree, object) {
+      let symbol = look_up_entity(c, object, SYMBOL_VALUE, false, Node::none());
+      return symbol.exists() && c.symbols.has_flag(symbol, SYMBOL_ENUM);
+    }
+  }
+  return false;
+}
+
+/// Whether an expression is in `as const`, or in an argument for a `const` type parameter.
+pub fn is_const_context(c: &mut Checker, node: Node) -> bool {
+  let parent = c.tree.parent(node);
+  let kind = c.tree.kind(parent);
+  if is_type_assertion(kind) && is_const_reference(&c.tree, c.tree.type_node(parent)) || is_import_with(c, node) {
+    return true;
+  }
+  if can_be_const(c, node) {
+    let wanted = contextual_type(c, node, CONTEXT_NONE);
+    if wanted.exists() && is_const_variable(c, wanted, 0) {
+      return true;
+    }
+  }
+  if kind == SyntaxKind::ParenthesizedExpression || kind == SyntaxKind::ArrayLiteralExpression || kind == SyntaxKind::SpreadElement {
+    return is_const_context(c, parent);
+  }
+  let is_in_part = kind == SyntaxKind::PropertyAssignment || kind == SyntaxKind::ShorthandPropertyAssignment || kind == SyntaxKind::TemplateSpan;
+  return is_in_part && is_const_context(c, c.tree.parent(parent));
+}
+
+// Whether it is the object after `with` in `import("a", { with: { type: "json" } })`.
+fn is_import_with(c: &Checker, node: Node) -> bool {
+  let tree = &c.tree;
+  let property = tree.parent(node);
+  if !tree.is(node, SyntaxKind::ObjectLiteralExpression) || !tree.is(property, SyntaxKind::PropertyAssignment) || tree.initializer(property) != node {
+    return false;
+  }
+  let name = tree.name(property);
+  let kind = tree.kind(name);
+  let options = tree.parent(property);
+  let is_with = (kind == SyntaxKind::Identifier || is_string_literal(kind)) && is_text(&c.names.bytes(tree.text(name)), "with");
+  if !is_with || !tree.is(options, SyntaxKind::ObjectLiteralExpression) {
+    return false;
+  }
+  let mut call = options;
+  while call.exists() && !is_import_call(tree, call) {
+    call = tree.parent(call);
+  }
+  return call.exists() && tree.count(tree.arguments(call)) > 1 && skip_parentheses(tree, tree.item(tree.arguments(call), 1)) == options;
+}
+
+fn check_satisfies(c: &mut Checker, node: Node) -> Type {
+  let written = c.tree.type_node(node);
+  check_element(c, written);
+  let value = c.tree.expression(node);
+  let t = check_expression(c, value);
+  let wanted = type_from_node(c, written);
+  if is_error_type(c, wanted) {
+    return wanted;
+  }
+  let message = Option<Message>::Some(Message::Type_0_does_not_satisfy_the_expected_type_1);
+  check_value_assignable(c, t, wanted, node, value, message);
+  return t;
+}
+
+/// `f<number>` without a call, and `typeof f<number>`.
+pub fn check_with_type_arguments(c: &mut Checker, node: Node) -> Type {
+  check_type_arguments_grammar(c, node);
+  check_elements(c, c.tree.type_arguments(node));
+  let mut value = Node::none();
+  if c.tree.is(node, SyntaxKind::ExpressionWithTypeArguments) {
+    let mut around = c.tree.parent(node);
+    while c.tree.is(around, SyntaxKind::ParenthesizedExpression) {
+      around = c.tree.parent(around);
+    }
+    if binary_operator(&c.tree, around) == SyntaxKind::InstanceOfKeyword && is_inside(&c.tree, node, c.tree.right(around)) {
+      error(c, node, Message::The_right_hand_side_of_an_instanceof_expression_must_not_be_an_instantiation_expression);
+    }
+    value = c.tree.expression(node);
+  } else {
+    value = c.tree.expr_name(node);
+  }
+  let is_this = c.tree.is(value, SyntaxKind::Identifier) && c.tree.text(value).is(NAME_THIS);
+  let t = if is_this { check_this(c, value) } else { check_expression(c, value) };
+  return type_with_arguments(c, t, node);
+}
+
+// Others.
+
+fn check_meta_property(c: &mut Checker, node: Node) -> Type {
+  check_meta_property_grammar(c, node);
+  if c.tree.token(node) == SyntaxKind::NewKeyword {
+    return check_new_target(c, node);
+  }
+  if !c.tree.text(c.tree.name(node)).is(NAME_META) {
+    return c.error_type;
+  }
+  let is_node = c.module_kind >= MODULE_NODE16 && c.module_kind <= MODULE_NODENEXT;
+  if is_node && !is_es_module_file(c, file_of(c, node)) {
+    error(c, node, Message::The_import_meta_meta_property_is_not_allowed_in_files_which_will_build_into_CommonJS_output);
+  } else if c.module_kind < MODULE_ES2020 && c.module_kind != MODULE_SYSTEM {
+    error(c, node, Message::The_import_meta_meta_property_is_only_allowed_when_the_module_option_is_es2020_es2022_esnext_system_node16_node18_node20_or_nodenext);
+  }
+  let name = name_of(c, "ImportMeta");
+  return global_type(c, name, 0, true);
+}
+
+// `new.target`
+fn check_new_target(c: &mut Checker, node: Node) -> Type {
+  let function = this_container(&c.tree, node, false, false);
+  let kind = c.tree.kind(function);
+  if kind == SyntaxKind::Constructor {
+    let class = symbol_of(c, c.tree.parent(function));
+    return type_of_symbol(c, class);
+  }
+  if kind == SyntaxKind::FunctionDeclaration || kind == SyntaxKind::FunctionExpression {
+    let symbol = symbol_of(c, function);
+    return type_of_symbol(c, symbol);
+  }
+  error1(c, node, Message::Meta_property_0_is_only_allowed_in_the_body_of_a_function_declaration_function_expression_or_constructor, bytes_of("new.target"));
+  return c.error_type;
+}
+
+fn check_delete(c: &mut Checker, node: Node) -> Type {
+  let value = c.tree.expression(node);
+  check_expression(c, value);
+  let access = skip_parentheses(&c.tree, value);
+  let result = c.boolean_type;
+  if !is_access(c.tree.kind(access)) {
+    error(c, access, Message::The_operand_of_a_delete_operator_must_be_a_property_reference);
+    return result;
+  }
+  if c.tree.is(access, SyntaxKind::PropertyAccessExpression) && c.tree.is(c.tree.name(access), SyntaxKind::PrivateIdentifier) {
+    error(c, access, Message::The_operand_of_a_delete_operator_cannot_be_a_private_identifier);
+  }
+  let symbol = exported_value(c, c.node_links.get(access).symbol);
+  if !symbol.exists() {
+    return result;
+  }
+  if is_readonly_symbol(c, symbol) {
+    error(c, access, Message::The_operand_of_a_delete_operator_cannot_be_a_read_only_property);
+    return result;
+  }
+  let t = type_of_symbol(c, symbol);
+  if c.strict_null_checks && !c.types.is(t, TYPE_ANY_OR_UNKNOWN | TYPE_NEVER) {
+    let can_be_missing = if c.exact_optional_property_types {
+      c.symbols.has_flag(symbol, SYMBOL_OPTIONAL)
+    } else {
+      has_facts(c, t, FACTS_IS_UNDEFINED)
+    };
+    if !can_be_missing {
+      error(c, access, Message::The_operand_of_a_delete_operator_must_be_optional);
+    }
+  }
+  return result;
+}
+
+fn check_await(c: &mut Checker, node: Node) -> Type {
+  check_await_grammar(c, node);
+  let t = check_expression(c, c.tree.expression(node));
+  return check_awaited_type(c, t, true, AwaitPlace::at(node, Message::Type_of_await_operand_must_either_be_a_valid_promise_or_must_not_contain_a_callable_then_member));
+}
+
+fn check_yield(c: &mut Checker, node: Node) -> Type {
+  check_yield_grammar(c, node);
+  let value = c.tree.expression(node);
+  let own = if value.exists() { check_expression(c, value) } else { c.undefined_widening_type };
+  let any = c.any_type;
+  let function = function_around(&c.tree, node);
+  if !function.exists() || !is_generator(&c.tree, function) {
+    return any;
+  }
+  let is_async = has_async_word(&c.tree, function);
+  let is_all = c.tree.asterisk_token(node).exists();
+  let mut wanted = written_return_type(c, function);
+  let mut types = IterationTypes::none();
+  if wanted.exists() {
+    if c.types.is(wanted, TYPE_UNION) {
+      wanted = filter_type(c, wanted, |k: &mut Checker, part: Type| is_type_of_generator(k, part, is_async, Node::none()));
+    }
+    types = iteration_types_of_generator(c, wanted, is_async);
+  }
+  let sent = if types.sent.exists() { types.sent } else { any };
+  let given = type_of_yielded(c, node, own, sent, is_async);
+  let place = if value.exists() { value } else { node };
+  if wanted.exists() && given.exists() {
+    let limit = if types.given.exists() { types.given } else { any };
+    check_value_assignable(c, given, limit, place, value, Option<Message>::None);
+  }
+  if is_all {
+    let how = if is_async { ITERATION_ASYNC_YIELD } else { ITERATION_YIELD };
+    let result = iteration_types_of(c, own, how, value).result;
+    return if result.exists() { result } else { any };
+  }
+  if wanted.exists() {
+    return sent;
+  }
+  let expected = contextual_sent_type(c, function);
+  if expected.exists() {
+    return expected;
+  }
+  if c.no_implicit_any && !is_unused_value(&c.tree, node) {
+    let context = contextual_type(c, node, CONTEXT_NONE);
+    if !context.exists() || c.types.is(context, TYPE_ANY) {
+      error(c, node, Message::X_yield_expression_implicitly_results_in_an_any_type_because_its_containing_generator_lacks_a_return_type_annotation);
+    }
+  }
+  return any;
+}
+
+/// The type of the values that `yield` or `yield*` gives to the user of a generator, or none.
+pub fn type_of_yielded(c: &mut Checker, node: Node, t: Type, sent: Type, is_async: bool) -> Type {
+  let value = c.tree.expression(node);
+  let place = if value.exists() { value } else { node };
+  let is_all = c.tree.asterisk_token(node).exists();
+  let mut given = t;
+  if is_all {
+    let how = if is_async { ITERATION_ASYNC_YIELD } else { ITERATION_YIELD };
+    given = check_iterated_type(c, how, t, sent, place);
+  }
+  if !is_async {
+    return given;
+  }
+  let message = if is_all {
+    Message::Type_of_iterated_elements_of_a_yield_Asterisk_operand_must_either_be_a_valid_promise_or_must_not_contain_a_callable_then_member
+  } else {
+    Message::Type_of_yield_operand_in_an_async_generator_must_either_be_a_valid_promise_or_must_not_contain_a_callable_then_member
+  };
+  return awaited_type_at(c, given, AwaitPlace::at(place, message));
+}
+
+// Whether nothing uses the value of the expression.
+fn is_unused_value(tree: &Tree, node: Node) -> bool {
+  let mut value = node;
+  loop {
+    let parent = tree.parent(value);
+    let kind = tree.kind(parent);
+    if kind == SyntaxKind::ExpressionStatement || kind == SyntaxKind::VoidExpression {
+      return true;
+    }
+    if kind == SyntaxKind::ForStatement {
+      return tree.initializer(parent) == value || tree.incrementor(parent) == value;
+    }
+    if binary_operator(tree, parent) == SyntaxKind::CommaToken {
+      if tree.left(parent) == value {
+        return true;
+      }
+    } else if kind != SyntaxKind::ParenthesizedExpression {
+      return false;
+    }
+    value = parent;
+  }
+}
+
+// `a ${b} c`
+fn check_template(c: &mut Checker, node: Node) -> Type {
+  let mut texts = Vec<Name>::new();
+  let mut types = Vec<Type>::new();
+  texts.push(c.tree.text(c.tree.head(node)));
+  for span in c.tree.nodes_of(c.tree.template_spans(node)) {
+    let value = c.tree.expression(span);
+    let t = check_expression(c, value);
+    if may_be_with_constraint(c, t, TYPE_ES_SYMBOL_LIKE) {
+      error(c, value, Message::Implicit_conversion_of_a_symbol_to_a_string_will_fail_at_runtime_Consider_wrapping_this_expression_in_String);
+    }
+    texts.push(c.tree.text(c.tree.literal(span)));
+    let limit = c.template_constraint_type;
+    types.push(if is_type_assignable_to(c, t, limit) { t } else { c.string_type });
+  }
+  if !c.tree.is(c.tree.parent(node), SyntaxKind::TaggedTemplateExpression) {
+    match evaluate(c, node, node).value {
+      ConstantValue::Text(text) => {
+        let t = string_literal_type(c, text);
+        return fresh_type(c, t);
+      },
+      _ => {}
+    }
+  }
+  if is_const_context(c, node) || is_index(&c.tree, node) || is_template_expected(c, node) {
+    return template_type(c, &texts, &types);
+  }
+  return c.string_type;
+}
+
+// Whether it is `b` in `a[b]`.
+fn is_index(tree: &Tree, node: Node) -> bool {
+  let mut value = node;
+  while tree.is(tree.parent(value), SyntaxKind::ParenthesizedExpression) {
+    value = tree.parent(value);
+  }
+  let parent = tree.parent(value);
+  return tree.is(parent, SyntaxKind::ElementAccessExpression) && tree.argument_expression(parent) == value;
+}
+
+fn is_template_expected(c: &mut Checker, node: Node) -> bool {
+  let wanted = contextual_type(c, node, CONTEXT_NONE);
+  return wanted.exists() && some_type(c, wanted, |k: &mut Checker, part: Type| {
+    if k.types.is(part, TYPE_STRING_LITERAL | TYPE_TEMPLATE_LITERAL) {
+      return true;
+    }
+    if !k.types.is(part, TYPE_INSTANTIABLE_NON_PRIMITIVE) {
+      return false;
+    }
+    let constraint = base_constraint_of(k, part);
+    return constraint.exists() && may_be(k, constraint, TYPE_STRING_LIKE);
+  });
+}
+
+/// Whether the type or what is known about it has one of the kinds.
+pub fn may_be_with_constraint(c: &mut Checker, t: Type, flags: i32) -> bool {
+  if may_be(c, t, flags) {
+    return true;
+  }
+  let constraint = base_constraint_or_type(c, t);
+  return may_be(c, constraint, flags);
+}

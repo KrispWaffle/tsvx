@@ -1,0 +1,463 @@
+// `a.b`, `a?.b`, `a[b]`, `a.#b`, and `a.b` in `typeof a.b`.
+import std::vec;
+
+/// The type of `a.b`. `is_target` is for the left side of an assignment.
+pub fn check_property_access(c: &mut Checker, node: Node, mode: i32, is_target: bool) -> Type {
+  let object = c.tree.expression(node);
+  let name = c.tree.name(node);
+  if !is_optional_chain(&c.tree, node) {
+    let t = check_non_null_expression(c, object);
+    return type_of_member(c, Member { node: node, object: object, name: name, mode: mode, is_target: is_target }, t);
+  }
+  let whole = check_expression(c, object);
+  let present = type_in_chain(c, whole, object);
+  let t = check_non_null_type(c, present, object);
+  let found = type_of_member(c, Member { node: node, object: object, name: name, mode: mode, is_target: false }, t);
+  return type_after_chain(c, found, node, present != whole);
+}
+
+/// The type of `a.b` in `typeof a.b`.
+pub fn check_qualified_name(c: &mut Checker, node: Node, mode: i32) -> Type {
+  let object = c.tree.left(node);
+  let is_this = c.tree.is(object, SyntaxKind::Identifier) && c.tree.text(object).is(NAME_FOR_THIS) && is_in_type_query(&c.tree, node);
+  let t = if is_this {
+    let this = check_this(c, object);
+    check_non_null_type(c, this, object)
+  } else {
+    check_non_null_expression(c, object)
+  };
+  return type_of_member(c, Member { node: node, object: object, name: c.tree.right(node), mode: mode, is_target: false }, t);
+}
+
+// `object.name`
+struct Member {
+  node: Node,
+  object: Node,
+  name: Node,
+  mode: i32,
+  is_target: bool,
+}
+
+impl Copy for Member {}
+
+// `t` is the type of the object.
+fn type_of_member(c: &mut Checker, member: Member, t: Type) -> Type {
+  let node = member.node;
+  let is_target = is_assignment_target(&c.tree, node);
+  let widened = if is_target || is_called(&c.tree, node) { widened_type(c, t) } else { t };
+  let apparent = apparent_type(c, widened);
+  let is_open = c.types.is(apparent, TYPE_ANY) || apparent == c.silent_never_type;
+  let mut property = Symbol::none();
+  if c.tree.is(member.name, SyntaxKind::PrivateIdentifier) {
+    let written = find_private_member(c, c.tree.text(member.name), member.name);
+    if is_target && c.tree.is(c.symbols.value_declaration(written), SyntaxKind::MethodDeclaration) {
+      grammar_error1(c, member.name, Message::Cannot_assign_to_private_method_0_Private_methods_are_not_writable);
+    }
+    if is_open {
+      if written.exists() {
+        return if is_error_type(c, apparent) { c.error_type } else { apparent };
+      }
+      if !class_around_without_decorators(&c.tree, member.name).exists() {
+        grammar_error(c, member.name, Message::Private_identifiers_are_not_allowed_outside_class_bodies);
+        return c.any_type;
+      }
+    }
+    if written.exists() {
+      property = property_of_type(c, t, c.symbols.name(written));
+    }
+    if !property.exists() {
+      if report_hidden_private(c, t, member.name, written) {
+        return c.error_type;
+      }
+      let class = class_around_without_decorators(&c.tree, member.name);
+      if class.exists() && is_plain_javascript(c, class) {
+        grammar_error1(c, member.name, Message::Private_field_0_must_be_declared_in_an_enclosing_class);
+      }
+    } else if c.symbols.has_flag(property, SYMBOL_SET_ACCESSOR) && !c.symbols.has_flag(property, SYMBOL_GET_ACCESSOR) && !is_definite_assignment_target(&c.tree, node) {
+      error(c, node, Message::Private_accessor_was_defined_without_a_getter);
+    }
+  } else {
+    if is_open {
+      return if is_error_type(c, apparent) { c.error_type } else { apparent };
+    }
+    let skips_object = is_const_enum_object(c, apparent);
+    let takes_types = c.tree.is(node, SyntaxKind::QualifiedName);
+    property = property_of_type_with(c, apparent, c.tree.text(member.name), skips_object, takes_types);
+  }
+  let found = if property.exists() {
+    type_of_known_member(c, member, apparent, property)
+  } else {
+    type_of_unknown_member(c, member, t, apparent)
+  };
+  let is_done = !found.exists();
+  if is_done {
+    return if member_is_any(c, member, t, property) { c.any_type } else { c.error_type };
+  }
+  return flow_type_of_access(c, node, property, found, member.name, member.mode);
+}
+
+/// Whether it is `a.b` in `a.b()` or `new a.b()`.
+pub fn is_called(tree: &Tree, node: Node) -> bool {
+  let mut at = node;
+  while tree.is(tree.parent(at), SyntaxKind::ParenthesizedExpression) {
+    at = tree.parent(at);
+  }
+  let parent = tree.parent(at);
+  let is_call = tree.is(parent, SyntaxKind::CallExpression) || tree.is(parent, SyntaxKind::NewExpression);
+  return is_call && tree.expression(parent) == at;
+}
+
+// The type of a property that exists, or none after an error.
+fn type_of_known_member(c: &mut Checker, member: Member, apparent: Type, property: Symbol) -> Type {
+  let node = member.node;
+  check_not_used_before(c, property, node, member.name);
+  let owner = c.node_links.get(member.object).symbol;
+  let is_self = is_own_access(c, member.object, owner);
+  mark_property_as_used(c, property, node, is_self);
+  c.node_links.edit(node).set_symbol(property);
+  let is_super = c.tree.is(member.object, SyntaxKind::SuperKeyword);
+  let is_writing = is_written(&c.tree, node);
+  check_member_can_be_used(c, node, is_super, is_writing, apparent, property);
+  if is_assignment_to_readonly(c, node, property) {
+    error1(c, member.name, Message::Cannot_assign_to_0_because_it_is_a_read_only_property, text_of(c, c.tree.text(member.name)));
+    return Type::none();
+  }
+  if is_own_access_in_constructor(c, node, property) {
+    return c.auto_type;
+  }
+  if member.is_target || is_only_written(&c.tree, node) {
+    return write_type_of_symbol(c, property);
+  }
+  return type_of_symbol(c, property);
+}
+
+// The type of a member that only an index signature allows, or none after an error.
+fn type_of_unknown_member(c: &mut Checker, member: Member, t: Type, apparent: Type) -> Type {
+  let node = member.node;
+  let is_private = c.tree.is(member.name, SyntaxKind::PrivateIdentifier);
+  let is_target = is_assignment_target(&c.tree, node);
+  let mut info = IndexInfo::none();
+  if !is_private && (!is_target || !is_generic_object_type(c, t) || is_this_type(c, t)) {
+    info = info_for_name(c, apparent, c.tree.text(member.name));
+  }
+  if !info.exists() {
+    let is_unchecked = is_hint_for_javascript(c, node, c.types.symbol(t), true);
+    if member_can_be_anything(c, t, is_unchecked) {
+      return Type::none();
+    }
+    if c.types.symbol(t) == c.global_this_symbol {
+      report_missing_global(c, member.name, t);
+      return Type::none();
+    }
+    let is_missing = text_of(c, c.tree.text(member.name)).is_empty();
+    if !is_missing && !report_extended_interface(c, node) {
+      report_missing_property(c, member.name, if is_this_type(c, t) { apparent } else { t }, is_unchecked);
+    }
+    return Type::none();
+  }
+  let record = c.types.info(info);
+  if record.is_readonly && (is_target || is_delete_target(&c.tree, node)) {
+    error1(c, node, Message::Index_signature_in_type_0_only_permits_reading, type_text(c, apparent));
+  }
+  if c.program.settings.is_on(OPTION_NO_PROPERTY_ACCESS_FROM_INDEX_SIGNATURE) && c.tree.is(node, SyntaxKind::PropertyAccessExpression) {
+    error1(c, member.name, Message::Property_0_comes_from_an_index_signature_so_it_must_be_accessed_with_0, text_of(c, c.tree.text(member.name)));
+  }
+  if c.no_unchecked_indexed_access && !is_definite_assignment_target(&c.tree, node) {
+    let missing = c.missing_type;
+    return union_type(c, &both_types(record.value, missing));
+  }
+  return record.value;
+}
+
+// Objects in JavaScript files that nobody checks can get members at any time.
+fn member_can_be_anything(c: &mut Checker, t: Type, is_unchecked: bool) -> bool {
+  return !is_unchecked && is_javascript_literal(c, t);
+}
+
+// Whether a member without a property still has the type `any`, and not the one for errors.
+fn member_is_any(c: &mut Checker, member: Member, t: Type, property: Symbol) -> bool {
+  if property.exists() {
+    return false;
+  }
+  let is_unchecked = is_hint_for_javascript(c, member.node, c.types.symbol(t), true);
+  return member_can_be_anything(c, t, is_unchecked) || c.types.symbol(t) == c.global_this_symbol;
+}
+
+fn report_missing_global(c: &mut Checker, name: Node, t: Type) -> void {
+  let found = c.symbols.find(c.symbols.exports(c.global_this_symbol), c.tree.text(name));
+  if c.symbols.has_flag(found, SYMBOL_BLOCK_SCOPED) {
+    let text = type_text(c, t);
+    error2(c, name, Message::Property_0_does_not_exist_on_type_1, text_of(c, c.tree.text(name)), text);
+  } else if c.no_implicit_any {
+    error1(c, name, Message::Element_implicitly_has_an_any_type_because_type_0_has_no_index_signature, type_text(c, t));
+  }
+}
+
+// Reports `a.#b` when `#b` belongs to a class that is not around the code, or is another `#b`.
+fn report_hidden_private(c: &mut Checker, t: Type, name: Node, written: Symbol) -> bool {
+  let properties = properties_of_type(c, t);
+  let mut hidden = Node::none();
+  for i in 0..c.symbol_lists.count(properties) {
+    let declaration = c.symbols.value_declaration(c.symbol_lists.at(properties, i));
+    let own = c.tree.name(declaration);
+    if !hidden.exists() && c.tree.is(own, SyntaxKind::PrivateIdentifier) && c.tree.text(own) == c.tree.text(name) {
+      hidden = declaration;
+    }
+  }
+  if !hidden.exists() {
+    return false;
+  }
+  let text = text_of_node(c, name);
+  let class = class_around(&c.tree, hidden);
+  let near = c.symbols.value_declaration(written);
+  if near.exists() && is_inside(&c.tree, class_around(&c.tree, near), class) {
+    let holder = type_text(c, t);
+    let number = error2(c, name, Message::The_property_0_cannot_be_accessed_on_type_1_within_this_class_because_it_is_shadowed_by_another_private_identifier_with_the_same_spelling, copy_bytes(&text), holder);
+    relate1(c, number, near, Message::The_shadowing_declaration_of_0_is_defined_here, copy_bytes(&text));
+    relate1(c, number, hidden, Message::The_declaration_of_0_that_you_probably_intended_to_use_is_defined_here, text);
+    return true;
+  }
+  let owner = symbol_text(c, c.nodes.symbol(class));
+  error2(c, name, Message::Property_0_is_not_accessible_outside_class_1_because_it_has_a_private_identifier, text, owner);
+  return true;
+}
+
+fn check_not_used_before(c: &mut Checker, property: Symbol, node: Node, name: Node) -> void {
+  let declaration = c.symbols.value_declaration(property);
+  if !declaration.exists() || c.files.get_ref(file_of(c, node)).is_declaration {
+    return;
+  }
+  let kind = c.tree.kind(declaration);
+  let mut number = ErrorNumber::none();
+  if is_in_field_or_static_block(&c.tree, node, false) && !is_optional_field(&c.tree, declaration) && !(is_access(c.tree.kind(node)) && is_access(c.tree.kind(c.tree.expression(node)))) && !is_declared_before(c, declaration, name) && !(kind == SyntaxKind::MethodDeclaration && all_modifiers_of(&c.tree, declaration) & MODIFIER_STATIC != 0) && (c.options.defines_class_fields() || !is_in_base_class(c, property)) {
+    number = error1(c, name, Message::Property_0_is_used_before_its_initialization, text_of(c, c.tree.text(name)));
+  } else if kind == SyntaxKind::ClassDeclaration && !c.tree.is(c.tree.parent(node), SyntaxKind::TypeReference) && !c.tree.has_flag(declaration, NODE_AMBIENT) && !is_declared_before(c, declaration, name) {
+    number = error1(c, name, Message::Class_0_used_before_its_declaration, text_of(c, c.tree.text(name)));
+  }
+  if number.exists() {
+    relate1(c, number, declaration, Message::X_0_is_declared_here, text_of(c, c.tree.text(name)));
+  }
+}
+
+fn is_declared_before(c: &Checker, declaration: Node, usage: Node) -> bool {
+  return is_declared_before_use(&c.tree, &c.options, declaration, usage);
+}
+
+fn is_optional_field(tree: &Tree, node: Node) -> bool {
+  return tree.is(node, SyntaxKind::PropertyDeclaration) && !has_modifier(tree, node, MODIFIER_ACCESSOR) && tree.is(tree.postfix_token(node), SyntaxKind::QuestionToken);
+}
+
+fn is_in_base_class(c: &mut Checker, property: Symbol) -> bool {
+  let parent = c.symbols.parent(property);
+  if !c.symbols.has_flag(parent, SYMBOL_CLASS) {
+    return false;
+  }
+  let t = declared_type_of_symbol(c, parent);
+  let bases = base_types_of(c, t);
+  if c.lists.is_empty(bases) {
+    return false;
+  }
+  let inherited = property_of_type(c, c.lists.at(bases, 0), c.symbols.name(property));
+  return c.symbols.value_declaration(inherited).exists();
+}
+
+/// The type that a member has at this place, after what the code before it says about it.
+pub fn flow_type_of_access(c: &mut Checker, node: Node, property: Symbol, declared: Type, place: Node, mode: i32) -> Type {
+  let is_target = is_assignment_target(&c.tree, node);
+  if is_target && is_definite_assignment_target(&c.tree, node) {
+    let is_optional = c.symbols.has_flag(property, SYMBOL_OPTIONAL);
+    return remove_missing_type(c, declared, is_optional);
+  }
+  let can_change = c.symbols.has_flag(property, SYMBOL_VARIABLE | SYMBOL_PROPERTY | SYMBOL_ACCESSOR) || c.symbols.has_flag(property, SYMBOL_METHOD) && c.types.is(declared, TYPE_UNION);
+  if property.exists() && !can_change {
+    return declared;
+  }
+  if declared == c.auto_type {
+    return flow_type_of_property(c, node, property);
+  }
+  let t = type_at_reference(c, declared, node, mode);
+  let is_unset = property.exists() && c.strict_null_checks && may_be_unset(c, node, property);
+  let first = if is_unset { optional_type(c, t, false) } else { t };
+  let found = narrowed_type_from(c, node, t, first, Node::none(), Flow::none());
+  if is_unset && !starts_with_undefined(c, t) && starts_with_undefined(c, found) {
+    error1(c, place, Message::Property_0_is_used_before_being_assigned, symbol_text(c, property));
+    return t;
+  }
+  return if is_target { base_type_of_literal(c, found) } else { found };
+}
+
+// Whether it is `this.a` in the constructor, for a field `a` that starts without a value.
+fn may_be_unset(c: &Checker, node: Node, property: Symbol) -> bool {
+  let declaration = c.symbols.value_declaration(property);
+  if !declaration.exists() {
+    return false;
+  }
+  if c.strict_property_initialization && is_access(c.tree.kind(node)) && c.tree.is(c.tree.expression(node), SyntaxKind::ThisKeyword) {
+    if !is_field_without_value(&c.tree, declaration) || is_static(&c.tree, declaration) || c.tree.has_flag(declaration, NODE_AMBIENT) {
+      return false;
+    }
+    let function = flow_container(c, node);
+    return c.tree.is(function, SyntaxKind::Constructor) && c.tree.parent(function) == c.tree.parent(declaration);
+  }
+  let is_assigned = c.tree.is(declaration, SyntaxKind::BinaryExpression) && c.tree.is(c.tree.left(declaration), SyntaxKind::PropertyAccessExpression);
+  return is_assigned && flow_container(c, node) == flow_container(c, declaration);
+}
+
+/// Whether it is a field that needs a value from the constructor.
+pub fn is_field_without_value(tree: &Tree, node: Node) -> bool {
+  return tree.is(node, SyntaxKind::PropertyDeclaration) && !has_modifier(tree, node, MODIFIER_ABSTRACT) && !tree.is(tree.postfix_token(node), SyntaxKind::ExclamationToken) && !tree.initializer(node).exists();
+}
+
+/// The type of a field without a type, from the assignments before the place.
+pub fn flow_type_of_property(c: &mut Checker, node: Node, property: Symbol) -> Type {
+  let mut first = c.undefined_type;
+  let declaration = c.symbols.value_declaration(property);
+  if declaration.exists() && (!is_auto_typed_field(c, declaration) || has_modifier(&c.tree, declaration, MODIFIER_AMBIENT)) {
+    let base = type_in_base_class(c, property);
+    if base.exists() {
+      first = base;
+    }
+  }
+  let automatic = c.auto_type;
+  return narrowed_type_from(c, node, automatic, first, Node::none(), Flow::none());
+}
+
+/// Whether the declaration is a field with no type and no value, which gets its type from assignments.
+pub fn is_auto_typed_field(c: &Checker, declaration: Node) -> bool {
+  return c.no_implicit_any && c.tree.is(declaration, SyntaxKind::PropertyDeclaration) && !c.tree.type_node(declaration).exists() && !c.tree.initializer(declaration).exists();
+}
+
+/// Whether it is `this.a` or `this["a"]`.
+pub fn is_member_of_this(tree: &Tree, node: Node) -> bool {
+  return is_access(tree.kind(node)) && tree.is(tree.expression(node), SyntaxKind::ThisKeyword);
+}
+
+// `a[b]`
+
+/// The type of `a[b]`.
+pub fn check_element_access(c: &mut Checker, node: Node, mode: i32) -> Type {
+  let object = c.tree.expression(node);
+  if !is_optional_chain(&c.tree, node) {
+    let t = check_non_null_expression(c, object);
+    return type_of_element(c, node, t, mode);
+  }
+  let whole = check_expression(c, object);
+  let present = type_in_chain(c, whole, object);
+  let t = check_non_null_type(c, present, object);
+  let found = type_of_element(c, node, t, mode);
+  return type_after_chain(c, found, node, present != whole);
+}
+
+fn type_of_element(c: &mut Checker, node: Node, t: Type, mode: i32) -> Type {
+  let is_target = is_assignment_target(&c.tree, node);
+  let object = if is_target || is_called(&c.tree, node) { widened_type(c, t) } else { t };
+  let index_node = c.tree.argument_expression(node);
+  let mut index = check_expression(c, index_node);
+  if is_error_type(c, object) || object == c.silent_never_type {
+    return object;
+  }
+  if is_const_enum_object(c, object) && !is_string_literal(c.tree.kind(index_node)) {
+    error(c, index_node, Message::A_const_enum_member_can_only_be_accessed_using_a_string_literal);
+    return c.error_type;
+  }
+  if is_key_of_numbers(c, index_node) {
+    index = c.number_type;
+  }
+  let mut flags = ACCESS_EXPRESSION_POSITION;
+  if is_target {
+    flags = ACCESS_WRITING;
+    if !is_definite_assignment_target(&c.tree, node) {
+      flags |= ACCESS_EXPRESSION_POSITION;
+    }
+    if is_generic_object_type(c, object) && !is_this_type(c, object) {
+      flags |= ACCESS_NO_INDEX_SIGNATURES;
+    }
+  }
+  let access = indexed_access_or_none(c, object, index, flags, node, TypeAlias::none());
+  let declared = if access.exists() { access } else { c.error_type };
+  let property = c.node_links.get(node).symbol;
+  let found = flow_type_of_access(c, node, property, declared, index_node, mode);
+  return check_index_type(c, found, node);
+}
+
+// Whether the index is `i` in `for (let i in list) { list[i] }`. Such an `i` counts as a number.
+fn is_key_of_numbers(c: &mut Checker, index: Node) -> bool {
+  let name = skip_parentheses(&c.tree, index);
+  if !c.tree.is(name, SyntaxKind::Identifier) {
+    return false;
+  }
+  let variable = symbol_of_identifier(c, name);
+  if !c.symbols.has_flag(variable, SYMBOL_VARIABLE) {
+    return false;
+  }
+  let mut child = index;
+  let mut at = c.tree.parent(index);
+  while at.exists() {
+    if c.tree.is(at, SyntaxKind::ForInStatement) && c.tree.statement(at) == child && variable_of_for_in(c, at) == variable {
+      let object = type_of_expression(c, c.tree.expression(at));
+      let number = c.number_type;
+      let infos = infos_of_type(c, object);
+      if c.info_lists.count(infos) == 1 && info_of_type(c, object, number).exists() {
+        return true;
+      }
+    }
+    child = at;
+    at = c.tree.parent(at);
+  }
+  return false;
+}
+
+fn variable_of_for_in(c: &mut Checker, statement: Node) -> Symbol {
+  let first = c.tree.initializer(statement);
+  if c.tree.is(first, SyntaxKind::VariableDeclarationList) {
+    let declaration = c.tree.first(c.tree.declarations(first));
+    let is_name = declaration.exists() && !is_binding_pattern(c.tree.kind(c.tree.name(declaration)));
+    return if is_name { symbol_of(c, declaration) } else { Symbol::none() };
+  }
+  return if c.tree.is(first, SyntaxKind::Identifier) { symbol_of_identifier(c, first) } else { Symbol::none() };
+}
+
+/// Reports a type `T[K]` when not every `K` is a key of `T`. The node is a type or an expression.
+pub fn check_index_type(c: &mut Checker, t: Type, node: Node) -> Type {
+  if !c.types.is(t, TYPE_INDEXED_ACCESS) {
+    return t;
+  }
+  let object = c.types.indexed_access(t).object;
+  let index = c.types.indexed_access(t).index;
+  let number = c.number_type;
+  let has_numbers = info_of_type(c, object, number).exists();
+  let keys = index_type(c, object, INDEX_NONE);
+  let mut fits = true;
+  for part in parts_of(c, index).iter() {
+    fits = fits && (is_type_assignable_to(c, *part, keys) || has_numbers && fits_index_key(c, *part, number));
+  }
+  if fits {
+    let is_changed = c.tree.is(node, SyntaxKind::ElementAccessExpression) && is_assignment_target(&c.tree, node);
+    if is_changed && c.types.is_object(object, OBJECT_MAPPED) && mapped_modifiers(c, object) & MAPPED_INCLUDE_READONLY != 0 {
+      error1(c, node, Message::Index_signature_in_type_0_only_permits_reading, type_text(c, object));
+    }
+    return t;
+  }
+  if is_generic_object_type(c, object) && can_name_property(c, index) {
+    let name = property_name_of(c, index);
+    if is_hidden_in_part(c, object, name) {
+      error1(c, node, Message::Private_or_protected_member_0_cannot_be_accessed_on_a_type_parameter, text_of(c, name));
+      return c.error_type;
+    }
+  }
+  let index_text = type_text(c, index);
+  let object_text = type_text(c, object);
+  error2(c, node, Message::Type_0_cannot_be_used_to_index_type_1, index_text, object_text);
+  return c.error_type;
+}
+
+fn is_hidden_in_part(c: &mut Checker, t: Type, name: Name) -> bool {
+  let apparent = apparent_type(c, t);
+  for part in parts_of(c, apparent).iter() {
+    let property = property_of_type(c, *part, name);
+    if property.exists() {
+      return modifiers_of_symbol(c, property) & (MODIFIER_PRIVATE | MODIFIER_PROTECTED) != 0;
+    }
+  }
+  return false;
+}

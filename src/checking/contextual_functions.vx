@@ -1,0 +1,482 @@
+// What the place of a function says about its parameters and about `this`.
+import std::vec;
+
+/// Whether the type of an expression depends on what is expected of it: a function without types for its
+/// parameters is somewhere in it.
+pub fn is_context_sensitive(c: &Checker, node: Node) -> bool {
+  let tree = &c.tree;
+  return match tree.kind(node) {
+    SyntaxKind::FunctionExpression => {
+      is_open_function(c, node)
+    },
+    SyntaxKind::ArrowFunction => {
+      is_open_function(c, node)
+    },
+    SyntaxKind::MethodDeclaration => {
+      is_open_function(c, node)
+    },
+    SyntaxKind::FunctionDeclaration => {
+      is_open_function(c, node)
+    },
+    SyntaxKind::ObjectLiteralExpression => {
+      has_sensitive_part(c, tree.properties(node))
+    },
+    SyntaxKind::ArrayLiteralExpression => {
+      has_sensitive_part(c, tree.elements(node))
+    },
+    SyntaxKind::ConditionalExpression => {
+      is_context_sensitive(c, tree.when_true(node)) || is_context_sensitive(c, tree.when_false(node))
+    },
+    SyntaxKind::BinaryExpression => {
+      let operator = binary_operator(tree, node);
+      let gives_value = operator == SyntaxKind::BarBarToken || operator == SyntaxKind::QuestionQuestionToken;
+      gives_value && (is_context_sensitive(c, tree.left(node)) || is_context_sensitive(c, tree.right(node)))
+    },
+    SyntaxKind::PropertyAssignment => {
+      is_context_sensitive(c, tree.initializer(node))
+    },
+    SyntaxKind::ParenthesizedExpression => {
+      is_context_sensitive(c, tree.expression(node))
+    },
+    SyntaxKind::JsxAttributes => {
+      let around = tree.parent(node);
+      let has_children = tree.is(around, SyntaxKind::JsxOpeningElement);
+      has_sensitive_part(c, tree.properties(node)) || has_children && has_sensitive_part(c, tree.jsx_children(tree.parent(around)))
+    },
+    SyntaxKind::JsxAttribute => {
+      tree.initializer(node).exists() && is_context_sensitive(c, tree.initializer(node))
+    },
+    SyntaxKind::JsxExpression => {
+      tree.expression(node).exists() && is_context_sensitive(c, tree.expression(node))
+    },
+    SyntaxKind::YieldExpression => {
+      tree.expression(node).exists() && is_context_sensitive(c, tree.expression(node))
+    },
+    _ => {
+      false
+    }
+  };
+}
+
+fn has_sensitive_part(c: &Checker, list: NodeList) -> bool {
+  for part in c.tree.items(list) {
+    if is_context_sensitive(c, part) {
+      return true;
+    }
+  }
+  return false;
+}
+
+fn is_open_function(c: &Checker, function: Node) -> bool {
+  if has_open_parameters(&c.tree, function) {
+    return true;
+  }
+  let body = c.tree.body(function);
+  if !body.exists() {
+    return false;
+  }
+  if !c.tree.type_parameters(function).exists() && !c.tree.type_node(function).exists() {
+    if !c.tree.is(body, SyntaxKind::Block) {
+      return is_context_sensitive(c, body);
+    }
+    for statement in return_statements(&c.tree, body).iter() {
+      let value = c.tree.expression(*statement);
+      if value.exists() && is_context_sensitive(c, value) {
+        return true;
+      }
+    }
+  }
+  if is_generator(&c.tree, function) {
+    for yielded in yield_expressions(&c.tree, body).iter() {
+      if is_context_sensitive(c, *yielded) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/// Whether the function is an expression or a method of an object literal that takes types from its place.
+pub fn is_open_function_value(c: &Checker, function: Node) -> bool {
+  let can_be = is_function_value(c.tree.kind(function)) || is_object_method(&c.tree, function);
+  return can_be && is_open_function(c, function);
+}
+
+// The signature.
+
+/// The signature that is expected of a function, or none.
+pub fn contextual_signature(c: &mut Checker, function: Node) -> Signature {
+  let none = Signature::none();
+  if !is_function_value(c.tree.kind(function)) && !is_object_method(&c.tree, function) {
+    return none;
+  }
+  let wanted = expected_type(c, function, CONTEXT_SIGNATURE);
+  if !wanted.exists() {
+    return none;
+  }
+  if !c.types.is(wanted, TYPE_UNION) {
+    return signature_for_function(c, wanted, function);
+  }
+  let mut signatures = Vec<Signature>::new();
+  for part in members_of(c, wanted).iter() {
+    let signature = signature_for_function(c, *part, function);
+    if !signature.exists() {
+      continue;
+    }
+    if !signatures.is_empty() && !are_same_signatures(c, signatures[0], signature, MATCH_WITHOUT_THIS | MATCH_WITHOUT_RESULT) {
+      return none;
+    }
+    signatures.push(signature);
+  }
+  if signatures.len() < 2 {
+    return if signatures.is_empty() { none } else { signatures[0] };
+  }
+  return union_signature(c, signatures[0], &signatures);
+}
+
+// The signature of the type that has enough parameters for the function. There can be several only if it
+// is strict about `any`: then the parameters must fit to all of them.
+fn signature_for_function(c: &mut Checker, t: Type, function: Node) -> Signature {
+  let mut fitting = Vec<Signature>::new();
+  let signatures = signatures_of_type(c, t, false);
+  for signature in c.signature_lists.elements(signatures).iter() {
+    if !has_fewer_parameters(c, *signature, function) {
+      fitting.push(*signature);
+    }
+  }
+  if fitting.len() == 1 {
+    return fitting[0];
+  }
+  if fitting.is_empty() || !c.no_implicit_any {
+    return Signature::none();
+  }
+  let mut joined = fitting[0];
+  for signature in fitting.iter() {
+    if *signature == joined {
+      continue;
+    }
+    if !have_same_type_parameters(c, joined, *signature) {
+      return Signature::none();
+    }
+    joined = joined_signature(c, joined, *signature, false);
+  }
+  return joined;
+}
+
+fn has_fewer_parameters(c: &mut Checker, signature: Signature, function: Node) -> bool {
+  let parameters = c.tree.nodes_of(c.tree.parameters(function));
+  let mut count = 0;
+  while count < parameters.len() {
+    let parameter = parameters[count];
+    if c.tree.initializer(parameter).exists() || c.tree.question_token(parameter).exists() || c.tree.dot_dot_dot_token(parameter).exists() {
+      break;
+    }
+    count += 1;
+  }
+  if !parameters.is_empty() && is_this_parameter(&c.tree, parameters[0]) {
+    count -= 1;
+  }
+  return !takes_any_count(c, signature) && parameter_count(c, signature) < count;
+}
+
+/// The type that a parameter gets from the place of its function, or none.
+pub fn contextual_parameter_type(c: &mut Checker, parameter: Node) -> Type {
+  let function = c.tree.parent(parameter);
+  if !is_open_function_value(c, function) {
+    return Type::none();
+  }
+  let list = c.tree.parameters(function);
+  let place = c.tree.place(list, parameter);
+  let has_dots = c.tree.dot_dot_dot_token(parameter).exists();
+  let call = immediate_call(&c.tree, function);
+  if call.exists() {
+    return type_from_immediate_call(c, call, parameter, place, has_dots);
+  }
+  let signature = contextual_signature(c, function);
+  if !signature.exists() {
+    return Type::none();
+  }
+  let has_this = is_this_parameter(&c.tree, c.tree.first(list));
+  let index = if has_this { place - 1 } else { place };
+  if has_dots && c.tree.last(list) == parameter {
+    return rest_type_at(c, signature, index, false);
+  }
+  return type_at_or_none(c, signature, index);
+}
+
+// `(function (a) { ... })(1)`: the arguments give the types.
+fn type_from_immediate_call(
+  c: &mut Checker,
+  call: Node,
+  parameter: Node,
+  place: i32,
+  has_dots: bool
+) -> Type {
+  let arguments = arguments_of_call(c, call);
+  if has_dots {
+    let any = c.any_type;
+    return type_of_rest_arguments(c, &arguments, place, arguments.len(), any, InferenceContext::none(), MODE_NORMAL);
+  }
+  let known = c.signature_links.get(call).resolved;
+  set_resolved_signature(c, call, c.any_signature);
+  let t = if place < arguments.len() {
+    let own = check_expression(c, arguments[place]);
+    widened_literal_type(c, own)
+  } else if c.tree.initializer(parameter).exists() {
+    Type::none()
+  } else {
+    c.undefined_widening_type
+  };
+  set_resolved_signature(c, call, known);
+  return t;
+}
+
+pub fn set_resolved_signature(c: &mut Checker, call: Node, signature: Signature) -> void {
+  let links = c.signature_links.edit(call);
+  links.resolved = signature;
+}
+
+/// Gives the parameters without types those of the expected signature.
+pub fn assign_parameter_types(c: &mut Checker, signature: Signature, context: Signature) -> void {
+  let expected = c.types.signature(context);
+  if !c.lists.is_empty(expected.type_parameters) {
+    if !c.lists.is_empty(c.types.signature(signature).type_parameters) {
+      return;
+    }
+    let edited = c.types.edit_signature(signature);
+    edited.type_parameters = expected.type_parameters;
+  }
+  if expected.this_parameter.exists() {
+    let own = c.types.signature(signature).this_parameter;
+    let declaration = c.symbols.value_declaration(own);
+    let is_open = !own.exists() || declaration.exists() && !c.tree.type_node(declaration).exists();
+    if is_open {
+      let this_type = type_of_symbol(c, expected.this_parameter);
+      let mut parameter = own;
+      if !own.exists() {
+        parameter = symbol_with_type(c, expected.this_parameter, Type::none());
+        let edited = c.types.edit_signature(signature);
+        edited.this_parameter = parameter;
+      }
+      assign_parameter_type(c, parameter, this_type);
+    }
+  }
+  let record = c.types.signature(signature);
+  let has_rest = has_rest_parameter(c, signature);
+  let count = c.symbol_lists.count(record.parameters) - if has_rest {
+    1
+  } else {
+    0
+  };
+  for i in 0..count {
+    let parameter = c.symbol_lists.at(record.parameters, i);
+    let declaration = c.symbols.value_declaration(parameter);
+    if !c.tree.type_node(declaration).exists() {
+      let t = type_with_initializer(c, declaration, type_at_or_none(c, context, i));
+      assign_parameter_type(c, parameter, t);
+    }
+  }
+  if has_rest {
+    let parameter = c.symbol_lists.at(record.parameters, count);
+    let declaration = c.symbols.value_declaration(parameter);
+    let is_open = if declaration.exists() { !c.tree.type_node(declaration).exists() } else { made_flags(c, parameter) & MADE_DEFERRED_TYPE != 0 };
+    if is_open {
+      let t = rest_type_at(c, context, count, false);
+      assign_parameter_type(c, parameter, t);
+    }
+  }
+}
+
+// A default value can have a wider type than the one that is expected.
+fn type_with_initializer(c: &mut Checker, declaration: Node, t: Type) -> Type {
+  if !t.exists() || !c.tree.initializer(declaration).exists() {
+    return t;
+  }
+  let value = check_initializer(c, declaration, MODE_NORMAL, Type::none());
+  if is_type_assignable_to(c, value, t) {
+    return t;
+  }
+  let widened = widened_initializer(c, declaration, value);
+  return if is_type_assignable_to(c, t, widened) { widened } else { t };
+}
+
+/// Gives all parameters the types that they have without an expected signature.
+pub fn assign_own_parameter_types(c: &mut Checker, signature: Signature) -> void {
+  let record = c.types.signature(signature);
+  if record.this_parameter.exists() {
+    assign_parameter_type(c, record.this_parameter, Type::none());
+  }
+  for parameter in c.symbol_lists.elements(record.parameters).iter() {
+    assign_parameter_type(c, *parameter, Type::none());
+  }
+}
+
+fn assign_parameter_type(c: &mut Checker, parameter: Symbol, expected: Type) -> void {
+  if c.values.get(parameter).resolved.exists() {
+    return;
+  }
+  let declaration = c.symbols.value_declaration(parameter);
+  let own = if expected.exists() {
+    expected
+  } else if declaration.exists() {
+    widened_type_of_declaration(c, declaration, true)
+  } else {
+    type_of_symbol(c, parameter)
+  };
+  let is_optional = declaration.exists() && !c.tree.initializer(declaration).exists() && c.tree.question_token(declaration).exists();
+  let mut t = add_optionality(c, own, false, is_optional);
+  let name = c.tree.name(declaration);
+  let is_pattern = is_binding_pattern(c.tree.kind(name));
+  if is_pattern && t == c.unknown_type {
+    t = type_of_pattern(c, name, false, false);
+  }
+  c.values.edit(parameter).set_resolved(t);
+  if is_pattern {
+    assign_pattern_types(c, name, t);
+  }
+}
+
+fn assign_pattern_types(c: &mut Checker, pattern: Node, whole: Type) -> void {
+  for element in c.tree.nodes_of(c.tree.elements(pattern)) {
+    let name = c.tree.name(element);
+    if !name.exists() {
+      continue;
+    }
+    let t = type_of_part(c, element, whole, false);
+    if c.tree.is(name, SyntaxKind::Identifier) {
+      let symbol = symbol_of(c, element);
+      c.values.edit(symbol).set_resolved(t);
+    } else {
+      assign_pattern_types(c, name, t);
+    }
+  }
+}
+
+/// Finds out type arguments from the types that a function says, before those of its other parameters are
+/// taken from the expected signature.
+pub fn infer_from_written_types(
+  c: &mut Checker,
+  signature: Signature,
+  expected: Signature,
+  context: InferenceContext
+) -> void {
+  let record = c.types.signature(signature);
+  let count = c.symbol_lists.count(record.parameters) - if has_rest_parameter(c, signature) {
+    1
+  } else {
+    0
+  };
+  for i in 0..count {
+    let declaration = c.symbols.value_declaration(c.symbol_lists.at(record.parameters, i));
+    let written = c.tree.type_node(declaration);
+    if written.exists() {
+      let own = type_from_node(c, written);
+      let source = add_optionality(c, own, false, c.tree.question_token(declaration).exists());
+      let target = type_at(c, expected, i);
+      infer_types(c, context, source, target, PRIORITY_NONE);
+    }
+  }
+  let written = c.tree.type_node(record.declaration);
+  if written.exists() {
+    let source = type_from_node(c, written);
+    let target = return_type_of(c, expected);
+    infer_types(c, context, source, target, PRIORITY_NONE);
+  }
+}
+
+// This.
+
+/// The type of `this` that the place of a function gives, or none.
+pub fn contextual_this_type(c: &mut Checker, function: Node) -> Type {
+  let none = Type::none();
+  if c.tree.is(function, SyntaxKind::ArrowFunction) {
+    return none;
+  }
+  if is_open_function_value(c, function) {
+    let signature = contextual_signature(c, function);
+    if signature.exists() && c.types.signature(signature).this_parameter.exists() {
+      return type_of_symbol(c, c.types.signature(signature).this_parameter);
+    }
+  }
+  let is_javascript = c.tree.has_flag(function, NODE_JAVASCRIPT_FILE);
+  if !c.no_implicit_this && !is_javascript {
+    return none;
+  }
+  let literal = literal_around_function(&c.tree, function);
+  if literal.exists() {
+    return this_type_in_literal(c, literal);
+  }
+  // `a.b = function () { this }`
+  let mut around = c.tree.parent(function);
+  while c.tree.is(around, SyntaxKind::ParenthesizedExpression) {
+    around = c.tree.parent(around);
+  }
+  let is_assigned = c.tree.is(around, SyntaxKind::BinaryExpression) && is_assignment_operator(binary_operator(&c.tree, around));
+  let target = c.tree.left(around);
+  if !is_assigned || !is_access(c.tree.kind(target)) {
+    return none;
+  }
+  let object = c.tree.expression(target);
+  if is_javascript && c.tree.is(object, SyntaxKind::Identifier) && is_commonjs_module(c, function) {
+    if c.symbols.has_flag(symbol_of_identifier(c, object), SYMBOL_MODULE_EXPORTS) {
+      return none;
+    }
+  }
+  let t = check_expression_cached(c, object);
+  return widened_type(c, t);
+}
+
+// The object literal that the function is a method of, or none.
+fn literal_around_function(tree: &Tree, function: Node) -> Node {
+  let around = tree.parent(function);
+  if is_method_or_accessor(tree.kind(function)) && tree.is(around, SyntaxKind::ObjectLiteralExpression) {
+    return around;
+  }
+  if tree.is(function, SyntaxKind::FunctionExpression) && tree.is(around, SyntaxKind::PropertyAssignment) {
+    return tree.parent(around);
+  }
+  return Node::none();
+}
+
+fn this_type_in_literal(c: &mut Checker, literal: Node) -> Type {
+  let wanted = expected_type(c, literal, CONTEXT_NONE);
+  let marked = marked_this_type(c, literal, wanted);
+  if marked.exists() {
+    let context = inference_around(c, literal);
+    let mapper = fixing_mapper(c, context);
+    return instantiate_type(c, marked, mapper);
+  }
+  let own = if wanted.exists() { without_null(c, wanted) } else { check_expression_cached(c, literal) };
+  return widened_type(c, own);
+}
+
+/// The `T` of a `ThisType<T>` in the type that is expected of an object literal or of one around it, or
+/// none.
+pub fn marked_this_type(c: &mut Checker, node: Node, expected: Type) -> Type {
+  let mut literal = node;
+  let mut t = expected;
+  while t.exists() {
+    let found = map_type(c, t, |k: &mut Checker, part: Type| this_type_in(k, part));
+    if found.exists() {
+      return found;
+    }
+    let around = c.tree.parent(literal);
+    if !c.tree.is(around, SyntaxKind::PropertyAssignment) {
+      break;
+    }
+    literal = c.tree.parent(around);
+    t = expected_type(c, literal, CONTEXT_NONE);
+  }
+  return Type::none();
+}
+
+fn this_type_in(c: &mut Checker, t: Type) -> Type {
+  let marker = c.global_this_type;
+  for part in if c.types.is(t, TYPE_INTERSECTION) { members_of(c, t) } else { parts_of(c, t) }.iter() {
+    if is_reference_to(c, *part, marker) {
+      let list = type_arguments_of(c, *part);
+      return c.lists.at(list, 0);
+    }
+  }
+  return Type::none();
+}

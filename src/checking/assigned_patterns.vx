@@ -1,0 +1,210 @@
+// Assignments to patterns: `({ a, b: [c = 1] } = value)`.
+import std::vec;
+
+/// Checks the assignment of a value of the type `t` to a pattern, or to one part of it. The result is the
+/// type of the assignment.
+pub fn check_assigned_pattern(
+  c: &mut Checker,
+  node: Node,
+  t: Type,
+  mode: i32,
+  is_from_this: bool
+) -> Type {
+  let mut source = t;
+  let mut target = node;
+  if c.tree.is(node, SyntaxKind::ShorthandPropertyAssignment) {
+    let value = c.tree.object_assignment_initializer(node);
+    target = c.tree.name(node);
+    if value.exists() {
+      let own = check_expression(c, value);
+      if c.strict_null_checks && !has_facts(c, own, FACTS_IS_UNDEFINED) {
+        source = type_with_facts(c, source, FACTS_NE_UNDEFINED);
+      }
+      check_operation(c, Operation {
+        left: target,
+        right: value,
+        operator: c.tree.equals_token(node),
+        node: Node::none()
+      }, mode);
+    }
+  }
+  if binary_operator(&c.tree, target) == SyntaxKind::EqualsToken {
+    check_binary(c, target, mode);
+    target = c.tree.left(target);
+    if c.strict_null_checks {
+      source = type_with_facts(c, source, FACTS_NE_UNDEFINED);
+    }
+  }
+  if c.tree.is(target, SyntaxKind::ObjectLiteralExpression) {
+    return check_object_pattern(c, target, source, is_from_this);
+  }
+  if c.tree.is(target, SyntaxKind::ArrayLiteralExpression) {
+    return check_array_pattern(c, target, source, mode);
+  }
+  return check_assigned_target(c, target, source, mode);
+}
+
+fn check_assigned_target(c: &mut Checker, target: Node, source: Type, mode: i32) -> Type {
+  let t = check_expression_with(c, target, mode);
+  let is_rest = c.tree.is(c.tree.parent(target), SyntaxKind::SpreadAssignment);
+  let message = if is_rest {
+    Message::The_target_of_an_object_rest_assignment_must_be_a_variable_or_a_property_access
+  } else {
+    Message::The_left_hand_side_of_an_assignment_expression_must_be_a_variable_or_a_property_access
+  };
+  let for_chain = if is_rest {
+    Message::The_target_of_an_object_rest_assignment_may_not_be_an_optional_property_access
+  } else {
+    Message::The_left_hand_side_of_an_assignment_expression_may_not_be_an_optional_property_access
+  };
+  if check_reference(c, target, message, for_chain) {
+    check_value_assignable(c, source, t, target, target, Option<Message>::None);
+  }
+  return source;
+}
+
+// Objects.
+
+fn check_object_pattern(c: &mut Checker, node: Node, source: Type, is_from_this: bool) -> Type {
+  let list = c.tree.properties(node);
+  if c.strict_null_checks && c.tree.count(list) == 0 {
+    return check_non_null_type(c, source, node);
+  }
+  for place in 0..c.tree.count(list) {
+    check_part_of_object(c, node, source, place, is_from_this);
+  }
+  return source;
+}
+
+/// Checks one property of the pattern `node`. The result is the type of the assignment to it, or none if
+/// it can not be one.
+pub fn check_part_of_object(
+  c: &mut Checker,
+  node: Node,
+  source: Type,
+  place: i32,
+  is_from_this: bool
+) -> Type {
+  let list = c.tree.properties(node);
+  let property = c.tree.item(list, place);
+  let kind = c.tree.kind(property);
+  if kind == SyntaxKind::SpreadAssignment {
+    return check_rest_of_object(c, list, property, source);
+  }
+  if kind != SyntaxKind::PropertyAssignment && kind != SyntaxKind::ShorthandPropertyAssignment {
+    error(c, property, Message::Property_assignment_expected);
+    return Type::none();
+  }
+  let name = c.tree.name(property);
+  if c.tree.is(name, SyntaxKind::PrivateIdentifier) && !has_syntax_errors(c, name) {
+    error(c, name, Message::Private_identifiers_cannot_be_used_in_destructuring_patterns);
+  }
+  let key = key_of_name(c, name);
+  if can_name_property(c, key) {
+    let found = property_of_type(c, source, property_name_of(c, key));
+    if found.exists() {
+      mark_property_as_used(c, found, property, is_from_this);
+      check_member_can_be_used(c, property, false, true, source, found);
+    }
+  }
+  let how = ACCESS_EXPRESSION_POSITION | (if has_default_value(&c.tree, property) { ACCESS_ALLOW_MISSING } else { 0 });
+  let declared = indexed_access_with(c, source, key, how, name, TypeAlias::none());
+  let t = flow_type_of_part(c, property, declared);
+  let target = if kind == SyntaxKind::PropertyAssignment { c.tree.initializer(property) } else { property };
+  return check_assigned_pattern(c, target, t, MODE_NORMAL, false);
+}
+
+fn check_rest_of_object(c: &mut Checker, list: NodeList, rest: Node, source: Type) -> Type {
+  if c.tree.last(list) != rest {
+    error(c, rest, Message::A_rest_element_must_be_last_in_a_destructuring_pattern);
+    return Type::none();
+  }
+  let mut names = Vec<Node>::new();
+  for property in c.tree.items(list) {
+    if !c.tree.is(property, SyntaxKind::SpreadAssignment) {
+      names.push(c.tree.name(property));
+    }
+  }
+  let t = rest_of_object(c, source, &names, c.types.symbol(source));
+  check_no_last_comma(c, list);
+  return check_assigned_pattern(c, c.tree.expression(rest), t, MODE_NORMAL, false);
+}
+
+fn check_no_last_comma(c: &mut Checker, list: NodeList) -> void {
+  let first = c.tree.first(list);
+  if c.tree.has_last_comma(list) && !has_syntax_errors(c, first) {
+    let mut report = message_at(c, first, Message::A_rest_parameter_or_binding_pattern_may_not_have_a_trailing_comma, Vec<Vec<u8>>::new());
+    report.end = c.tree.list_end(list);
+    report.start = report.end - 1;
+    add_error(c, report);
+  }
+}
+
+// Arrays.
+
+fn check_array_pattern(c: &mut Checker, node: Node, source: Type, mode: i32) -> Type {
+  let sent = c.undefined_type;
+  let maybe_missing = check_iterated_type(c, ITERATION_DESTRUCTURING | ITERATION_POSSIBLY_OUT_OF_BOUNDS, source, sent, node);
+  let list = c.tree.elements(node);
+  for place in 0..c.tree.count(list) {
+    let is_rest = c.tree.is(c.tree.item(list, place), SyntaxKind::SpreadElement);
+    let t = if is_rest && c.no_unchecked_indexed_access {
+      check_iterated_type(c, ITERATION_DESTRUCTURING, source, sent, node)
+    } else {
+      maybe_missing
+    };
+    check_part_of_array(c, node, source, place, t, mode);
+  }
+  return source;
+}
+
+/// Checks one element of the pattern `node`, where the elements of `source` have the type `t`. The result
+/// is the type of the assignment to it, or none if it can not be one.
+pub fn check_part_of_array(
+  c: &mut Checker,
+  node: Node,
+  source: Type,
+  place: i32,
+  t: Type,
+  mode: i32
+) -> Type {
+  let none = Type::none();
+  let list = c.tree.elements(node);
+  let element = c.tree.item(list, place);
+  if c.tree.is(element, SyntaxKind::OmittedExpression) {
+    return none;
+  }
+  if !c.tree.is(element, SyntaxKind::SpreadElement) {
+    if !is_array_like_type(c, source) {
+      return check_assigned_pattern(c, element, t, mode, false);
+    }
+    let has_default = has_default_value(&c.tree, element);
+    let how = ACCESS_EXPRESSION_POSITION | (if has_default { ACCESS_ALLOW_MISSING } else { 0 });
+    let key = number_literal_type(c, place as f64);
+    let index = made_argument(c, element, key, false, Node::none());
+    let found = indexed_access_or_none(c, source, key, how, index, TypeAlias::none());
+    let mut own = if found.exists() { found } else { c.error_type };
+    if has_default {
+      own = type_with_facts(c, own, FACTS_NE_UNDEFINED);
+    }
+    let narrowed = flow_type_of_part(c, element, own);
+    return check_assigned_pattern(c, element, narrowed, mode, false);
+  }
+  if c.tree.last(list) != element {
+    error(c, element, Message::A_rest_element_must_be_last_in_a_destructuring_pattern);
+    return none;
+  }
+  let target = c.tree.expression(element);
+  if binary_operator(&c.tree, target) == SyntaxKind::EqualsToken {
+    error(c, c.tree.operator_token(target), Message::A_rest_element_cannot_have_an_initializer);
+    return none;
+  }
+  check_no_last_comma(c, list);
+  let is_tuple = every_type(c, source, |k: &mut Checker, part: Type| is_tuple_type(k, part));
+  let rest = if is_tuple {
+    map_type(c, source, |k: &mut Checker, part: Type| slice_of_tuple(k, part, place, 0))
+  } else {
+    array_type(c, t)
+  };
+  return check_assigned_pattern(c, target, rest, mode, false);
+}

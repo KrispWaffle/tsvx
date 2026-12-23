@@ -1,0 +1,246 @@
+// How a decorator is called: with the class or the member that it decorates, and what it should return.
+import std::vec;
+
+/// The signature that a decorator should have, or none if it is at a wrong place.
+pub fn signature_of_decorator(c: &mut Checker, decorator: Node) -> Signature {
+  let decorated = c.tree.parent(decorator);
+  let known = c.signature_links.get(decorated).decorator;
+  if known.exists() {
+    return if known == c.any_signature { Signature::none() } else { known };
+  }
+  remember_signature(c, decorated, c.any_signature);
+  let signature = if c.legacy_decorators { legacy_signature(c, decorated) } else { standard_signature(c, decorated) };
+  if signature.exists() {
+    remember_signature(c, decorated, signature);
+  }
+  return signature;
+}
+
+fn remember_signature(c: &mut Checker, decorated: Node, signature: Signature) -> void {
+  let links = c.signature_links.edit(decorated);
+  links.decorator = signature;
+}
+
+fn is_decorated_member(tree: &Tree, node: Node) -> bool {
+  let kind = tree.kind(node);
+  return (is_method_or_accessor(kind) || kind == SyntaxKind::PropertyDeclaration) && is_class(tree.kind(tree.parent(node)));
+}
+
+fn or_void(c: &mut Checker, t: Type) -> Type {
+  let nothing = c.void_type;
+  return union_of_two(c, t, nothing);
+}
+
+// With `experimentalDecorators`.
+
+fn legacy_signature(c: &mut Checker, node: Node) -> Signature {
+  let mut parameters = Vec<Symbol>::new();
+  if is_class(c.tree.kind(node)) {
+    let class = type_of_declared(c, node);
+    parameters.push(made_parameter(c, "target", class));
+    let result = or_void(c, class);
+    return made_signature(c, &parameters, result);
+  }
+  if c.tree.is(node, SyntaxKind::Parameter) {
+    return legacy_signature_of_parameter(c, node);
+  }
+  if !is_decorated_member(&c.tree, node) {
+    return Signature::none();
+  }
+  let owner = owner_type(c, node);
+  parameters.push(made_parameter(c, "target", owner));
+  let key = type_of_member_key(c, node);
+  parameters.push(made_parameter(c, "propertyKey", key));
+  let is_property = c.tree.is(node, SyntaxKind::PropertyDeclaration);
+  let mut result = c.void_type;
+  if !is_property || has_modifier(&c.tree, node, MODIFIER_ACCESSOR) {
+    let member = type_of_declared(c, node);
+    let descriptor = library_instance(c, "TypedPropertyDescriptor", member, Type::none());
+    parameters.push(made_parameter(c, "descriptor", descriptor));
+    if !is_property {
+      result = descriptor;
+    }
+  }
+  let returned = or_void(c, result);
+  return made_signature(c, &parameters, returned);
+}
+
+fn legacy_signature_of_parameter(c: &mut Checker, node: Node) -> Signature {
+  let function = c.tree.parent(node);
+  let is_constructor = c.tree.is(function, SyntaxKind::Constructor);
+  let is_setter = c.tree.is(function, SyntaxKind::SetAccessor) && is_class(c.tree.kind(c.tree.parent(function)));
+  let list = c.tree.parameters(function);
+  let has_this = is_this_parameter(&c.tree, c.tree.first(list));
+  let place = c.tree.place(list, node);
+  if !is_constructor && !is_setter && !c.tree.is(function, SyntaxKind::MethodDeclaration) || has_this && place == 0 {
+    return Signature::none();
+  }
+  let owner = if is_constructor { type_of_declared(c, c.tree.parent(function)) } else { owner_type(c, function) };
+  let key = if is_constructor { c.undefined_type } else { type_of_member_key(c, function) };
+  let index = number_literal_type(c, (if has_this { place - 1 } else { place }) as f64);
+  let mut parameters = Vec<Symbol>::new();
+  parameters.push(made_parameter(c, "target", owner));
+  parameters.push(made_parameter(c, "propertyKey", key));
+  parameters.push(made_parameter(c, "parameterIndex", index));
+  return made_signature(c, &parameters, c.void_type);
+}
+
+// The class for a static member, and an object of the class for others.
+fn owner_type(c: &mut Checker, member: Node) -> Type {
+  let class = symbol_of(c, c.tree.parent(member));
+  return if is_static(&c.tree, member) { type_of_symbol(c, class) } else { declared_type_of_symbol(c, class) };
+}
+
+fn type_of_declared(c: &mut Checker, node: Node) -> Type {
+  let symbol = symbol_of(c, node);
+  return type_of_symbol(c, symbol);
+}
+
+fn type_of_member_key(c: &mut Checker, member: Node) -> Type {
+  let name = c.tree.name(member);
+  let kind = c.tree.kind(name);
+  if kind == SyntaxKind::Identifier || is_string_or_number(kind) {
+    return string_literal_type(c, c.tree.text(name));
+  }
+  if kind != SyntaxKind::ComputedPropertyName {
+    return c.error_type;
+  }
+  let key = check_computed_name(c, name);
+  return if fits_to_kind(c, key, TYPE_ES_SYMBOL_LIKE) { key } else { c.string_type };
+}
+
+// The type `name<first, second>` of the library, or an empty type if there is none.
+fn library_instance(c: &mut Checker, name: *const i8, first: Type, second: Type) -> Type {
+  let mut arguments = Vec<Type>::new();
+  arguments.push(first);
+  if second.exists() {
+    arguments.push(second);
+  }
+  let text = name_of(c, name);
+  let target = global_type(c, text, arguments.len(), true);
+  return if target == c.empty_generic_type { c.empty_object_type } else { type_reference(c, target, &arguments) };
+}
+
+// The decorators of JavaScript.
+
+// The type of the library that a decorator gets as its second argument, or `unknown` if there is none.
+fn context_type(c: &mut Checker, name: *const i8, first: Type, second: Type) -> Type {
+  let t = library_instance(c, name, first, second);
+  return if t == c.empty_object_type { c.unknown_type } else { t };
+}
+
+fn standard_signature(c: &mut Checker, node: Node) -> Signature {
+  if is_class(c.tree.kind(node)) {
+    let class = type_of_declared(c, node);
+    let context = context_type(c, "ClassDecoratorContext", class, Type::none());
+    return signature_with_context(c, class, context, class);
+  }
+  if !is_decorated_member(&c.tree, node) {
+    return Signature::none();
+  }
+  let kind = c.tree.kind(node);
+  let value = if kind == SyntaxKind::MethodDeclaration {
+    let signature = signature_of_declaration(c, node);
+    type_of_signature(c, signature)
+  } else {
+    type_of_declared(c, node)
+  };
+  let owner = owner_type(c, node);
+  let is_accessor = kind == SyntaxKind::PropertyDeclaration && has_modifier(&c.tree, node, MODIFIER_ACCESSOR);
+  let mut parameters = Vec<Symbol>::new();
+  let mut target = value;
+  let mut result = value;
+  if kind == SyntaxKind::GetAccessor {
+    target = function_with(c, &parameters, value);
+    result = target;
+  } else if kind == SyntaxKind::SetAccessor {
+    parameters.push(made_parameter(c, "value", value));
+    target = function_with(c, &parameters, c.void_type);
+    result = target;
+  } else if is_accessor {
+    target = context_type(c, "ClassAccessorDecoratorTarget", owner, value);
+    result = context_type(c, "ClassAccessorDecoratorResult", owner, value);
+  } else if kind == SyntaxKind::PropertyDeclaration {
+    target = c.undefined_type;
+    result = initializer_function(c, owner, value);
+  }
+  let context = context_of_member(c, node, is_accessor, owner, value);
+  return signature_with_context(c, target, context, result);
+}
+
+fn signature_with_context(c: &mut Checker, target: Type, context: Type, result: Type) -> Signature {
+  let mut parameters = Vec<Symbol>::new();
+  parameters.push(made_parameter(c, "target", target));
+  parameters.push(made_parameter(c, "context", context));
+  let returned = or_void(c, result);
+  return made_signature(c, &parameters, returned);
+}
+
+fn function_with(c: &mut Checker, parameters: &Vec<Symbol>, result: Type) -> Type {
+  let signature = made_signature(c, parameters, result);
+  return type_of_signature(c, signature);
+}
+
+// `(this: This, value: Value) => Value`
+fn initializer_function(c: &mut Checker, owner: Type, value: Type) -> Type {
+  let mut parameters = Vec<Symbol>::new();
+  parameters.push(made_parameter(c, "value", value));
+  let signature = made_signature(c, &parameters, value);
+  let this_parameter = made_parameter(c, "this", owner);
+  let edited = c.types.edit_signature(signature);
+  edited.this_parameter = this_parameter;
+  return type_of_signature(c, signature);
+}
+
+fn context_of_member(c: &mut Checker, node: Node, is_accessor: bool, owner: Type, value: Type) -> Type {
+  let name = c.tree.name(node);
+  let is_private = c.tree.is(name, SyntaxKind::PrivateIdentifier);
+  let key = if is_private { string_literal_type(c, c.tree.text(name)) } else { key_of_name(c, name) };
+  let general = match c.tree.kind(node) {
+    SyntaxKind::MethodDeclaration => {
+      context_type(c, "ClassMethodDecoratorContext", owner, value)
+    },
+    SyntaxKind::GetAccessor => {
+      context_type(c, "ClassGetterDecoratorContext", owner, value)
+    },
+    SyntaxKind::SetAccessor => {
+      context_type(c, "ClassSetterDecoratorContext", owner, value)
+    },
+    _ => {
+      if is_accessor {
+        context_type(c, "ClassAccessorDecoratorContext", owner, value)
+      } else {
+        context_type(c, "ClassFieldDecoratorContext", owner, value)
+      }
+    }
+  };
+  let own = facts_of_member(c, key, is_private, is_static(&c.tree, node));
+  let mut both = Vec<Type>::new();
+  both.push(general);
+  both.push(own);
+  return intersection_type(c, &both);
+}
+
+// `{ name: "a", private: false, static: false }`
+fn facts_of_member(c: &mut Checker, name: Type, is_private: bool, is_static_member: bool) -> Type {
+  let use_of = (if is_private { 2 } else { 0 }) + (if is_static_member { 1 } else { 0 });
+  let key = key1(CACHED_DECORATOR_CONTEXT + use_of, name);
+  let known = c.cache.get(key);
+  if known.exists() {
+    return known;
+  }
+  let yes = c.true_type;
+  let no = c.false_type;
+  let scope = c.symbols.add_scope();
+  put_property(c, scope, "name", name);
+  put_property(c, scope, "private", if is_private { yes } else { no });
+  put_property(c, scope, "static", if is_static_member { yes } else { no });
+  let made = plain_object_type(c, Symbol::none(), scope);
+  c.cache.put(key, made);
+  return made;
+}
+
+fn put_property(c: &mut Checker, scope: Scope, word: *const i8, t: Type) -> void {
+  let property = made_property(c, word, t);
+  c.symbols.put(scope, c.symbols.name(property), property);
+}

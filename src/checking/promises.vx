@@ -1,0 +1,344 @@
+// What a promise stands for: the types that `await` gives.
+import std::vec;
+
+/// Where to report that something can not be awaited, and what to say about it. There is no report
+/// without a node.
+pub struct AwaitPlace {
+  pub node: Node,
+  pub message: Message,
+}
+
+impl Copy for AwaitPlace {}
+
+impl AwaitPlace {
+  pub fn at(node: Node, message: Message) -> AwaitPlace {
+    return AwaitPlace { node: node, message: message };
+  }
+
+  /// For a look at the type that reports nothing.
+  pub fn nowhere() -> AwaitPlace {
+    let message = Message::Type_of_await_operand_must_either_be_a_valid_promise_or_must_not_contain_a_callable_then_member;
+    return AwaitPlace { node: Node::none(), message: message };
+  }
+}
+
+// Promises.
+
+pub fn is_reference_to(c: &Checker, t: Type, target: Type) -> bool {
+  return c.types.is_object(t, OBJECT_REFERENCE) && reference_target(c, t) == target;
+}
+
+/// `T` for `Promise<T>` and for all that has a `then` such as that of a promise, or none.
+pub fn promised_type(c: &mut Checker, t: Type, node: Node) -> Type {
+  let promise = look_at_promise(c, t, node);
+  return promise.promised;
+}
+
+struct PromiseLook {
+  promised: Type,
+  // The type of `this` that `then` needs, if the type is not that.
+  wanted_this: Type,
+}
+
+impl Copy for PromiseLook {}
+
+fn no_promise() -> PromiseLook {
+  return PromiseLook { promised: Type::none(), wanted_this: Type::none() };
+}
+
+fn look_at_promise(c: &mut Checker, t: Type, node: Node) -> PromiseLook {
+  let mut look = no_promise();
+  if !t.exists() || c.types.is(t, TYPE_ANY) {
+    return look;
+  }
+  let key = key1(CACHED_PROMISED, t);
+  let known = c.cache.get(key);
+  if known.exists() {
+    look.promised = known;
+    return look;
+  }
+  let promise = library_generic(c, "Promise", 1);
+  if is_reference_to(c, t, promise) {
+    let list = type_arguments_of(c, t);
+    look.promised = c.lists.at(list, 0);
+    c.cache.put(key, look.promised);
+    return look;
+  }
+  if is_primitive_or_never(c, t) {
+    return look;
+  }
+  let then = then_of(c, t);
+  if c.types.is(then, TYPE_ANY) {
+    return look;
+  }
+  let signatures = if then.exists() { signatures_of_type(c, then, false) } else { SignatureList::none() };
+  if c.signature_lists.is_empty(signatures) {
+    if node.exists() {
+      error(c, node, Message::A_promise_must_have_a_then_method);
+    }
+    return look;
+  }
+  let mut callbacks = Vec<Type>::new();
+  for signature in c.signature_lists.elements(signatures).iter() {
+    let wanted = this_type_of_signature(c, *signature);
+    if wanted.exists() && wanted != c.void_type && !is_type_subtype_of(c, t, wanted) {
+      look.wanted_this = wanted;
+    } else {
+      callbacks.push(first_parameter_type(c, *signature));
+    }
+  }
+  if callbacks.is_empty() {
+    if node.exists() {
+      let own = type_text(c, t);
+      let wanted = type_text(c, look.wanted_this);
+      error2(c, node, Message::The_this_context_of_type_0_is_not_assignable_to_method_s_this_of_type_1, own, wanted);
+    }
+    return look;
+  }
+  look.wanted_this = Type::none();
+  let all = union_type(c, &callbacks);
+  let callback = type_with_facts(c, all, FACTS_NE_UNDEFINED_OR_NULL);
+  if c.types.is(callback, TYPE_ANY) {
+    return look;
+  }
+  let calls = signatures_of_type(c, callback, false);
+  if c.signature_lists.is_empty(calls) {
+    if node.exists() {
+      error(c, node, Message::The_first_parameter_of_the_then_method_of_a_promise_must_be_a_callback);
+    }
+    return look;
+  }
+  let mut values = Vec<Type>::new();
+  for call in c.signature_lists.elements(calls).iter() {
+    values.push(first_parameter_type(c, *call));
+  }
+  look.promised = union_with(c, &values, REDUCE_SUBTYPES, TypeAlias::none(), Type::none());
+  c.cache.put(key, look.promised);
+  return look;
+}
+
+fn first_parameter_type(c: &mut Checker, signature: Signature) -> Type {
+  if c.symbol_lists.is_empty(c.types.signature(signature).parameters) {
+    return c.never_type;
+  }
+  return type_at(c, signature, 0);
+}
+
+fn is_primitive_or_never(c: &mut Checker, t: Type) -> bool {
+  let whole = base_constraint_or_type(c, t);
+  return every_type(c, whole, |k: &mut Checker, part: Type| fits_to_kind(k, part, TYPE_PRIMITIVE | TYPE_NEVER));
+}
+
+// The type of the property `then`, or none.
+fn then_of(c: &mut Checker, t: Type) -> Type {
+  let name = name_of(c, "then");
+  return type_of_property(c, t, name);
+}
+
+/// Whether the type has a method `then`, so that `await` calls it.
+pub fn is_thenable(c: &mut Checker, t: Type) -> bool {
+  if is_primitive_or_never(c, t) {
+    return false;
+  }
+  let then = then_of(c, t);
+  if !then.exists() {
+    return false;
+  }
+  let method = type_with_facts(c, then, FACTS_NE_UNDEFINED_OR_NULL);
+  let signatures = signatures_of_type(c, method, false);
+  return !c.signature_lists.is_empty(signatures);
+}
+
+// Await.
+
+/// The type that `await` gives for a value of the type, or none if that can not be known. It is
+/// `Awaited<T>` for a type parameter that can be a promise.
+pub fn awaited_type(c: &mut Checker, t: Type) -> Type {
+  return awaited_type_at(c, t, AwaitPlace::nowhere());
+}
+
+/// The same with a report for a type that can not be awaited.
+pub fn awaited_type_at(c: &mut Checker, t: Type, place: AwaitPlace) -> Type {
+  let awaited = plain_awaited_type_at(c, t, place);
+  return if awaited.exists() { with_awaited_alias(c, awaited) } else { awaited };
+}
+
+/// The same without the alias `Awaited`.
+pub fn plain_awaited_type(c: &mut Checker, t: Type) -> Type {
+  return plain_awaited_type_at(c, t, AwaitPlace::nowhere());
+}
+
+/// The awaited type, or the error type.
+pub fn check_awaited_type(c: &mut Checker, t: Type, with_alias: bool, place: AwaitPlace) -> Type {
+  let awaited = if with_alias { awaited_type_at(c, t, place) } else { plain_awaited_type_at(c, t, place) };
+  return if awaited.exists() { awaited } else { c.error_type };
+}
+
+fn plain_awaited_type_at(c: &mut Checker, t: Type, place: AwaitPlace) -> Type {
+  if !t.exists() || c.types.is(t, TYPE_ANY) || is_awaited_alias(c, t) {
+    return t;
+  }
+  let key = key1(CACHED_AWAITED, t);
+  let known = c.cache.get(key);
+  if known.exists() {
+    return known;
+  }
+  if c.types.is(t, TYPE_UNION) {
+    if index_of(&c.awaiting, t) >= 0 {
+      return report_endless_promise(c, place);
+    }
+    c.awaiting.push(t);
+    let mapped = map_type(c, t, |k: &mut Checker, part: Type| plain_awaited_type_at(k, part, place));
+    c.awaiting.pop();
+    c.cache.put(key, mapped);
+    return mapped;
+  }
+  if needs_awaited_alias(c, t) {
+    c.cache.put(key, t);
+    return t;
+  }
+  let look = look_at_promise(c, t, Node::none());
+  if look.promised.exists() {
+    if look.promised == t || index_of(&c.awaiting, look.promised) >= 0 {
+      return report_endless_promise(c, place);
+    }
+    c.awaiting.push(t);
+    let awaited = plain_awaited_type_at(c, look.promised, place);
+    c.awaiting.pop();
+    if awaited.exists() {
+      c.cache.put(key, awaited);
+    }
+    return awaited;
+  }
+  if is_thenable(c, t) {
+    if place.node.exists() {
+      report_not_awaitable(c, t, look.wanted_this, place);
+    }
+    return Type::none();
+  }
+  c.cache.put(key, t);
+  return t;
+}
+
+fn report_endless_promise(c: &mut Checker, place: AwaitPlace) -> Type {
+  if place.node.exists() {
+    error(c, place.node, Message::Type_is_referenced_directly_or_indirectly_in_the_fulfillment_callback_of_its_own_then_method);
+  }
+  return Type::none();
+}
+
+fn report_not_awaitable(c: &mut Checker, t: Type, wanted_this: Type, place: AwaitPlace) -> void {
+  let mut report = message_at(c, place.node, place.message, Vec<Vec<u8>>::new());
+  if wanted_this.exists() {
+    let own = type_text(c, t);
+    let wanted = type_text(c, wanted_this);
+    let message = Message::The_this_context_of_type_0_is_not_assignable_to_method_s_this_of_type_1;
+    report.explain(message_at(c, place.node, message, texts2(own, wanted)));
+  }
+  add_error(c, report);
+}
+
+// The alias `Awaited`.
+
+fn is_awaited_alias(c: &mut Checker, t: Type) -> bool {
+  if !c.types.is(t, TYPE_CONDITIONAL) {
+    return false;
+  }
+  let alias = c.types.alias(t);
+  if !alias.exists() || c.lists.count(c.types.alias_arguments(alias)) != 1 {
+    return false;
+  }
+  let symbol = library_alias(c, "Awaited", 1);
+  return symbol.exists() && c.types.alias_symbol(alias) == symbol;
+}
+
+/// Whether it depends on what a type parameter stands for if `await` gives something else.
+fn needs_awaited_alias(c: &mut Checker, t: Type) -> bool {
+  if c.types.is(t, TYPE_ANY) || is_awaited_alias(c, t) || !is_generic_object_type(c, t) {
+    return false;
+  }
+  let constraint = base_constraint_of(c, t);
+  if !constraint.exists() {
+    return may_be(c, t, TYPE_TYPE_VARIABLE);
+  }
+  return c.types.is(constraint, TYPE_ANY_OR_UNKNOWN) || is_empty_object_type(c, constraint) || some_type(c, constraint, |k: &mut Checker, part: Type| is_thenable(k, part));
+}
+
+fn with_awaited_alias(c: &mut Checker, t: Type) -> Type {
+  if !needs_awaited_alias(c, t) {
+    return t;
+  }
+  let alias = library_alias(c, "Awaited", 1);
+  if !alias.exists() {
+    let name = name_of(c, "Awaited");
+    global_symbol(c, name, SYMBOL_TYPE_ALIAS, true);
+    return t;
+  }
+  let mut arguments = Vec<Type>::new();
+  arguments.push(without_awaited_alias(c, t));
+  return alias_instance(c, alias, &arguments, TypeAlias::none());
+}
+
+/// `T` for `Awaited<T>`.
+pub fn without_awaited_alias(c: &mut Checker, t: Type) -> Type {
+  if c.types.is(t, TYPE_UNION) {
+    return map_type(c, t, |k: &mut Checker, part: Type| without_awaited_alias(k, part));
+  }
+  if is_awaited_alias(c, t) {
+    return c.lists.at(c.types.alias_arguments(c.types.alias(t)), 0);
+  }
+  return t;
+}
+
+/// The type that `await` gives for a promise, or none for anything else.
+pub fn awaited_type_of_promise(c: &mut Checker, t: Type) -> Type {
+  let promised = promised_type(c, t, Node::none());
+  return if promised.exists() { awaited_type(c, promised) } else { promised };
+}
+
+// New promises.
+
+/// `Promise<t>`, or `unknown` when the library has no promises.
+pub fn promise_type(c: &mut Checker, t: Type) -> Type {
+  return new_promise(c, "Promise", t);
+}
+
+pub fn promise_like_type(c: &mut Checker, t: Type) -> Type {
+  return new_promise(c, "PromiseLike", t);
+}
+
+fn new_promise(c: &mut Checker, word: *const i8, t: Type) -> Type {
+  let name = name_of(c, word);
+  let target = global_type(c, name, 1, true);
+  if target == c.empty_generic_type {
+    return c.unknown_type;
+  }
+  let plain = without_awaited_alias(c, t);
+  let awaited = plain_awaited_type(c, plain);
+  let mut arguments = Vec<Type>::new();
+  arguments.push(if awaited.exists() { awaited } else { c.unknown_type });
+  return type_reference(c, target, &arguments);
+}
+
+/// The promise that an async function or `import()` gives, with a report if the library has none.
+pub fn promise_result(c: &mut Checker, function: Node, t: Type) -> Type {
+  let is_import = is_import_call(&c.tree, function);
+  let promise = promise_type(c, t);
+  if promise == c.unknown_type {
+    error(c, function, if is_import {
+      Message::A_dynamic_import_call_returns_a_Promise_Make_sure_you_have_a_declaration_for_Promise_or_include_ES2015_in_your_lib_option
+    } else {
+      Message::An_async_function_or_method_must_return_a_Promise_Make_sure_you_have_a_declaration_for_Promise_or_include_ES2015_in_your_lib_option
+    });
+    return c.error_type;
+  }
+  let name = name_of(c, "Promise");
+  if !global_value(c, name, true).exists() {
+    error(c, function, if is_import {
+      Message::A_dynamic_import_call_in_ES5_requires_the_Promise_constructor_Make_sure_you_have_a_declaration_for_the_Promise_constructor_or_include_ES2015_in_your_lib_option
+    } else {
+      Message::An_async_function_or_method_in_ES5_requires_the_Promise_constructor_Make_sure_you_have_a_declaration_for_the_Promise_constructor_or_include_ES2015_in_your_lib_option
+    });
+  }
+  return promise;
+}

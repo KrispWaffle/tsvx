@@ -1,0 +1,650 @@
+// The type that the code around an expression expects of it: the type of the parameter for an argument,
+// the declared type of a variable for its value, and so on.
+import std::vec;
+
+/// A type that is expected of a node while it is checked.
+pub struct ExpectedType {
+  node: Node,
+  t: Type,
+  // Whether it was only looked up before, and not chosen by someone.
+  is_kept: bool,
+}
+
+impl Copy for ExpectedType {}
+
+/// The search for type arguments that a node takes part in.
+pub struct InferencePlace {
+  node: Node,
+  pub context: InferenceContext,
+}
+
+impl Copy for InferencePlace {}
+
+pub fn expect_type(c: &mut Checker, node: Node, t: Type) -> void {
+  c.expected_types.push(ExpectedType { node: node, t: t, is_kept: false });
+}
+
+/// Looks up the type that is expected of the node once, for all that comes until `stop_expecting`.
+pub fn keep_expected_type(c: &mut Checker, node: Node) -> void {
+  let t = contextual_type(c, node, CONTEXT_NONE);
+  c.expected_types.push(ExpectedType { node: node, t: t, is_kept: true });
+}
+
+pub fn stop_expecting(c: &mut Checker) -> void {
+  c.expected_types.pop();
+}
+
+pub fn start_inference_at(c: &mut Checker, node: Node, context: InferenceContext) -> void {
+  c.inference_places.push(InferencePlace { node: node, context: context });
+}
+
+pub fn end_inference_at(c: &mut Checker) -> void {
+  c.inference_places.pop();
+}
+
+/// The search for type arguments that the node belongs to, or none.
+pub fn inference_around(c: &Checker, node: Node) -> InferenceContext {
+  for i in 0..c.inference_places.len() {
+    let place = c.inference_places[c.inference_places.len() - 1 - i];
+    if is_inside(&c.tree, node, place.node) {
+      return place.context;
+    }
+  }
+  return InferenceContext::none();
+}
+
+/// The type that is expected of an expression, as it was written, or none. `flags` are `CONTEXT_..`.
+pub fn contextual_type(c: &mut Checker, node: Node, flags: i32) -> Type {
+  if c.tree.has_flag(node, NODE_IN_WITH_STATEMENT) {
+    return Type::none();
+  }
+  for expected in c.expected_types.iter() {
+    if expected.node == node && (flags == CONTEXT_NONE || !expected.is_kept) {
+      return expected.t;
+    }
+  }
+  let around = c.tree.parent(node);
+  return match c.tree.kind(around) {
+    SyntaxKind::VariableDeclaration => {
+      type_for_initializer(c, node, flags)
+    },
+    SyntaxKind::Parameter => {
+      type_for_initializer(c, node, flags)
+    },
+    SyntaxKind::PropertyDeclaration => {
+      type_for_initializer(c, node, flags)
+    },
+    SyntaxKind::PropertySignature => {
+      type_for_initializer(c, node, flags)
+    },
+    SyntaxKind::BindingElement => {
+      type_for_initializer(c, node, flags)
+    },
+    SyntaxKind::ArrowFunction => {
+      type_for_result(c, node, flags)
+    },
+    SyntaxKind::ReturnStatement => {
+      type_for_result(c, node, flags)
+    },
+    SyntaxKind::YieldExpression => {
+      type_for_yield(c, around, flags)
+    },
+    SyntaxKind::AwaitExpression => {
+      let wanted = contextual_type(c, around, flags);
+      if wanted.exists() { value_or_promise(c, wanted) } else { wanted }
+    },
+    SyntaxKind::CallExpression => {
+      type_for_argument(c, around, node)
+    },
+    SyntaxKind::NewExpression => {
+      type_for_argument(c, around, node)
+    },
+    SyntaxKind::Decorator => {
+      let signature = signature_of_decorator(c, around);
+      if signature.exists() { type_of_signature(c, signature) } else { Type::none() }
+    },
+    SyntaxKind::TypeAssertionExpression => {
+      type_for_asserted(c, around, flags)
+    },
+    SyntaxKind::AsExpression => {
+      type_for_asserted(c, around, flags)
+    },
+    SyntaxKind::SatisfiesExpression => {
+      type_from_node(c, c.tree.type_node(around))
+    },
+    SyntaxKind::BinaryExpression => {
+      type_for_operand(c, node, flags)
+    },
+    SyntaxKind::PropertyAssignment => {
+      type_for_property(c, around, flags)
+    },
+    SyntaxKind::ShorthandPropertyAssignment => {
+      type_for_property(c, around, flags)
+    },
+    SyntaxKind::SpreadAssignment => {
+      contextual_type(c, c.tree.parent(around), flags)
+    },
+    SyntaxKind::ArrayLiteralExpression => {
+      type_for_array_element(c, around, node, flags)
+    },
+    SyntaxKind::ConditionalExpression => {
+      if node == c.tree.condition(around) { Type::none() } else { contextual_type(c, around, flags) }
+    },
+    SyntaxKind::TemplateSpan => {
+      let tagged = c.tree.parent(c.tree.parent(around));
+      if c.tree.is(tagged, SyntaxKind::TaggedTemplateExpression) { type_for_argument(c, tagged, node) } else { Type::none() }
+    },
+    SyntaxKind::ParenthesizedExpression => {
+      contextual_type(c, around, flags)
+    },
+    SyntaxKind::NonNullExpression => {
+      contextual_type(c, around, flags)
+    },
+    SyntaxKind::ExportAssignment => {
+      let written = c.tree.type_node(around);
+      if written.exists() { type_from_node(c, written) } else { Type::none() }
+    },
+    SyntaxKind::JsxExpression => {
+      type_for_jsx_expression(c, around, flags)
+    },
+    SyntaxKind::JsxAttribute => {
+      type_for_jsx_attribute(c, around, flags)
+    },
+    SyntaxKind::JsxSpreadAttribute => {
+      type_for_jsx_attribute(c, around, flags)
+    },
+    SyntaxKind::JsxOpeningElement => {
+      type_for_jsx_attributes(c, around, flags)
+    },
+    SyntaxKind::JsxSelfClosingElement => {
+      type_for_jsx_attributes(c, around, flags)
+    },
+    SyntaxKind::ImportAttribute => {
+      let attributes = library_type(c, "ImportAttributes");
+      type_of_contextual_property(c, attributes, c.tree.text(c.tree.name(around)))
+    },
+    _ => {
+      Type::none()
+    }
+  };
+}
+
+/// The type that is expected of an expression, with what is known about type arguments, and in a form that
+/// has the members of type parameters. None if nothing is expected.
+pub fn expected_type(c: &mut Checker, node: Node, flags: i32) -> Type {
+  let written = if is_object_method(&c.tree, node) {
+    contextual_type_of_method(c, node, flags)
+  } else {
+    contextual_type(c, node, flags)
+  };
+  let wanted = contextual_instance(c, written, node, flags);
+  if !wanted.exists() || flags & CONTEXT_NO_CONSTRAINTS != 0 && c.types.is(wanted, TYPE_TYPE_VARIABLE) {
+    return Type::none();
+  }
+  let apparent = map_type_with(c, wanted, |k: &mut Checker, part: Type| {
+    if k.types.is_object(part, OBJECT_MAPPED) {
+      return part;
+    }
+    return apparent_type(k, part);
+  }, REDUCE_NOTHING);
+  if !c.types.is(apparent, TYPE_UNION) {
+    return apparent;
+  }
+  if c.tree.is(node, SyntaxKind::ObjectLiteralExpression) {
+    return type_for_literal(c, node, apparent);
+  }
+  if c.tree.is(node, SyntaxKind::JsxAttributes) {
+    return type_for_jsx_values(c, node, apparent);
+  }
+  return apparent;
+}
+
+/// The expected type with what has been found out about type arguments until now.
+pub fn contextual_instance(c: &mut Checker, t: Type, node: Node, flags: i32) -> Type {
+  if !t.exists() || !may_be(c, t, TYPE_INSTANTIABLE) {
+    return t;
+  }
+  let context = inference_around(c, node);
+  if !context.exists() {
+    return t;
+  }
+  if flags & CONTEXT_SIGNATURE != 0 && has_some_inference(c, context) {
+    let mapper = not_fixing_mapper(c, context);
+    let instance = instance_of_generic_parts(c, t, mapper);
+    if !c.types.is(instance, TYPE_ANY_OR_UNKNOWN) {
+      return instance;
+    }
+  }
+  let returned = context_record(c, context).returned;
+  if !returned.exists() {
+    return t;
+  }
+  let instance = instance_of_generic_parts(c, t, returned);
+  if c.types.is(instance, TYPE_ANY_OR_UNKNOWN | TYPE_NEVER) {
+    return t;
+  }
+  // A result that is `boolean` does not say which of the two values an argument should have.
+  let no = c.regular_false_type;
+  let yes = c.regular_true_type;
+  if c.types.is(instance, TYPE_UNION) && c.lists.has(c.types.types_of(instance), no) && c.lists.has(c.types.types_of(instance), yes) {
+    return filter_type(c, instance, |k: &mut Checker, part: Type| part != no && part != yes);
+  }
+  return instance;
+}
+
+fn has_some_inference(c: &Checker, context: InferenceContext) -> bool {
+  for i in 0..context_record(c, context).count {
+    let inference = inference_at(c, context, i);
+    if inference.has_candidates() || default_node(c, inference.parameter).exists() {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Changes type parameters, `T[K]` and such, but not what is inside of objects.
+fn instance_of_generic_parts(c: &mut Checker, t: Type, mapper: Mapper) -> Type {
+  if c.types.is(t, TYPE_INSTANTIABLE) {
+    return instantiate_type(c, t, mapper);
+  }
+  if !c.types.is(t, TYPE_UNION_OR_INTERSECTION) {
+    return t;
+  }
+  let mut parts = Vec<Type>::new();
+  for part in members_of(c, t).iter() {
+    parts.push(instance_of_generic_parts(c, *part, mapper));
+  }
+  if c.types.is(t, TYPE_INTERSECTION) {
+    return intersection_type(c, &parts);
+  }
+  return union_with(c, &parts, REDUCE_NOTHING, TypeAlias::none(), Type::none());
+}
+
+// Declarations.
+
+fn type_for_initializer(c: &mut Checker, node: Node, flags: i32) -> Type {
+  let declaration = c.tree.parent(node);
+  if node != c.tree.initializer(declaration) {
+    return Type::none();
+  }
+  let wanted = type_for_variable(c, declaration, flags);
+  let name = c.tree.name(declaration);
+  let is_pattern = is_binding_pattern(c.tree.kind(name)) && c.tree.count(c.tree.elements(name)) > 0;
+  if !wanted.exists() && flags & CONTEXT_SKIP_BINDING_PATTERNS == 0 && is_pattern {
+    return type_of_pattern(c, name, true, false);
+  }
+  return wanted;
+}
+
+/// The type that is expected of the value of a variable, a parameter or a property, or none.
+fn type_for_variable(c: &mut Checker, declaration: Node, flags: i32) -> Type {
+  let written = c.tree.type_node(declaration);
+  if written.exists() {
+    return type_from_node(c, written);
+  }
+  if c.tree.is(declaration, SyntaxKind::Parameter) {
+    return contextual_parameter_type(c, declaration);
+  }
+  if c.tree.is(declaration, SyntaxKind::BindingElement) {
+    return type_for_pattern_part(c, declaration, flags);
+  }
+  if c.tree.is(declaration, SyntaxKind::PropertyDeclaration) && is_static(&c.tree, declaration) {
+    return type_for_static_property(c, declaration, flags);
+  }
+  return Type::none();
+}
+
+fn type_for_pattern_part(c: &mut Checker, declaration: Node, flags: i32) -> Type {
+  let none = Type::none();
+  let property = c.tree.property_name(declaration);
+  let name = if property.exists() { property } else { c.tree.name(declaration) };
+  if is_binding_pattern(c.tree.kind(name)) || is_computed_name(&c.tree, name) && !is_string_or_number(c.tree.kind(c.tree.expression(name))) {
+    return none;
+  }
+  let pattern = c.tree.parent(declaration);
+  let outer = c.tree.parent(pattern);
+  let mut whole = type_for_variable(c, outer, flags);
+  if !whole.exists() && !c.tree.is(outer, SyntaxKind::BindingElement) && c.tree.initializer(outer).exists() {
+    let mode = if c.tree.dot_dot_dot_token(declaration).exists() { MODE_REST_BINDING_ELEMENT } else { MODE_NORMAL };
+    whole = check_initializer(c, outer, mode, none);
+  }
+  if !whole.exists() {
+    return none;
+  }
+  if c.tree.is(pattern, SyntaxKind::ArrayBindingPattern) {
+    let place = c.tree.place(c.tree.elements(pattern), declaration);
+    return if place < 0 { none } else { type_for_element(c, whole, ElementPlace::alone(place)) };
+  }
+  let key = key_of_name(c, name);
+  return if can_name_property(c, key) { type_of_property(c, whole, property_name_of(c, key)) } else { none };
+}
+
+fn type_for_static_property(c: &mut Checker, declaration: Node, flags: i32) -> Type {
+  let class = c.tree.parent(declaration);
+  if !c.tree.is(class, SyntaxKind::ClassExpression) {
+    return Type::none();
+  }
+  let wanted = contextual_type(c, class, flags);
+  if !wanted.exists() || c.types.symbol(wanted) == symbol_of(c, class) {
+    return Type::none();
+  }
+  let symbol = symbol_of(c, declaration);
+  return type_of_contextual_property(c, wanted, c.symbols.name(symbol));
+}
+
+fn type_for_asserted(c: &mut Checker, assertion: Node, flags: i32) -> Type {
+  let written = c.tree.type_node(assertion);
+  if is_const_reference(&c.tree, written) {
+    return contextual_type(c, assertion, flags);
+  }
+  return type_from_node(c, written);
+}
+
+// Operators.
+
+fn type_for_operand(c: &mut Checker, node: Node, flags: i32) -> Type {
+  let binary = c.tree.parent(node);
+  let written = c.tree.type_node(binary);
+  if written.exists() {
+    return type_from_node(c, written);
+  }
+  let operator = binary_operator(&c.tree, binary);
+  let is_right = node == c.tree.right(binary);
+  if operator == SyntaxKind::EqualsToken || is_logical_assignment(operator) {
+    return if is_right { type_for_assigned(c, binary) } else { Type::none() };
+  }
+  if operator == SyntaxKind::BarBarToken || operator == SyntaxKind::QuestionQuestionToken {
+    let wanted = contextual_type(c, binary, flags);
+    if is_right && (!wanted.exists() || c.type_patterns.get(wanted).exists()) {
+      return type_of_expression(c, c.tree.left(binary));
+    }
+    return wanted;
+  }
+  if is_right && (operator == SyntaxKind::AmpersandAmpersandToken || operator == SyntaxKind::CommaToken) {
+    return contextual_type(c, binary, flags);
+  }
+  return Type::none();
+}
+
+// The type of what a value is assigned to. An assignment that declares a property expects nothing.
+fn type_for_assigned(c: &mut Checker, binary: Node) -> Type {
+  let none = Type::none();
+  let left = c.tree.left(binary);
+  let first = leftmost_expression(&c.tree, left);
+  if c.tree.is(first, SyntaxKind::Identifier) && c.symbols.has_flag(symbol_of_identifier(c, first), SYMBOL_MODULE_EXPORTS) {
+    return none;
+  }
+  if !is_access(c.tree.kind(left)) {
+    return type_of_expression(c, left);
+  }
+  let object = c.tree.expression(left);
+  let declared = c.nodes.symbol(binary);
+  if c.tree.is(object, SyntaxKind::Identifier) {
+    let variable = exported_value(c, symbol_of_identifier(c, object));
+    if c.symbols.has_flag(variable, SYMBOL_MODULE_EXPORTS) {
+      return none;
+    }
+    if declared.exists() {
+      let written = c.tree.type_node(c.symbols.value_declaration(variable));
+      let is_variable = c.tree.is(c.symbols.value_declaration(variable), SyntaxKind::VariableDeclaration);
+      return if is_variable && written.exists() { type_of_declared_member(c, left, written) } else { none };
+    }
+  } else if is_access(c.tree.kind(object)) {
+    if declared.exists() {
+      return none;
+    }
+  } else if c.tree.is(object, SyntaxKind::ThisKeyword) {
+    let property = property_of_this(c, left);
+    let declaration = c.symbols.value_declaration(property);
+    let kind = c.tree.kind(declaration);
+    let is_open = (kind == SyntaxKind::PropertyDeclaration || kind == SyntaxKind::PropertySignature) && !c.tree.type_node(declaration).exists() && !c.tree.initializer(declaration).exists();
+    if property.exists() && is_open {
+      return none;
+    }
+    let place = c.symbols.value_declaration(declared);
+    if declared.exists() && place.exists() && !c.tree.type_node(place).exists() {
+      return none;
+    }
+  }
+  return type_of_expression(c, left);
+}
+
+fn type_of_declared_member(c: &mut Checker, access: Node, written: Node) -> Type {
+  if c.tree.is(access, SyntaxKind::PropertyAccessExpression) {
+    let t = type_from_node(c, written);
+    return type_of_contextual_property(c, t, c.tree.text(c.tree.name(access)));
+  }
+  let key = check_expression_cached(c, c.tree.argument_expression(access));
+  if !can_name_property(c, key) {
+    return type_of_expression(c, access);
+  }
+  let t = type_from_node(c, written);
+  let name = property_name_of(c, key);
+  return type_of_contextual_property_with(c, t, name, key);
+}
+
+// The property for `this.a` or `this["a"]`, or none.
+fn property_of_this(c: &mut Checker, access: Node) -> Symbol {
+  let t = type_of_expression(c, c.tree.expression(access));
+  if c.tree.is(access, SyntaxKind::PropertyAccessExpression) {
+    let name = c.tree.name(access);
+    if !c.tree.is(name, SyntaxKind::PrivateIdentifier) {
+      return property_of_type(c, t, c.tree.text(name));
+    }
+    let class = c.types.symbol(t);
+    if !class.exists() {
+      return class;
+    }
+    let private = private_name(&mut c.names, class, c.tree.text(name));
+    return property_of_type(c, t, private);
+  }
+  let key = check_expression_cached(c, c.tree.argument_expression(access));
+  if !can_name_property(c, key) {
+    return Symbol::none();
+  }
+  let name = property_name_of(c, key);
+  return property_of_type(c, t, name);
+}
+
+/// The first expression in `a.b(c) + d`: `a`.
+pub fn leftmost_expression(tree: &Tree, node: Node) -> Node {
+  let mut first = node;
+  loop {
+    let next = match tree.kind(first) {
+      SyntaxKind::PostfixUnaryExpression => {
+        tree.operand(first)
+      },
+      SyntaxKind::BinaryExpression => {
+        tree.left(first)
+      },
+      SyntaxKind::ConditionalExpression => {
+        tree.condition(first)
+      },
+      SyntaxKind::TaggedTemplateExpression => {
+        tree.tag(first)
+      },
+      SyntaxKind::CallExpression => {
+        tree.expression(first)
+      },
+      SyntaxKind::AsExpression => {
+        tree.expression(first)
+      },
+      SyntaxKind::ElementAccessExpression => {
+        tree.expression(first)
+      },
+      SyntaxKind::PropertyAccessExpression => {
+        tree.expression(first)
+      },
+      SyntaxKind::NonNullExpression => {
+        tree.expression(first)
+      },
+      SyntaxKind::SatisfiesExpression => {
+        tree.expression(first)
+      },
+      _ => {
+        Node::none()
+      }
+    };
+    if !next.exists() {
+      return first;
+    }
+    first = next;
+  }
+}
+
+// Results of functions.
+
+fn type_for_result(c: &mut Checker, node: Node, flags: i32) -> Type {
+  let function = function_around(&c.tree, node);
+  if !function.exists() {
+    return Type::none();
+  }
+  let mut wanted = contextual_return_type(c, function, flags);
+  if !wanted.exists() {
+    return wanted;
+  }
+  let is_async = has_async_word(&c.tree, function);
+  if is_generator(&c.tree, function) {
+    wanted = iteration_types_unless_any(c, with_generators_only(c, wanted, is_async), is_async).result;
+    if !wanted.exists() {
+      return wanted;
+    }
+  }
+  return if is_async { value_or_promise(c, wanted) } else { wanted };
+}
+
+// The types of a union that a generator can have.
+fn with_generators_only(c: &mut Checker, t: Type, is_async: bool) -> Type {
+  if !c.types.is(t, TYPE_UNION) {
+    return t;
+  }
+  return filter_type(c, t, |k: &mut Checker, part: Type| iteration_types_unless_any(k, part, is_async).result.exists());
+}
+
+// What can be awaited to get the type: a value or a promise.
+fn value_or_promise(c: &mut Checker, t: Type) -> Type {
+  let awaited = map_type(c, t, |k: &mut Checker, part: Type| plain_awaited_type(k, part));
+  if !awaited.exists() {
+    return awaited;
+  }
+  let promise = promise_like_type(c, awaited);
+  return union_of_two(c, awaited, promise);
+}
+
+/// Whether the function has the word `async`.
+pub fn has_async_word(tree: &Tree, function: Node) -> bool {
+  let kind = tree.kind(function);
+  let can_be = kind == SyntaxKind::FunctionDeclaration || is_function_value(kind) || kind == SyntaxKind::MethodDeclaration;
+  return can_be && has_modifier(tree, function, MODIFIER_ASYNC);
+}
+
+/// The type that a function should return: the one that it says, or the one that is expected of it.
+pub fn contextual_return_type(c: &mut Checker, function: Node, flags: i32) -> Type {
+  let written = written_return_type(c, function);
+  if written.exists() {
+    return written;
+  }
+  let signature = contextual_signature(c, function);
+  if signature.exists() && !is_resolving_result(c, signature) {
+    let result = return_type_of(c, signature);
+    let is_async = has_async_word(&c.tree, function);
+    let can_be_anything = TYPE_ANY_OR_UNKNOWN | TYPE_VOID | TYPE_INSTANTIABLE_NON_PRIMITIVE;
+    if is_generator(&c.tree, function) {
+      return filter_type(c, result, |k: &mut Checker, part: Type| k.types.is(part, can_be_anything) || is_type_of_generator(k, part, is_async, Node::none()));
+    }
+    if is_async {
+      return filter_type(c, result, |k: &mut Checker, part: Type| k.types.is(part, can_be_anything) || awaited_type_of_promise(k, part).exists());
+    }
+    return result;
+  }
+  let call = immediate_call(&c.tree, function);
+  return if call.exists() { contextual_type(c, call, flags) } else { Type::none() };
+}
+
+/// Whether a generator can have this return type. It is an error if it can not and there is a node.
+pub fn is_type_of_generator(c: &mut Checker, t: Type, is_async: bool, node: Node) -> bool {
+  let types = iteration_types_unless_any(c, t, is_async);
+  let given = if types.given.exists() { types.given } else { c.any_type };
+  let all = IterationTypes {
+    given: given,
+    result: if types.result.exists() { types.result } else { given },
+    sent: if types.sent.exists() { types.sent } else { c.unknown_type }
+  };
+  let generator = generator_type(c, all, is_async);
+  return check_assignable_to(c, generator, t, node);
+}
+
+fn type_for_yield(c: &mut Checker, node: Node, flags: i32) -> Type {
+  let function = function_around(&c.tree, node);
+  if !function.exists() {
+    return Type::none();
+  }
+  let wanted = contextual_return_type(c, function, flags);
+  if !wanted.exists() {
+    return wanted;
+  }
+  let is_async = has_async_word(&c.tree, function);
+  if !c.tree.asterisk_token(node).exists() {
+    let generators = with_generators_only(c, wanted, is_async);
+    return iteration_types_unless_any(c, generators, is_async).given;
+  }
+  let types = iteration_types_of_generator(c, wanted, is_async);
+  let own = contextual_type(c, node, flags);
+  let all = IterationTypes {
+    given: if types.given.exists() { types.given } else { c.silent_never_type },
+    result: if own.exists() { own } else { c.silent_never_type },
+    sent: if types.sent.exists() { types.sent } else { c.unknown_type }
+  };
+  let generator = generator_type(c, all, false);
+  if !is_async {
+    return generator;
+  }
+  let waiting = generator_type(c, all, true);
+  return union_of_two(c, generator, waiting);
+}
+
+/// What `yield` gives in this function, as far as something is expected of it, or none.
+pub fn contextual_sent_type(c: &mut Checker, function: Node) -> Type {
+  let wanted = contextual_return_type(c, function, CONTEXT_NONE);
+  if !wanted.exists() {
+    return wanted;
+  }
+  return iteration_types_unless_any(c, wanted, has_async_word(&c.tree, function)).sent;
+}
+
+// Arguments.
+
+fn type_for_argument(c: &mut Checker, call: Node, argument: Node) -> Type {
+  let arguments = arguments_of_call(c, call);
+  for i in 0..arguments.len() {
+    if arguments[i] == argument {
+      return type_for_argument_at(c, call, i);
+    }
+  }
+  return Type::none();
+}
+
+/// The type that the function expects of the argument at a place.
+pub fn type_for_argument_at(c: &mut Checker, call: Node, place: i32) -> Type {
+  if is_import_call(&c.tree, call) {
+    if place == 0 {
+      return c.string_type;
+    }
+    return if place == 1 { library_type(c, "ImportCallOptions") } else { c.any_type };
+  }
+  let is_resolving = c.signature_links.get(call).resolved == c.resolving_signature;
+  let signature = if is_resolving { c.resolving_signature } else { resolved_signature(c, call) };
+  if is_jsx_opening(c.tree.kind(call)) && place == 0 {
+    return first_type_of_jsx_signature(c, signature, call);
+  }
+  if has_rest_parameter(c, signature) {
+    let parameters = c.types.signature(signature).parameters;
+    let last = c.symbol_lists.count(parameters) - 1;
+    if place >= last {
+      let rest = type_of_symbol(c, c.symbol_lists.at(parameters, last));
+      let index = number_literal_type(c, (place - last) as f64);
+      return indexed_access_with(c, rest, index, ACCESS_CONTEXTUAL, Node::none(), TypeAlias::none());
+    }
+  }
+  return type_at(c, signature, place);
+}

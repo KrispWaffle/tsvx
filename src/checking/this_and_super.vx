@@ -1,0 +1,260 @@
+// `this` and `super`.
+import std::vec;
+
+/// The type of `this`. Reports the places where it has none.
+pub fn check_this(c: &mut Checker, node: Node) -> Type {
+  let mut container = this_container(&c.tree, node, true, true);
+  let mut is_in_arrow = false;
+  let mut is_in_name = false;
+  if c.tree.is(container, SyntaxKind::Constructor) {
+    check_this_before_super(c, node, container, Message::X_super_must_be_called_before_accessing_this_in_the_constructor_of_a_derived_class);
+  }
+  loop {
+    if c.tree.is(container, SyntaxKind::ArrowFunction) {
+      container = this_container(&c.tree, container, false, !is_in_name);
+      is_in_arrow = true;
+    }
+    if !c.tree.is(container, SyntaxKind::ComputedPropertyName) {
+      break;
+    }
+    container = this_container(&c.tree, container, !is_in_arrow, false);
+    is_in_name = true;
+  }
+  check_this_in_decorated_class(c, node, container);
+  if is_in_name {
+    error(c, node, Message::X_this_cannot_be_referenced_in_a_computed_property_name);
+  } else if c.tree.is(container, SyntaxKind::ModuleDeclaration) {
+    error(c, node, Message::X_this_cannot_be_referenced_in_a_module_or_namespace_body);
+  } else if c.tree.is(container, SyntaxKind::EnumDeclaration) {
+    error(c, node, Message::X_this_cannot_be_referenced_in_current_location);
+  }
+  let t = this_type_in_container(c, node, true, container);
+  if c.no_implicit_this {
+    report_unknown_this(c, node, container, t, is_in_arrow);
+  }
+  return if t.exists() { t } else { c.any_type };
+}
+
+fn report_unknown_this(c: &mut Checker, node: Node, container: Node, t: Type, is_in_arrow: bool) -> void {
+  let whole = type_of_symbol(c, c.global_this_symbol);
+  if t == whole && is_in_arrow {
+    error(c, node, Message::The_containing_arrow_function_captures_the_global_value_of_this);
+  } else if !t.exists() {
+    let number = error(c, node, Message::X_this_implicitly_has_type_any_because_it_does_not_have_a_type_annotation);
+    if !c.tree.is(container, SyntaxKind::SourceFile) {
+      let outside = this_type_at(c, container, true);
+      if outside.exists() && outside != whole {
+        relate(c, number, container, Message::An_outer_value_of_this_is_shadowed_by_this_container);
+      }
+    }
+  }
+}
+
+fn check_this_in_decorated_class(c: &mut Checker, node: Node, container: Node) -> void {
+  if !c.legacy_decorators || !c.tree.is(container, SyntaxKind::PropertyDeclaration) || !is_static(&c.tree, container) {
+    return;
+  }
+  let value = c.tree.initializer(container);
+  if value.exists() && is_inside(&c.tree, node, value) && has_decorators(&c.tree, c.tree.parent(container)) {
+    error(c, node, Message::Cannot_use_this_in_a_static_property_initializer_of_a_decorated_class);
+  }
+}
+
+/// The type that `this` has at the node, or none.
+pub fn this_type_at(c: &mut Checker, node: Node, counts_global: bool) -> Type {
+  let container = this_container(&c.tree, node, false, false);
+  return this_type_in_container(c, node, counts_global, container);
+}
+
+fn this_type_in_container(c: &mut Checker, node: Node, counts_global: bool, container: Node) -> Type {
+  let kind = c.tree.kind(container);
+  if is_function_like(kind) && (!is_in_default_before_function(&c.tree, node) || has_this_parameter(&c.tree, container)) {
+    let written = signature_in_comment(c, container);
+    let signature = if written.exists() { written } else { signature_of_declaration(c, container) };
+    let own = this_type_of_signature(c, signature);
+    let t = if own.exists() { own } else { contextual_this_type(c, container) };
+    if t.exists() {
+      return flow_type_of_reference(c, node, t);
+    }
+  }
+  let owner = c.tree.parent(container);
+  if is_class(c.tree.kind(owner)) {
+    let symbol = symbol_of(c, owner);
+    let t = if is_static(&c.tree, container) {
+      type_of_symbol(c, symbol)
+    } else {
+      this_type_of(c, declared_type_of_symbol(c, symbol))
+    };
+    return flow_type_of_reference(c, node, t);
+  }
+  if kind == SyntaxKind::SourceFile {
+    if is_es_module_file(c, container) {
+      return c.undefined_type;
+    }
+    if counts_global {
+      return type_of_symbol(c, c.global_this_symbol);
+    }
+  }
+  return Type::none();
+}
+
+fn has_this_parameter(tree: &Tree, function: Node) -> bool {
+  let first = tree.first(tree.parameters(function));
+  return first.exists() && is_this_parameter(tree, first);
+}
+
+// Whether the node is in the default value of a parameter, where the function has not started yet.
+fn is_in_default_before_function(tree: &Tree, node: Node) -> bool {
+  let mut is_in_pattern = false;
+  let mut at = node;
+  loop {
+    let parent = tree.parent(at);
+    if !parent.exists() || is_function_like(tree.kind(parent)) {
+      return false;
+    }
+    let is_value = tree.initializer(parent) == at;
+    if tree.is(parent, SyntaxKind::Parameter) && (is_in_pattern || is_value) {
+      return true;
+    }
+    if tree.is(parent, SyntaxKind::BindingElement) && is_value {
+      is_in_pattern = true;
+    }
+    at = parent;
+  }
+}
+
+fn check_this_before_super(c: &mut Checker, node: Node, container: Node, message: Message) -> void {
+  let class = c.tree.parent(container);
+  if !extended_node(&c.tree, class).exists() || extends_null(c, class) {
+    return;
+  }
+  let flow = flow_of(c, node);
+  if flow.exists() && !is_after_super_call(c, flow) {
+    error(c, node, message);
+  }
+}
+
+/// Whether it is `class A extends null`.
+pub fn extends_null(c: &mut Checker, class: Node) -> bool {
+  let symbol = symbol_of(c, class);
+  let t = declared_type_of_symbol(c, symbol);
+  return base_constructor_of(c, t) == c.null_widening_type;
+}
+
+/// The type of `super`: the class that is extended for `super()` and in static members, and an instance
+/// of it in all others.
+pub fn check_super(c: &mut Checker, node: Node) -> Type {
+  let parent = c.tree.parent(node);
+  let is_call = c.tree.is(parent, SyntaxKind::CallExpression) && c.tree.expression(parent) == node;
+  let nearest_container = super_container(&c.tree, node);
+  let mut container = nearest_container;
+  while !is_call && c.tree.is(container, SyntaxKind::ArrowFunction) {
+    container = super_container(&c.tree, container);
+  }
+  if !container.exists() || !can_have_super(&c.tree, container, is_call) {
+    report_wrong_super(c, node, container, is_call);
+    return c.error_type;
+  }
+  if !is_call && c.tree.is(nearest_container, SyntaxKind::Constructor) {
+    check_this_before_super(c, node, container, Message::X_super_must_be_called_before_accessing_a_property_of_super_in_the_constructor_of_a_derived_class);
+  }
+  let class = c.tree.parent(container);
+  if c.tree.is(class, SyntaxKind::ObjectLiteralExpression) {
+    return c.any_type;
+  }
+  if !extended_node(&c.tree, class).exists() {
+    error(c, node, Message::X_super_can_only_be_referenced_in_a_derived_class);
+    return c.error_type;
+  }
+  if extends_null(c, class) {
+    return if is_call { c.error_type } else { c.null_widening_type };
+  }
+  let symbol = symbol_of(c, class);
+  let t = declared_type_of_symbol(c, symbol);
+  let bases = base_types_of(c, t);
+  if c.lists.count(bases) == 0 {
+    return c.error_type;
+  }
+  if c.tree.is(container, SyntaxKind::Constructor) && is_in_parameter_of(&c.tree, node, container) {
+    error(c, node, Message::X_super_cannot_be_referenced_in_constructor_arguments);
+    return c.error_type;
+  }
+  if is_call || is_static(&c.tree, container) {
+    return base_constructor_of(c, t);
+  }
+  let base = c.lists.at(bases, 0);
+  let this = this_type_of(c, t);
+  return with_this_type(c, base, this, false);
+}
+
+fn can_have_super(tree: &Tree, container: Node, is_call: bool) -> bool {
+  let kind = tree.kind(container);
+  if is_call {
+    return kind == SyntaxKind::Constructor;
+  }
+  let owner = tree.kind(tree.parent(container));
+  if !is_class(owner) && owner != SyntaxKind::ObjectLiteralExpression {
+    return false;
+  }
+  if is_method_or_accessor(kind) || kind == SyntaxKind::MethodSignature || kind == SyntaxKind::PropertyDeclaration {
+    return true;
+  }
+  if is_static(tree, container) {
+    return kind == SyntaxKind::ClassStaticBlockDeclaration;
+  }
+  return kind == SyntaxKind::PropertySignature || kind == SyntaxKind::Constructor;
+}
+
+fn report_wrong_super(c: &mut Checker, node: Node, container: Node, is_call: bool) -> void {
+  let mut at = node;
+  while at.exists() && at != container && !c.tree.is(at, SyntaxKind::ComputedPropertyName) {
+    at = c.tree.parent(at);
+  }
+  let owner = c.tree.kind(c.tree.parent(container));
+  let message = if at.exists() && at != container {
+    Message::X_super_cannot_be_referenced_in_a_computed_property_name
+  } else if is_call {
+    Message::Super_calls_are_not_permitted_outside_constructors_or_in_nested_functions_inside_constructors
+  } else if !container.exists() || !is_class(owner) && owner != SyntaxKind::ObjectLiteralExpression {
+    Message::X_super_can_only_be_referenced_in_members_of_derived_classes_or_object_literal_expressions
+  } else {
+    Message::X_super_property_access_is_permitted_only_in_a_constructor_member_function_or_member_accessor_of_a_derived_class
+  };
+  error(c, node, message);
+}
+
+/// The function or class member whose `super` the node sees, or none.
+pub fn super_container(tree: &Tree, node: Node) -> Node {
+  let mut at = tree.parent(node);
+  while at.exists() {
+    let kind = tree.kind(at);
+    if kind == SyntaxKind::ComputedPropertyName {
+      at = tree.parent(at);
+    } else if kind == SyntaxKind::Decorator {
+      let parent = tree.parent(at);
+      if tree.is(parent, SyntaxKind::Parameter) && is_class_member(tree.kind(tree.parent(parent))) {
+        at = tree.parent(parent);
+      } else if is_class_member(tree.kind(parent)) {
+        at = parent;
+      }
+    } else {
+      let is_member = kind == SyntaxKind::PropertyDeclaration || kind == SyntaxKind::PropertySignature || kind == SyntaxKind::MethodSignature || kind == SyntaxKind::Constructor || kind == SyntaxKind::ClassStaticBlockDeclaration || is_method_or_accessor(kind);
+      if is_member || is_function_value(kind) || kind == SyntaxKind::FunctionDeclaration {
+        return at;
+      }
+    }
+    at = tree.parent(at);
+  }
+  return at;
+}
+
+fn is_in_parameter_of(tree: &Tree, node: Node, constructor: Node) -> bool {
+  let mut at = node;
+  while at.exists() && !is_function_declaration(tree.kind(at)) {
+    if tree.is(at, SyntaxKind::Parameter) && tree.parent(at) == constructor {
+      return true;
+    }
+    at = tree.parent(at);
+  }
+  return false;
+}

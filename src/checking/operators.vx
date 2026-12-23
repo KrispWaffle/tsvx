@@ -1,0 +1,732 @@
+// Operators: `a + b`, `!a`, `a++`, `a ?? b`, `a ? b : c` and assignments.
+import std::vec;
+
+// One operand.
+
+// `-a`, `!a`, `++a`
+pub fn check_prefix(c: &mut Checker, node: Node) -> Type {
+  let operand = c.tree.operand(node);
+  let operator = c.tree.token(node);
+  let t = check_expression(c, operand);
+  if t == c.silent_never_type {
+    return t;
+  }
+  let literal = literal_expression_type(c, node);
+  if literal.exists() {
+    return literal;
+  }
+  if operator == SyntaxKind::PlusPlusToken || operator == SyntaxKind::MinusMinusToken {
+    return check_step(c, operand, t);
+  }
+  if operator == SyntaxKind::ExclamationToken {
+    check_truth_of_type(c, t, operand);
+    let facts = facts_of_type(c, t, FACTS_TRUTHY | FACTS_FALSY);
+    if facts == FACTS_TRUTHY {
+      return c.false_type;
+    }
+    return if facts == FACTS_FALSY { c.true_type } else { c.boolean_type };
+  }
+  check_non_null_type(c, t, operand);
+  let text = operator.text().to_bytes();
+  if may_be_with_constraint(c, t, TYPE_ES_SYMBOL_LIKE) {
+    error1(c, operand, Message::The_0_operator_cannot_be_applied_to_type_symbol, copy_bytes(&text));
+  }
+  if operator != SyntaxKind::PlusToken {
+    return type_of_counted(c, t);
+  }
+  if may_be_with_constraint(c, t, TYPE_BIGINT_LIKE) {
+    let base = base_type_of_literal(c, t);
+    error2(c, operand, Message::Operator_0_cannot_be_applied_to_type_1, text, type_text(c, base));
+  }
+  return c.number_type;
+}
+
+// `a++`
+pub fn check_postfix(c: &mut Checker, node: Node) -> Type {
+  let operand = c.tree.operand(node);
+  let t = check_expression(c, operand);
+  return if t == c.silent_never_type { t } else { check_step(c, operand, t) };
+}
+
+fn check_step(c: &mut Checker, operand: Node, t: Type) -> Type {
+  let present = check_non_null_type(c, t, operand);
+  let is_number = check_number_operand(c, operand, present, Message::An_arithmetic_operand_must_be_of_type_any_number_bigint_or_an_enum_type, false);
+  if is_number {
+    check_reference(c, operand, Message::The_operand_of_an_increment_or_decrement_operator_must_be_a_variable_or_a_property_access, Message::The_operand_of_an_increment_or_decrement_operator_may_not_be_an_optional_property_access);
+  }
+  return type_of_counted(c, t);
+}
+
+// The type of `-a` and `a++`
+fn type_of_counted(c: &mut Checker, t: Type) -> Type {
+  if !may_be(c, t, TYPE_BIGINT_LIKE) {
+    return c.number_type;
+  }
+  let can_be_number = fits_to_kind(c, t, TYPE_ANY_OR_UNKNOWN) || may_be(c, t, TYPE_NUMBER_LIKE);
+  return if can_be_number { c.number_or_bigint_type } else { c.bigint_type };
+}
+
+fn check_number_operand(c: &mut Checker, operand: Node, t: Type, message: Message, can_await: bool) -> bool {
+  let limit = c.number_or_bigint_type;
+  if is_type_assignable_to(c, t, limit) {
+    return true;
+  }
+  let awaited = if can_await { awaited_type_of_promise(c, t) } else { Type::none() };
+  let helps = awaited.exists() && is_type_assignable_to(c, awaited, limit);
+  let report = error(c, operand, message);
+  if helps {
+    suggest_await(c, report, operand);
+  }
+  return false;
+}
+
+/// Whether something can be assigned to the expression. If not, it is an error.
+pub fn check_reference(c: &mut Checker, node: Node, message: Message, message_for_chain: Message) -> bool {
+  let mut target = node;
+  loop {
+    let kind = c.tree.kind(target);
+    if kind != SyntaxKind::ParenthesizedExpression && kind != SyntaxKind::NonNullExpression && kind != SyntaxKind::SatisfiesExpression && !is_type_assertion(kind) {
+      break;
+    }
+    target = c.tree.expression(target);
+  }
+  if !c.tree.is(target, SyntaxKind::Identifier) && !is_access(c.tree.kind(target)) {
+    error(c, node, message);
+    return false;
+  }
+  if c.tree.has_flag(target, NODE_OPTIONAL_CHAIN) {
+    error(c, node, message_for_chain);
+    return false;
+  }
+  return true;
+}
+
+// `a ? b : c`
+pub fn check_conditional(c: &mut Checker, node: Node, mode: i32) -> Type {
+  let condition = c.tree.condition(node);
+  let when_true = c.tree.when_true(node);
+  let tested = check_truth(c, condition, mode);
+  check_tested_function(c, condition, tested, when_true);
+  let first = check_expression_with(c, when_true, mode);
+  let second = check_expression_with(c, c.tree.when_false(node), mode);
+  return smallest_union(c, first, second);
+}
+
+fn smallest_union(c: &mut Checker, first: Type, second: Type) -> Type {
+  return union_with(c, &both_types(first, second), REDUCE_SUBTYPES, TypeAlias::none(), Type::none());
+}
+
+// Two operands.
+
+pub fn check_binary(c: &mut Checker, node: Node, mode: i32) -> Type {
+  let left = c.tree.left(node);
+  let right = c.tree.right(node);
+  return check_operation(c, Operation {
+    left: left,
+    right: right,
+    operator: c.tree.operator_token(node),
+    node: node
+  }, mode);
+}
+
+/// An operator with its operands. In `{ a = 1 } = b` that is the `=` of `a = 1`, which is no expression.
+pub struct Operation {
+  pub left: Node,
+  pub right: Node,
+  pub operator: Node,
+  // Where errors about the whole are reported.
+  pub node: Node,
+}
+
+impl Copy for Operation {}
+
+pub fn check_operation(c: &mut Checker, all: Operation, mode: i32) -> Type {
+  let operator = c.tree.kind(all.operator);
+  let is_pattern = c.tree.is(all.left, SyntaxKind::ObjectLiteralExpression) || c.tree.is(all.left, SyntaxKind::ArrayLiteralExpression);
+  if operator == SyntaxKind::EqualsToken && is_pattern {
+    let value = check_expression_with(c, all.right, mode);
+    let is_this = c.tree.is(all.right, SyntaxKind::ThisKeyword);
+    return check_assigned_pattern(c, all.left, value, mode, is_this);
+  }
+  let left = check_expression_with(c, all.left, mode);
+  let right = check_expression_with(c, all.right, mode);
+  if is_logical_operator(operator) {
+    check_logical_test(c, all, operator, left);
+  }
+  return match operator {
+    SyntaxKind::PlusToken => {
+      check_addition(c, all, operator, left, right)
+    },
+    SyntaxKind::PlusEqualsToken => {
+      check_addition(c, all, operator, left, right)
+    },
+    SyntaxKind::EqualsToken => {
+      check_assignment(c, all, operator, left, right);
+      right
+    },
+    SyntaxKind::CommaToken => {
+      check_unused_left(c, all);
+      right
+    },
+    SyntaxKind::InstanceOfKeyword => {
+      check_instance_of(c, all, left, right)
+    },
+    SyntaxKind::InKeyword => {
+      check_in(c, all, left, right)
+    },
+    _ => {
+      if is_logical_operator(operator) || is_logical_assignment(operator) {
+        check_logical(c, all, operator, left, right)
+      } else if is_order_operator(operator) {
+        check_order(c, all, operator, left, right)
+      } else if is_equality_operator(operator) {
+        check_equality(c, all, operator, left, right, mode)
+      } else {
+        check_arithmetic(c, all, operator, left, right)
+      }
+    }
+  };
+}
+
+fn is_order_operator(kind: SyntaxKind) -> bool {
+  return kind == SyntaxKind::LessThanToken || kind == SyntaxKind::GreaterThanToken || kind == SyntaxKind::LessThanEqualsToken || kind == SyntaxKind::GreaterThanEqualsToken;
+}
+
+fn is_equality_operator(kind: SyntaxKind) -> bool {
+  return is_strict_equality(kind) || kind == SyntaxKind::EqualsEqualsToken || kind == SyntaxKind::ExclamationEqualsToken;
+}
+
+fn is_strict_equality(kind: SyntaxKind) -> bool {
+  return kind == SyntaxKind::EqualsEqualsEqualsToken || kind == SyntaxKind::ExclamationEqualsEqualsToken;
+}
+
+// Numbers.
+
+fn check_arithmetic(c: &mut Checker, all: Operation, operator: SyntaxKind, first: Type, second: Type) -> Type {
+  if first == c.silent_never_type || second == c.silent_never_type {
+    return c.silent_never_type;
+  }
+  let left = check_non_null_type(c, first, all.left);
+  let right = check_non_null_type(c, second, all.right);
+  let base = if is_assignment_operator(operator) { operator_before_equals(operator) } else { operator };
+  if c.types.is(left, TYPE_BOOLEAN_LIKE) && c.types.is(right, TYPE_BOOLEAN_LIKE) {
+    let other = operator_for_booleans(base);
+    if other != SyntaxKind::Unknown {
+      error2(c, all.operator, Message::The_0_operator_is_not_allowed_for_boolean_types_Consider_using_1_instead, operator.text().to_bytes(), other.text().to_bytes());
+      return c.number_type;
+    }
+  }
+  let left_fits = check_number_operand(c, all.left, left, Message::The_left_hand_side_of_an_arithmetic_operation_must_be_of_type_any_number_bigint_or_an_enum_type, true);
+  let right_fits = check_number_operand(c, all.right, right, Message::The_right_hand_side_of_an_arithmetic_operation_must_be_of_type_any_number_bigint_or_an_enum_type, true);
+  let result = type_of_arithmetic(c, all, operator, base, left, right);
+  if left_fits && right_fits {
+    check_assignment(c, all, operator, left, result);
+    check_shift(c, all, operator, base);
+  }
+  return result;
+}
+
+fn operator_for_booleans(operator: SyntaxKind) -> SyntaxKind {
+  return match operator {
+    SyntaxKind::BarToken => {
+      SyntaxKind::BarBarToken
+    },
+    SyntaxKind::CaretToken => {
+      SyntaxKind::ExclamationEqualsEqualsToken
+    },
+    SyntaxKind::AmpersandToken => {
+      SyntaxKind::AmpersandAmpersandToken
+    },
+    _ => {
+      SyntaxKind::Unknown
+    }
+  };
+}
+
+fn type_of_arithmetic(
+  c: &mut Checker,
+  all: Operation,
+  operator: SyntaxKind,
+  base: SyntaxKind,
+  left: Type,
+  right: Type
+) -> Type {
+  let has_bigint = may_be(c, left, TYPE_BIGINT_LIKE) || may_be(c, right, TYPE_BIGINT_LIKE);
+  if !has_bigint || fits_to_kind(c, left, TYPE_ANY_OR_UNKNOWN) && fits_to_kind(c, right, TYPE_ANY_OR_UNKNOWN) {
+    return c.number_type;
+  }
+  if !can_operate(c, Rule::Bigints, left, right) {
+    report_operator(c, all.node, operator, left, right, Rule::Bigints);
+    return c.error_type;
+  }
+  if base == SyntaxKind::GreaterThanGreaterThanGreaterThanToken {
+    report_operator(c, all.node, operator, left, right, Rule::Nothing);
+  } else if base == SyntaxKind::AsteriskAsteriskToken && c.target < TARGET_ES2016 {
+    error(c, all.node, Message::Exponentiation_cannot_be_performed_on_bigint_values_unless_the_target_option_is_set_to_es2016_or_later);
+  }
+  return c.bigint_type;
+}
+
+// `a << 32` does nothing. It is only an error in the value of the member of an enum.
+fn check_shift(c: &mut Checker, all: Operation, operator: SyntaxKind, base: SyntaxKind) -> void {
+  let is_shift = base == SyntaxKind::LessThanLessThanToken || base == SyntaxKind::GreaterThanGreaterThanToken || base == SyntaxKind::GreaterThanGreaterThanGreaterThanToken;
+  if !is_shift {
+    return;
+  }
+  let mut around = c.tree.parent(c.tree.parent(all.right));
+  while c.tree.is(around, SyntaxKind::ParenthesizedExpression) {
+    around = c.tree.parent(around);
+  }
+  if !c.tree.is(around, SyntaxKind::EnumMember) {
+    return;
+  }
+  match evaluate(c, all.right, all.right).value {
+    ConstantValue::Number(value) => {
+      if value >= 32.0 || value <= -32.0 {
+        let mut text = Vec<u8>::new();
+        push_number(&mut text, value % 32.0);
+        error3(c, all.node, Message::This_operation_can_be_simplified_This_shift_is_identical_to_0_1_2, text_of_node(c, all.left), operator.text().to_bytes(), text);
+      }
+    },
+    _ => {}
+  }
+}
+
+fn check_addition(c: &mut Checker, all: Operation, operator: SyntaxKind, first: Type, second: Type) -> Type {
+  if first == c.silent_never_type || second == c.silent_never_type {
+    return c.silent_never_type;
+  }
+  let mut left = first;
+  let mut right = second;
+  if !fits_to_kind(c, left, TYPE_STRING_LIKE) && !fits_to_kind(c, right, TYPE_STRING_LIKE) {
+    left = check_non_null_type(c, left, all.left);
+    right = check_non_null_type(c, right, all.right);
+  }
+  let result = type_of_addition(c, left, right);
+  if !result.exists() {
+    report_operator(c, all.node, operator, left, right, Rule::Addable);
+    return c.any_type;
+  }
+  if check_no_symbols(c, all, operator, left, right) {
+    check_assignment(c, all, operator, left, result);
+  }
+  return result;
+}
+
+fn type_of_addition(c: &mut Checker, left: Type, right: Type) -> Type {
+  if fits_to_kind_with(c, left, TYPE_NUMBER_LIKE, true) && fits_to_kind_with(c, right, TYPE_NUMBER_LIKE, true) {
+    return c.number_type;
+  }
+  if fits_to_kind_with(c, left, TYPE_BIGINT_LIKE, true) && fits_to_kind_with(c, right, TYPE_BIGINT_LIKE, true) {
+    return c.bigint_type;
+  }
+  if fits_to_kind_with(c, left, TYPE_STRING_LIKE, true) || fits_to_kind_with(c, right, TYPE_STRING_LIKE, true) {
+    return c.string_type;
+  }
+  if c.types.is(left, TYPE_ANY) || c.types.is(right, TYPE_ANY) {
+    return if is_error_type(c, left) || is_error_type(c, right) { c.error_type } else { c.any_type };
+  }
+  return Type::none();
+}
+
+// Whether no operand can be a symbol. If one can, it is an error.
+fn check_no_symbols(c: &mut Checker, all: Operation, operator: SyntaxKind, left: Type, right: Type) -> bool {
+  let place = if may_be_with_constraint(c, left, TYPE_ES_SYMBOL_LIKE) {
+    all.left
+  } else if may_be_with_constraint(c, right, TYPE_ES_SYMBOL_LIKE) {
+    all.right
+  } else {
+    return true;
+  };
+  error1(c, place, Message::The_0_operator_cannot_be_applied_to_type_symbol, operator.text().to_bytes());
+  return false;
+}
+
+// Comparisons.
+
+fn check_order(c: &mut Checker, all: Operation, operator: SyntaxKind, first: Type, second: Type) -> Type {
+  if check_no_symbols(c, all, operator, first, second) {
+    let present_left = check_non_null_type(c, first, all.left);
+    let left = compared_base_type(c, present_left);
+    let present_right = check_non_null_type(c, second, all.right);
+    let right = compared_base_type(c, present_right);
+    if !can_operate(c, Rule::Ordered, left, right) {
+      report_operator(c, all.node, operator, left, right, Rule::Ordered);
+    }
+  }
+  return c.boolean_type;
+}
+
+fn check_equality(
+  c: &mut Checker,
+  all: Operation,
+  operator: SyntaxKind,
+  left: Type,
+  right: Type,
+  mode: i32
+) -> Type {
+  let result = c.boolean_type;
+  if mode & MODE_TYPE_ONLY != 0 {
+    return result;
+  }
+  let is_equal = operator == SyntaxKind::EqualsEqualsToken || operator == SyntaxKind::EqualsEqualsEqualsToken;
+  let has_new_object = makes_object(c.tree.kind(all.left)) || makes_object(c.tree.kind(all.right));
+  if has_new_object && (is_strict_equality(operator) || !c.tree.has_flag(all.left, NODE_JAVASCRIPT_FILE)) {
+    let answer = bytes_of(if is_equal { "false" } else { "true" });
+    error1(c, all.node, Message::This_condition_will_always_return_0_since_JavaScript_compares_objects_by_reference_not_value, answer);
+  }
+  check_comparison_with_nan(c, all, is_equal);
+  if !can_operate(c, Rule::Equal, left, right) {
+    report_operator(c, all.node, operator, left, right, Rule::Equal);
+  }
+  return result;
+}
+
+fn makes_object(kind: SyntaxKind) -> bool {
+  return kind == SyntaxKind::ObjectLiteralExpression || kind == SyntaxKind::ArrayLiteralExpression || kind == SyntaxKind::RegularExpressionLiteral || kind == SyntaxKind::FunctionExpression || kind == SyntaxKind::ClassExpression;
+}
+
+fn check_comparison_with_nan(c: &mut Checker, all: Operation, is_equal: bool) -> void {
+  let is_left = is_global_nan(c, skip_parentheses(&c.tree, all.left));
+  let is_right = is_global_nan(c, skip_parentheses(&c.tree, all.right));
+  if !is_left && !is_right {
+    return;
+  }
+  let answer = bytes_of(if is_equal { "false" } else { "true" });
+  let report = error1(c, all.node, Message::This_condition_will_always_return_0, answer);
+  if is_left && is_right {
+    return;
+  }
+  let place = if is_left { all.right } else { all.left };
+  let value = skip_parentheses(&c.tree, place);
+  let mut text = bytes_of(if is_equal { "Number.isNaN(" } else { "!Number.isNaN(" });
+  text.push_all(&(if is_entity_name(&c.tree, value) { dotted_text(c, value) } else { bytes_of("...") }));
+  text.push_all(&bytes_of(")"));
+  relate1(c, report, place, Message::Did_you_mean_0, text);
+}
+
+fn is_global_nan(c: &mut Checker, node: Node) -> bool {
+  if !c.tree.is(node, SyntaxKind::Identifier) || !c.tree.text(node).is(NAME_NAN) {
+    return false;
+  }
+  let symbol = global_value(c, Name::at(NAME_NAN), false);
+  return symbol.exists() && symbol_of_identifier(c, node) == symbol;
+}
+
+/// Which types an operator can take.
+enum Rule {
+  // No types.
+  Nothing,
+  Bigints,
+  Addable,
+  Ordered,
+  Equal,
+}
+
+impl Copy for Rule {}
+
+fn can_operate(c: &mut Checker, rule: Rule, left: Type, right: Type) -> bool {
+  return match rule {
+    Rule::Nothing => {
+      false
+    },
+    Rule::Bigints => {
+      fits_to_kind(c, left, TYPE_BIGINT_LIKE) && fits_to_kind(c, right, TYPE_BIGINT_LIKE)
+    },
+    Rule::Addable => {
+      let kinds = TYPE_NUMBER_LIKE | TYPE_BIGINT_LIKE | TYPE_STRING_LIKE | TYPE_ANY_OR_UNKNOWN;
+      fits_to_kind(c, left, kinds) && fits_to_kind(c, right, kinds)
+    },
+    Rule::Ordered => {
+      are_ordered(c, left, right)
+    },
+    Rule::Equal => {
+      can_be_equal(c, left, right) || can_be_equal(c, right, left)
+    }
+  };
+}
+
+fn are_ordered(c: &mut Checker, left: Type, right: Type) -> bool {
+  if c.types.is(left, TYPE_ANY) || c.types.is(right, TYPE_ANY) {
+    return true;
+  }
+  let limit = c.number_or_bigint_type;
+  let is_left_number = is_type_assignable_to(c, left, limit);
+  let is_right_number = is_type_assignable_to(c, right, limit);
+  return is_left_number && is_right_number || !is_left_number && !is_right_number && are_types_comparable(c, left, right);
+}
+
+fn can_be_equal(c: &mut Checker, source: Type, target: Type) -> bool {
+  return c.types.is(target, TYPE_NULLABLE) || is_type_comparable_to(c, source, target);
+}
+
+// Reports that the operator can not take the types.
+fn report_operator(c: &mut Checker, node: Node, operator: SyntaxKind, left: Type, right: Type, rule: Rule) -> void {
+  let mut first = left;
+  let mut second = right;
+  let mut helps = false;
+  let has_rule = match rule {
+    Rule::Nothing => {
+      false
+    },
+    _ => {
+      true
+    }
+  };
+  if has_rule {
+    let awaited_left = plain_awaited_type(c, left);
+    let awaited_right = plain_awaited_type(c, right);
+    let has_promise = awaited_left != left || awaited_right != right;
+    helps = has_promise && awaited_left.exists() && awaited_right.exists() && can_operate(c, rule, awaited_left, awaited_right);
+    if !helps {
+      let base_left = base_type_of_literal(c, left);
+      let base_right = base_type_of_literal(c, right);
+      if !can_operate(c, rule, base_left, base_right) {
+        first = base_left;
+        second = base_right;
+      }
+    }
+  }
+  let (first_text, second_text) = two_type_texts(c, first, second);
+  let report = if is_equality_operator(operator) {
+    error2(c, node, Message::This_comparison_appears_to_be_unintentional_because_the_types_0_and_1_have_no_overlap, first_text, second_text)
+  } else {
+    error3(c, node, Message::Operator_0_cannot_be_applied_to_types_1_and_2, operator.text().to_bytes(), first_text, second_text)
+  };
+  if helps {
+    suggest_await(c, report, node);
+  }
+}
+
+fn check_instance_of(c: &mut Checker, all: Operation, left: Type, right: Type) -> Type {
+  let silent = c.silent_never_type;
+  if left == silent || right == silent {
+    return silent;
+  }
+  let is_simple = every_type(c, left, |k: &mut Checker, part: Type| fits_to_kind(k, part, TYPE_PRIMITIVE));
+  if !c.types.is(left, TYPE_ANY) && is_simple {
+    error(c, all.left, Message::The_left_hand_side_of_an_instanceof_expression_must_be_of_type_any_an_object_type_or_a_type_parameter);
+  }
+  let signature = resolved_signature(c, all.node);
+  if signature == c.resolving_signature {
+    return silent;
+  }
+  let result = return_type_of(c, signature);
+  let wanted = c.boolean_type;
+  check_assignable_with(c, result, wanted, all.right, Message::An_object_s_Symbol_hasInstance_method_must_return_a_boolean_value_for_it_to_be_used_on_the_right_hand_side_of_an_instanceof_expression);
+  return wanted;
+}
+
+fn check_in(c: &mut Checker, all: Operation, left: Type, right: Type) -> Type {
+  let silent = c.silent_never_type;
+  if left == silent || right == silent {
+    return silent;
+  }
+  if c.tree.is(all.left, SyntaxKind::PrivateIdentifier) {
+    if !c.node_links.get(all.left).symbol.exists() && class_around(&c.tree, all.left).exists() {
+      let is_unchecked = is_hint_for_javascript(c, all.left, c.types.symbol(right), true);
+      report_missing_property(c, all.left, right, is_unchecked);
+    }
+  } else {
+    let present = check_non_null_type(c, left, all.left);
+    let keys = c.string_number_symbol_type;
+    check_assignable_to(c, present, keys, all.left);
+  }
+  let object = check_non_null_type(c, right, all.right);
+  let limit = c.non_primitive_type;
+  if check_assignable_to(c, object, limit, all.right) && can_be_simple_value(c, right) {
+    error1(c, all.right, Message::Type_0_may_represent_a_primitive_value_which_is_not_permitted_as_the_right_operand_of_the_in_operator, type_text(c, right));
+  }
+  return c.boolean_type;
+}
+
+fn can_be_simple_value(c: &mut Checker, t: Type) -> bool {
+  let unknown = c.unknown_empty_object_type;
+  return some_type(c, t, |k: &mut Checker, part: Type| {
+    if part == unknown {
+      return true;
+    }
+    if !k.types.is(part, TYPE_INTERSECTION) {
+      return false;
+    }
+    let base = base_constraint_or_type(k, part);
+    return is_empty_anonymous_object(k, base);
+  });
+}
+
+// `&&`, `||`, `??` and `,`
+
+fn check_logical_test(c: &mut Checker, all: Operation, operator: SyntaxKind, left: Type) -> void {
+  let mut around = c.tree.parent(c.tree.parent(all.left));
+  while c.tree.is(around, SyntaxKind::ParenthesizedExpression) || is_logical_operator(binary_operator(&c.tree, around)) {
+    around = c.tree.parent(around);
+  }
+  let is_condition = c.tree.is(around, SyntaxKind::IfStatement);
+  if operator == SyntaxKind::AmpersandAmpersandToken || is_condition {
+    let body = if is_condition { c.tree.then_statement(around) } else { Node::none() };
+    check_tested_function(c, all.left, left, body);
+  }
+  if operator != SyntaxKind::QuestionQuestionToken {
+    check_truth_of_type(c, left, all.left);
+  }
+}
+
+fn check_logical(c: &mut Checker, all: Operation, operator: SyntaxKind, left: Type, right: Type) -> Type {
+  let mut result = left;
+  if operator == SyntaxKind::AmpersandAmpersandToken || operator == SyntaxKind::AmpersandAmpersandEqualsToken {
+    if has_facts(c, left, FACTS_TRUTHY) {
+      let source = if c.strict_null_checks { left } else { base_type_of_literal(c, right) };
+      let falsy = map_type(c, source, |k: &mut Checker, part: Type| falsy_part(k, part));
+      result = union_of_two(c, falsy, right);
+    }
+  } else if operator == SyntaxKind::BarBarToken || operator == SyntaxKind::BarBarEqualsToken {
+    if has_facts(c, left, FACTS_FALSY) {
+      let truthy = filter_type(c, left, |k: &mut Checker, part: Type| has_facts(k, part, FACTS_TRUTHY));
+      let present = non_nullable_type(c, truthy);
+      result = smallest_union(c, present, right);
+    }
+  } else {
+    if operator == SyntaxKind::QuestionQuestionToken {
+      check_nullish_operands(c, all);
+    }
+    if has_facts(c, left, FACTS_EQ_UNDEFINED_OR_NULL) {
+      let present = non_nullable_type(c, left);
+      result = smallest_union(c, present, right);
+    }
+  }
+  if is_assignment_operator(operator) {
+    check_assignment(c, all, operator, left, right);
+  }
+  return result;
+}
+
+// The values of the type that count as `false`.
+fn falsy_part(c: &mut Checker, t: Type) -> Type {
+  if c.types.is(t, TYPE_STRING) {
+    return c.empty_string_type;
+  }
+  if c.types.is(t, TYPE_NUMBER) {
+    return c.zero_type;
+  }
+  if c.types.is(t, TYPE_BIGINT) {
+    return c.zero_bigint_type;
+  }
+  let is_always = t == c.regular_false_type || t == c.false_type || c.types.is(t, TYPE_VOID | TYPE_UNDEFINED | TYPE_NULL | TYPE_ANY_OR_UNKNOWN);
+  let is_literal = c.types.is(t, TYPE_STRING_LITERAL | TYPE_NUMBER_LITERAL | TYPE_BIGINT_LITERAL);
+  return if is_always || is_literal && !has_facts(c, t, FACTS_TRUTHY) { t } else { c.never_type };
+}
+
+fn check_nullish_operands(c: &mut Checker, all: Operation) -> void {
+  let around = c.tree.parent(all.node);
+  let outer = binary_operator(&c.tree, around);
+  let inner = binary_operator(&c.tree, all.left);
+  let other = binary_operator(&c.tree, all.right);
+  let nullish = SyntaxKind::QuestionQuestionToken;
+  if outer != SyntaxKind::Unknown {
+    if outer == SyntaxKind::BarBarToken && c.tree.is(c.tree.left(around), SyntaxKind::BinaryExpression) {
+      report_mixed(c, c.tree.left(around), nullish, outer);
+    }
+  } else if inner != SyntaxKind::Unknown {
+    if inner == SyntaxKind::BarBarToken || inner == SyntaxKind::AmpersandAmpersandToken {
+      report_mixed(c, all.left, inner, nullish);
+    }
+  } else if other == SyntaxKind::AmpersandAmpersandToken {
+    report_mixed(c, all.right, nullish, other);
+  }
+  let value = skip_outer(&c.tree, all.left);
+  let certainty = nullishness_of(c, value);
+  if certainty == ALWAYS {
+    error(c, value, Message::This_expression_is_always_nullish);
+  } else if certainty == NEVER {
+    error(c, value, Message::Right_operand_of_is_unreachable_because_the_left_operand_is_never_nullish);
+  }
+}
+
+fn report_mixed(c: &mut Checker, node: Node, first: SyntaxKind, second: SyntaxKind) -> void {
+  if !has_syntax_errors(c, node) {
+    error2(c, node, Message::X_0_and_1_operations_cannot_be_mixed_without_parentheses, first.text().to_bytes(), second.text().to_bytes());
+  }
+}
+
+fn check_unused_left(c: &mut Checker, all: Operation) -> void {
+  if c.options.allow_unreachable_code.is_on() || !has_no_effect(&c.tree, all.left) || is_call_without_object(c, all.node) {
+    return;
+  }
+  // After `<a/><b/>` there is an error about a missing parent already.
+  let file = c.program.files.get_ref(file_of(c, all.left));
+  let start = skip_trivia(&file.text, c.tree.start(all.left));
+  let syntax = &file.bound.file.errors;
+  for i in 0..syntax.len() {
+    let known = syntax.get_ref(i);
+    if known.message.code() == Message::JSX_expressions_must_have_one_parent_element.code() && known.start <= start && start < known.end {
+      return;
+    }
+  }
+  error(c, all.left, Message::Left_side_of_comma_operator_is_unused_and_has_no_side_effects);
+}
+
+fn has_no_effect(tree: &Tree, node: Node) -> bool {
+  let value = skip_parentheses(tree, node);
+  let kind = tree.kind(value);
+  if kind == SyntaxKind::ConditionalExpression {
+    return has_no_effect(tree, tree.when_true(value)) && has_no_effect(tree, tree.when_false(value));
+  }
+  if kind == SyntaxKind::BinaryExpression {
+    return !is_assignment_operator(binary_operator(tree, value)) && has_no_effect(tree, tree.left(value)) && has_no_effect(tree, tree.right(value));
+  }
+  if kind == SyntaxKind::PrefixUnaryExpression {
+    return !is_step_operator(tree.token(value));
+  }
+  return is_literal(kind) || is_boolean_literal(kind) || is_function_value(kind) || kind == SyntaxKind::Identifier || kind == SyntaxKind::TaggedTemplateExpression || kind == SyntaxKind::TemplateExpression || kind == SyntaxKind::NullKeyword || kind == SyntaxKind::UndefinedKeyword || kind == SyntaxKind::ClassExpression || kind == SyntaxKind::ArrayLiteralExpression || kind == SyntaxKind::ObjectLiteralExpression || kind == SyntaxKind::TypeOfExpression || kind == SyntaxKind::NonNullExpression || kind == SyntaxKind::JsxSelfClosingElement || kind == SyntaxKind::JsxElement;
+}
+
+// `(0, a.b)()`, which calls the function without `this`.
+fn is_call_without_object(c: &Checker, node: Node) -> bool {
+  let group = c.tree.parent(node);
+  let call = c.tree.parent(group);
+  let is_zero = c.tree.is(c.tree.left(node), SyntaxKind::NumericLiteral) && is_text(&c.names.bytes(c.tree.text(c.tree.left(node))), "0");
+  let is_called = c.tree.is(call, SyntaxKind::CallExpression) && c.tree.expression(call) == group || c.tree.is(call, SyntaxKind::TaggedTemplateExpression);
+  let right = c.tree.right(node);
+  let is_function = is_access(c.tree.kind(right)) || c.tree.is(right, SyntaxKind::Identifier) && c.tree.text(right).is(NAME_EVAL);
+  return c.tree.is(group, SyntaxKind::ParenthesizedExpression) && is_zero && is_called && is_function;
+}
+
+// Assignments.
+
+/// Checks the assignment of a value of the type `right` for `=`, `+=` and so on. Other operators do
+/// nothing.
+fn check_assignment(c: &mut Checker, all: Operation, operator: SyntaxKind, old: Type, right: Type) -> void {
+  if !is_assignment_operator(operator) {
+    return;
+  }
+  if is_first_of_exports(c, all, right) {
+    return;
+  }
+  let mut left = old;
+  let is_property = c.tree.is(all.left, SyntaxKind::PropertyAccessExpression);
+  if operator != SyntaxKind::EqualsToken && is_property {
+    left = check_property_access(c, all.left, MODE_NORMAL, true);
+  }
+  if !check_reference(c, all.left, Message::The_left_hand_side_of_an_assignment_expression_must_be_a_variable_or_a_property_access, Message::The_left_hand_side_of_an_assignment_expression_may_not_be_an_optional_property_access) {
+    return;
+  }
+  let mut message = Option<Message>::None;
+  if c.exact_optional_property_types && is_property && may_be(c, right, TYPE_UNDEFINED) {
+    let object = type_of_expression(c, c.tree.expression(all.left));
+    let property = type_of_property(c, object, c.tree.text(c.tree.name(all.left)));
+    if property.exists() && contains_missing_type(c, property) {
+      message = Option<Message>::Some(Message::Type_0_is_not_assignable_to_type_1_with_exactOptionalPropertyTypes_Colon_true_Consider_adding_undefined_to_the_type_of_the_target);
+    }
+  }
+  check_value_assignable(c, right, left, all.left, all.right, message);
+}
+
+// `exports.a = undefined` before the real value of `exports.a`.
+fn is_first_of_exports(c: &Checker, all: Operation, right: Type) -> bool {
+  let node = c.tree.parent(all.left);
+  if !c.types.is(right, TYPE_UNDEFINED) || !c.nodes.symbol(node).exists() || !is_exports_member(&c.tree, node) {
+    return false;
+  }
+  let symbol = c.node_links.get(all.left).symbol;
+  return symbol.exists() && c.symbols.declarations(symbol).len() > 1;
+}
