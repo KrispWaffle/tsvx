@@ -161,7 +161,8 @@ func show(folder tspath.RootedDirectoryPath, arguments []string, library string)
 			if mode == "relations" {
 				showRelations(c, file.AsNode())
 			} else if mode == "errors" {
-				for _, problem := range c.GetDiagnostics(context.Background(), file) {
+				problems := c.GetDiagnostics(context.Background(), file)
+				for _, problem := range compiler.FilterNoEmitSemanticDiagnostics(problems, program.Options()) {
 					fmt.Fprintf(out, "%d %d ", problem.Pos(), problem.Len())
 					showError(problem, 0)
 				}

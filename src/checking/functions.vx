@@ -24,6 +24,7 @@ import tsvx::checking::relations;
 import tsvx::checking::signature_instances;
 import tsvx::checking::signatures;
 import tsvx::checking::symbol_types;
+import tsvx::checking::type_nodes;
 import tsvx::diagnostics::messages;
 import tsvx::options::option_table;
 import tsvx::syntax::function_contents;
@@ -45,10 +46,25 @@ pub fn check_function(c: &mut Checker, node: Node, mode: i32) -> Type {
   if mode & MODE_SKIP_CONTEXT_SENSITIVE != 0 && is_context_sensitive(c, node) {
     return type_without_context(c, node, mode);
   }
-  check_function_grammar(c, node);
+  let has_wrong_grammar = check_function_grammar(c, node);
+  if !has_wrong_grammar && c.tree.is(node, SyntaxKind::FunctionExpression) {
+    check_generator_grammar(c, node);
+  }
+  let whole = c.tree.full_signature(node);
+  if whole.exists() {
+    check_full_signature(c, node, whole);
+  }
   add_context_to_function(c, node, mode);
   let symbol = symbol_of(c, node);
   return type_of_symbol(c, symbol);
+}
+
+/// Checks a type that a comment gives a whole function: `/** @type {(a: number) => void} */`.
+pub fn check_full_signature(c: &mut Checker, node: Node, whole: Node) -> void {
+  let t = type_from_node(c, whole);
+  if !signature_for_function(c, t, node).exists() {
+    error(c, whole, Message::A_JSDoc_type_tag_on_a_function_must_have_a_signature_with_the_correct_number_of_arguments);
+  }
 }
 
 // The type of a function whose parameters are not known yet. If only the result needs the context, the
@@ -179,7 +195,14 @@ pub fn check_all_paths_return(c: &mut Checker, node: Node, wanted: Type) -> void
   }
   let has_return = c.tree.has_flag(node, NODE_HAS_EXPLICIT_RETURN);
   let written = c.tree.type_node(node);
-  let place = if written.exists() { written } else { node };
+  let whole = c.tree.full_signature(node);
+  let place = if written.exists() {
+    written
+  } else if whole.exists() {
+    whole
+  } else {
+    node
+  };
   let undefined = c.undefined_type;
   if result.exists() {
     if c.types.is(result, TYPE_NEVER) {

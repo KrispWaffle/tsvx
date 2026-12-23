@@ -11,6 +11,7 @@ import tsvx::diagnostics::diagnostic;
 import tsvx::diagnostics::messages;
 import tsvx::syntax::error_range;
 import tsvx::syntax::kind;
+import tsvx::syntax::node_flags;
 import tsvx::syntax::tree;
 import tsvx::syntax::trivia;
 import tsvx::text::bytes;
@@ -88,10 +89,48 @@ pub fn message_at(
   }
   let file = file_of(c, node);
   let text = &c.program.files.get_ref(file).text;
-  let range = error_range(text, c.files.get_ref(file).script, &c.tree, node);
+  let script = c.files.get_ref(file).script;
+  let tag = satisfies_tag(c, file, node);
+  let range = if tag.exists() {
+    range_of_token(text, script, c.tree.start(c.tree.tag_name(tag)))
+  } else {
+    error_range(text, script, &c.tree, node)
+  };
   let mut found = Diagnostic::with(message, range.start, range.end - range.start, arguments);
   found.set_file(file);
   return found;
+}
+
+// The tag `@satisfies {T}` in a comment that the expression comes from, or none.
+fn satisfies_tag(c: &Checker, file: i32, node: Node) -> Node {
+  let written = c.tree.type_node(node);
+  let is_from_comment = c.tree.is(node, SyntaxKind::SatisfiesExpression) && c.tree.has_flag(written, NODE_REPARSED);
+  let mut around = if is_from_comment { c.tree.parent(node) } else { Node::none() };
+  while around.exists() {
+    let mut first = Node::none();
+    let mut has_comment = false;
+    for about in c.files.get_ref(file).comments.iter() {
+      if about.node != around {
+        continue;
+      }
+      has_comment = true;
+      for tag in c.tree.items(c.tree.tags(about.comment)) {
+        if !c.tree.is(tag, SyntaxKind::JSDocSatisfiesTag) {
+          continue;
+        }
+        first = if first.exists() { first } else { tag };
+        let own = c.tree.type_node(c.tree.type_expression(tag));
+        if own.exists() && c.tree.start(own) == c.tree.start(written) && c.tree.end(own) == c.tree.end(written) {
+          return tag;
+        }
+      }
+    }
+    if has_comment {
+      return first;
+    }
+    around = c.tree.parent(around);
+  }
+  return around;
 }
 
 /// Whether the file of a node has errors in its syntax. Then some other errors are only noise.

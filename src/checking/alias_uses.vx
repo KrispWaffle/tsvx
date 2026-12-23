@@ -1,0 +1,105 @@
+// Aliases that code uses as values.
+//
+// The output only keeps the imports that code uses, and `used_imports.vx` finds those. The checker
+// follows the same way for one reason: when code uses `a` from `import a = b.c`, `b` has to be a value.
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::aliases;
+import tsvx::checking::checker;
+import tsvx::checking::entity_names;
+import tsvx::checking::find_name;
+import tsvx::checking::identifiers;
+import tsvx::checking::late_members;
+import tsvx::checking::resolve_alias;
+import tsvx::syntax::declarations;
+import tsvx::syntax::kind;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::tree;
+import tsvx::syntax::value_places;
+import tsvx::types::cache;
+
+/// Notes that the code at `place` uses a symbol as a value.
+pub fn note_used_alias(c: &mut Checker, symbol: Symbol, place: Node) -> void {
+  if !is_only_alias(&c.symbols, symbol, SYMBOL_VALUE) || c.options.verbatim_module_syntax || c.tree.has_flag(place, NODE_AMBIENT) || is_in_type_query(&c.tree, place) {
+    return;
+  }
+  if symbol_flags_with(c, symbol, true, false) & (SYMBOL_VALUE | SYMBOL_EXPORT_VALUE) == 0 {
+    return;
+  }
+  let followed = resolve_alias(c, symbol);
+  let target = exported_symbol(&c.symbols, followed);
+  if keeps_constants(c, place) || !is_constant_enum(c, target) {
+    note_alias(c, symbol);
+  }
+}
+
+/// Notes `a` in `a.b`, unless the output has the value of `b` instead.
+pub fn note_used_object(c: &mut Checker, node: Node, object: Node, property: Symbol) -> void {
+  if !c.tree.is(object, SyntaxKind::Identifier) {
+    return;
+  }
+  let is_in_enum = c.symbols.has_flag(property, SYMBOL_ENUM_MEMBER) && c.tree.is(c.tree.parent(node), SyntaxKind::EnumMember);
+  if keeps_constants(c, node) || !is_in_enum && !is_constant_enum(c, property) {
+    let symbol = symbol_of_identifier(c, object);
+    note_used_alias(c, symbol, node);
+  }
+}
+
+/// Notes what `export import a = b.c` uses.
+pub fn note_exported_import(c: &mut Checker, node: Node) -> void {
+  if has_modifier(&c.tree, node, MODIFIER_EXPORT) {
+    note_exported_alias(c, node);
+  }
+}
+
+/// Notes what `export { a }` without `from` uses. `symbol` is what `name` stands for.
+pub fn note_export_specifier(c: &mut Checker, node: Node, name: Node, symbol: Symbol) -> void {
+  if has_type_word(&c.tree, node) || c.tree.has_flag(node, NODE_AMBIENT) || c.options.verbatim_module_syntax {
+    return;
+  }
+  let target = resolve_symbol(c, symbol);
+  if !target.exists() || symbol_flags(c, target) & SYMBOL_VALUE != 0 {
+    note_exported_alias(c, node);
+    let value = symbol_of_identifier(c, name);
+    note_used_alias(c, value, name);
+  }
+}
+
+fn note_exported_alias(c: &mut Checker, node: Node) -> void {
+  if c.options.verbatim_module_syntax || c.tree.has_flag(node, NODE_AMBIENT) {
+    return;
+  }
+  let symbol = symbol_of(c, node);
+  let target = resolve_alias(c, symbol);
+  let is_value = symbol_flags_with(c, symbol, true, false) & SYMBOL_VALUE != 0;
+  if target == c.unknown_symbol || target.exists() && is_value && !is_constant_enum(c, target) {
+    note_alias(c, symbol);
+  }
+}
+
+// With `import a = b.c`, code that uses `a` uses `b` too.
+fn note_alias(c: &mut Checker, alias: Symbol) -> void {
+  let declaration = alias_declaration(c, alias);
+  let reference = c.tree.module_reference(declaration);
+  let is_name = c.tree.is(declaration, SyntaxKind::ImportEqualsDeclaration) && !c.tree.is(reference, SyntaxKind::ExternalModuleReference);
+  if !is_name || !c.cache.is_first(key1(NOTED_ALIAS, alias.index())) {
+    return;
+  }
+  let target = resolve_symbol(c, alias);
+  if symbol_flags(c, target) & SYMBOL_VALUE != 0 {
+    let first = first_name(&c.tree, reference);
+    let symbol = symbol_of_identifier(c, first);
+    note_used_alias(c, symbol, first);
+  }
+}
+
+// Whether a constant enum that is used here is in the output.
+fn keeps_constants(c: &Checker, place: Node) -> bool {
+  return c.options.has_isolated_modules() || c.options.keeps_const_enums() && is_exported_value(&c.tree, place);
+}
+
+// A `const enum`, or a namespace that has nothing but those.
+fn is_constant_enum(c: &Checker, symbol: Symbol) -> bool {
+  return c.symbols.has_flag(symbol, SYMBOL_CONST_ENUM | SYMBOL_CONST_ENUM_ONLY_MODULE);
+}

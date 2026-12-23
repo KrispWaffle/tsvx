@@ -2,6 +2,9 @@
 import core::option;
 import std::fs;
 import std::vec;
+import tsvx::checking::check_element;
+import tsvx::checking::checker;
+import tsvx::checking::start_checker;
 import tsvx::command::screen;
 import tsvx::diagnostics::diagnostic;
 import tsvx::diagnostics::order;
@@ -28,30 +31,61 @@ fn push_errors(list: &mut Vec<Diagnostic>, more: &Vec<Diagnostic>) -> void {
   }
 }
 
+// A program, and what is wrong with it.
+struct CheckedProgram {
+  program: Program,
+  errors: Vec<Diagnostic>,
+}
+
 /// Finds the errors in the program. Those of a later step only show when there are none before.
-fn find_errors(program: &Program, option_errors: &OptionErrors) -> Vec<Diagnostic> {
+fn find_errors(program: Program, option_errors: &OptionErrors) -> CheckedProgram {
   let mut list = Vec<Diagnostic>::new();
   for i in 0..program.files.len() {
-    push_syntax_errors(&mut list, program, i);
+    push_syntax_errors(&mut list, &program, i);
   }
-  if list.len() > 0 {
-    return list;
-  }
-  for i in 0..option_errors.list.len() {
-    let error = option_errors.list.get_ref(i);
-    // An error about a source file belongs to the errors of that file.
-    if error.file < 0 {
-      list.push(error.copy());
+  if list.is_empty() {
+    for i in 0..option_errors.list.len() {
+      let error = option_errors.list.get_ref(i);
+      // An error about a source file belongs to the errors of that file.
+      if error.file < 0 {
+        list.push(error.copy());
+      }
+    }
+    if list.is_empty() && !program.settings.is_on(OPTION_LIST_FILES_ONLY) {
+      return check_types(program, option_errors);
     }
   }
-  if list.len() > 0 || program.settings.is_on(OPTION_LIST_FILES_ONLY) {
-    return list;
+  return CheckedProgram { program: program, errors: list };
+}
+
+/// Finds the errors in the names and types of a program.
+fn check_types(program: Program, option_errors: &OptionErrors) -> CheckedProgram {
+  let mut c = start_checker(program);
+  let mut list = errors_of_file(&c.errors, NO_FILE);
+  if list.is_empty() {
+    for i in 0..c.program.files.len() {
+      if skips_checks(&c.program, i) {
+        continue;
+      }
+      check_file(&mut c, i);
+      // Errors in this file that only show in a later one do not count, as in TypeScript.
+      push_errors(&mut list, &checked_errors(&c.program, i, &errors_of_file(&c.errors, i)));
+      push_errors(&mut list, &list_errors(&c.program, i, &option_errors.list));
+    }
+    push_errors(&mut list, &errors_of_file(&c.errors, NO_FILE));
   }
-  for i in 0..program.files.len() {
-    push_errors(&mut list, &checked_errors(program, i, &Vec<Diagnostic>::new()));
-    push_errors(&mut list, &list_errors(program, i, &option_errors.list));
+  return CheckedProgram { program: c.program, errors: list };
+}
+
+fn errors_of_file(errors: &Vec<Diagnostic>, file: i32) -> Vec<Diagnostic> {
+  let mut found = Vec<Diagnostic>::new();
+  for i in 0..errors.len() {
+    let error = errors.get_ref(i);
+    if error.file == file {
+      found.push(error.copy());
+    }
   }
-  return list;
+  return found;
 }
 
 /// The lines for the options `listFiles` and `explainFiles`.
@@ -91,13 +125,15 @@ pub fn compile(
 ) -> i32 {
   let mut sources = known_sources;
   let folder = copy_bytes(&screen.folder);
-  let program = load_program(files, wish, library_folder);
-  for i in 0..program.traces.len() {
-    screen.show_line("", program.traces.get_ref(i));
+  let loaded = load_program(files, wish, library_folder);
+  for i in 0..loaded.traces.len() {
+    screen.show_line("", loaded.traces.get_ref(i));
   }
-  let option_errors = check_options(files, &program, &mut sources);
+  let option_errors = check_options(files, &loaded, &mut sources);
+  let checked = find_errors(loaded, &option_errors);
+  let program = checked.program;
   let mut all = errors;
-  push_errors(&mut all, &find_errors(&program, &option_errors));
+  push_errors(&mut all, &checked.errors);
   add_sources(&mut sources, &program, &all);
   let listing = list_files(&program, &folder);
   let lists_output = program.settings.is_on(OPTION_LIST_EMITTED_FILES);
