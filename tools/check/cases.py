@@ -4,6 +4,7 @@
 prepare <tests/cases> <out>                      split each case into its files and options
 expect  <out> <tsc> [part/parts]                 run Microsoft's compiler and keep what it does
 run     <out> <tsc> [part/parts] [every]         run another compiler and compare
+compare <out>                                    compare again what the last runs kept
 
 A case is the same when the exit code, the messages and every file written are the same.
 """
@@ -102,7 +103,21 @@ def execute(tsc, base, args, limit):
 
 
 def clean(text):
-    return re.sub(r'/dev/shm/c\w{8}\b', '/TMP', text)
+    """The text without the places of the test and of the compiler's libraries."""
+    text = re.sub(r'/dev/shm/c\w{8}\b', '/TMP', text)
+    return re.sub(r'[\w./-]*/(lib(\.\w+)*\.d\.ts)', r'/LIB/\1', text)
+
+
+def verdict(r, w):
+    if r['code'] == 'timeout':
+        return 'timeout'
+    if r['code'] not in range(7):
+        return 'crash'
+    if r['code'] != w['code'] or clean(r['text']) != clean(w['text']):
+        return 'messages'
+    if {k: clean(v) for k, v in r['files'].items()} != {k: clean(v) for k, v in w['files'].items()}:
+        return 'output'
+    return 'same'
 
 
 def part_of(index, spec, every=1):
@@ -114,6 +129,15 @@ def main():
     cmd, out = sys.argv[1], sys.argv[3 if sys.argv[1] == 'prepare' else 2]
     if cmd == 'prepare':
         return prepare(sys.argv[2], out)
+    if cmd == 'compare':
+        tally = {}
+        for n in sorted(os.listdir(out + '/got')):
+            v = verdict(json.load(open(f'{out}/got/{n}')), json.load(open(f'{out}/want/{n}')))
+            tally[v] = tally.get(v, 0) + 1
+            if v != 'same':
+                print(v, n[:-5])
+        print(sum(tally.values()), 'cases', tally)
+        return
     tsc = sys.argv[3]
     index = json.load(open(os.path.join(out, 'index.json')))
     todo = part_of(index, sys.argv[4] if len(sys.argv) > 4 else '1/1', int(sys.argv[5]) if len(sys.argv) > 5 else 1)
@@ -134,15 +158,7 @@ def main():
             return c[0], 'ok'
         json.dump(r, open(f'{out}/got/{c[0]}.json', 'w'))
         w = json.load(open(f'{out}/want/{c[0]}.json'))
-        if r['code'] == 'timeout':
-            return c[0], 'timeout'
-        if r['code'] not in (0, 1, 2, 3, 4, 5, 6) or (r['code'] == 2 and w['code'] != 2):
-            return c[0], 'crash'
-        if r['code'] != w['code'] or clean(r['text']) != clean(w['text']):
-            return c[0], 'messages'
-        if {k: clean(v) for k, v in r['files'].items()} != {k: clean(v) for k, v in w['files'].items()}:
-            return c[0], 'output'
-        return c[0], 'same'
+        return c[0], verdict(r, w)
 
     with ThreadPoolExecutor(int(os.environ.get('JOBS', os.cpu_count()))) as ex:
         res = list(ex.map(one, todo))
