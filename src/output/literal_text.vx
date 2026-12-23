@@ -1,0 +1,165 @@
+// How the text of a string is written between quotes.
+import core::convert;
+import std::string;
+import std::vec;
+import tsvx::text::characters;
+import tsvx::text::number;
+
+/// The character of a JavaScript string at byte `at`. Unlike other text, it can be half of a
+/// surrogate pair.
+pub fn string_character_at(text: &Vec<u8>, at: i32) -> Character {
+  if i32::from(text[at]) == 237 && at + 2 < text.len() {
+    let second = i32::from(text[at + 1]);
+    let third = i32::from(text[at + 2]);
+    if second >= 160 && second < 192 && third >= 128 && third < 192 {
+      return Character::new(53248 | (second & 63) << 6 | third & 63, 3);
+    }
+  }
+  return character_at(text, at);
+}
+
+/// Adds the text of a string to `out`, in the form that it has between quotes of kind `quote`.
+pub fn push_escaped(out: &mut Vec<u8>, text: &Vec<u8>, quote: i32, keeps_non_ascii: bool) -> void {
+  let mut at = 0;
+  while at < text.len() {
+    let found = string_character_at(text, at);
+    let next = at + found.size;
+    let following = if next < text.len() { i32::from(text[next]) } else { END_OF_TEXT };
+    if !needs_escape(found, quote, following, keeps_non_ascii) {
+      push_range(out, text, at, next);
+      at = next;
+      continue;
+    }
+    at = next;
+    if found.code == CARRIAGE_RETURN && quote == BACKTICK && following == LINE_FEED {
+      push_text(out, &String::from_literal("\\r\\n"));
+      at += 1;
+    } else {
+      push_escape(out, found.code, following);
+    }
+  }
+}
+
+fn needs_escape(found: Character, quote: i32, following: i32, keeps_non_ascii: bool) -> bool {
+  let code = found.code;
+  if code == BACKSLASH || code == quote || code == NEXT_LINE || code == 8232 || code == 8233 {
+    return true;
+  }
+  if code == LINE_FEED && quote == BACKTICK {
+    return false;
+  }
+  if code == DOLLAR && quote == BACKTICK {
+    return following == OPEN_BRACE;
+  }
+  if code < SPACE || is_high_surrogate(code) || is_low_surrogate(code) {
+    return true;
+  }
+  return code >= FIRST_NON_ASCII && (!keeps_non_ascii || code == REPLACEMENT && found.size == 1);
+}
+
+fn push_escape(out: &mut Vec<u8>, code: i32, following: i32) -> void {
+  if code > 65535 {
+    let rest = code - 65536;
+    push_unit(out, (rest >> 10) + 55296);
+    push_unit(out, (rest & 1023) + 56320);
+    return;
+  }
+  if code == 0 {
+    // A digit after `\0` would make it another escape.
+    let word = if is_digit(following) {
+      String::from_literal("\\x00")
+    } else {
+      String::from_literal("\\0")
+    };
+    push_text(out, &word);
+    return;
+  }
+  let letter = match code {
+    9 => {
+      LOWER_T
+    },
+    11 => {
+      LOWER_V
+    },
+    12 => {
+      LOWER_F
+    },
+    8 => {
+      LOWER_B
+    },
+    13 => {
+      LOWER_R
+    },
+    10 => {
+      LOWER_N
+    },
+    92 => {
+      BACKSLASH
+    },
+    34 => {
+      DOUBLE_QUOTE
+    },
+    39 => {
+      SINGLE_QUOTE
+    },
+    96 => {
+      BACKTICK
+    },
+    36 => {
+      DOLLAR
+    },
+    _ => {
+      0
+    }
+  };
+  if letter == 0 {
+    push_unit(out, code);
+  } else {
+    out.push(BACKSLASH as u8);
+    out.push(letter as u8);
+  }
+}
+
+// `\u` and the number of a UTF-16 unit.
+fn push_unit(out: &mut Vec<u8>, unit: i32) -> void {
+  out.push(BACKSLASH as u8);
+  out.push(LOWER_U as u8);
+  push_upper_hex(out, unit, 4);
+}
+
+fn push_upper_hex(out: &mut Vec<u8>, value: i32, width: i32) -> void {
+  let start = out.len();
+  push_hex(out, value, width);
+  for i in start..out.len() {
+    let code = i32::from(out[i]);
+    if code >= LOWER_A {
+      out[i] = (code - LOWER_A + UPPER_A) as u8;
+    }
+  }
+}
+
+/// Adds the text of a string to `out`, in the form that it has between double quotes in JSX.
+pub fn push_jsx_escaped(out: &mut Vec<u8>, text: &Vec<u8>) -> void {
+  let mut at = 0;
+  while at < text.len() {
+    let found = string_character_at(text, at);
+    let next = at + found.size;
+    let code = found.code;
+    if code == BACKSLASH || !needs_escape(found, DOUBLE_QUOTE, END_OF_TEXT, true) {
+      push_range(out, text, at, next);
+    } else if code == DOUBLE_QUOTE {
+      push_text(out, &String::from_literal("&quot;"));
+    } else if code == 0 {
+      push_text(out, &String::from_literal("&#0;"));
+    } else {
+      push_text(out, &String::from_literal("&#x"));
+      let mut width = 1;
+      while code >> width * 4 != 0 {
+        width += 1;
+      }
+      push_upper_hex(out, code, width);
+      out.push(SEMICOLON as u8);
+    }
+    at = next;
+  }
+}

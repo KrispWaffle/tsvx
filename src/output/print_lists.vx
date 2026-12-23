@@ -1,0 +1,476 @@
+// Writes the lists of nodes: statements, members, arguments and so on.
+import core::marker;
+import core::panic;
+import std::string;
+import std::vec;
+import tsvx::output::draft;
+import tsvx::output::list_format;
+import tsvx::output::precedence;
+import tsvx::output::print_comments;
+import tsvx::output::print_expressions;
+import tsvx::output::print_flags;
+import tsvx::output::print_functions;
+import tsvx::output::print_jsx;
+import tsvx::output::print_modules;
+import tsvx::output::print_statements;
+import tsvx::output::print_types;
+import tsvx::output::printer;
+import tsvx::output::writer;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::kind_groups;
+import tsvx::syntax::tree;
+import tsvx::text::lines;
+
+/// How to write the items of a list.
+pub enum Item {
+  // By their kind.
+  Node,
+  // As expressions. All but `a, b` can go without parentheses.
+  Argument,
+  Type,
+  // As the parts of `A | B`, where more types need parentheses.
+  TypePart,
+}
+
+impl Copy for Item {}
+
+/// Writes the list that is this part of `parent`.
+pkg fn print_list(p: &mut Printer, parent: Node, field: Field, format: i32, item: Item) -> void {
+  let list = p.tree().list_at(parent, field);
+  let extra = if p.has_flag(parent, PRINT_ON_LINES) { LIST_NEW_LINES | LIST_INDENTED } else { 0 };
+  print_list_from(p, parent, field, list, 0, format | extra, item);
+}
+
+/// Writes a list from item number `first` on.
+pkg fn print_list_from(
+  p: &mut Printer,
+  parent: Node,
+  field: Field,
+  list: NodeList,
+  first: i32,
+  format: i32,
+  item: Item
+) -> void {
+  if !list.exists() && format & LIST_SKIP_NONE != 0 {
+    return;
+  }
+  let count = p.tree().count(list);
+  let is_empty = first >= count;
+  if is_empty && format & LIST_SKIP_EMPTY != 0 {
+    return;
+  }
+  let has_brackets = format & ANY_BRACKET != 0;
+  if has_brackets {
+    p.out.token(opening_bracket(format));
+    if is_empty && list.exists() {
+      print_trailing_comments(p, p.tree().list_start(list), Separator::Before());
+    }
+  }
+  if !is_empty {
+    let mut keeps_comma = false;
+    if format & LIST_LAST_COMMA != 0 && p.tree().has_last_comma(list) {
+      keeps_comma = had_last_comma(p, parent, field);
+    }
+    print_items(p, parent, list, first, count, format, keeps_comma, p.tree().list_end(list), item);
+  } else if format & LIST_LINES != 0 {
+    p.out.end_line();
+  } else if format & LIST_SPACE_IN_BRACES != 0 && format & LIST_NO_SPACE_IF_EMPTY == 0 {
+    p.out.space();
+  }
+  if has_brackets {
+    if is_empty && list.exists() {
+      print_leading_comments(p, p.tree().list_end(list), false);
+    }
+    p.out.token(closing_bracket(format));
+  }
+}
+
+fn opening_bracket(format: i32) -> SyntaxKind {
+  if format & LIST_PARENS != 0 {
+    return SyntaxKind::OpenParenToken;
+  }
+  if format & LIST_BRACES != 0 {
+    return SyntaxKind::OpenBraceToken;
+  }
+  return if format & LIST_ANGLES != 0 {
+    SyntaxKind::LessThanToken
+  } else {
+    SyntaxKind::OpenBracketToken
+  };
+}
+
+fn closing_bracket(format: i32) -> SyntaxKind {
+  if format & LIST_PARENS != 0 {
+    return SyntaxKind::CloseParenToken;
+  }
+  if format & LIST_BRACES != 0 {
+    return SyntaxKind::CloseBraceToken;
+  }
+  return if format & LIST_ANGLES != 0 {
+    SyntaxKind::GreaterThanToken
+  } else {
+    SyntaxKind::CloseBracketToken
+  };
+}
+
+// Whether the comma after the last item is in the source too, and not only because a transform left
+// out the item after it.
+fn had_last_comma(p: &Printer, parent: Node, field: Field) -> bool {
+  let original = p.draft.first_original(parent);
+  if original == parent {
+    return true;
+  }
+  if p.tree().kind(original) != p.tree().kind(parent) {
+    return false;
+  }
+  return p.tree().has_last_comma(p.tree().list_at(original, field));
+}
+
+/// Whether nothing is written for the item, as between the commas of `[, a]`.
+fn is_hole(p: &Printer, node: Node) -> bool {
+  let kind = p.tree().kind(node);
+  return kind == SyntaxKind::OmittedExpression || kind == SyntaxKind::BindingElement && !p.tree().name(node).exists();
+}
+
+fn print_delimiter(p: &mut Printer, format: i32) -> void {
+  if format & LIST_COMMAS != 0 {
+    p.out.token(SyntaxKind::CommaToken);
+  } else if format & LIST_BARS != 0 {
+    p.out.space();
+    p.out.token(SyntaxKind::BarToken);
+  } else if format & LIST_AMPERSANDS != 0 {
+    p.out.space();
+    p.out.token(SyntaxKind::AmpersandToken);
+  }
+}
+
+/// Writes items `first` to `last` of a list, with what is between them. `list_end` is the place
+/// after a last comma.
+pkg fn print_items(
+  p: &mut Printer,
+  parent: Node,
+  list: NodeList,
+  first: i32,
+  last: i32,
+  format: i32,
+  keeps_comma: bool,
+  list_end: i32,
+  item: Item
+) -> void {
+  let has_comments_between = format & LIST_NO_COMMENTS_BETWEEN == 0;
+  let mut writes_comments = has_comments_between;
+  let first_child = if first < last { p.tree().item(list, first) } else { Node::none() };
+  if p.breaks_before_first(parent, first_child, format) {
+    p.out.end_line();
+    writes_comments = false;
+  } else if format & LIST_SPACE_IN_BRACES != 0 {
+    p.out.space();
+  }
+  if format & LIST_INDENTED != 0 {
+    p.out.indent_more();
+  }
+  let has_delimiter = format & ANY_DELIMITER != 0;
+  let parent_end = p.tree().end(parent);
+  let mut previous = Node::none();
+  for i in first..last {
+    let child = p.tree().item(list, i);
+    let mut is_indented = false;
+    if previous.exists() {
+      let end = p.tree().end(previous);
+      if has_delimiter && end != parent_end && !p.has_flag(previous, NO_COMMENTS_AFTER) {
+        print_leading_comments(p, end, false);
+      }
+      print_delimiter(p, format);
+      if p.breaks_between_items(previous, child, format) {
+        if format & (ANY_LINES | LIST_INDENTED) == LIST_ONE_LINE {
+          p.out.indent_more();
+          is_indented = true;
+        }
+        if writes_comments && has_delimiter && p.tree().start(child) >= 0 && !p.has_flag(child, NO_COMMENTS_BEFORE) {
+          print_comments_between(p, p.draft.comment_place(child).start, format & LIST_SPACES != 0, true);
+        }
+        p.out.end_line();
+        writes_comments = false;
+      } else if format & LIST_SPACES != 0 {
+        p.out.space();
+      }
+    }
+    if writes_comments && !p.has_flag(child, NO_COMMENTS_BEFORE) {
+      print_comments_between(p, p.draft.comment_place(child).start, false, false);
+    } else {
+      writes_comments = has_comments_between;
+    }
+    p.item_start = p.tree().start(child);
+    print_item(p, child, item);
+    if is_indented {
+      p.out.indent_less();
+    }
+    previous = child;
+  }
+  let skips_comments = p.skips_comments || previous.exists() && p.has_flag(previous, NO_COMMENTS_AFTER);
+  let has_last_comma = format & LIST_LAST_COMMA != 0 && format & LIST_COMMAS != 0 && (keeps_comma || previous.exists() && is_hole(p, previous));
+  if has_last_comma {
+    if previous.exists() && !skips_comments {
+      p.token(SyntaxKind::CommaToken, p.tree().end(previous), previous);
+    } else {
+      p.out.token(SyntaxKind::CommaToken);
+    }
+  }
+  if previous.exists() && has_delimiter && !skips_comments && p.tree().end(previous) != parent_end {
+    let end = if has_last_comma && list_end > 0 { list_end } else { p.tree().end(previous) };
+    print_leading_comments(p, end, false);
+  }
+  if format & LIST_INDENTED != 0 {
+    p.out.indent_less();
+  }
+  if p.breaks_after_last(parent, previous, format) {
+    p.out.end_line();
+  } else if format & (LIST_SPACE_AFTER | LIST_SPACE_IN_BRACES) != 0 {
+    p.out.space();
+  }
+}
+
+fn print_item(p: &mut Printer, node: Node, item: Item) -> void {
+  match item {
+    Item::Node => {
+      print_node(p, node);
+    },
+    Item::Argument => {
+      print_expression(p, node, HOLDS_SPREAD);
+    },
+    Item::Type => {
+      print_type(p, node);
+    },
+    Item::TypePart => {
+      print_type_in(p, node, TYPE_HOLDS_OPERATOR);
+    }
+  }
+}
+
+/// Writes a node that is neither an expression nor a type, by its kind.
+pkg fn print_node(p: &mut Printer, node: Node) -> void {
+  let kind = p.tree().kind(node);
+  match kind {
+    SyntaxKind::Block => {
+      print_block(p, node);
+    },
+    SyntaxKind::EmptyStatement => {
+      print_empty_statement(p, node, false);
+    },
+    SyntaxKind::VariableStatement => {
+      print_variable_statement(p, node);
+    },
+    SyntaxKind::ExpressionStatement => {
+      print_expression_statement(p, node);
+    },
+    SyntaxKind::IfStatement => {
+      print_if(p, node);
+    },
+    SyntaxKind::DoStatement => {
+      print_do(p, node);
+    },
+    SyntaxKind::WhileStatement => {
+      print_while(p, node);
+    },
+    SyntaxKind::ForStatement => {
+      print_for(p, node);
+    },
+    SyntaxKind::ForInStatement => {
+      print_for_in_or_of(p, node);
+    },
+    SyntaxKind::ForOfStatement => {
+      print_for_in_or_of(p, node);
+    },
+    SyntaxKind::ContinueStatement => {
+      print_jump(p, node, SyntaxKind::ContinueKeyword);
+    },
+    SyntaxKind::BreakStatement => {
+      print_jump(p, node, SyntaxKind::BreakKeyword);
+    },
+    SyntaxKind::ReturnStatement => {
+      print_return(p, node);
+    },
+    SyntaxKind::WithStatement => {
+      print_with(p, node);
+    },
+    SyntaxKind::SwitchStatement => {
+      print_switch(p, node);
+    },
+    SyntaxKind::LabeledStatement => {
+      print_labeled(p, node);
+    },
+    SyntaxKind::ThrowStatement => {
+      print_throw(p, node);
+    },
+    SyntaxKind::TryStatement => {
+      print_try(p, node);
+    },
+    SyntaxKind::DebuggerStatement => {
+      print_debugger(p, node);
+    },
+    SyntaxKind::NotEmittedStatement => {
+      print_nothing(p, node);
+    },
+    SyntaxKind::NotEmittedTypeElement => {
+      print_nothing(p, node);
+    },
+    SyntaxKind::MissingDeclaration => {},
+    SyntaxKind::CaseClause => {
+      print_case(p, node);
+    },
+    SyntaxKind::DefaultClause => {
+      print_default(p, node);
+    },
+    SyntaxKind::VariableDeclaration => {
+      print_variable(p, node);
+    },
+    SyntaxKind::FunctionDeclaration => {
+      print_function(p, node);
+    },
+    SyntaxKind::ClassDeclaration => {
+      print_class(p, node);
+    },
+    SyntaxKind::InterfaceDeclaration => {
+      print_interface(p, node);
+    },
+    SyntaxKind::TypeAliasDeclaration => {
+      print_type_alias(p, node);
+    },
+    SyntaxKind::JSTypeAliasDeclaration => {
+      print_type_alias(p, node);
+    },
+    SyntaxKind::EnumDeclaration => {
+      print_enum(p, node);
+    },
+    SyntaxKind::EnumMember => {
+      print_enum_member(p, node);
+    },
+    SyntaxKind::ModuleDeclaration => {
+      print_namespace(p, node);
+    },
+    SyntaxKind::ImportEqualsDeclaration => {
+      print_import_equals(p, node);
+    },
+    SyntaxKind::ImportDeclaration => {
+      print_import(p, node);
+    },
+    SyntaxKind::ExportAssignment => {
+      print_export_assignment(p, node);
+    },
+    SyntaxKind::ExportDeclaration => {
+      print_export(p, node);
+    },
+    SyntaxKind::NamespaceExportDeclaration => {
+      print_namespace_export_declaration(p, node);
+    },
+    SyntaxKind::ImportSpecifier => {
+      print_specifier(p, node);
+    },
+    SyntaxKind::ExportSpecifier => {
+      print_specifier(p, node);
+    },
+    SyntaxKind::ImportAttribute => {
+      print_import_attribute(p, node);
+    },
+    SyntaxKind::PropertyDeclaration => {
+      print_property_declaration(p, node);
+    },
+    SyntaxKind::PropertySignature => {
+      print_property_signature(p, node);
+    },
+    SyntaxKind::MethodDeclaration => {
+      print_method(p, node);
+    },
+    SyntaxKind::MethodSignature => {
+      print_method_signature(p, node);
+    },
+    SyntaxKind::ClassStaticBlockDeclaration => {
+      print_static_block(p, node);
+    },
+    SyntaxKind::Constructor => {
+      print_constructor(p, node);
+    },
+    SyntaxKind::GetAccessor => {
+      print_accessor(p, node, SyntaxKind::GetKeyword);
+    },
+    SyntaxKind::SetAccessor => {
+      print_accessor(p, node, SyntaxKind::SetKeyword);
+    },
+    SyntaxKind::CallSignature => {
+      print_call_signature(p, node);
+    },
+    SyntaxKind::ConstructSignature => {
+      print_construct_signature(p, node);
+    },
+    SyntaxKind::IndexSignature => {
+      print_index_signature(p, node);
+    },
+    SyntaxKind::SemicolonClassElement => {
+      print_semicolon_member(p, node);
+    },
+    SyntaxKind::Parameter => {
+      print_parameter(p, node);
+    },
+    SyntaxKind::TypeParameter => {
+      print_type_parameter(p, node);
+    },
+    SyntaxKind::Decorator => {
+      print_decorator(p, node);
+    },
+    SyntaxKind::HeritageClause => {
+      print_heritage_clause(p, node);
+    },
+    SyntaxKind::ExpressionWithTypeArguments => {
+      print_expression(p, node, ANY_EXPRESSION);
+    },
+    SyntaxKind::TypeReference => {
+      print_type(p, node);
+    },
+    SyntaxKind::BindingElement => {
+      print_binding_element(p, node);
+    },
+    SyntaxKind::PropertyAssignment => {
+      print_property_assignment(p, node);
+    },
+    SyntaxKind::ShorthandPropertyAssignment => {
+      print_shorthand_property(p, node);
+    },
+    SyntaxKind::SpreadAssignment => {
+      print_spread_property(p, node);
+    },
+    SyntaxKind::TemplateSpan => {
+      print_template_span(p, node);
+    },
+    SyntaxKind::TemplateLiteralTypeSpan => {
+      print_template_span(p, node);
+    },
+    SyntaxKind::JsxText => {
+      print_jsx_text(p, node);
+    },
+    SyntaxKind::JsxExpression => {
+      print_jsx_expression(p, node);
+    },
+    SyntaxKind::JsxElement => {
+      print_jsx_element(p, node);
+    },
+    SyntaxKind::JsxSelfClosingElement => {
+      print_jsx_self_closing(p, node);
+    },
+    SyntaxKind::JsxFragment => {
+      print_jsx_fragment(p, node);
+    },
+    SyntaxKind::JsxAttribute => {
+      print_jsx_attribute(p, node);
+    },
+    SyntaxKind::JsxSpreadAttribute => {
+      print_jsx_spread(p, node);
+    },
+    _ => {
+      if !is_modifier(kind) {
+        panic("the printer does not know this kind of node");
+      }
+      p.token_node(node);
+    }
+  }
+}

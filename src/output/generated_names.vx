@@ -1,0 +1,580 @@
+// Finds texts for the names that the compiler makes up, so that they differ from all names in use.
+import core::convert;
+import core::option;
+import std::hash_map;
+import std::string;
+import std::vec;
+import tsvx::output::draft;
+import tsvx::output::print_flags;
+import tsvx::output::printer;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::text::characters;
+import tsvx::text::names;
+import tsvx::text::number;
+
+// The names in use in one function. Its number of short names goes up from `_a`.
+struct NameScope {
+  short_count: i32,
+  used_counter: bool,
+  // Where the names of this scope start in the lists of `Scopes`.
+  first_name: i32,
+  first_series: i32,
+}
+
+impl Copy for NameScope {}
+
+// The short names with the same text before and after them, such as `_a_get`.
+struct Series {
+  key: Name,
+  count: i32,
+  used_counter: bool,
+}
+
+impl Copy for Series {}
+
+// The scopes around a place, for the names of one kind.
+struct Scopes {
+  scopes: Vec<NameScope>,
+  names: Vec<Name>,
+  series: Vec<Series>,
+}
+
+impl Scopes {
+  fn new() -> Scopes {
+    let mut scopes = Scopes {
+      scopes: Vec<NameScope>::new(),
+      names: Vec<Name>::new(),
+      series: Vec<Series>::new()
+    };
+    // For names outside of all functions.
+    scopes.enter();
+    return scopes;
+  }
+
+  fn enter(self: &mut Scopes) -> void {
+    self.scopes.push(NameScope {
+      short_count: 0,
+      used_counter: false,
+      first_name: self.names.len(),
+      first_series: self.series.len()
+    });
+  }
+
+  fn leave(self: &mut Scopes) -> void {
+    match self.scopes.pop() {
+      Option<NameScope>::Some(scope) => {
+        self.names.truncate(scope.first_name);
+        self.series.truncate(scope.first_series);
+      },
+      Option<NameScope>::None() => {}
+    }
+  }
+
+  fn holds(self: &Scopes, name: Name) -> bool {
+    for i in 0..self.names.len() {
+      if self.names[i] == name {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // The number of the series with this key in the innermost scope, which is made when it is new.
+  fn series_of(self: &mut Scopes, key: Name) -> i32 {
+    for i in self.scopes[self.scopes.len() - 1].first_series..self.series.len() {
+      if self.series[i].key == key {
+        return i;
+      }
+    }
+    self.series.push(Series { key: key, count: 0, used_counter: false });
+    return self.series.len() - 1;
+  }
+
+  // How far a series is, or, for -1, how far the names are that have nothing around them.
+  fn counted(self: &Scopes, series: i32) -> Series {
+    if series >= 0 {
+      return self.series[series];
+    }
+    let scope = self.scopes[self.scopes.len() - 1];
+    return Series {
+      key: Name::empty(),
+      count: scope.short_count,
+      used_counter: scope.used_counter
+    };
+  }
+}
+
+/// The names that were made up so far.
+pub struct MadeUpNames {
+  // By the number of the name.
+  by_number: Vec<Name>,
+  // By the node that the name depends on.
+  by_node: HashMap<i32, Name>,
+  private_by_node: HashMap<i32, Name>,
+  scopes: Scopes,
+  private_scopes: Scopes,
+  // Names that are in use everywhere.
+  taken: Vec<Name>,
+  // Which names of the table are in the source, or nothing when that is not known yet.
+  is_in_source: Vec<bool>,
+}
+
+impl MadeUpNames {
+  pub fn new() -> MadeUpNames {
+    return MadeUpNames {
+      by_number: Vec<Name>::new(),
+      by_node: HashMap<i32, Name>::new(),
+      private_by_node: HashMap<i32, Name>::new(),
+      scopes: Scopes::new(),
+      private_scopes: Scopes::new(),
+      taken: Vec<Name>::new(),
+      is_in_source: Vec<bool>::new()
+    };
+  }
+
+  // The scopes for names that start with `#`, or those for all others.
+  fn scopes_for(self: &mut MadeUpNames, is_private: bool) -> &mut Scopes {
+    if is_private {
+      return &mut self.private_scopes;
+    }
+    return &mut self.scopes;
+  }
+}
+
+/// Starts a function or class, whose short names start from `_a` again.
+pkg fn enter_names(p: &mut Printer, node: Node) -> void {
+  p.made_up.private_scopes.enter();
+  if !p.has_flag(node, SHARES_SHORT_NAMES) {
+    p.made_up.scopes.enter();
+  }
+}
+
+pkg fn leave_names(p: &mut Printer, node: Node) -> void {
+  p.made_up.private_scopes.leave();
+  if !p.has_flag(node, SHARES_SHORT_NAMES) {
+    p.made_up.scopes.leave();
+  }
+}
+
+/// The text of an identifier whose name the compiler makes up. The first one with the name decides.
+pkg fn text_of_made_up_name(p: &mut Printer, node: Node) -> Name {
+  let info = p.draft.made_up_name(node).expect("the name is made up");
+  let is_private = p.tree().is(node, SyntaxKind::PrivateIdentifier);
+  match info.style {
+    NameStyle::OfNode => {
+      let source = node_of_name(p, info);
+      return name_of_node(p, source, is_private, info);
+    },
+    _ => {}
+  }
+  while p.made_up.by_number.len() <= info.number {
+    p.made_up.by_number.push(Name::empty());
+  }
+  let known = p.made_up.by_number[info.number];
+  if known != Name::empty() {
+    return known;
+  }
+  let text = match info.style {
+    NameStyle::Short => {
+      short_name(p, info, false, is_private)
+    },
+    NameStyle::Counter => {
+      short_name(p, info, true, is_private)
+    },
+    _ => {
+      numbered_name(p, p.tree().text(node), info, is_private)
+    }
+  };
+  p.made_up.by_number[info.number] = text;
+  return text;
+}
+
+// Follows the nodes from which the node of a name was made.
+fn node_of_name(p: &Printer, info: MadeUpName) -> Node {
+  let mut node = info.node;
+  let mut next = p.draft.original(node);
+  while next.exists() {
+    node = next;
+    match p.draft.made_up_name(node) {
+      Option<MadeUpName>::Some(other) => {
+        let is_of_node = match other.style {
+          NameStyle::OfNode => {
+            true
+          },
+          _ => {
+            false
+          }
+        };
+        if is_of_node {
+          if other.number != info.number {
+            break;
+          }
+          next = other.node;
+          continue;
+        }
+      },
+      Option<MadeUpName>::None() => {
+        if p.tree().is(node, SyntaxKind::Identifier) || p.tree().is(node, SyntaxKind::PrivateIdentifier) {
+          break;
+        }
+      }
+    }
+    next = p.draft.original(node);
+  }
+  return node;
+}
+
+fn name_of_node(p: &mut Printer, node: Node, is_private: bool, info: MadeUpName) -> Name {
+  let known = if is_private {
+    copied(p.made_up.private_by_node.get(&node.index()))
+  } else {
+    copied(p.made_up.by_node.get(&node.index()))
+  };
+  if known != Name::empty() {
+    return known;
+  }
+  let name = new_name_of_node(p, node, is_private, info);
+  if is_private {
+    p.made_up.private_by_node.insert(node.index(), name);
+  } else {
+    p.made_up.by_node.insert(node.index(), name);
+  }
+  return name;
+}
+
+fn copied(found: Option<&Name>) -> Name {
+  return match found {
+    Option<&Name>::Some(name) => {
+      *name
+    },
+    Option<&Name>::None() => {
+      Name::empty()
+    }
+  };
+}
+
+fn new_name_of_node(p: &mut Printer, node: Node, is_private: bool, info: MadeUpName) -> Name {
+  let kind = p.tree().kind(node);
+  if kind == SyntaxKind::Identifier || kind == SyntaxKind::PrivateIdentifier {
+    return numbered_name(p, text_of_name(p, node), info, is_private);
+  }
+  // The names of declarations have nothing before or after them.
+  let mut plain = info;
+  plain.prefix = Name::empty();
+  plain.suffix = Name::empty();
+  plain.is_kept_free_inside = false;
+  plain.can_be_plain = false;
+  plain.is_for_file = false;
+  if kind == SyntaxKind::ModuleDeclaration || kind == SyntaxKind::EnumDeclaration {
+    let name = text_of_name(p, p.tree().name(node));
+    if info.keeps_name {
+      return name;
+    }
+    return numbered_name(p, name, plain, false);
+  }
+  if kind == SyntaxKind::ImportDeclaration || kind == SyntaxKind::ExportDeclaration {
+    let specifier = p.tree().module_specifier(node);
+    let mut base = String::from_literal("module").to_bytes();
+    if p.tree().is(specifier, SyntaxKind::StringLiteral) {
+      base = identifier_from_path(&p.draft.names.bytes(p.tree().text(specifier)));
+    }
+    let name = p.draft.names.intern_all(&base);
+    return numbered_name(p, name, plain, false);
+  }
+  if kind == SyntaxKind::FunctionDeclaration || kind == SyntaxKind::ClassDeclaration {
+    let name = p.tree().name(node);
+    if name.exists() {
+      plain.is_kept_free_inside = info.is_kept_free_inside;
+      plain.can_be_plain = info.can_be_plain;
+      return new_name_of_node(p, name, false, plain);
+    }
+    let base = p.draft.names.intern_all(&String::from_literal("default").to_bytes());
+    return numbered_name(p, base, plain, false);
+  }
+  if kind == SyntaxKind::ExportAssignment || kind == SyntaxKind::ClassExpression {
+    let word = if kind == SyntaxKind::ClassExpression {
+      String::from_literal("class")
+    } else {
+      String::from_literal("default")
+    };
+    let base = p.draft.names.intern_all(&word.to_bytes());
+    return numbered_name(p, base, plain, false);
+  }
+  let mut short = info;
+  short.is_kept_free_inside = kind == SyntaxKind::ComputedPropertyName;
+  if is_method_or_accessor(kind) && p.tree().is(p.tree().name(node), SyntaxKind::Identifier) {
+    short.is_kept_free_inside = false;
+    short.can_be_plain = false;
+    return name_of_node(p, p.tree().name(node), is_private, short);
+  }
+  return short_name(p, short, false, is_private);
+}
+
+/// The text of an identifier or `#name` as the output has it.
+pkg fn text_of_name(p: &mut Printer, node: Node) -> Name {
+  if p.draft.has_made_up_name(node) {
+    return text_of_made_up_name(p, node);
+  }
+  if p.has_source && !p.draft.is_nowhere(node) && p.tree().parent(node).exists() {
+    let start = p.word_start(node);
+    let end = p.tree().end(node);
+    return p.draft.names.intern(&p.text, start, end);
+  }
+  return p.tree().text(node);
+}
+
+fn identifier_from_path(path: &Vec<u8>) -> Vec<u8> {
+  let mut end = path.len();
+  if end > 1 && i32::from(path[end - 1]) == SLASH {
+    end -= 1;
+  }
+  let mut start = end;
+  while start > 0 && i32::from(path[start - 1]) != SLASH {
+    start -= 1;
+  }
+  let mut out = Vec<u8>::new();
+  for i in start..end {
+    let code = i32::from(path[i]);
+    if i == start && is_digit(code) {
+      out.push(UNDERSCORE as u8);
+    }
+    out.push(if is_ascii_letter(code) || is_digit(code) { path[i] } else { UNDERSCORE as u8 });
+  }
+  return out;
+}
+
+// Adds a text without the `#` at its start.
+fn push_without_hash(out: &mut Vec<u8>, text: &Vec<u8>) -> void {
+  for i in 0..text.len() {
+    if i > 0 || i32::from(text[i]) != HASH {
+      out.push(text[i]);
+    }
+  }
+}
+
+// Puts a name together from what comes before it, its text, and what comes after it.
+fn join(p: &mut Printer, info: MadeUpName, base: &Vec<u8>, is_private: bool) -> Name {
+  let mut text = Vec<u8>::new();
+  if is_private {
+    text.push(HASH as u8);
+  }
+  push_without_hash(&mut text, &p.draft.names.bytes(info.prefix));
+  push_without_hash(&mut text, base);
+  push_without_hash(&mut text, &p.draft.names.bytes(info.suffix));
+  return p.draft.names.intern_all(&text);
+}
+
+// Whether a name is in the source.
+fn is_in_source(p: &mut Printer, name: Name) -> bool {
+  if !p.has_source {
+    return false;
+  }
+  if p.made_up.is_in_source.len() == 0 {
+    let mut found = Vec<bool>::with_capacity(p.draft.names.len());
+    for _i in 0..p.draft.names.len() {
+      found.push(false);
+    }
+    let tree = p.tree();
+    let mut waiting = Vec<Node>::new();
+    waiting.push(p.root);
+    while waiting.len() > 0 {
+      let node = waiting.pop().expect("the list is not empty");
+      let kind = tree.kind(node);
+      if kind == SyntaxKind::Identifier || kind == SyntaxKind::PrivateIdentifier || is_string_or_number(kind) || kind == SyntaxKind::BigIntLiteral || kind == SyntaxKind::NoSubstitutionTemplateLiteral {
+        found[tree.text(node).index()] = true;
+      }
+      let mut walk = tree.walk(node);
+      let mut child = tree.next_child(&mut walk);
+      while child.exists() {
+        waiting.push(child);
+        child = tree.next_child(&mut walk);
+      }
+    }
+    p.made_up.is_in_source = found;
+  }
+  return name.index() < p.made_up.is_in_source.len() && p.made_up.is_in_source[name.index()];
+}
+
+fn is_free(p: &mut Printer, name: Name, is_for_file: bool, is_private: bool) -> bool {
+  if is_in_source(p, name) {
+    return false;
+  }
+  if is_for_file {
+    return true;
+  }
+  for i in 0..p.made_up.taken.len() {
+    if p.made_up.taken[i] == name {
+      return false;
+    }
+  }
+  return !p.made_up.scopes_for(is_private).holds(name);
+}
+
+fn numbered_name(p: &mut Printer, base: Name, info: MadeUpName, is_private: bool) -> Name {
+  let mut text = Vec<u8>::new();
+  push_without_hash(&mut text, &p.draft.names.bytes(base));
+  let mut name = join(p, info, &text, is_private);
+  if !info.can_be_plain || !is_free(p, name, info.is_for_file, is_private) {
+    if text.len() > 0 && i32::from(text[text.len() - 1]) != UNDERSCORE {
+      text.push(UNDERSCORE as u8);
+    }
+    let length = text.len();
+    let mut number = 1u64;
+    while true {
+      text.truncate(length);
+      push_decimal(&mut text, number, 1);
+      name = join(p, info, &text, is_private);
+      if is_free(p, name, info.is_for_file, is_private) {
+        break;
+      }
+      number += 1;
+    }
+  }
+  if is_private || info.is_kept_free_inside {
+    p.made_up.scopes_for(is_private).names.push(name);
+  } else {
+    p.made_up.taken.push(name);
+  }
+  return name;
+}
+
+fn short_name(p: &mut Printer, info: MadeUpName, prefers_counter: bool, is_private: bool) -> Name {
+  let is_simple = info.prefix == Name::empty() && info.suffix == Name::empty();
+  let mut series = -1;
+  if !is_simple {
+    let key = join(p, info, &Vec<u8>::new(), is_private);
+    series = p.made_up.scopes_for(is_private).series_of(key);
+  }
+  let counted = p.made_up.scopes_for(is_private).counted(series);
+  let mut count = counted.count;
+  let mut used_counter = counted.used_counter;
+  let mut name = Name::empty();
+  let mut is_found = false;
+  if prefers_counter && !used_counter {
+    name = join(p, info, &String::from_literal("_i").to_bytes(), is_private);
+    if is_free(p, name, false, is_private) {
+      used_counter = true;
+      is_found = true;
+    }
+  }
+  while !is_found {
+    let number = count;
+    count += 1;
+    // `_i` and `_n` look like names for other uses.
+    if number == 8 || number == 13 {
+      continue;
+    }
+    let mut text = Vec<u8>::new();
+    text.push(UNDERSCORE as u8);
+    if number < 26 {
+      text.push((LOWER_A + number) as u8);
+    } else {
+      push_decimal(&mut text, (number - 26) as u64, 1);
+    }
+    name = join(p, info, &text, is_private);
+    is_found = is_free(p, name, false, is_private);
+  }
+  let scopes = p.made_up.scopes_for(is_private);
+  if is_private || info.is_kept_free_inside {
+    scopes.names.push(name);
+  }
+  if is_simple {
+    let last = scopes.scopes.len() - 1;
+    scopes.scopes[last].short_count = count;
+    scopes.scopes[last].used_counter = used_counter;
+  } else {
+    scopes.series[series].count = count;
+    scopes.series[series].used_counter = used_counter;
+  }
+  return name;
+}
+
+/// Finds the names that `node` declares for the code around it, so that the names in functions
+/// before it differ from them.
+pkg fn find_names(p: &mut Printer, node: Node) -> void {
+  let kind = p.tree().kind(node);
+  if kind == SyntaxKind::Unknown {
+    return;
+  }
+  if kind == SyntaxKind::Block || kind == SyntaxKind::CaseClause || kind == SyntaxKind::DefaultClause {
+    find_names_in_list(p, p.tree().statements(node));
+  } else if kind == SyntaxKind::LabeledStatement || kind == SyntaxKind::WithStatement || kind == SyntaxKind::DoStatement || kind == SyntaxKind::WhileStatement {
+    find_names(p, p.tree().statement(node));
+  } else if kind == SyntaxKind::IfStatement {
+    find_names(p, p.tree().then_statement(node));
+    find_names(p, p.tree().else_statement(node));
+  } else if kind == SyntaxKind::ForStatement || is_for_in_or_of(kind) {
+    find_names(p, p.tree().initializer(node));
+    find_names(p, p.tree().statement(node));
+  } else if kind == SyntaxKind::SwitchStatement {
+    find_names(p, p.tree().case_block(node));
+  } else if kind == SyntaxKind::CaseBlock {
+    find_names_in_list(p, p.tree().clauses(node));
+  } else if kind == SyntaxKind::TryStatement {
+    find_names(p, p.tree().try_block(node));
+    find_names(p, p.tree().catch_clause(node));
+    find_names(p, p.tree().finally_block(node));
+  } else if kind == SyntaxKind::CatchClause {
+    find_names(p, p.tree().variable_declaration(node));
+    find_names(p, p.tree().block(node));
+  } else if kind == SyntaxKind::VariableStatement {
+    find_names(p, p.tree().declaration_list(node));
+  } else if kind == SyntaxKind::VariableDeclarationList {
+    find_names_in_list(p, p.tree().declarations(node));
+  } else if kind == SyntaxKind::VariableDeclaration || kind == SyntaxKind::Parameter || kind == SyntaxKind::BindingElement || kind == SyntaxKind::ClassDeclaration || kind == SyntaxKind::NamespaceImport || kind == SyntaxKind::NamespaceExport {
+    find_name(p, p.tree().name(node));
+  } else if kind == SyntaxKind::FunctionDeclaration {
+    find_name(p, p.tree().name(node));
+    if p.has_flag(node, SHARES_SHORT_NAMES) {
+      find_names_in_list(p, p.tree().parameters(node));
+      find_names(p, p.tree().body(node));
+    }
+  } else if is_binding_pattern(kind) || kind == SyntaxKind::NamedImports {
+    find_names_in_list(p, p.tree().elements(node));
+  } else if kind == SyntaxKind::ImportDeclaration {
+    find_names(p, p.tree().import_clause(node));
+  } else if kind == SyntaxKind::ImportClause {
+    find_name(p, p.tree().name(node));
+    find_names(p, p.tree().named_bindings(node));
+  } else if kind == SyntaxKind::ImportSpecifier {
+    let property = p.tree().property_name(node);
+    find_name(p, if property.exists() { property } else { p.tree().name(node) });
+  }
+}
+
+pkg fn find_names_in_list(p: &mut Printer, list: NodeList) -> void {
+  // Most files have no made-up names at all.
+  if p.draft.made_up_count == 0 {
+    return;
+  }
+  for i in 0..p.tree().count(list) {
+    find_names(p, p.tree().item(list, i));
+  }
+}
+
+/// Finds the names of the members of a class, type or object literal.
+pkg fn find_member_names(p: &mut Printer, members: NodeList) -> void {
+  if p.draft.made_up_count == 0 {
+    return;
+  }
+  for i in 0..p.tree().count(members) {
+    let member = p.tree().item(members, i);
+    let kind = p.tree().kind(member);
+    let is_property = kind == SyntaxKind::PropertyAssignment || kind == SyntaxKind::ShorthandPropertyAssignment || kind == SyntaxKind::PropertyDeclaration || kind == SyntaxKind::PropertySignature;
+    if is_property || kind == SyntaxKind::MethodSignature || is_method_or_accessor(kind) {
+      find_name(p, p.tree().name(member));
+    }
+  }
+}
+
+/// Finds a name, if it is one that the compiler makes up.
+pkg fn find_name(p: &mut Printer, name: Node) -> void {
+  if p.draft.has_made_up_name(name) {
+    text_of_made_up_name(p, name);
+  } else if is_binding_pattern(p.tree().kind(name)) {
+    find_names(p, name);
+  }
+}

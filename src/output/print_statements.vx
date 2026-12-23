@@ -1,0 +1,420 @@
+// Writes statements.
+import core::marker;
+import core::option;
+import std::vec;
+import tsvx::output::draft;
+import tsvx::output::generated_names;
+import tsvx::output::list_format;
+import tsvx::output::precedence;
+import tsvx::output::print_expressions;
+import tsvx::output::print_flags;
+import tsvx::output::print_functions;
+import tsvx::output::print_lists;
+import tsvx::output::printer;
+import tsvx::output::writer;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+
+/// Writes a statement inside another one: on the same line when it is a block, or on the next line.
+fn print_inner(p: &mut Printer, parent: Node, node: Node) -> void {
+  let is_block = p.tree().is(node, SyntaxKind::Block);
+  if is_block || p.has_flag(parent, PRINT_ON_ONE_LINE) {
+    p.out.space();
+    print_node(p, node);
+    return;
+  }
+  p.out.end_line();
+  p.out.indent_more();
+  if p.tree().is(node, SyntaxKind::EmptyStatement) {
+    print_empty_statement(p, node, true);
+  } else {
+    print_node(p, node);
+  }
+  p.out.indent_less();
+}
+
+// Starts the next part of a statement, such as `else`.
+fn start_part(p: &mut Printer, node: Node) -> void {
+  if p.has_flag(node, PRINT_ON_ONE_LINE) {
+    p.out.space();
+  } else {
+    p.out.end_line();
+  }
+}
+
+fn is_empty_block(p: &Printer, node: Node) -> bool {
+  return p.tree().count(p.tree().statements(node)) == 0 && (!p.has_source || p.is_on_one_line(node));
+}
+
+/// Writes a block, or the body of a namespace.
+pkg fn print_block(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  let statements = p.tree().statements(node);
+  find_names_in_list(p, statements);
+  p.token(SyntaxKind::OpenBraceToken, p.tree().start(node), node);
+  let is_on_one_line = !p.tree().has_detail(node, MULTI_LINE) && is_empty_block(p, node) || p.has_flag(node, PRINT_ON_ONE_LINE);
+  print_list(p, node, Field::Statements, if is_on_one_line {
+    FORMAT_BLOCK_ON_LINE
+  } else {
+    FORMAT_BLOCK
+  }, Item::Node());
+  p.token_as(SyntaxKind::CloseBraceToken, p.tree().list_end(statements), node, true, !is_on_one_line);
+  p.leave(node, visit);
+}
+
+pkg fn print_empty_statement(p: &mut Printer, node: Node, is_inner: bool) -> void {
+  let visit = p.enter(node);
+  if is_inner {
+    p.out.token(SyntaxKind::SemicolonToken);
+  } else {
+    p.out.semicolon();
+  }
+  p.leave(node, visit);
+}
+
+pkg fn print_nothing(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  p.leave(node, visit);
+}
+
+pkg fn print_variable_statement(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  print_modifiers(p, node, false);
+  print_variables(p, p.tree().declaration_list(node));
+  p.out.semicolon();
+  p.leave(node, visit);
+}
+
+pkg fn print_variables(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  let flags = p.tree().flags(node) & NODE_BLOCK_SCOPED;
+  if flags == NODE_LET {
+    p.word(SyntaxKind::LetKeyword);
+  } else if flags == NODE_CONST {
+    p.word(SyntaxKind::ConstKeyword);
+  } else if flags == NODE_USING {
+    p.word(SyntaxKind::UsingKeyword);
+  } else if flags == NODE_AWAIT_USING {
+    p.word(SyntaxKind::AwaitKeyword);
+    p.word(SyntaxKind::UsingKeyword);
+  } else {
+    p.word(SyntaxKind::VarKeyword);
+  }
+  print_list(p, node, Field::Declarations, FORMAT_VARIABLES, Item::Node());
+  p.leave(node, visit);
+}
+
+pkg fn print_variable(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  let name = p.tree().name(node);
+  print_name(p, name);
+  p.token_node(p.tree().exclamation_token(node));
+  let type_node = p.tree().type_node(node);
+  print_type_annotation(p, type_node);
+  let end = after_node(p, after_node(p, p.tree().end(name), type_node), p.draft.type_node(name));
+  print_initializer(p, node, end);
+  p.leave(node, visit);
+}
+
+pkg fn print_expression_statement(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  let expression = p.tree().expression(node);
+  if p.is_json {
+    print_expression(p, expression, ANY_EXPRESSION);
+  } else if is_called_function(p, expression) {
+    print_called_function(p, skip_partly_printed(p.tree(), expression));
+  } else {
+    // A statement that starts with `function` or `{` would be another one.
+    let first = p.tree().kind(leftmost_expression(p.tree(), expression));
+    let needs_parentheses = first == SyntaxKind::FunctionExpression || first == SyntaxKind::ObjectLiteralExpression;
+    print_expression(p, expression, if needs_parentheses {
+      HOLDS_PARENTHESES
+    } else {
+      ANY_EXPRESSION
+    });
+  }
+  if !p.is_json || p.draft.is_nowhere(expression) {
+    p.out.semicolon();
+  }
+  p.leave(node, visit);
+}
+
+/// `function() { .. }()`
+fn is_called_function(p: &Printer, node: Node) -> bool {
+  let call = skip_partly_printed(p.tree(), node);
+  if !p.tree().is(call, SyntaxKind::CallExpression) {
+    return false;
+  }
+  return is_function_value(p.tree().kind(skip_partly_printed(p.tree(), p.tree().expression(call))));
+}
+
+fn print_called_function(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  p.out.token(SyntaxKind::OpenParenToken);
+  print_expression(p, p.tree().expression(node), ANY_EXPRESSION);
+  p.out.token(SyntaxKind::CloseParenToken);
+  p.token_node(p.tree().question_dot_token(node));
+  print_rest_of_call(p, node);
+  p.leave(node, visit);
+}
+
+/// Writes `word (expression)`, where the word is at byte `at`.
+fn print_head(p: &mut Printer, node: Node, word: SyntaxKind, at: i32, expression: Node) -> void {
+  let after_word = p.token(word, at, node);
+  p.out.space();
+  p.token(SyntaxKind::OpenParenToken, after_word, node);
+  print_expression(p, expression, ANY_EXPRESSION);
+  p.token(SyntaxKind::CloseParenToken, p.tree().end(expression), node);
+}
+
+pkg fn print_if(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  print_head(p, node, SyntaxKind::IfKeyword, p.tree().start(node), p.tree().expression(node));
+  let then_statement = p.tree().then_statement(node);
+  print_inner(p, node, then_statement);
+  let else_statement = p.tree().else_statement(node);
+  if else_statement.exists() {
+    start_part(p, node);
+    p.token(SyntaxKind::ElseKeyword, p.tree().end(then_statement), node);
+    if p.tree().is(else_statement, SyntaxKind::IfStatement) {
+      p.out.space();
+      print_if(p, else_statement);
+    } else {
+      print_inner(p, node, else_statement);
+    }
+  }
+  p.leave(node, visit);
+}
+
+pkg fn print_do(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  p.token(SyntaxKind::DoKeyword, p.tree().start(node), node);
+  let body = p.tree().statement(node);
+  print_inner(p, node, body);
+  if p.tree().is(body, SyntaxKind::Block) {
+    p.out.space();
+  } else {
+    start_part(p, node);
+  }
+  print_head(p, node, SyntaxKind::WhileKeyword, p.tree().end(body), p.tree().expression(node));
+  p.out.semicolon();
+  p.leave(node, visit);
+}
+
+pkg fn print_while(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  print_head(p, node, SyntaxKind::WhileKeyword, p.tree().start(node), p.tree().expression(node));
+  print_inner(p, node, p.tree().statement(node));
+  p.leave(node, visit);
+}
+
+pkg fn print_with(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  print_head(p, node, SyntaxKind::WithKeyword, p.tree().start(node), p.tree().expression(node));
+  print_inner(p, node, p.tree().statement(node));
+  p.leave(node, visit);
+}
+
+fn print_for_initializer(p: &mut Printer, node: Node) -> void {
+  if p.tree().is(node, SyntaxKind::VariableDeclarationList) {
+    print_variables(p, node);
+  } else {
+    print_expression(p, node, ANY_EXPRESSION);
+  }
+}
+
+pkg fn print_for(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  let mut at = p.token(SyntaxKind::ForKeyword, p.tree().start(node), node);
+  p.out.space();
+  at = p.token(SyntaxKind::OpenParenToken, at, node);
+  let initializer = p.tree().initializer(node);
+  if initializer.exists() {
+    print_for_initializer(p, initializer);
+    at = p.tree().end(initializer);
+  }
+  at = p.token(SyntaxKind::SemicolonToken, at, node);
+  let condition = p.tree().condition(node);
+  if condition.exists() {
+    p.out.space();
+    print_expression(p, condition, ANY_EXPRESSION);
+    at = p.tree().end(condition);
+  }
+  at = p.token(SyntaxKind::SemicolonToken, at, node);
+  let incrementor = p.tree().incrementor(node);
+  if incrementor.exists() {
+    p.out.space();
+    print_expression(p, incrementor, ANY_EXPRESSION);
+    at = p.tree().end(incrementor);
+  }
+  p.token(SyntaxKind::CloseParenToken, at, node);
+  print_inner(p, node, p.tree().statement(node));
+  p.leave(node, visit);
+}
+
+pkg fn print_for_in_or_of(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  let at = p.token(SyntaxKind::ForKeyword, p.tree().start(node), node);
+  p.out.space();
+  let await_modifier = p.tree().await_modifier(node);
+  if await_modifier.exists() {
+    p.token_node(await_modifier);
+    p.out.space();
+  }
+  p.token(SyntaxKind::OpenParenToken, at, node);
+  let initializer = p.tree().initializer(node);
+  print_for_initializer(p, initializer);
+  p.out.space();
+  let word = if p.tree().is(node, SyntaxKind::ForInStatement) {
+    SyntaxKind::InKeyword
+  } else {
+    SyntaxKind::OfKeyword
+  };
+  p.token(word, p.tree().end(initializer), node);
+  p.out.space();
+  let expression = p.tree().expression(node);
+  print_expression(p, expression, ANY_EXPRESSION);
+  p.token(SyntaxKind::CloseParenToken, p.tree().end(expression), node);
+  print_inner(p, node, p.tree().statement(node));
+  p.leave(node, visit);
+}
+
+/// Writes a `break` or `continue`.
+pkg fn print_jump(p: &mut Printer, node: Node, word: SyntaxKind) -> void {
+  let visit = p.enter(node);
+  p.token(word, p.tree().start(node), node);
+  let label = p.tree().label(node);
+  if label.exists() {
+    p.out.space();
+    print_name(p, label);
+  }
+  p.out.semicolon();
+  p.leave(node, visit);
+}
+
+pkg fn print_return(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  p.token(SyntaxKind::ReturnKeyword, p.tree().start(node), node);
+  let expression = p.tree().expression(node);
+  if expression.exists() {
+    p.out.space();
+    print_on_same_line(p, expression, ANY_EXPRESSION);
+  }
+  p.out.semicolon();
+  p.leave(node, visit);
+}
+
+pkg fn print_throw(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  p.token(SyntaxKind::ThrowKeyword, p.tree().start(node), node);
+  p.out.space();
+  print_on_same_line(p, p.tree().expression(node), ANY_EXPRESSION);
+  p.out.semicolon();
+  p.leave(node, visit);
+}
+
+pkg fn print_switch(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  print_head(p, node, SyntaxKind::SwitchKeyword, p.tree().start(node), p.tree().expression(node));
+  p.out.space();
+  let block = p.tree().case_block(node);
+  let block_visit = p.enter(block);
+  p.token(SyntaxKind::OpenBraceToken, p.tree().start(block), block);
+  print_list(p, block, Field::Clauses, FORMAT_BLOCK, Item::Node());
+  p.token_as(SyntaxKind::CloseBraceToken, p.tree().list_end(p.tree().clauses(block)), block, true, true);
+  p.leave(block, block_visit);
+  p.leave(node, visit);
+}
+
+pkg fn print_case(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  p.token(SyntaxKind::CaseKeyword, p.tree().start(node), node);
+  p.out.space();
+  let expression = p.tree().expression(node);
+  print_expression(p, expression, ANY_EXPRESSION);
+  print_case_statements(p, node, p.tree().end(expression));
+  p.leave(node, visit);
+}
+
+pkg fn print_default(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  let at = p.token(SyntaxKind::DefaultKeyword, p.tree().start(node), node);
+  print_case_statements(p, node, at);
+  p.leave(node, visit);
+}
+
+/// Writes the `:` at byte `at` and the statements after it. One statement stays on the same line.
+fn print_case_statements(p: &mut Printer, node: Node, at: i32) -> void {
+  let statements = p.tree().statements(node);
+  let mut is_on_one_line = false;
+  if p.tree().count(statements) == 1 {
+    let first = p.tree().item(statements, 0);
+    let is_added = !p.has_source || p.draft.is_nowhere(node) || p.draft.is_nowhere(first);
+    is_on_one_line = is_added || !p.has_line_between(p.text_start(p.tree().start(node)), p.tree().start(first));
+  }
+  if is_on_one_line {
+    p.out.token(SyntaxKind::ColonToken);
+    p.out.space();
+    print_list(p, node, Field::Statements, FORMAT_CASE ^ (LIST_LINES | LIST_INDENTED), Item::Node());
+  } else {
+    p.token(SyntaxKind::ColonToken, at, node);
+    print_list(p, node, Field::Statements, FORMAT_CASE, Item::Node());
+  }
+}
+
+pkg fn print_labeled(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  let label = p.tree().label(node);
+  print_name(p, label);
+  p.token(SyntaxKind::ColonToken, p.tree().end(label), node);
+  p.out.space();
+  print_node(p, p.tree().statement(node));
+  p.leave(node, visit);
+}
+
+pkg fn print_try(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  p.token(SyntaxKind::TryKeyword, p.tree().start(node), node);
+  p.out.space();
+  let mut last = p.tree().try_block(node);
+  print_block(p, last);
+  let clause = p.tree().catch_clause(node);
+  if clause.exists() {
+    start_part(p, node);
+    print_catch(p, clause);
+    last = clause;
+  }
+  let finally_block = p.tree().finally_block(node);
+  if finally_block.exists() {
+    start_part(p, node);
+    p.token(SyntaxKind::FinallyKeyword, p.tree().end(last), node);
+    p.out.space();
+    print_block(p, finally_block);
+  }
+  p.leave(node, visit);
+}
+
+fn print_catch(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  let at = p.token(SyntaxKind::CatchKeyword, p.tree().start(node), node);
+  p.out.space();
+  let variable = p.tree().variable_declaration(node);
+  if variable.exists() {
+    p.token(SyntaxKind::OpenParenToken, at, node);
+    print_variable(p, variable);
+    p.token(SyntaxKind::CloseParenToken, p.tree().end(variable), node);
+    p.out.space();
+  }
+  print_block(p, p.tree().block(node));
+  p.leave(node, visit);
+}
+
+pkg fn print_debugger(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  p.token(SyntaxKind::DebuggerKeyword, p.tree().start(node), node);
+  p.out.semicolon();
+  p.leave(node, visit);
+}

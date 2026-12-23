@@ -1,0 +1,98 @@
+// Prints source files again from their trees, for tools/check/compare.py, which compares the text and
+// the source maps with those of TypeScript's own printer.
+//
+// Use: printed <file with paths> [show]
+//
+// Each file is printed twice: as it is with a source map, and without comments. For each file the
+// program prints a number that depends on both texts and the map. With `show` it prints them too.
+import core::convert;
+import core::option;
+import core::result;
+import std::io;
+import std::root;
+import std::string;
+import std::vec;
+import tsvx::files::kinds;
+import tsvx::files::read;
+import tsvx::output::draft;
+import tsvx::output::print_modules;
+import tsvx::output::printer;
+import tsvx::syntax::source_file;
+import tsvx::text::characters;
+import tsvx::text::number;
+
+fn print_again(
+  text: &Vec<u8>,
+  file: &SourceFile,
+  options: PrintOptions,
+  out: &mut Vec<u8>
+) -> void {
+  let mut source = Vec<u8>::new();
+  push_range(&mut source, text, 0, text.len());
+  let mut printer = Printer::for_file(source, file, Draft::of_file(file), options);
+  print_file(&mut printer, file.root);
+  let printed = printer.text();
+  push_range(out, printed, 0, printed.len());
+  out.push(LINE_FEED as u8);
+  if options.makes_map {
+    let map = printer.mappings();
+    push_range(out, map, 0, map.len());
+    out.push(LINE_FEED as u8);
+  }
+}
+
+fn hash_of(bytes: &Vec<u8>) -> u32 {
+  let mut hash : u32 = 2166136261;
+  for i in 0..bytes.len() {
+    hash = (hash ^ u32::from(bytes[i])) * 16777619u32;
+  }
+  return hash;
+}
+
+fn main(root: Root, args: Vec<String>) -> i32 {
+  if args.len() < 2 {
+    eprintln!("Use: printed <file with paths> [show]");
+    return 2;
+  }
+  let shows = args.len() > 2;
+  let list = read_file(&root.files, args.get_ref(1)).expect("cannot read the list of files");
+  let mut with_map = PrintOptions::new();
+  with_map.makes_map = true;
+  let mut without_comments = PrintOptions::new();
+  without_comments.removes_comments = true;
+  without_comments.keeps_number_separators = true;
+  let mut output = root.stdout;
+  let mut start = 0;
+  for i in 0..list.len() {
+    if i32::from(list[i]) != LINE_FEED {
+      continue;
+    }
+    let mut path = Vec<u8>::new();
+    push_range(&mut path, &list, start, i);
+    start = i + 1;
+    let path_text = String::from_utf8(&path).expect("a path is not UTF-8");
+    let text = read_file(&root.files, &path_text).expect("cannot read a file");
+    let file = parse_source_file(
+      &text,
+      ParseOptions {
+        script: script_kind_of(&path),
+        is_declaration: is_declaration_file(&path),
+        is_always_module: false,
+        is_module_with_jsx: false
+      }
+    );
+    let mut printed = Vec<u8>::new();
+    print_again(&text, &file, with_map, &mut printed);
+    print_again(&text, &file, without_comments, &mut printed);
+    let mut out = Vec<u8>::new();
+    push_decimal(&mut out, u64::from(hash_of(&printed)), 1);
+    out.push(SPACE as u8);
+    push_range(&mut out, &path, 0, path.len());
+    out.push(LINE_FEED as u8);
+    if shows {
+      push_range(&mut out, &printed, 0, printed.len());
+    }
+    output.write_all(&out).expect("cannot write the output");
+  }
+  return 0;
+}

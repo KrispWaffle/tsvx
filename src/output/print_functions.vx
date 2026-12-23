@@ -1,0 +1,492 @@
+// Writes functions, classes, interfaces and enums, and what they hold.
+import core::marker;
+import core::option;
+import std::vec;
+import tsvx::output::draft;
+import tsvx::output::generated_names;
+import tsvx::output::list_format;
+import tsvx::output::precedence;
+import tsvx::output::print_comments;
+import tsvx::output::print_expressions;
+import tsvx::output::print_flags;
+import tsvx::output::print_lists;
+import tsvx::output::print_types;
+import tsvx::output::printer;
+import tsvx::output::writer;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::text::names;
+
+/// The later one of a place in the text and the end of a node, if there is one.
+pkg fn after_node(p: &Printer, at: i32, node: Node) -> i32 {
+  if !node.exists() {
+    return at;
+  }
+  let end = p.tree().end(node);
+  return if end > at { end } else { at };
+}
+
+/// Writes the modifiers and decorators of a node, and gives the place after them. Decorators are
+/// left out where they are not allowed.
+pkg fn print_modifiers(p: &mut Printer, node: Node, takes_decorators: bool) -> i32 {
+  let list = p.tree().modifiers(node);
+  let start = p.tree().start(node);
+  let count = p.tree().count(list);
+  if count == 0 {
+    return start;
+  }
+  let mut decorators = 0;
+  for i in 0..count {
+    if p.tree().is(p.tree().item(list, i), SyntaxKind::Decorator) {
+      decorators += 1;
+    }
+  }
+  if decorators == 0 {
+    print_list(p, node, Field::Modifiers, FORMAT_MODIFIERS, Item::Node());
+  } else if decorators == count {
+    if !takes_decorators {
+      return start;
+    }
+    print_list(p, node, Field::Modifiers, FORMAT_DECORATORS, Item::Node());
+  } else {
+    // Runs of decorators and of modifiers.
+    let mut first = 0;
+    while first < count {
+      let is_decorator = p.tree().is(p.tree().item(list, first), SyntaxKind::Decorator);
+      let mut last = first + 1;
+      while last < count && p.tree().is(p.tree().item(list, last), SyntaxKind::Decorator) == is_decorator {
+        last += 1;
+      }
+      if !is_decorator {
+        print_items(p, node, list, first, last, FORMAT_MODIFIERS, false, 0, Item::Node());
+      } else if takes_decorators {
+        print_items(p, node, list, first, last, FORMAT_DECORATORS, false, 0, Item::Node());
+      }
+      first = last;
+    }
+  }
+  return after_node(p, start, p.tree().last(list));
+}
+
+pkg fn print_decorator(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  p.out.token(SyntaxKind::AtToken);
+  print_expression(p, p.tree().expression(node), HOLDS_LEFT_SIDE);
+  p.leave(node, visit);
+}
+
+pkg fn print_type_parameter(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  print_modifiers(p, node, false);
+  print_name(p, p.tree().name(node));
+  let constraint = p.tree().constraint(node);
+  if constraint.exists() {
+    p.spaced_word(SyntaxKind::ExtendsKeyword);
+    print_type(p, constraint);
+  }
+  let default_type = p.tree().default_type(node);
+  if default_type.exists() {
+    p.spaced_word(SyntaxKind::EqualsToken);
+    print_type(p, default_type);
+  }
+  p.leave(node, visit);
+}
+
+pkg fn print_type_parameters(p: &mut Printer, node: Node) -> void {
+  let is_arrow = p.tree().is(node, SyntaxKind::ArrowFunction);
+  // In a `.tsx` file, the comma in `<T,>() => 1` tells the arrow function from JSX.
+  let format = if is_arrow { FORMAT_TYPE_LIST | LIST_LAST_COMMA } else { FORMAT_TYPE_LIST };
+  print_list(p, node, Field::TypeParameters, format, Item::Node());
+}
+
+pkg fn print_parameter(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  let modifiers_end = print_modifiers(p, node, true);
+  let name = p.tree().name(node);
+  p.token_node(p.tree().dot_dot_dot_token(node));
+  print_name(p, name);
+  let question = p.tree().question_token(node);
+  p.token_node(question);
+  let type_node = p.tree().type_node(node);
+  print_type_annotation(p, type_node);
+  let mut end = after_node(p, modifiers_end, name);
+  end = after_node(p, end, question);
+  end = after_node(p, end, type_node);
+  print_initializer(p, node, end);
+  p.leave(node, visit);
+}
+
+/// Writes `: T`, if there is a type.
+pkg fn print_type_annotation(p: &mut Printer, type_node: Node) -> void {
+  if type_node.exists() {
+    p.out.token(SyntaxKind::ColonToken);
+    p.out.space();
+    print_type(p, type_node);
+  }
+}
+
+/// Writes ` = value`, if the node has an initializer. The `=` is at byte `at`.
+pkg fn print_initializer(p: &mut Printer, node: Node, at: i32) -> void {
+  let value = p.tree().initializer(node);
+  if value.exists() {
+    p.out.space();
+    p.token(SyntaxKind::EqualsToken, at, node);
+    p.out.space();
+    print_expression(p, value, NO_COMMA);
+  }
+}
+
+pkg fn print_parameters(p: &mut Printer, node: Node, format: i32) -> void {
+  find_names_in_list(p, p.tree().parameters(node));
+  print_list(p, node, Field::Parameters, format, Item::Node());
+}
+
+/// Whether the arrow function can start with a name without parentheses, as in `a => 1`.
+fn has_plain_parameter(p: &Printer, node: Node) -> bool {
+  let tree = p.tree();
+  let list = tree.parameters(node);
+  if tree.count(list) != 1 || tree.has_last_comma(list) {
+    return false;
+  }
+  let parameter = tree.item(list, 0);
+  let is_bare = !tree.modifiers(parameter).exists() && !tree.dot_dot_dot_token(parameter).exists() && !tree.question_token(parameter).exists() && !tree.type_node(parameter).exists() && !tree.initializer(parameter).exists();
+  // When something was between the start of the function and the name, there were parentheses.
+  return is_bare && tree.start(parameter) == tree.start(node) && !tree.type_parameters(node).exists() && !tree.type_node(node).exists() && tree.count(tree.modifiers(node)) == 0 && tree.is(tree.name(parameter), SyntaxKind::Identifier);
+}
+
+/// Writes the type parameters, the parameters and the type of a function.
+fn print_signature(p: &mut Printer, node: Node) -> void {
+  print_type_parameters(p, node);
+  print_parameters(p, node, FORMAT_PARAMETERS);
+  print_type_annotation(p, p.tree().type_node(node));
+}
+
+/// Starts the part of a function that has names of its own.
+pkg fn start_function(p: &mut Printer, node: Node) -> void {
+  p.indent_if(p.has_flag(node, PRINT_INDENTED));
+  enter_names(p, node);
+}
+
+pkg fn end_function(p: &mut Printer, node: Node) -> void {
+  leave_names(p, node);
+  p.unindent_if(p.has_flag(node, PRINT_INDENTED));
+}
+
+/// Writes everything of a function after its name.
+fn print_rest_of_function(p: &mut Printer, node: Node) -> void {
+  start_function(p, node);
+  print_signature(p, node);
+  print_body(p, p.tree().body(node));
+  end_function(p, node);
+}
+
+/// Writes everything of a signature without a body after its name.
+fn print_rest_of_signature(p: &mut Printer, node: Node) -> void {
+  start_function(p, node);
+  print_signature(p, node);
+  p.out.semicolon();
+  end_function(p, node);
+}
+
+/// Writes the body of a function with a space before it, or `;` when there is none.
+fn print_body(p: &mut Printer, body: Node) -> void {
+  if !body.exists() {
+    p.out.semicolon();
+    return;
+  }
+  p.out.space();
+  print_function_body(p, body);
+}
+
+/// Whether the body of a function is written on one line. It is when it was on one line.
+fn is_body_on_one_line(p: &Printer, body: Node) -> bool {
+  if p.has_flag(body, PRINT_ON_ONE_LINE) {
+    return true;
+  }
+  if p.tree().has_detail(body, MULTI_LINE) || p.has_source && !p.draft.is_nowhere(body) && !p.is_on_one_line(body) {
+    return false;
+  }
+  let statements = p.tree().statements(body);
+  let count = p.tree().count(statements);
+  let first = if count > 0 { p.tree().item(statements, 0) } else { Node::none() };
+  let last = p.tree().last(statements);
+  if p.breaks_before_first(body, first, LIST_KEEPS_LINES) || p.breaks_after_last(body, last, LIST_KEEPS_LINES) {
+    return false;
+  }
+  for i in 1..count {
+    if p.breaks_between_items(p.tree().item(statements, i - 1), p.tree().item(statements, i), LIST_KEEPS_LINES) {
+      return false;
+    }
+  }
+  return true;
+}
+
+pkg fn print_function_body(p: &mut Printer, body: Node) -> void {
+  find_names(p, body);
+  p.out.token(SyntaxKind::OpenBraceToken);
+  p.out.indent_more();
+  let statements = p.tree().statements(body);
+  print_detached_comments(p, body, p.tree().list_start(statements));
+  let first = print_directives(p, statements);
+  let length = p.out.len();
+  if first == 0 && length == p.out.len() && is_body_on_one_line(p, body) {
+    p.out.indent_less();
+    print_list_from(p, body, Field::Statements, statements, first, FORMAT_BODY_ON_LINE, Item::Node());
+    p.out.indent_more();
+  } else {
+    print_list_from(p, body, Field::Statements, statements, first, FORMAT_BODY, Item::Node());
+  }
+  let end = p.tree().list_end(statements);
+  print_comments_at_end(p, body, end);
+  p.out.indent_less();
+  p.token_as(SyntaxKind::CloseBraceToken, end, body, false, false);
+}
+
+/// Writes the directives at the start of a list of statements, such as `"use strict"`, and gives the
+/// number of the first other statement.
+pkg fn print_directives(p: &mut Printer, statements: NodeList) -> i32 {
+  let count = p.tree().count(statements);
+  for i in 0..count {
+    let statement = p.tree().item(statements, i);
+    if !is_directive(p.tree(), statement) {
+      return i;
+    }
+    p.out.end_line();
+    print_node(p, statement);
+  }
+  return count;
+}
+
+pkg fn print_function(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  let name = p.tree().name(node);
+  find_name(p, name);
+  print_modifiers(p, node, false);
+  p.out.token(SyntaxKind::FunctionKeyword);
+  p.token_node(p.tree().asterisk_token(node));
+  p.out.space();
+  print_name(p, name);
+  print_rest_of_function(p, node);
+  p.leave(node, visit);
+}
+
+pkg fn print_arrow_function(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  print_modifiers(p, node, false);
+  start_function(p, node);
+  print_type_parameters(p, node);
+  print_parameters(p, node, if has_plain_parameter(p, node) {
+    FORMAT_ONE_PARAMETER
+  } else {
+    FORMAT_PARAMETERS
+  });
+  print_type_annotation(p, p.tree().type_node(node));
+  p.out.space();
+  p.token_node(p.tree().equals_greater_than_token(node));
+  p.out.space();
+  let body = p.tree().body(node);
+  if p.tree().is(body, SyntaxKind::Block) {
+    print_function_body(p, body);
+  } else if p.tree().is(leftmost_expression(p.tree(), body), SyntaxKind::ObjectLiteralExpression) {
+    // Without parentheses, the `{` would start a body.
+    let parentheses = add_parentheses(&mut p.draft, body);
+    p.draft.put_at(parentheses, body);
+    print_expression(p, parentheses, ANY_EXPRESSION);
+  } else {
+    print_expression(p, body, HOLDS_YIELD);
+  }
+  end_function(p, node);
+  p.leave(node, visit);
+}
+
+/// Adds a node for `(expression)`.
+pub fn add_parentheses(draft: &mut Draft, expression: Node) -> Node {
+  let node = draft.add(SyntaxKind::ParenthesizedExpression);
+  draft.tree.attach(node, Field::Expression, expression);
+  return node;
+}
+
+pkg fn print_method(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  print_modifiers(p, node, true);
+  p.token_node(p.tree().asterisk_token(node));
+  print_name(p, p.tree().name(node));
+  p.token_node(p.tree().postfix_token(node));
+  print_rest_of_function(p, node);
+  p.leave(node, visit);
+}
+
+pkg fn print_method_signature(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  print_modifiers(p, node, false);
+  print_name(p, p.tree().name(node));
+  p.token_node(p.tree().postfix_token(node));
+  print_rest_of_signature(p, node);
+  p.leave(node, visit);
+}
+
+pkg fn print_constructor(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  print_modifiers(p, node, false);
+  p.out.token(SyntaxKind::ConstructorKeyword);
+  print_rest_of_function(p, node);
+  p.leave(node, visit);
+}
+
+pkg fn print_accessor(p: &mut Printer, node: Node, keyword: SyntaxKind) -> void {
+  let visit = p.enter(node);
+  let at = print_modifiers(p, node, true);
+  p.token(keyword, at, node);
+  p.out.space();
+  print_name(p, p.tree().name(node));
+  print_rest_of_function(p, node);
+  p.leave(node, visit);
+}
+
+pkg fn print_static_block(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  p.out.token(SyntaxKind::StaticKeyword);
+  enter_names(p, node);
+  print_body(p, p.tree().body(node));
+  leave_names(p, node);
+  p.leave(node, visit);
+}
+
+pkg fn print_property_declaration(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  print_modifiers(p, node, true);
+  let name = p.tree().name(node);
+  print_name(p, name);
+  let postfix = p.tree().postfix_token(node);
+  p.token_node(postfix);
+  let type_node = p.tree().type_node(node);
+  print_type_annotation(p, type_node);
+  let end = after_node(p, after_node(p, p.tree().end(name), postfix), type_node);
+  print_initializer(p, node, end);
+  p.out.semicolon();
+  p.leave(node, visit);
+}
+
+pkg fn print_property_signature(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  print_modifiers(p, node, false);
+  print_name(p, p.tree().name(node));
+  p.token_node(p.tree().postfix_token(node));
+  print_type_annotation(p, p.tree().type_node(node));
+  p.out.semicolon();
+  p.leave(node, visit);
+}
+
+pkg fn print_call_signature(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  print_rest_of_signature(p, node);
+  p.leave(node, visit);
+}
+
+pkg fn print_construct_signature(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  p.word(SyntaxKind::NewKeyword);
+  print_rest_of_signature(p, node);
+  p.leave(node, visit);
+}
+
+pkg fn print_index_signature(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  print_modifiers(p, node, false);
+  start_function(p, node);
+  print_parameters(p, node, FORMAT_INDEX_PARAMETERS);
+  print_type_annotation(p, p.tree().type_node(node));
+  p.out.semicolon();
+  end_function(p, node);
+  p.leave(node, visit);
+}
+
+pkg fn print_semicolon_member(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  p.out.semicolon();
+  p.leave(node, visit);
+}
+
+pkg fn print_class(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  let name = p.tree().name(node);
+  find_name(p, name);
+  let at = print_modifiers(p, node, true);
+  p.token(SyntaxKind::ClassKeyword, at, node);
+  if name.exists() {
+    p.out.space();
+    print_name(p, name);
+  }
+  let is_indented = p.has_flag(node, PRINT_INDENTED);
+  p.indent_if(is_indented);
+  print_type_parameters(p, node);
+  print_list(p, node, Field::HeritageClauses, FORMAT_CLASS_HERITAGE, Item::Node());
+  print_members(p, node);
+  p.unindent_if(is_indented);
+  p.leave(node, visit);
+}
+
+/// Writes the members of a class or interface, with the braces.
+fn print_members(p: &mut Printer, node: Node) -> void {
+  p.out.space();
+  p.out.token(SyntaxKind::OpenBraceToken);
+  enter_names(p, node);
+  find_member_names(p, p.tree().members(node));
+  print_list(p, node, Field::Members, FORMAT_MEMBERS, Item::Node());
+  leave_names(p, node);
+  p.out.token(SyntaxKind::CloseBraceToken);
+}
+
+pkg fn print_heritage_clause(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  p.out.space();
+  p.token(p.tree().token(node), p.tree().start(node), node);
+  p.out.space();
+  print_list(p, node, Field::Types, FORMAT_HERITAGE_TYPES, Item::Node());
+  p.leave(node, visit);
+}
+
+pkg fn print_interface(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  print_modifiers(p, node, false);
+  p.word(SyntaxKind::InterfaceKeyword);
+  print_name(p, p.tree().name(node));
+  print_type_parameters(p, node);
+  print_list(p, node, Field::HeritageClauses, FORMAT_HERITAGE, Item::Node());
+  print_members(p, node);
+  p.leave(node, visit);
+}
+
+pkg fn print_type_alias(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  print_modifiers(p, node, false);
+  p.word(SyntaxKind::TypeKeyword);
+  print_name(p, p.tree().name(node));
+  print_type_parameters(p, node);
+  p.spaced_word(SyntaxKind::EqualsToken);
+  print_type(p, p.tree().type_node(node));
+  p.out.semicolon();
+  p.leave(node, visit);
+}
+
+pkg fn print_enum(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  print_modifiers(p, node, false);
+  p.word(SyntaxKind::EnumKeyword);
+  print_name(p, p.tree().name(node));
+  p.out.space();
+  p.out.token(SyntaxKind::OpenBraceToken);
+  print_list(p, node, Field::Members, FORMAT_ENUM_MEMBERS, Item::Node());
+  p.out.token(SyntaxKind::CloseBraceToken);
+  p.leave(node, visit);
+}
+
+pkg fn print_enum_member(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  let name = p.tree().name(node);
+  print_name(p, name);
+  print_initializer(p, node, p.tree().end(name));
+  p.leave(node, visit);
+}

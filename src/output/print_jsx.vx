@@ -1,0 +1,144 @@
+// Writes JSX, for a program that keeps it.
+import core::marker;
+import core::option;
+import std::vec;
+import tsvx::output::draft;
+import tsvx::output::list_format;
+import tsvx::output::precedence;
+import tsvx::output::print_expressions;
+import tsvx::output::print_functions;
+import tsvx::output::print_lists;
+import tsvx::output::print_literals;
+import tsvx::output::print_types;
+import tsvx::output::printer;
+import tsvx::output::writer;
+import tsvx::syntax::comments;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::tree;
+import tsvx::text::lines;
+import tsvx::text::names;
+
+pkg fn print_jsx_element(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  print_opening(p, p.tree().opening_element(node));
+  print_list(p, node, Field::Children, FORMAT_PARTS, Item::Node());
+  print_closing(p, p.tree().closing_element(node));
+  p.leave(node, visit);
+}
+
+fn print_opening(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  p.out.token(SyntaxKind::LessThanToken);
+  print_name(p, p.tree().tag_name(node));
+  print_type_arguments(p, node);
+  let attributes = p.tree().attributes(node);
+  if p.tree().count(p.tree().properties(attributes)) > 0 {
+    p.out.space();
+  }
+  print_jsx_attributes(p, attributes);
+  p.out.token(SyntaxKind::GreaterThanToken);
+  p.leave(node, visit);
+}
+
+fn print_closing(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  p.out.token(SyntaxKind::LessThanSlashToken);
+  print_name(p, p.tree().tag_name(node));
+  p.out.token(SyntaxKind::GreaterThanToken);
+  p.leave(node, visit);
+}
+
+pkg fn print_jsx_self_closing(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  p.out.token(SyntaxKind::LessThanToken);
+  print_name(p, p.tree().tag_name(node));
+  print_type_arguments(p, node);
+  p.out.space();
+  print_jsx_attributes(p, p.tree().attributes(node));
+  p.out.token(SyntaxKind::SlashToken);
+  p.out.token(SyntaxKind::GreaterThanToken);
+  p.leave(node, visit);
+}
+
+/// Writes `<>`, what is in it, and `</>`.
+pkg fn print_jsx_fragment(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  print_fragment_tag(p, p.tree().opening_fragment(node), SyntaxKind::LessThanToken);
+  print_list(p, node, Field::Children, FORMAT_PARTS, Item::Node());
+  print_fragment_tag(p, p.tree().closing_fragment(node), SyntaxKind::LessThanSlashToken);
+  p.leave(node, visit);
+}
+
+fn print_fragment_tag(p: &mut Printer, node: Node, start: SyntaxKind) -> void {
+  let visit = p.enter(node);
+  p.out.token(start);
+  p.out.token(SyntaxKind::GreaterThanToken);
+  p.leave(node, visit);
+}
+
+pkg fn print_jsx_text(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  let text = p.draft.names.bytes(p.tree().text(node));
+  p.out.lines(&text, 0, text.len());
+  p.leave(node, visit);
+}
+
+fn print_jsx_attributes(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  print_list(p, node, Field::Properties, FORMAT_JSX_ATTRIBUTES, Item::Node());
+  p.leave(node, visit);
+}
+
+pkg fn print_jsx_attribute(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  print_name(p, p.tree().name(node));
+  let value = p.tree().initializer(node);
+  if value.exists() {
+    p.out.token(SyntaxKind::EqualsToken);
+    if p.tree().is(value, SyntaxKind::JsxExpression) {
+      print_jsx_expression(p, value);
+    } else {
+      print_expression(p, value, ANY_EXPRESSION);
+    }
+  }
+  p.leave(node, visit);
+}
+
+pkg fn print_jsx_spread(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  p.out.token(SyntaxKind::OpenBraceToken);
+  p.out.token(SyntaxKind::DotDotDotToken);
+  print_expression(p, p.tree().expression(node), ANY_EXPRESSION);
+  p.out.token(SyntaxKind::CloseBraceToken);
+  p.leave(node, visit);
+}
+
+// Whether there is a comment after the `{` of `{ /* text */ }`.
+fn holds_comment(p: &Printer, node: Node) -> bool {
+  if p.skips_comments || !p.has_source || p.draft.is_nowhere(node) {
+    return false;
+  }
+  let at = p.tree().start(node) + 1;
+  return comments_after(&p.text, at).len() > 0 || comments_before(&p.text, at).len() > 0;
+}
+
+pkg fn print_jsx_expression(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  let expression = p.tree().expression(node);
+  if expression.exists() || holds_comment(p, node) {
+    let start = p.tree().start(node);
+    let is_indented = p.has_source && !p.draft.is_nowhere(node) && !p.lines.is_same(start, p.tree().end(node));
+    p.indent_if(is_indented);
+    let mut at = p.token(SyntaxKind::OpenBraceToken, start, node);
+    let dots = p.tree().dot_dot_dot_token(node);
+    p.token_node(dots);
+    if expression.exists() {
+      print_expression(p, expression, NO_COMMA);
+    }
+    at = after_node(p, after_node(p, at, expression), dots);
+    p.token(SyntaxKind::CloseBraceToken, at, node);
+    p.unindent_if(is_indented);
+  }
+  p.leave(node, visit);
+}

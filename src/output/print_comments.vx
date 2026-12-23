@@ -1,0 +1,523 @@
+// Writes the comments of the source, and those that transforms add.
+import core::convert;
+import core::marker;
+import core::option;
+import std::string;
+import std::vec;
+import tsvx::output::draft;
+import tsvx::output::print_flags;
+import tsvx::output::printer;
+import tsvx::output::writer;
+import tsvx::syntax::comments;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::tree;
+import tsvx::syntax::trivia;
+import tsvx::text::characters;
+import tsvx::text::lines;
+import tsvx::text::names;
+
+/// Where a space goes, to keep comments apart from the code.
+pub enum Separator {
+  None,
+  Before,
+  After,
+}
+
+impl Copy for Separator {}
+
+impl PartialEq for Separator {
+  fn eq(self: &Separator, other: &Separator) -> bool {
+    return self.code() == other.code();
+  }
+}
+
+impl Separator {
+  fn code(self: Separator) -> i32 {
+    return match self {
+      Separator::None => {
+        0
+      },
+      Separator::Before => {
+        1
+      },
+      Separator::After => {
+        2
+      }
+    };
+  }
+}
+
+/// Which of the comments before a node to write.
+enum References {
+  // All of them.
+  Any,
+  // Only those of the form `/// <reference .. />`.
+  Only,
+  // All others.
+  Without,
+}
+
+impl Copy for References {}
+
+/// Writes the comments before a node whose comments are around `place`.
+pkg fn print_comments_before(p: &mut Printer, node: Node, flags: i32, place: Place) -> void {
+  let kind = p.tree().kind(node);
+  if (place.start >= 0 || place.end >= 0) && place.start != place.end {
+    let is_text = kind == SyntaxKind::JsxText;
+    let skips_start = place.start < 0 || flags & NO_COMMENTS_BEFORE != 0 || is_text;
+    let skips_end = place.end < 0 || flags & NO_COMMENTS_AFTER != 0 || is_text;
+    if !skips_start {
+      print_leading_comments(p, place.start, kind == SyntaxKind::NotEmittedStatement);
+    }
+    if !skips_start || place.start >= 0 && flags & NO_COMMENTS_BEFORE != 0 {
+      p.container_start = place.start;
+    }
+    if !skips_end || place.end >= 0 && flags & NO_COMMENTS_AFTER != 0 {
+      p.container_end = place.end;
+      if kind == SyntaxKind::VariableDeclarationList {
+        p.variables_end = place.end;
+      }
+    }
+  }
+  let added = p.draft.added_comments(node, true);
+  for i in 0..added.len() {
+    let comment = added[i];
+    if comment.starts_line || comment.is_line {
+      p.out.end_line();
+    }
+    print_added_comment(p, comment);
+    if comment.ends_line || comment.is_line {
+      p.out.end_line();
+    } else {
+      p.out.space();
+    }
+  }
+}
+
+/// Writes the comments after a node.
+pkg fn print_comments_after(p: &mut Printer, node: Node, visit: Visit) -> void {
+  let added = p.draft.added_comments(node, false);
+  for i in 0..added.len() {
+    let comment = added[i];
+    if comment.starts_line {
+      p.out.end_line();
+    } else if !p.out.is_at_line_start {
+      p.out.space();
+    }
+    print_added_comment(p, comment);
+    if comment.ends_line || comment.is_line {
+      p.out.end_line();
+    }
+  }
+  let place = visit.comment_place;
+  print_comments_after_place(p, node, visit, place);
+  let type_node = p.draft.type_node(node);
+  if type_node.exists() {
+    let type_place = p.draft.place(type_node);
+    print_comments_after_place(p, node, visit, type_place);
+  }
+}
+
+fn print_comments_after_place(p: &mut Printer, node: Node, visit: Visit, place: Place) -> void {
+  if place.start < 0 && place.end < 0 || place.start == place.end {
+    return;
+  }
+  p.container_start = visit.container_start;
+  p.container_end = visit.container_end;
+  p.variables_end = visit.variables_end;
+  let kind = p.tree().kind(node);
+  let skips = place.end < 0 || visit.flags & NO_COMMENTS_AFTER != 0 || kind == SyntaxKind::JsxText || kind == SyntaxKind::NotEmittedStatement;
+  if !skips {
+    print_trailing_comments(p, place.end, Separator::Before);
+  }
+}
+
+fn print_added_comment(p: &mut Printer, comment: AddedComment) -> void {
+  let word = if comment.is_line { String::from_literal("//") } else { String::from_literal("/*") };
+  let mut text = word.to_bytes();
+  let inner = p.draft.names.bytes(comment.text);
+  push_range(&mut text, &inner, 0, inner.len());
+  if comment.is_line {
+    p.out.comment(&text, 0, text.len());
+    return;
+  }
+  push_text(&mut text, &String::from_literal("*/"));
+  let lines = Lines::new(&text);
+  write_block_comment(&mut p.out, &text, &lines, 0, text.len());
+}
+
+/// Writes the comments that belong to what starts at byte `at`, and says whether there were any. Of
+/// a statement that is left out only the references to other files are kept.
+pkg fn print_leading_comments(p: &mut Printer, at: i32, is_left_out: bool) -> bool {
+  if p.skips_comments || !p.has_source || at < 0 || at == p.container_start {
+    return false;
+  }
+  let mut references = References::Any();
+  if is_left_out {
+    if at != 0 {
+      return false;
+    }
+    references = References::Only();
+  } else if at == 0 && p.is_declaration {
+    references = References::Without();
+  }
+  let mut start = at;
+  if p.detached.len() > 0 && p.detached[p.detached.len() - 1].start == at {
+    start = p.detached[p.detached.len() - 1].end;
+    p.detached.pop();
+  }
+  let found = comments_before(&p.text, start);
+  if found.len() == 0 {
+    return false;
+  }
+  let mut kept = Vec<Comment>::new();
+  for i in 0..found.len() {
+    let comment = found[i];
+    let is_kept = match references {
+      References::Any => {
+        true
+      },
+      References::Only => {
+        is_reference_comment(&p.text, comment)
+      },
+      References::Without => {
+        !is_reference_comment(&p.text, comment)
+      }
+    };
+    if is_kept && keeps_comment(p, comment) {
+      kept.push(comment);
+    }
+  }
+  if kept.len() > 0 && !p.lines.is_same(start, kept[0].start) {
+    p.out.end_line();
+  }
+  return print_comments(p, &kept, Separator::After);
+}
+
+/// Writes the comments that belong to what ends at byte `at`.
+pkg fn print_trailing_comments(p: &mut Printer, at: i32, separator: Separator) -> void {
+  if p.skips_comments || !p.has_source || p.container_end != NOWHERE && (at == p.container_end || at == p.variables_end) {
+    return;
+  }
+  let found = comments_after(&p.text, at);
+  if found.len() == 0 {
+    return;
+  }
+  let mut kept = Vec<Comment>::new();
+  for i in 0..found.len() {
+    if keeps_comment(p, found[i]) {
+      kept.push(found[i]);
+    }
+  }
+  print_comments(p, &kept, separator);
+}
+
+/// Writes the comments between the comma after a list item and the next item, which starts at byte
+/// `at`.
+pkg fn print_comments_between(
+  p: &mut Printer,
+  at: i32,
+  has_space_before: bool,
+  ends_no_line: bool
+) -> void {
+  if p.skips_comments || !p.has_source || p.container_end != NOWHERE && (at == p.container_end || at == p.variables_end) {
+    return;
+  }
+  let found = comments_after(&p.text, at);
+  for i in 0..found.len() {
+    let comment = found[i];
+    if has_space_before {
+      if keeps_comment(p, comment) {
+        if !p.out.is_at_line_start {
+          p.out.space();
+        }
+        print_comment(p, comment);
+        if comment.ends_line {
+          p.out.end_line();
+        }
+      }
+      continue;
+    }
+    print_comment(p, comment);
+    if ends_no_line {
+      if comment.is_line {
+        p.out.end_line();
+      }
+    } else if comment.ends_line {
+      p.out.end_line();
+    } else {
+      p.out.space();
+    }
+  }
+}
+
+fn keeps_comment(p: &Printer, comment: Comment) -> bool {
+  return !p.options.keeps_only_jsdoc || is_jsdoc(&p.text, comment) || is_pinned(&p.text, comment);
+}
+
+fn print_comments(p: &mut Printer, comments: &Vec<Comment>, separator: Separator) -> bool {
+  if comments.len() == 0 {
+    return false;
+  }
+  if separator == Separator::Before {
+    p.out.space();
+  }
+  let mut needs_space = false;
+  for i in 0..comments.len() {
+    let comment = comments[i];
+    if needs_space {
+      p.out.space();
+      needs_space = false;
+    }
+    print_comment(p, comment);
+    if comment.is_line || comment.ends_line && separator != Separator::None {
+      p.out.end_line();
+    } else {
+      needs_space = separator != Separator::None;
+    }
+  }
+  if needs_space && separator == Separator::After {
+    p.out.space();
+  }
+  return true;
+}
+
+pkg fn print_comment(p: &mut Printer, comment: Comment) -> void {
+  p.note_place(comment.start);
+  if comment.is_line {
+    p.out.comment(&p.text, comment.start, comment.end);
+  } else {
+    write_block_comment(&mut p.out, &p.text, &p.lines, comment.start, comment.end);
+  }
+  p.note_place(comment.end);
+}
+
+/// Writes a comment that can have more than one line, and moves the lines after the first one as far
+/// as that moved.
+fn write_block_comment(
+  out: &mut Writer,
+  text: &Vec<u8>,
+  lines: &Lines,
+  start: i32,
+  end: i32
+) -> void {
+  let first = lines.line_of(start);
+  let mut at = start;
+  let mut line = first;
+  while at < end {
+    let next = if line + 1 == lines.len() { text.len() + 1 } else { lines.start(line + 1) };
+    if at != start {
+      let old_width = width_of_blanks(text, lines.start(first), start);
+      let width = out.indent * INDENT_SIZE - old_width + width_of_blanks(text, at, next);
+      out.raw_spaces(if width > 0 { width } else { 0 });
+    }
+    write_comment_line(out, text, at, next, end);
+    at = next;
+    line += 1;
+  }
+}
+
+/// How many columns the blanks take that a line starts with.
+fn width_of_blanks(text: &Vec<u8>, start: i32, end: i32) -> i32 {
+  let mut width = 0;
+  let mut at = start;
+  while at < end && at < text.len() {
+    let found = character_at(text, at);
+    if !is_blank(found.code) {
+      break;
+    }
+    width += if found.code == TAB {
+      INDENT_SIZE - width % INDENT_SIZE
+    } else {
+      1
+    };
+    at += found.size;
+  }
+  return width;
+}
+
+// Whether the character goes away at the ends of a line of a comment. The ones without a width stay.
+fn is_trimmed(code: i32) -> bool {
+  return is_white_space(code) && code != ZERO_WIDTH_SPACE && code != BYTE_ORDER_MARK;
+}
+
+const ZERO_WIDTH_SPACE : i32 = 8203;
+
+fn write_comment_line(
+  out: &mut Writer,
+  text: &Vec<u8>,
+  at: i32,
+  next: i32,
+  comment_end: i32
+) -> void {
+  let mut end = if comment_end < next { comment_end } else { next };
+  let mut scan = at;
+  while scan < end {
+    let found = character_at(text, scan);
+    if found.size == 0 {
+      break;
+    }
+    if is_line_break(found.code) {
+      end = scan;
+      break;
+    }
+    scan += found.size;
+  }
+  let mut from = at;
+  while from < end && is_trimmed(character_at(text, from).code) {
+    from += character_at(text, from).size;
+  }
+  let mut to = end;
+  while to > from && is_trimmed(character_before(text, to).code) {
+    to -= character_before(text, to).size;
+  }
+  if from == to {
+    out.end_any_line();
+    return;
+  }
+  out.comment(text, from, to);
+  if end != comment_end {
+    out.end_line();
+  }
+}
+
+/// Writes the comments at the start of a file or body, if there is an empty line between them and
+/// the first statement, and says whether `print_comments_at_end` has work to do.
+pkg fn print_detached_comments(p: &mut Printer, node: Node, start: i32) -> bool {
+  if p.tree().is(node, SyntaxKind::SourceFile) {
+    let statements = p.tree().statements(node);
+    if p.tree().count(statements) > 0 {
+      let first = p.tree().item(statements, 0);
+      if is_directive(p.tree(), first) && !p.draft.is_nowhere(first) {
+        return false;
+      }
+    }
+  }
+  let flags = p.draft.print_flags(node);
+  if start >= 0 && flags & NO_COMMENTS_BEFORE == 0 && p.has_source {
+    print_detached_comments_at(p, start);
+  }
+  if flags & NO_COMMENTS_INSIDE != 0 {
+    p.skips_comments = true;
+  }
+  return true;
+}
+
+fn print_detached_comments_at(p: &mut Printer, start: i32) -> void {
+  let found = comments_before(&p.text, start);
+  let mut kept = Vec<Comment>::new();
+  let mut last_line = -1;
+  let mut end = 0;
+  for i in 0..found.len() {
+    let comment = found[i];
+    if p.skips_comments && (start != 0 || !is_pinned(&p.text, comment)) {
+      continue;
+    }
+    // A comment after an empty line belongs to the statement.
+    if last_line >= 0 && p.lines.line_of(comment.start) >= last_line + 2 {
+      break;
+    }
+    last_line = p.lines.line_of(comment.end);
+    end = comment.end;
+    if keeps_comment(p, comment) {
+      kept.push(comment);
+    }
+  }
+  if last_line < 0 || p.lines.line_of(skip_trivia(&p.text, start)) < last_line + 2 {
+    return;
+  }
+  if kept.len() > 0 && !p.lines.is_same(start, kept[0].start) {
+    p.out.end_line();
+  }
+  print_comments(p, &kept, Separator::After);
+  p.detached.push(DetachedComments { start: start, end: end });
+}
+
+/// Writes the comments after the last statement of a file or body.
+pkg fn print_comments_at_end(p: &mut Printer, node: Node, end: i32) -> void {
+  if p.has_flag(node, NO_COMMENTS_AFTER) {
+    return;
+  }
+  if print_leading_comments(p, end, false) && !p.out.is_at_line_start {
+    p.out.end_line();
+  }
+}
+
+/// A statement that is only a string, such as `"use strict"`.
+pub fn is_directive(tree: &Tree, node: Node) -> bool {
+  return tree.is(node, SyntaxKind::ExpressionStatement) && tree.is(tree.expression(node), SyntaxKind::StringLiteral);
+}
+
+fn skip_blanks(text: &Vec<u8>, at: i32) -> i32 {
+  let mut next = at;
+  while next < text.len() && is_blank(character_at(text, next).code) {
+    next += character_at(text, next).size;
+  }
+  return next;
+}
+
+// Where the text after `name = "value"` starts, or -1 when that is not there.
+fn skip_attribute(text: &Vec<u8>, at: i32, name: String) -> i32 {
+  if !starts_with(text, at, &name) {
+    return -1;
+  }
+  let equals = skip_blanks(text, at + name.len());
+  if equals >= text.len() || i32::from(text[equals]) != EQUALS {
+    return -1;
+  }
+  let start = skip_blanks(text, equals + 1);
+  if start >= text.len() || i32::from(text[start]) != SINGLE_QUOTE && i32::from(text[start]) != DOUBLE_QUOTE {
+    return -1;
+  }
+  for next in start + 1..text.len() {
+    if text[next] == text[start] {
+      return next + 1;
+    }
+  }
+  return -1;
+}
+
+fn largest(a: i32, b: i32) -> i32 {
+  return if a > b { a } else { b };
+}
+
+/// Whether the comment has the form of `/// <reference path=".." />`, which names another file.
+pub fn is_reference_comment(source: &Vec<u8>, comment: Comment) -> bool {
+  if !comment.is_line || comment.end - comment.start <= 2 || i32::from(source[comment.start + 2]) != SLASH {
+    return false;
+  }
+  let mut text = Vec<u8>::new();
+  push_range(&mut text, source, comment.start + 3, comment.end);
+  let tag = skip_blanks(&text, 0);
+  let mut end = -1;
+  let reference = String::from_literal("<reference");
+  let dependency = String::from_literal("<amd-dependency");
+  let module = String::from_literal("<amd-module");
+  if starts_with(&text, tag, &reference) {
+    let at = skip_blanks(&text, tag + reference.len());
+    if at > tag + reference.len() {
+      end = skip_attribute(&text, at, String::from_literal("path"));
+      end = largest(end, skip_attribute(&text, at, String::from_literal("types")));
+      end = largest(end, skip_attribute(&text, at, String::from_literal("lib")));
+      end = largest(end, skip_attribute(&text, at, String::from_literal("no-default-lib")));
+    }
+  } else if starts_with(&text, tag, &dependency) {
+    let at = skip_blanks(&text, tag + dependency.len());
+    if at > tag + dependency.len() {
+      end = skip_attribute(&text, at, String::from_literal("path"));
+    }
+  } else if starts_with(&text, tag, &module) {
+    end = tag + module.len();
+  }
+  if end < 0 {
+    return false;
+  }
+  let close = String::from_literal("/>");
+  for at in end..text.len() {
+    if starts_with(&text, at, &close) {
+      return true;
+    }
+  }
+  return false;
+}

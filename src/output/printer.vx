@@ -1,0 +1,519 @@
+// What the parts of the printer share: where it is, and how it goes in and out of a node.
+//
+// The printer writes the text of a tree. For what the parser made it looks at the source, to keep
+// the comments, the text of literals, and some of the line breaks. For what a transform made it
+// follows what that says in the flags of `print_flags.vx`.
+//
+// The work for each kind of node is in the `print_*.vx` files, as functions that take the printer.
+import core::convert;
+import core::marker;
+import core::option;
+import std::vec;
+import tsvx::output::draft;
+import tsvx::output::generated_names;
+import tsvx::output::list_format;
+import tsvx::output::print_comments;
+import tsvx::output::print_flags;
+import tsvx::output::source_map;
+import tsvx::output::writer;
+import tsvx::syntax::file_comments;
+import tsvx::syntax::kind;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::script;
+import tsvx::syntax::source_file;
+import tsvx::syntax::tree;
+import tsvx::syntax::trivia;
+import tsvx::text::characters;
+import tsvx::text::lines;
+import tsvx::text::names;
+
+/// What the user can choose about the output.
+pub struct PrintOptions {
+  pub layout: Layout,
+  pub removes_comments: bool,
+  // Leave out the helper functions, because the user has them in another place.
+  pub removes_helpers: bool,
+  // Keep only comments of the form `/** */`, as in declaration files.
+  pub keeps_only_jsdoc: bool,
+  // Write characters outside ASCII as they are, also in strings that are not in the source.
+  pub keeps_non_ascii: bool,
+  // Whether the target knows `1_000`.
+  pub keeps_number_separators: bool,
+  pub skips_last_semicolon: bool,
+  pub makes_map: bool,
+}
+
+impl Copy for PrintOptions {}
+
+impl PrintOptions {
+  pub fn new() -> PrintOptions {
+    return PrintOptions {
+      layout: Layout::Lines(),
+      removes_comments: false,
+      removes_helpers: false,
+      keeps_only_jsdoc: false,
+      keeps_non_ascii: false,
+      keeps_number_separators: false,
+      skips_last_semicolon: false,
+      makes_map: false
+    };
+  }
+}
+
+/// The comments at the start of a file or body that stand apart from the first statement. They are
+/// written with the file or body, so the statement must not write them again.
+pub struct DetachedComments {
+  pub start: i32,
+  pub end: i32,
+}
+
+impl Copy for DetachedComments {}
+
+/// A `/// <reference .. />` to write at the start of a declaration file.
+pub struct PrintedReference {
+  pub kind: ReferenceKind,
+  // The path or name, as it is between the quotes.
+  pub name: Name,
+  pub mode: ResolutionMode,
+  pub is_kept: bool,
+}
+
+impl Copy for PrintedReference {}
+
+/// What the printer must do at the end of a node.
+pub struct Visit {
+  pkg has_comments: bool,
+  pkg is_in_map: bool,
+  pkg flags: i32,
+  pkg comment_place: Place,
+  pkg map_place: Place,
+  // What the printer had here before the node.
+  pkg container_start: i32,
+  pkg container_end: i32,
+  pkg variables_end: i32,
+}
+
+impl Copy for Visit {}
+
+pub struct Printer {
+  // The source of the file, or an empty text.
+  pkg text: Vec<u8>,
+  // The node of the source file, before the transforms.
+  pkg root: Node,
+  // Whether there is a source.
+  pkg has_source: bool,
+  pkg is_json: bool,
+  pkg is_declaration: bool,
+  pkg lines: Lines,
+  pkg draft: Draft,
+  pkg options: PrintOptions,
+  pkg out: Writer,
+  pkg map: SourceMap,
+  pkg skips_map: bool,
+  pkg skips_comments: bool,
+  // Where the innermost node starts and ends whose comments are written. The nodes in it that start
+  // or end at the same place have the same comments, which must not come twice.
+  pkg container_start: i32,
+  pkg container_end: i32,
+  pkg variables_end: i32,
+  pkg detached: Vec<DetachedComments>,
+  pkg references: Vec<PrintedReference>,
+  // Where the list item starts that is being written.
+  pkg item_start: i32,
+  // Whether this is in the type after `extends` of a conditional type.
+  pkg in_extends: bool,
+  pkg made_up: MadeUpNames,
+}
+
+impl Printer {
+  /// A printer for nodes that the compiler made, with no source.
+  pub fn new(text: Vec<u8>, draft: Draft, options: PrintOptions) -> Printer {
+    let mut out = Writer::new(options.layout);
+    out.skips_last_semicolon = options.skips_last_semicolon;
+    let lines = Lines::new(&text);
+    return Printer {
+      text: text,
+      root: Node::none(),
+      has_source: false,
+      is_json: false,
+      is_declaration: false,
+      lines: lines,
+      draft: draft,
+      options: options,
+      out: out,
+      map: SourceMap::new(),
+      skips_map: !options.makes_map,
+      skips_comments: options.removes_comments,
+      container_start: NOWHERE,
+      container_end: NOWHERE,
+      variables_end: NOWHERE,
+      detached: Vec<DetachedComments>::new(),
+      references: Vec<PrintedReference>::new(),
+      item_start: 0,
+      in_extends: false,
+      made_up: MadeUpNames::new()
+    };
+  }
+
+  /// A printer for a file that starts as `file`, whose text is `text`.
+  pub fn for_file(
+    text: Vec<u8>,
+    file: &SourceFile,
+    draft: Draft,
+    options: PrintOptions
+  ) -> Printer {
+    let size = text.len();
+    let mut printer = Printer::new(text, draft, options);
+    let root = file.root;
+    printer.root = root;
+    printer.has_source = true;
+    printer.is_json = file.options.script.is_json();
+    printer.is_declaration = file.options.is_declaration;
+    printer.out.reserve(size);
+    if file.options.is_declaration {
+      for i in 0..file.comments.references.len() {
+        let reference = file.comments.references[i];
+        let name = printer.draft.names.intern(&printer.text, reference.start, reference.end);
+        printer.add_reference(PrintedReference {
+          kind: reference.kind,
+          name: name,
+          mode: reference.mode,
+          is_kept: reference.is_kept
+        });
+      }
+    }
+    return printer;
+  }
+
+  /// Adds a reference to write at the start of the file.
+  pub fn add_reference(self: &mut Printer, reference: PrintedReference) -> void {
+    self.references.push(reference);
+  }
+
+  /// The text that was printed.
+  pub fn text(self: &Printer) -> &Vec<u8> {
+    return self.out.text();
+  }
+
+  /// The places of the text, in the form that source maps have.
+  pub fn mappings(self: &mut Printer) -> &Vec<u8> {
+    return self.map.finish();
+  }
+
+  pkg fn tree(self: &Printer) -> &Tree {
+    return &self.draft.tree;
+  }
+
+  pkg fn has_flag(self: &Printer, node: Node, flag: i32) -> bool {
+    return self.draft.has_print_flag(node, flag);
+  }
+
+  pkg fn indent_if(self: &mut Printer, condition: bool) -> void {
+    if condition {
+      self.out.indent_more();
+    }
+  }
+
+  pkg fn unindent_if(self: &mut Printer, condition: bool) -> void {
+    if condition {
+      self.out.indent_less();
+    }
+  }
+
+  /// Notes in the source map that this place in the output comes from byte `at`.
+  pkg fn note_place(self: &mut Printer, at: i32) -> void {
+    if self.skips_map || self.is_json || at < 0 {
+      return;
+    }
+    let line = self.out.line;
+    let column = self.out.column();
+    self.map.add(line, column, &self.text, &self.lines, at);
+  }
+
+  /// Writes what comes before a node, and gives what must come after it.
+  pkg fn enter(self: &mut Printer, node: Node) -> Visit {
+    return self.enter_as(node, true);
+  }
+
+  /// The same as `enter`, for a node that can be left out of the source map.
+  pkg fn enter_as(self: &mut Printer, node: Node, goes_in_map: bool) -> Visit {
+    let flags = self.draft.print_flags(node);
+    let mut visit = Visit {
+      has_comments: !self.skips_comments,
+      is_in_map: false,
+      flags: flags,
+      comment_place: self.draft.comment_place(node),
+      map_place: self.draft.map_place(node),
+      container_start: self.container_start,
+      container_end: self.container_end,
+      variables_end: self.variables_end
+    };
+    if visit.has_comments {
+      let place = visit.comment_place;
+      print_comments_before(self, node, flags, place);
+      if flags & NO_COMMENTS_INSIDE != 0 {
+        self.skips_comments = true;
+      }
+    }
+    if goes_in_map && !self.skips_map && !self.tree().has_flag(node, NODE_JSON_FILE) {
+      visit.is_in_map = true;
+      let start = visit.map_place.start;
+      if flags & NO_START_IN_MAP == 0 && start >= 0 && !self.tree().is(node, SyntaxKind::NotEmittedStatement) {
+        self.note_place(skip_trivia(&self.text, start));
+      }
+      if flags & NO_PARTS_IN_MAP != 0 {
+        self.skips_map = true;
+      }
+    }
+    return visit;
+  }
+
+  /// Writes what comes after a node.
+  pkg fn leave(self: &mut Printer, node: Node, visit: Visit) -> void {
+    if visit.is_in_map {
+      if visit.flags & NO_PARTS_IN_MAP != 0 {
+        self.skips_map = false;
+      }
+      if visit.flags & NO_END_IN_MAP == 0 && !self.tree().is(node, SyntaxKind::NotEmittedStatement) {
+        self.note_place(visit.map_place.end);
+      }
+    }
+    if visit.has_comments {
+      if visit.flags & NO_COMMENTS_INSIDE != 0 {
+        self.skips_comments = false;
+      }
+      print_comments_after(self, node, visit);
+    }
+  }
+
+  /// Writes a token of `node` that is at byte `at` or after trivia there, with the comments around
+  /// it, and gives the place after it. The comments are only written when a transform did not change
+  /// the kind of the node.
+  pkg fn token(self: &mut Printer, kind: SyntaxKind, at: i32, node: Node) -> i32 {
+    return self.token_as(kind, at, node, true, false);
+  }
+
+  pkg fn token_as(
+    self: &mut Printer,
+    kind: SyntaxKind,
+    at: i32,
+    node: Node,
+    takes_comments: bool,
+    indents_comments: bool
+  ) -> i32 {
+    let mut has_comments = takes_comments && !self.skips_comments;
+    let start = if self.has_source && at >= 0 { skip_trivia(&self.text, at) } else { at };
+    if has_comments {
+      let source = self.draft.parsed_node(node);
+      has_comments = source.exists() && self.tree().is(source, self.tree().kind(node));
+    }
+    if has_comments && self.tree().start(node) != at {
+      let is_indented = indents_comments && self.has_source && !self.lines.is_same(at, start);
+      self.indent_if(is_indented);
+      print_leading_comments(self, at, false);
+      self.unindent_if(is_indented);
+    }
+    let is_brace = kind == SyntaxKind::OpenBraceToken || kind == SyntaxKind::CloseBraceToken;
+    let is_in_map = is_brace && !self.skips_map && !self.tree().has_flag(node, NODE_JSON_FILE);
+    let flags = self.draft.print_flags(node);
+    if is_in_map && flags & NO_TOKEN_START_IN_MAP == 0 {
+      self.note_place(start);
+    }
+    self.out.token(kind);
+    let end = if start < 0 { start } else { start + token_length(kind) };
+    if is_in_map && flags & NO_TOKEN_END_IN_MAP == 0 {
+      self.note_place(end);
+    }
+    if has_comments && self.tree().end(node) != end {
+      let separator = if self.tree().is(node, SyntaxKind::JsxExpression) {
+        Separator::None
+      } else {
+        Separator::Before
+      };
+      print_trailing_comments(self, end, separator);
+    }
+    return end;
+  }
+
+  /// Writes a node that is only a token, if there is one.
+  pkg fn token_node(self: &mut Printer, node: Node) -> void {
+    self.token_node_as(node, true);
+  }
+
+  pkg fn token_node_as(self: &mut Printer, node: Node, goes_in_map: bool) -> void {
+    if !node.exists() {
+      return;
+    }
+    let visit = self.enter_as(node, goes_in_map);
+    self.out.token(self.tree().kind(node));
+    self.leave(node, visit);
+  }
+
+  /// Writes a keyword with a space after it.
+  pkg fn word(self: &mut Printer, kind: SyntaxKind) -> void {
+    self.out.token(kind);
+    self.out.space();
+  }
+
+  /// Writes a keyword with spaces around it.
+  pkg fn spaced_word(self: &mut Printer, kind: SyntaxKind) -> void {
+    self.out.space();
+    self.word(kind);
+  }
+
+  /// The byte where the text of a node starts, without its trivia, or -1 when it is not in the text.
+  pkg fn text_start(self: &Printer, start: i32) -> i32 {
+    return if start < 0 { NOWHERE } else { skip_trivia(&self.text, start) };
+  }
+
+  /// The byte where the text of a name or literal of the source starts.
+  pkg fn word_start(self: &Printer, node: Node) -> i32 {
+    let start = self.tree().start(node);
+    // The parser adds empty names where one is missing.
+    return if start == self.tree().end(node) { start } else { skip_trivia(&self.text, start) };
+  }
+
+  /// Whether a line ends between the place `end` and the text after the trivia at `start`.
+  pkg fn has_line_between(self: &Printer, end: i32, start: i32) -> bool {
+    return !self.lines.is_same(end, self.text_start(start));
+  }
+
+  /// Whether a node and what is in it are on one line of the source.
+  pkg fn is_on_one_line(self: &Printer, node: Node) -> bool {
+    return !self.has_line_between(self.tree().end(node), self.tree().start(node));
+  }
+
+  // The parentheses that a transform added do not count as the start of a node.
+  pkg fn skip_added_parentheses(self: &Printer, node: Node) -> Node {
+    let mut inner = node;
+    while self.tree().is(inner, SyntaxKind::ParenthesizedExpression) && self.draft.is_nowhere(inner) {
+      inner = self.tree().expression(inner);
+    }
+    return inner;
+  }
+
+  /// Whether the printer must end the line between two parts of `parent`, because the source does.
+  pkg fn breaks_between(self: &Printer, parent: Node, first: Node, second: Node) -> bool {
+    if self.has_flag(parent, PRINT_NOT_INDENTED) {
+      return false;
+    }
+    let before = self.skip_added_parentheses(first);
+    let after = self.skip_added_parentheses(second);
+    if self.has_flag(after, PRINT_ON_NEW_LINE) {
+      return true;
+    }
+    if !self.has_source || self.draft.is_nowhere(self.skip_added_parentheses(parent)) || self.draft.is_nowhere(before) || self.draft.is_nowhere(after) {
+      return false;
+    }
+    return self.has_line_between(self.tree().end(before), self.tree().start(after));
+  }
+
+  /// Ends the line and indents the next one, or writes a space.
+  pkg fn break_or_space(self: &mut Printer, breaks: bool) -> void {
+    if breaks {
+      self.out.indent_more();
+      self.out.end_line();
+    } else {
+      self.out.space();
+    }
+  }
+
+  pkg fn starts_new_line(self: &Printer, node: Node, format: i32) -> bool {
+    return self.has_flag(node, PRINT_ON_NEW_LINE) || format & LIST_NEW_LINES != 0;
+  }
+
+  /// Whether the line ends before the first item of a list, which can be none.
+  pkg fn breaks_before_first(self: &Printer, parent: Node, first: Node, format: i32) -> bool {
+    if format & LIST_KEEPS_LINES != 0 {
+      if format & LIST_NEW_LINES != 0 {
+        return true;
+      }
+      if !first.exists() {
+        return !self.has_source || !self.is_on_one_line(parent);
+      }
+      let start = self.tree().start(first);
+      if self.item_start > 0 && start == self.item_start {
+        // The list is an item of another list that starts at the same place, so that already broke
+        // the line.
+        return false;
+      }
+      if self.tree().is(first, SyntaxKind::JsxText) {
+        return false;
+      }
+      let parent_start = self.tree().start(parent);
+      if self.has_source && parent_start >= 0 && !self.draft.is_nowhere(first) && !self.tree().parent(first).exists() {
+        return !self.lines.is_same(self.text_start(parent_start), self.text_start(start));
+      }
+      if self.starts_new_line(first, format) {
+        return true;
+      }
+    }
+    return format & LIST_LINES != 0;
+  }
+
+  /// Whether the line ends between two items of a list.
+  pkg fn breaks_between_items(self: &Printer, first: Node, second: Node, format: i32) -> bool {
+    if format & LIST_KEEPS_LINES != 0 {
+      if self.tree().is(second, SyntaxKind::JsxText) {
+        return false;
+      }
+      if self.has_source && !self.draft.is_nowhere(first) && !self.draft.is_nowhere(second) {
+        let parent = self.tree().parent(self.draft.first_original(first));
+        if parent.exists() && parent == self.tree().parent(self.draft.first_original(second)) {
+          return self.has_line_between(self.tree().end(first), self.tree().start(second));
+        }
+        return format & LIST_NEW_LINES != 0;
+      }
+      if self.starts_new_line(first, format) || self.starts_new_line(second, format) {
+        return true;
+      }
+    } else if self.has_flag(second, PRINT_ON_NEW_LINE) {
+      return true;
+    }
+    return format & LIST_LINES != 0;
+  }
+
+  /// Whether the line ends after the last item of a list, which can be none.
+  pkg fn breaks_after_last(self: &Printer, parent: Node, last: Node, format: i32) -> bool {
+    if format & LIST_KEEPS_LINES != 0 {
+      if format & LIST_NEW_LINES != 0 {
+        return true;
+      }
+      if !last.exists() {
+        return !self.has_source || !self.is_on_one_line(parent);
+      }
+      if self.has_source && self.tree().start(parent) >= 0 && !self.draft.is_nowhere(last) {
+        let last_parent = self.tree().parent(last);
+        if !last_parent.exists() || last_parent == parent {
+          return !self.lines.is_same(self.tree().end(parent), self.tree().end(last));
+        }
+      }
+      if self.starts_new_line(last, format) {
+        return true;
+      }
+    }
+    return format & LIST_LINES != 0 && format & LIST_NO_LAST_LINE == 0;
+  }
+
+  /// Writes the text of an identifier or a `#name`, as it is in the source.
+  pkg fn write_name(self: &mut Printer, node: Node) -> void {
+    if self.draft.has_made_up_name(node) {
+      let name = text_of_made_up_name(self, node);
+      self.out.slice(self.draft.names.text(name));
+      return;
+    }
+    if self.has_source && !self.draft.is_nowhere(node) && self.tree().parent(node).exists() {
+      let start = self.word_start(node);
+      let end = self.tree().end(node);
+      self.out.range(&self.text, start, end);
+      return;
+    }
+    let name = self.tree().text(node);
+    self.out.slice(self.draft.names.text(name));
+  }
+}
+
+fn token_length(kind: SyntaxKind) -> i32 {
+  let number = kind.code();
+  return TOKEN_ENDS[number] - TOKEN_ENDS[number - 1];
+}

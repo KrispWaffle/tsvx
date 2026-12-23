@@ -1,0 +1,297 @@
+// The text that a printer makes, with indentation.
+import core::convert;
+import core::option;
+import std::string;
+import std::vec;
+import tsvx::syntax::kind;
+import tsvx::text::characters;
+
+/// How many spaces each level of indentation has.
+pub const INDENT_SIZE : i32 = 4;
+
+/// What the text looks like.
+pub enum Layout {
+  // Lines that end with a line feed.
+  Lines,
+  // Lines that end with a carriage return and a line feed.
+  WindowsLines,
+  // Everything on one line, with a space for each line end, as in messages.
+  OneLine,
+}
+
+impl Copy for Layout {}
+
+pub struct Writer {
+  bytes: Vec<u8>,
+  is_one_line: bool,
+  ends_with_return: bool,
+  // Whether a `;` waits until something comes after it, so that the last one of a text is left out.
+  pub skips_last_semicolon: bool,
+  semicolon_waits: bool,
+  pub get indent : i32,
+  // Whether nothing is on this line yet, not even its indentation.
+  pub get is_at_line_start : bool,
+  pub get ends_with_comment : bool,
+  // The number of this line, from 0 on.
+  pub get line : i32,
+  line_start: i32,
+  // How many UTF-16 units there are from the start of this line to byte `counted_to`.
+  counted_to: i32,
+  counted: i32,
+}
+
+/// How many UTF-16 units bytes `from` to `to` stand for.
+pub fn utf16_length(text: &Vec<u8>, from: i32, to: i32) -> i32 {
+  let mut length = 0;
+  let mut at = from;
+  while at < to {
+    if i32::from(text[at]) < FIRST_NON_ASCII {
+      length += 1;
+      at += 1;
+      continue;
+    }
+    let found = character_at(text, at);
+    if at + found.size > to {
+      // A part of a character counts as one unit for each byte.
+      return length + to - at;
+    }
+    length += if found.code > 65535 {
+      2
+    } else {
+      1
+    };
+    at += found.size;
+  }
+  return length;
+}
+
+impl Writer {
+  pub fn new(layout: Layout) -> Writer {
+    let is_one_line = match layout {
+      Layout::OneLine => {
+        true
+      },
+      _ => {
+        false
+      }
+    };
+    return Writer {
+      bytes: Vec<u8>::new(),
+      is_one_line: is_one_line,
+      ends_with_return: match layout {
+        Layout::WindowsLines => {
+          true
+        },
+        _ => {
+          false
+        }
+      },
+      skips_last_semicolon: false,
+      semicolon_waits: false,
+      indent: 0,
+      is_at_line_start: !is_one_line,
+      ends_with_comment: false,
+      line: 0,
+      line_start: 0,
+      counted_to: 0,
+      counted: 0
+    };
+  }
+
+  /// Makes room for a text of about this many bytes.
+  pub fn reserve(self: &mut Writer, size: i32) -> void {
+    self.bytes.reserve(size);
+  }
+
+  pub fn text(self: &Writer) -> &Vec<u8> {
+    return &self.bytes;
+  }
+
+  pub fn len(self: &Writer) -> i32 {
+    return self.bytes.len();
+  }
+
+  /// The column of the next letter, in UTF-16 units.
+  pub fn column(self: &mut Writer) -> i32 {
+    if self.is_one_line {
+      return 0;
+    }
+    if self.is_at_line_start {
+      return self.indent * INDENT_SIZE;
+    }
+    self.counted += utf16_length(&self.bytes, self.counted_to, self.bytes.len());
+    self.counted_to = self.bytes.len();
+    return self.counted;
+  }
+
+  pub fn ends_with_space(self: &Writer) -> bool {
+    return is_white_space(character_before(&self.bytes, self.bytes.len()).code);
+  }
+
+  pub fn indent_more(self: &mut Writer) -> void {
+    self.put_semicolon();
+    if !self.is_one_line {
+      self.indent += 1;
+    }
+  }
+
+  pub fn indent_less(self: &mut Writer) -> void {
+    self.put_semicolon();
+    if !self.is_one_line {
+      self.indent -= 1;
+    }
+  }
+
+  fn put_semicolon(self: &mut Writer) -> void {
+    if self.semicolon_waits {
+      self.semicolon_waits = false;
+      self.start_text();
+      self.bytes.push(SEMICOLON as u8);
+    }
+  }
+
+  // Gets ready for a text on this line.
+  fn start_text(self: &mut Writer) -> void {
+    self.put_semicolon();
+    if self.is_at_line_start {
+      self.is_at_line_start = false;
+      for _i in 0..self.indent * INDENT_SIZE {
+        self.bytes.push(SPACE as u8);
+      }
+    }
+    self.ends_with_comment = false;
+  }
+
+  /// Writes the text of a token that is always written the same.
+  pub fn token(self: &mut Writer, kind: SyntaxKind) -> void {
+    self.start_text();
+    let number = kind.code();
+    for i in TOKEN_ENDS[number - 1]..TOKEN_ENDS[number] {
+      self.bytes.push(TOKEN_LETTERS[i] as u8);
+    }
+  }
+
+  pub fn space(self: &mut Writer) -> void {
+    self.start_text();
+    self.bytes.push(SPACE as u8);
+  }
+
+  /// Writes the `;` at the end of a statement or member.
+  pub fn semicolon(self: &mut Writer) -> void {
+    if self.skips_last_semicolon {
+      self.semicolon_waits = true;
+    } else {
+      self.start_text();
+      self.bytes.push(SEMICOLON as u8);
+    }
+  }
+
+  /// Writes bytes `from` to `to` of a text that has no line breaks in it.
+  pub fn range(self: &mut Writer, text: &Vec<u8>, from: i32, to: i32) -> void {
+    if from == to {
+      return;
+    }
+    self.start_text();
+    push_range(&mut self.bytes, text, from, to);
+  }
+
+  /// Writes a text that has no line breaks in it.
+  pub fn slice(self: &mut Writer, text: Slice<u8>) -> void {
+    if text.len() == 0 {
+      return;
+    }
+    self.start_text();
+    self.bytes.reserve(text.len());
+    for i in 0..text.len() {
+      self.bytes.push(text[i]);
+    }
+  }
+
+  /// Writes bytes `from` to `to` of a text that can have line breaks in it, such as a template. The
+  /// lines after the first one get no indentation.
+  pub fn lines(self: &mut Writer, text: &Vec<u8>, from: i32, to: i32) -> void {
+    if from == to {
+      return;
+    }
+    self.start_text();
+    let start = self.bytes.len();
+    push_range(&mut self.bytes, text, from, to);
+    if !self.is_one_line {
+      self.count_lines(start);
+    }
+  }
+
+  // Counts the lines that start after byte `from`.
+  fn count_lines(self: &mut Writer, from: i32) -> void {
+    let mut at = from;
+    while at < self.bytes.len() {
+      let found = character_at(&self.bytes, at);
+      at += found.size;
+      if !is_line_break(found.code) {
+        continue;
+      }
+      if found.code == CARRIAGE_RETURN && at < self.bytes.len() && i32::from(self.bytes[at]) == LINE_FEED {
+        at += 1;
+      }
+      self.line += 1;
+      self.start_line(at);
+      self.is_at_line_start = at == self.bytes.len();
+    }
+  }
+
+  fn start_line(self: &mut Writer, at: i32) -> void {
+    self.line_start = at;
+    self.counted_to = at;
+    self.counted = 0;
+  }
+
+  /// Writes a part of a comment, which has no line breaks in it.
+  pub fn comment(self: &mut Writer, text: &Vec<u8>, from: i32, to: i32) -> void {
+    if from == to {
+      return;
+    }
+    self.start_text();
+    push_range(&mut self.bytes, text, from, to);
+    self.ends_with_comment = !self.is_one_line;
+  }
+
+  /// Writes spaces without the indentation of the line before them.
+  pub fn raw_spaces(self: &mut Writer, count: i32) -> void {
+    self.put_semicolon();
+    for _i in 0..count {
+      self.bytes.push(SPACE as u8);
+    }
+    if !self.is_one_line {
+      self.is_at_line_start = false;
+      self.ends_with_comment = self.ends_with_comment && count == 0;
+    }
+  }
+
+  /// Ends the line, unless nothing is on it.
+  pub fn end_line(self: &mut Writer) -> void {
+    if self.is_one_line {
+      self.space();
+    } else if !self.is_at_line_start {
+      self.end_any_line();
+    } else {
+      self.put_semicolon();
+    }
+  }
+
+  /// Ends the line, also when nothing is on it.
+  pub fn end_any_line(self: &mut Writer) -> void {
+    self.put_semicolon();
+    if self.is_one_line {
+      self.space();
+      return;
+    }
+    if self.ends_with_return {
+      self.bytes.push(CARRIAGE_RETURN as u8);
+    }
+    self.bytes.push(LINE_FEED as u8);
+    self.line += 1;
+    self.start_line(self.bytes.len());
+    self.is_at_line_start = true;
+    self.ends_with_comment = false;
+  }
+}

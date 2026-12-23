@@ -54,6 +54,14 @@ for a, k in aliases:
     if k in index:
         lines.append(f'pub const {snake(a)} : i32 = {index[k]};')
 first, last = index['BreakKeyword'], max(i for k, i in index.items() if k.endswith('Keyword'))
+ends, letters = [], ''
+for k in kinds[:last + 1]:
+    letters += texts.get(k, '')
+    ends.append(str(len(letters)))
+numbers = [str(ord(c)) for c in letters]
+lines += ['', '// The texts of all tokens up to the last keyword, one after the other, and where each one ends. The', '// printer copies them from here, because that makes no `String`.',
+          f'pub const TOKEN_LETTERS : Tensor<i8, [{len(numbers)}]> = ['] + ['  ' + ', '.join(numbers[i:i + 24]) + (',' if i + 24 < len(numbers) else '') for i in range(0, len(numbers), 24)] + \
+         ['];', f'pub const TOKEN_ENDS : Tensor<i32, [{len(ends)}]> = ['] + ['  ' + ', '.join(ends[i:i + 24]) + (',' if i + 24 < len(ends) else '') for i in range(0, len(ends), 24)] + ['];']
 lines += ['', f'pub const KEYWORD_COUNT : i32 = {last - first + 1};', '', '/// The keywords by number, from 0 to `KEYWORD_COUNT`, without the last.',
           'pub fn keyword_at(number : i32) -> SyntaxKind {', '  return match number {'] + \
          [f'    {i - first} => {{ SyntaxKind::{kinds[i]} }},' for i in range(first, last + 1)] + ['    _ => { SyntaxKind::Unknown }', '  };', '}']

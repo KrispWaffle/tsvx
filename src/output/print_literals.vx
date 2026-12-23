@@ -1,0 +1,248 @@
+// Writes names, strings, numbers and templates.
+import core::marker;
+import core::option;
+import std::vec;
+import tsvx::output::draft;
+import tsvx::output::generated_names;
+import tsvx::output::list_format;
+import tsvx::output::literal_text;
+import tsvx::output::precedence;
+import tsvx::output::print_expressions;
+import tsvx::output::print_flags;
+import tsvx::output::print_lists;
+import tsvx::output::print_types;
+import tsvx::output::printer;
+import tsvx::output::writer;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::token_flags;
+import tsvx::syntax::tree;
+import tsvx::text::characters;
+import tsvx::text::names;
+
+/// Writes the name of anything: a variable, a member, a pattern or a module. It can be none.
+pkg fn print_name(p: &mut Printer, node: Node) -> void {
+  if !node.exists() {
+    return;
+  }
+  match p.tree().kind(node) {
+    SyntaxKind::Identifier => {
+      print_identifier(p, node);
+    },
+    SyntaxKind::PrivateIdentifier => {
+      print_identifier(p, node);
+    },
+    SyntaxKind::ThisKeyword => {
+      p.token_node(node);
+    },
+    SyntaxKind::QualifiedName => {
+      print_qualified_name(p, node);
+    },
+    SyntaxKind::ComputedPropertyName => {
+      print_computed_name(p, node);
+    },
+    SyntaxKind::ObjectBindingPattern => {
+      print_object_pattern(p, node);
+    },
+    SyntaxKind::ArrayBindingPattern => {
+      print_array_pattern(p, node);
+    },
+    SyntaxKind::JsxNamespacedName => {
+      print_jsx_name(p, node);
+    },
+    SyntaxKind::PropertyAccessExpression => {
+      print_expression(p, node, ANY_EXPRESSION);
+    },
+    _ => {
+      print_literal(p, node);
+    }
+  }
+}
+
+pkg fn print_identifier(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  p.write_name(node);
+  p.leave(node, visit);
+}
+
+fn print_qualified_name(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  print_name(p, p.tree().left(node));
+  p.out.token(SyntaxKind::DotToken);
+  print_name(p, p.tree().right(node));
+  p.leave(node, visit);
+}
+
+fn print_computed_name(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  p.out.token(SyntaxKind::OpenBracketToken);
+  print_expression(p, p.tree().expression(node), NO_COMMA);
+  p.out.token(SyntaxKind::CloseBracketToken);
+  p.leave(node, visit);
+}
+
+fn print_jsx_name(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  print_name(p, p.tree().namespace(node));
+  p.out.token(SyntaxKind::ColonToken);
+  print_name(p, p.tree().name(node));
+  p.leave(node, visit);
+}
+
+fn print_object_pattern(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  p.out.token(SyntaxKind::OpenBraceToken);
+  print_list(p, node, Field::Elements, FORMAT_OBJECT_PATTERN, Item::Node());
+  p.out.token(SyntaxKind::CloseBraceToken);
+  p.leave(node, visit);
+}
+
+fn print_array_pattern(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  p.out.token(SyntaxKind::OpenBracketToken);
+  print_list(p, node, Field::Elements, FORMAT_ARRAY_PATTERN, Item::Node());
+  p.out.token(SyntaxKind::CloseBracketToken);
+  p.leave(node, visit);
+}
+
+/// Writes a string, number, regular expression or a part of a template.
+pkg fn print_literal(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  if keeps_source_text(p, node) {
+    let start = p.word_start(node);
+    let end = p.tree().end(node);
+    p.out.lines(&p.text, start, end);
+  } else {
+    let text = text_of_literal(p, node);
+    p.out.lines(&text, 0, text.len());
+  }
+  p.leave(node, visit);
+}
+
+/// Whether the text of a literal can be taken from the source.
+fn keeps_source_text(p: &Printer, node: Node) -> bool {
+  if !p.has_source || p.draft.is_nowhere(node) || !p.tree().parent(node).exists() || p.draft.text_source(node).exists() {
+    return false;
+  }
+  let kind = p.tree().kind(node);
+  if kind == SyntaxKind::NumericLiteral {
+    if p.tree().details(node) & INVALID_TOKEN != 0 {
+      return false;
+    }
+    return !p.tree().has_detail(node, CONTAINS_SEPARATOR) || p.options.keeps_number_separators;
+  }
+  return kind != SyntaxKind::BigIntLiteral;
+}
+
+/// The text of a literal as the output has it, with its quotes.
+pkg fn text_of_literal(p: &mut Printer, node: Node) -> Vec<u8> {
+  let mut out = Vec<u8>::new();
+  if keeps_source_text(p, node) {
+    push_range(&mut out, &p.text, p.word_start(node), p.tree().end(node));
+    return out;
+  }
+  let keeps_non_ascii = p.options.keeps_non_ascii || p.has_flag(node, KEEP_NON_ASCII);
+  match p.tree().kind(node) {
+    SyntaxKind::StringLiteral => {
+      let source = p.draft.text_source(node);
+      if !source.exists() {
+        let quote = if p.tree().has_detail(node, SINGLE_QUOTED) {
+          SINGLE_QUOTE
+        } else {
+          DOUBLE_QUOTE
+        };
+        push_quoted(&mut out, &p.draft.names.bytes(p.tree().text(node)), quote, keeps_non_ascii);
+        return out;
+      }
+      let kind = p.tree().kind(source);
+      if kind == SyntaxKind::JsxNamespacedName {
+        push_name_with_colon(p, &mut out, source);
+      } else if kind == SyntaxKind::Identifier || kind == SyntaxKind::PrivateIdentifier {
+        let name = text_of_name(p, source);
+        push_quoted(&mut out, &p.draft.names.bytes(name), DOUBLE_QUOTE, keeps_non_ascii);
+      } else if kind == SyntaxKind::NumericLiteral {
+        push_quoted(&mut out, &p.draft.names.bytes(p.tree().text(source)), DOUBLE_QUOTE, keeps_non_ascii);
+      } else {
+        return text_of_literal(p, source);
+      }
+    },
+    SyntaxKind::NoSubstitutionTemplateLiteral => {
+      push_template_part(p, &mut out, node, false, false);
+    },
+    SyntaxKind::TemplateHead => {
+      push_template_part(p, &mut out, node, false, true);
+    },
+    SyntaxKind::TemplateMiddle => {
+      push_template_part(p, &mut out, node, true, true);
+    },
+    SyntaxKind::TemplateTail => {
+      push_template_part(p, &mut out, node, true, false);
+    },
+    _ => {
+      let text = p.draft.names.bytes(p.tree().text(node));
+      push_range(&mut out, &text, 0, text.len());
+    }
+  }
+  return out;
+}
+
+fn push_quoted(out: &mut Vec<u8>, text: &Vec<u8>, quote: i32, keeps_non_ascii: bool) -> void {
+  out.push(quote as u8);
+  push_escaped(out, text, quote, keeps_non_ascii);
+  out.push(quote as u8);
+}
+
+// `"a:b"` for the name of a JSX attribute with a namespace.
+fn push_name_with_colon(p: &mut Printer, out: &mut Vec<u8>, node: Node) -> void {
+  let left = text_of_name(p, p.tree().namespace(node));
+  let right = text_of_name(p, p.tree().name(node));
+  let mut text = p.draft.names.bytes(left);
+  text.push(COLON as u8);
+  let after = p.draft.names.bytes(right);
+  push_range(&mut text, &after, 0, after.len());
+  push_quoted(out, &text, DOUBLE_QUOTE, p.options.keeps_non_ascii);
+}
+
+// A part of a template that starts with a backtick or `}` and ends with a backtick or `${`.
+fn push_template_part(
+  p: &Printer,
+  out: &mut Vec<u8>,
+  node: Node,
+  follows_value: bool,
+  is_before_value: bool
+) -> void {
+  let source = p.draft.parsed_node(node);
+  if source.exists() && p.has_source && p.tree().kind(source) == p.tree().kind(node) {
+    push_range(out, &p.text, p.word_start(source), p.tree().end(source));
+    return;
+  }
+  let start = if follows_value { CLOSE_BRACE } else { BACKTICK };
+  out.push(start as u8);
+  push_escaped(out, &p.draft.names.bytes(p.tree().text(node)), BACKTICK, p.options.keeps_non_ascii);
+  if is_before_value {
+    out.push(DOLLAR as u8);
+    out.push(OPEN_BRACE as u8);
+  } else {
+    out.push(BACKTICK as u8);
+  }
+}
+
+/// Writes a template with values in it, in an expression or a type.
+pkg fn print_template(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  print_literal(p, p.tree().head(node));
+  print_list(p, node, Field::TemplateSpans, FORMAT_PARTS, Item::Node());
+  p.leave(node, visit);
+}
+
+/// Writes a value in a template and the text after it.
+pkg fn print_template_span(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  if p.tree().is(node, SyntaxKind::TemplateSpan) {
+    print_expression(p, p.tree().expression(node), ANY_EXPRESSION);
+  } else {
+    print_type(p, p.tree().type_node(node));
+  }
+  print_literal(p, p.tree().literal(node));
+  p.leave(node, visit);
+}

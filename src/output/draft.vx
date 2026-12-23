@@ -1,0 +1,405 @@
+// The tree of a file on its way to the output.
+//
+// A draft starts as a copy of the tree that the parser made. Each transform adds nodes to it, and
+// leaves the nodes that are there as they are. So a changed statement is a new node, which shares
+// most of its parts with the old one. A new node has no parent, is at no place in the text, and knows
+// the node that it was made from, so that its comments and its place in the source map can be found.
+import core::marker;
+import core::option;
+import std::vec;
+import tsvx::output::print_flags;
+import tsvx::syntax::fields;
+import tsvx::syntax::kind;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::source_file;
+import tsvx::syntax::tree;
+import tsvx::text::names;
+
+/// The place of a thing that is not in the text.
+pub const NOWHERE : i32 = -1;
+
+/// A part of the text.
+pub struct Place {
+  pub start: i32,
+  pub end: i32,
+}
+
+impl Copy for Place {}
+
+/// How a made-up name is found. The printer finds them, because it knows which names are in use.
+pub enum NameStyle {
+  // `_a`, `_b` and so on.
+  Short,
+  // `_i`, or a short one when that is in use.
+  Counter,
+  // The text of the identifier, with a number after it.
+  Numbered,
+  // A name that depends on a node, such as `Color_1` for the variable of `enum Color`.
+  OfNode,
+}
+
+impl Copy for NameStyle {}
+
+/// A name that the compiler makes up.
+pub struct MadeUpName {
+  pub style: NameStyle,
+  // Copies of the name have the same number, and get the same text.
+  pub number: i32,
+  // Whether functions inside the one with this name must not use it for a name of their own.
+  pub is_kept_free_inside: bool,
+  // Whether the name can go without a number when nothing else has it.
+  pub can_be_plain: bool,
+  // Whether only the names in the file matter, and not the other names that were made up.
+  pub is_for_file: bool,
+  // For the name of a namespace or enum: whether the declared name will do, because nothing in the
+  // namespace or enum has the same name.
+  pub keeps_name: bool,
+  pub prefix: Name,
+  pub suffix: Name,
+  pub node: Node,
+}
+
+impl Copy for MadeUpName {}
+
+/// A comment that a transform adds.
+pub struct AddedComment {
+  pub node: Node,
+  // The text without `//`, `/*` and `*/`.
+  pub text: Name,
+  pub is_line: bool,
+  pub starts_line: bool,
+  pub ends_line: bool,
+  pub is_before: bool,
+}
+
+impl Copy for AddedComment {}
+
+// What the transforms say about a node. Most nodes have nothing said about them, and share note 0.
+struct Note {
+  // Whether there is more here than where the node comes from.
+  says_more: bool,
+  flags: i32,
+  original: Node,
+  has_comment_place: bool,
+  comment_place: Place,
+  has_map_place: bool,
+  map_place: Place,
+  // The type that a transform took away from after the name of a variable.
+  type_node: Node,
+  // Which one of `made_up`, plus 1.
+  made_up: i32,
+  // For a string, the name or number that it has the text of.
+  text_source: Node,
+  has_added_comments: bool,
+}
+
+impl Copy for Note {}
+
+const EMPTY_NOTE : i32 = 0;
+
+fn empty_note() -> Note {
+  let nowhere = Place { start: NOWHERE, end: NOWHERE };
+  return Note {
+    says_more: false,
+    flags: PRINT_AS_USUAL,
+    original: Node::none(),
+    has_comment_place: false,
+    comment_place: nowhere,
+    has_map_place: false,
+    map_place: nowhere,
+    type_node: Node::none(),
+    made_up: 0,
+    text_source: Node::none(),
+    has_added_comments: false
+  };
+}
+
+pub struct Draft {
+  pub get pkg set tree : Tree,
+  pub get pkg set names : Names,
+  // The number of the note of each node.
+  note_of: Vec<i32>,
+  notes: Vec<Note>,
+  made_up: Vec<MadeUpName>,
+  // How many different made-up names there are. Copies count once.
+  pub get made_up_count : i32,
+  comments: Vec<AddedComment>,
+}
+
+impl Draft {
+  /// A draft that only holds nodes that the compiler makes, such as a type in a message.
+  pub fn new() -> Draft {
+    return Draft::from_parts(Tree::new(), Names::new());
+  }
+
+  /// A draft of a file that is the same as the source.
+  pub fn of_file(file: &SourceFile) -> Draft {
+    return Draft::from_parts(file.tree.copy(), file.names.copy());
+  }
+
+  fn from_parts(tree: Tree, names: Names) -> Draft {
+    let mut notes = Vec<Note>::new();
+    notes.push(empty_note());
+    let count = tree.len();
+    let mut note_of = Vec<i32>::with_capacity(count);
+    for _i in 0..count {
+      note_of.push(EMPTY_NOTE);
+    }
+    return Draft {
+      tree: tree,
+      names: names,
+      note_of: note_of,
+      notes: notes,
+      made_up: Vec<MadeUpName>::new(),
+      made_up_count: 0,
+      comments: Vec<AddedComment>::new()
+    };
+  }
+
+  // The note of a node, to read.
+  fn note(self: &Draft, node: Node) -> i32 {
+    return self.note_of[node.index()];
+  }
+
+  // The number of a note that belongs to this node alone, to write.
+  fn own_note(self: &mut Draft, node: Node) -> i32 {
+    let mut number = self.note_of[node.index()];
+    if number == EMPTY_NOTE {
+      number = self.notes.len();
+      self.notes.push(empty_note());
+      self.note_of[node.index()] = number;
+    }
+    return number;
+  }
+
+  // The same, for what a node made from this one takes over.
+  fn own_full_note(self: &mut Draft, node: Node) -> i32 {
+    let number = self.own_note(node);
+    self.notes[number].says_more = true;
+    return number;
+  }
+
+  /// Adds a node that holds nothing yet and is at no place in the text.
+  pub fn add(self: &mut Draft, kind: SyntaxKind) -> Node {
+    let node = self.tree.add(kind);
+    self.tree.set_flags(node, NODE_SYNTHESIZED);
+    self.tree.set_range(node, NOWHERE, NOWHERE);
+    self.note_of.push(EMPTY_NOTE);
+    return node;
+  }
+
+  /// Adds a node with the same parts as another one, to change it. It is at the same place in the
+  /// text, and is made from the other one.
+  pub fn add_changed(self: &mut Draft, node: Node) -> Node {
+    let copy = self.tree.add_copy(node);
+    self.tree.add_flags(copy, NODE_SYNTHESIZED);
+    self.note_of.push(EMPTY_NOTE);
+    self.set_original(copy, node);
+    return copy;
+  }
+
+  /// Adds a list of nodes that is at no place in the text.
+  pub fn add_list(self: &mut Draft, nodes: &Vec<Node>) -> NodeList {
+    return self.tree.add_list(NOWHERE, NOWHERE, nodes, 0);
+  }
+
+  /// Adds a list at the place in the text of another one.
+  pub fn add_list_at(self: &mut Draft, nodes: &Vec<Node>, old: NodeList) -> NodeList {
+    let start = self.tree.list_start(old);
+    let end = self.tree.list_end(old);
+    return self.tree.add_list(start, end, nodes, 0);
+  }
+
+  /// Whether the node is not at a place in the text.
+  pub fn is_nowhere(self: &Draft, node: Node) -> bool {
+    return self.tree.start(node) < 0 || self.tree.end(node) < 0;
+  }
+
+  /// Whether the parser made the node.
+  pub fn is_parsed(self: &Draft, node: Node) -> bool {
+    return node.exists() && !self.tree.has_flag(node, NODE_SYNTHESIZED);
+  }
+
+  /// Says that `node` was made from `original`, and takes over what was said about that one.
+  pub fn set_original(self: &mut Draft, node: Node, original: Node) -> void {
+    let number = self.own_note(node);
+    let old = self.notes[self.note(original)];
+    self.notes[number].original = original;
+    if !old.says_more {
+      return;
+    }
+    self.notes[number].says_more = true;
+    self.notes[number].flags = old.flags;
+    self.notes[number].has_comment_place = old.has_comment_place;
+    let comment_place = old.comment_place;
+    self.notes[number].comment_place = comment_place;
+    self.notes[number].has_map_place = old.has_map_place;
+    let map_place = old.map_place;
+    self.notes[number].map_place = map_place;
+  }
+
+  /// The node that this one was made from, or none.
+  pub fn original(self: &Draft, node: Node) -> Node {
+    return self.notes[self.note(node)].original;
+  }
+
+  /// The first of the nodes from which this one was made, or the node itself.
+  pub fn first_original(self: &Draft, node: Node) -> Node {
+    let mut first = node;
+    while self.original(first).exists() {
+      first = self.original(first);
+    }
+    return first;
+  }
+
+  /// The node of the source from which this one was made, or none.
+  pub fn parsed_node(self: &Draft, node: Node) -> Node {
+    let first = self.first_original(node);
+    return if self.is_parsed(first) { first } else { Node::none() };
+  }
+
+  /// What a transform told the printer about the node: a sum of bits of `print_flags.vx`.
+  pub fn print_flags(self: &Draft, node: Node) -> i32 {
+    return self.notes[self.note(node)].flags;
+  }
+
+  pub fn has_print_flag(self: &Draft, node: Node, flag: i32) -> bool {
+    return self.print_flags(node) & flag != 0;
+  }
+
+  pub fn set_print_flags(self: &mut Draft, node: Node, flags: i32) -> void {
+    let number = self.own_full_note(node);
+    self.notes[number].flags = flags;
+  }
+
+  pub fn add_print_flags(self: &mut Draft, node: Node, flags: i32) -> void {
+    let number = self.own_full_note(node);
+    self.notes[number].flags |= flags;
+  }
+
+  /// The part of the text around which the comments of the node are.
+  pub fn comment_place(self: &Draft, node: Node) -> Place {
+    let number = self.note(node);
+    if self.notes[number].has_comment_place {
+      return self.notes[number].comment_place;
+    }
+    return self.place(node);
+  }
+
+  pub fn set_comment_place(self: &mut Draft, node: Node, place: Place) -> void {
+    let number = self.own_full_note(node);
+    self.notes[number].has_comment_place = true;
+    self.notes[number].comment_place = place;
+  }
+
+  /// The part of the text to which the source map takes the node.
+  pub fn map_place(self: &Draft, node: Node) -> Place {
+    let number = self.note(node);
+    if self.notes[number].has_map_place {
+      return self.notes[number].map_place;
+    }
+    return self.place(node);
+  }
+
+  pub fn set_map_place(self: &mut Draft, node: Node, place: Place) -> void {
+    let number = self.own_full_note(node);
+    self.notes[number].has_map_place = true;
+    self.notes[number].map_place = place;
+  }
+
+  /// Gives `node` the comments and the place in the source map of `other`.
+  pub fn take_places(self: &mut Draft, node: Node, other: Node) -> void {
+    self.set_comment_place(node, self.comment_place(other));
+    self.set_map_place(node, self.map_place(other));
+  }
+
+  pub fn place(self: &Draft, node: Node) -> Place {
+    return Place {
+      start: self.tree.start(node),
+      end: self.tree.end(node)
+    };
+  }
+
+  /// Puts `node` at the place in the text of `other`.
+  pub fn put_at(self: &mut Draft, node: Node, other: Node) -> void {
+    self.tree.set_range(node, self.tree.start(other), self.tree.end(other));
+  }
+
+  /// The type that a transform took away from after this name, or none.
+  pub fn type_node(self: &Draft, node: Node) -> Node {
+    return self.notes[self.note(node)].type_node;
+  }
+
+  pub fn set_type_node(self: &mut Draft, node: Node, type_node: Node) -> void {
+    let number = self.own_full_note(node);
+    self.notes[number].type_node = type_node;
+  }
+
+  /// The name or number that the string has the text of, or none.
+  pub fn text_source(self: &Draft, node: Node) -> Node {
+    return self.notes[self.note(node)].text_source;
+  }
+
+  pub fn set_text_source(self: &mut Draft, node: Node, source: Node) -> void {
+    let number = self.own_note(node);
+    self.notes[number].text_source = source;
+  }
+
+  /// Makes the text of an identifier a name that the printer finds later. Its number is a new one.
+  pub fn make_up_name(self: &mut Draft, node: Node, name: MadeUpName) -> void {
+    let mut numbered = name;
+    numbered.number = self.made_up_count;
+    self.made_up_count += 1;
+    self.take_name(node, numbered);
+  }
+
+  /// Gives an identifier a made-up name that another one has too.
+  pub fn take_name(self: &mut Draft, node: Node, name: MadeUpName) -> void {
+    self.made_up.push(name);
+    let number = self.own_note(node);
+    self.notes[number].made_up = self.made_up.len();
+  }
+
+  pub fn has_made_up_name(self: &Draft, node: Node) -> bool {
+    return self.notes[self.note(node)].made_up != 0;
+  }
+
+  /// How the made-up name of an identifier is found.
+  pub fn made_up_name(self: &Draft, node: Node) -> Option<MadeUpName> {
+    let number = self.notes[self.note(node)].made_up;
+    if number == 0 {
+      return Option<MadeUpName>::None();
+    }
+    return Option<MadeUpName>::Some(self.made_up[number - 1]);
+  }
+
+  /// Adds a comment before or after a node.
+  pub fn add_comment(self: &mut Draft, comment: AddedComment) -> void {
+    self.comments.push(comment);
+    let number = self.own_full_note(comment.node);
+    self.notes[number].has_added_comments = true;
+  }
+
+  /// Takes back the comments that were added to a node.
+  pub fn drop_comments(self: &mut Draft, node: Node) -> void {
+    if self.notes[self.note(node)].has_added_comments {
+      let number = self.own_note(node);
+      self.notes[number].has_added_comments = false;
+    }
+  }
+
+  /// The comments that transforms added before a node, or after it.
+  pub fn added_comments(self: &Draft, node: Node, is_before: bool) -> Vec<AddedComment> {
+    let mut found = Vec<AddedComment>::new();
+    if !self.notes[self.note(node)].has_added_comments {
+      return found;
+    }
+    for i in 0..self.comments.len() {
+      let comment = self.comments[i];
+      if comment.node == node && comment.is_before == is_before {
+        found.push(comment);
+      }
+    }
+    return found;
+  }
+}

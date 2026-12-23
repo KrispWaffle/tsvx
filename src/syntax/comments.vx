@@ -1,0 +1,102 @@
+// The comments around the tokens of a file.
+import core::convert;
+import core::marker;
+import core::option;
+import std::vec;
+import tsvx::syntax::trivia;
+import tsvx::text::characters;
+
+pub struct Comment {
+  pub get start : i32,
+  pub get end : i32,
+  // `//`, not `/* */`.
+  pub get is_line : bool,
+  // Whether a line ends between this comment and what comes after it.
+  pub get ends_line : bool,
+}
+
+impl Copy for Comment {}
+
+fn is_comment_start(text: &Vec<u8>, at: i32) -> bool {
+  if at + 1 >= text.len() || i32::from(text[at]) != SLASH {
+    return false;
+  }
+  let next = i32::from(text[at + 1]);
+  return next == SLASH || next == ASTERISK;
+}
+
+/// Finds the comments that belong to the token after byte `at`: those on lines after the one of
+/// `at`, or all of them at the start of the file.
+pub fn comments_before(text: &Vec<u8>, at: i32) -> Vec<Comment> {
+  return find_comments(text, at, false);
+}
+
+/// Finds the comments that belong to the token before byte `at`: those on the same line.
+pub fn comments_after(text: &Vec<u8>, at: i32) -> Vec<Comment> {
+  return find_comments(text, at, true);
+}
+
+fn find_comments(text: &Vec<u8>, from: i32, only_this_line: bool) -> Vec<Comment> {
+  let mut found = Vec<Comment>::new();
+  let mut at = from;
+  let mut takes_comments = only_this_line;
+  if at == 0 {
+    takes_comments = true;
+    if text.len() > 1 && i32::from(text[0]) == HASH && i32::from(text[1]) == EXCLAMATION {
+      at = end_of_line(text, 2);
+    }
+  }
+  while at >= 0 && at < text.len() {
+    let code = i32::from(text[at]);
+    if code == SPACE || code == TAB || code == VERTICAL_TAB || code == FORM_FEED {
+      at += 1;
+    } else if code == LINE_FEED || code == CARRIAGE_RETURN {
+      if only_this_line {
+        break;
+      }
+      at += 1;
+      takes_comments = true;
+      note_line_end(&mut found);
+    } else if is_comment_start(text, at) {
+      let end = end_of_comment(text, at);
+      let is_line = i32::from(text[at + 1]) == SLASH;
+      if takes_comments {
+        found.push(Comment {
+          start : at,
+          end : end,
+          is_line : is_line,
+          ends_line : is_line && end < text.len()
+        });
+      }
+      at = end;
+    } else if code >= FIRST_NON_ASCII {
+      let next = character_at(text, at);
+      if !is_white_space(next.code) {
+        break;
+      }
+      if is_line_break(next.code) {
+        note_line_end(&mut found);
+      }
+      at += next.size;
+    } else {
+      break;
+    }
+  }
+  return found;
+}
+
+fn note_line_end(found: &mut Vec<Comment>) -> void {
+  if found.len() > 0 {
+    found[found.len() - 1].ends_line = true;
+  }
+}
+
+/// Whether the comment is of the form `/** .. */`.
+pub fn is_jsdoc(text: &Vec<u8>, comment: Comment) -> bool {
+  return !comment.is_line && comment.end - comment.start >= 5 && i32::from(text[comment.start + 2]) == ASTERISK && i32::from(text[comment.start + 3]) != SLASH;
+}
+
+/// Whether the comment is of the form `/*! .. */`, which asks to be kept in all output.
+pub fn is_pinned(text: &Vec<u8>, comment: Comment) -> bool {
+  return !comment.is_line && comment.end - comment.start > 5 && i32::from(text[comment.start + 2]) == EXCLAMATION;
+}

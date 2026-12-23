@@ -1,0 +1,334 @@
+// Writes namespaces, imports and exports, and whole files.
+import core::marker;
+import core::option;
+import std::string;
+import std::vec;
+import tsvx::output::generated_names;
+import tsvx::output::list_format;
+import tsvx::output::precedence;
+import tsvx::output::print_comments;
+import tsvx::output::print_expressions;
+import tsvx::output::print_functions;
+import tsvx::output::print_lists;
+import tsvx::output::print_literals;
+import tsvx::output::print_statements;
+import tsvx::output::print_types;
+import tsvx::output::printer;
+import tsvx::output::writer;
+import tsvx::syntax::fields;
+import tsvx::syntax::file_comments;
+import tsvx::syntax::kind;
+import tsvx::syntax::tree;
+import tsvx::syntax::trivia;
+import tsvx::text::characters;
+import tsvx::text::names;
+
+pkg fn print_namespace(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  print_modifiers(p, node, false);
+  let keyword = p.tree().token(node);
+  if keyword == SyntaxKind::NamespaceKeyword {
+    p.word(keyword);
+  } else if keyword != SyntaxKind::GlobalKeyword {
+    p.word(SyntaxKind::ModuleKeyword);
+  }
+  print_name(p, p.tree().name(node));
+  let mut body = p.tree().body(node);
+  while p.tree().is(body, SyntaxKind::ModuleDeclaration) {
+    p.out.token(SyntaxKind::DotToken);
+    print_name(p, p.tree().name(body));
+    body = p.tree().body(body);
+  }
+  let attributes = p.tree().attributes(node);
+  if attributes.exists() {
+    p.spaced_word(SyntaxKind::WithKeyword);
+    print_type_in(p, attributes, TYPE_HOLDS_NON_ARRAY);
+  }
+  if body.exists() {
+    p.out.space();
+    print_block(p, body);
+  } else {
+    p.out.semicolon();
+  }
+  p.leave(node, visit);
+}
+
+/// Where the text after the modifiers of a statement starts.
+fn end_of_modifiers(p: &Printer, node: Node) -> i32 {
+  let list = p.tree().modifiers(node);
+  let start = p.tree().start(node);
+  if !list.exists() {
+    return start;
+  }
+  let end = p.tree().list_end(list);
+  return if end > start { end } else { start };
+}
+
+pkg fn print_import_equals(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  print_modifiers(p, node, false);
+  let at = p.token(SyntaxKind::ImportKeyword, end_of_modifiers(p, node), node);
+  p.out.space();
+  if p.tree().has_detail(node, TYPE_ONLY) {
+    p.token(SyntaxKind::TypeKeyword, at, node);
+    p.out.space();
+  }
+  let name = p.tree().name(node);
+  print_name(p, name);
+  p.out.space();
+  p.token(SyntaxKind::EqualsToken, p.tree().end(name), node);
+  p.out.space();
+  let reference = p.tree().module_reference(node);
+  if p.tree().is(reference, SyntaxKind::ExternalModuleReference) {
+    print_require(p, reference);
+  } else {
+    print_name(p, reference);
+  }
+  p.out.semicolon();
+  p.leave(node, visit);
+}
+
+fn print_require(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  p.out.token(SyntaxKind::RequireKeyword);
+  p.out.token(SyntaxKind::OpenParenToken);
+  print_expression(p, p.tree().expression(node), NO_COMMA);
+  p.out.token(SyntaxKind::CloseParenToken);
+  p.leave(node, visit);
+}
+
+pkg fn print_import(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  print_modifiers(p, node, false);
+  p.token(SyntaxKind::ImportKeyword, end_of_modifiers(p, node), node);
+  p.out.space();
+  let clause = p.tree().import_clause(node);
+  if clause.exists() {
+    print_import_clause(p, clause);
+    p.out.space();
+    p.token(SyntaxKind::FromKeyword, p.tree().end(clause), node);
+    p.out.space();
+  }
+  print_expression(p, p.tree().module_specifier(node), ANY_EXPRESSION);
+  print_attributes(p, node);
+  p.out.semicolon();
+  p.leave(node, visit);
+}
+
+fn print_import_clause(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  // `type` or `defer`.
+  let word = p.tree().token(node);
+  if word != SyntaxKind::Unknown {
+    p.token(word, p.tree().start(node), node);
+    p.out.space();
+  }
+  let name = p.tree().name(node);
+  let bindings = p.tree().named_bindings(node);
+  if name.exists() {
+    print_name(p, name);
+    if bindings.exists() {
+      p.token(SyntaxKind::CommaToken, p.tree().end(name), node);
+      p.out.space();
+    }
+  }
+  if bindings.exists() {
+    print_bindings(p, bindings);
+  }
+  p.leave(node, visit);
+}
+
+/// Writes `* as name` or `{ a, b as c }`, of an import or an export.
+fn print_bindings(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  let kind = p.tree().kind(node);
+  if kind == SyntaxKind::NamespaceImport || kind == SyntaxKind::NamespaceExport {
+    let at = p.token(SyntaxKind::AsteriskToken, p.tree().start(node), node);
+    p.out.space();
+    p.token(SyntaxKind::AsKeyword, at, node);
+    p.out.space();
+    print_name(p, p.tree().name(node));
+  } else {
+    p.out.token(SyntaxKind::OpenBraceToken);
+    print_list(p, node, Field::Elements, FORMAT_NAMED_IMPORTS, Item::Node());
+    p.out.token(SyntaxKind::CloseBraceToken);
+  }
+  p.leave(node, visit);
+}
+
+/// Writes ` with { name: "value" }`, if the import or export has attributes.
+fn print_attributes(p: &mut Printer, node: Node) -> void {
+  let attributes = p.tree().attributes(node);
+  if !attributes.exists() {
+    return;
+  }
+  p.out.space();
+  let visit = p.enter(attributes);
+  p.token(p.tree().token(attributes), p.tree().start(attributes), attributes);
+  p.out.space();
+  print_list(p, attributes, Field::AttributeList, FORMAT_OBJECT, Item::Node());
+  p.leave(attributes, visit);
+}
+
+/// Writes `type a as b`, of an import or an export.
+pkg fn print_specifier(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  if p.tree().has_detail(node, TYPE_ONLY) {
+    p.word(SyntaxKind::TypeKeyword);
+  }
+  let property = p.tree().property_name(node);
+  if property.exists() {
+    print_name(p, property);
+    p.out.space();
+    p.token(SyntaxKind::AsKeyword, p.tree().end(property), node);
+    p.out.space();
+  }
+  print_name(p, p.tree().name(node));
+  p.leave(node, visit);
+}
+
+pkg fn print_export_assignment(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  let at = p.token(SyntaxKind::ExportKeyword, p.tree().start(node), node);
+  p.out.space();
+  let is_equals = p.tree().has_detail(node, EXPORT_EQUALS);
+  p.token(if is_equals { SyntaxKind::EqualsToken } else { SyntaxKind::DefaultKeyword }, at, node);
+  p.out.space();
+  let expression = p.tree().expression(node);
+  // `export default class {}` is a declaration, and not an expression.
+  let first = p.tree().kind(leftmost_expression(p.tree(), expression));
+  let is_declaration = !is_equals && (first == SyntaxKind::ClassExpression || first == SyntaxKind::FunctionExpression);
+  print_expression(p, expression, if is_declaration {
+    HOLDS_PARENTHESES
+  } else {
+    HOLDS_ASSIGNMENT
+  });
+  p.out.semicolon();
+  p.leave(node, visit);
+}
+
+pkg fn print_export(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  print_modifiers(p, node, false);
+  let mut at = p.token(SyntaxKind::ExportKeyword, p.tree().start(node), node);
+  p.out.space();
+  if p.tree().has_detail(node, TYPE_ONLY) {
+    at = p.token(SyntaxKind::TypeKeyword, at, node);
+    p.out.space();
+  }
+  let clause = p.tree().export_clause(node);
+  if clause.exists() {
+    print_bindings(p, clause);
+    at = after_node(p, at, clause);
+  } else {
+    at = p.token(SyntaxKind::AsteriskToken, at, node);
+  }
+  let specifier = p.tree().module_specifier(node);
+  if specifier.exists() {
+    p.out.space();
+    p.token(SyntaxKind::FromKeyword, at, node);
+    p.out.space();
+    print_expression(p, specifier, ANY_EXPRESSION);
+  }
+  print_attributes(p, node);
+  p.out.semicolon();
+  p.leave(node, visit);
+}
+
+/// Writes `export as namespace name`.
+pkg fn print_namespace_export_declaration(p: &mut Printer, node: Node) -> void {
+  let visit = p.enter(node);
+  let mut at = p.token(SyntaxKind::ExportKeyword, p.tree().start(node), node);
+  p.out.space();
+  at = p.token(SyntaxKind::AsKeyword, at, node);
+  p.out.space();
+  p.token(SyntaxKind::NamespaceKeyword, at, node);
+  p.out.space();
+  print_name(p, p.tree().name(node));
+  p.out.semicolon();
+  p.leave(node, visit);
+}
+
+// Writes the first line of a script that says which program runs it.
+fn print_shebang(p: &mut Printer) -> void {
+  if starts_with(&p.text, 0, &String::from_literal("#!")) {
+    p.out.comment(&p.text, 0, end_of_line(&p.text, 0));
+    p.out.end_line();
+  }
+}
+
+// The word for a kind of reference. References are written in this order.
+fn reference_word(kind: ReferenceKind) -> String {
+  return match kind {
+    ReferenceKind::File => {
+      String::from_literal("path")
+    },
+    ReferenceKind::Types => {
+      String::from_literal("types")
+    },
+    ReferenceKind::Library => {
+      String::from_literal("lib")
+    }
+  };
+}
+
+/// Writes a line such as `/// <reference path="a.ts" />` for each reference of this kind.
+fn print_references(p: &mut Printer, kind: ReferenceKind) -> void {
+  let word = reference_word(kind);
+  for i in 0..p.references.len() {
+    let reference = p.references[i];
+    if reference_word(reference.kind) != word {
+      continue;
+    }
+    let mut line = String::from_literal("/// <reference ").to_bytes();
+    push_text(&mut line, &word);
+    push_text(&mut line, &String::from_literal("=\""));
+    let name = p.draft.names.bytes(reference.name);
+    push_range(&mut line, &name, 0, name.len());
+    push_text(&mut line, &String::from_literal("\" "));
+    match reference.mode {
+      ResolutionMode::Import => {
+        push_text(&mut line, &String::from_literal("resolution-mode=\"import\" "));
+      },
+      ResolutionMode::Require => {
+        push_text(&mut line, &String::from_literal("resolution-mode=\"require\" "));
+      },
+      ResolutionMode::Default => {}
+    }
+    if reference.is_kept {
+      push_text(&mut line, &String::from_literal("preserve=\"true\" "));
+    }
+    push_text(&mut line, &String::from_literal("/>"));
+    p.out.comment(&line, 0, line.len());
+    p.out.end_line();
+  }
+}
+
+/// Writes the whole file, whose node is `file` after the transforms.
+pub fn print_file(p: &mut Printer, file: Node) -> void {
+  p.out.end_line();
+  enter_names(p, file);
+  let statements = p.tree().statements(file);
+  find_names_in_list(p, statements);
+  let mut first = 0;
+  if !p.is_json {
+    if !p.draft.is_nowhere(file) {
+      print_shebang(p);
+    }
+    first = print_directives(p, statements);
+    p.out.end_line();
+  }
+  let skipped_comments = p.skips_comments;
+  let has_comments_at_end = print_detached_comments(p, file, p.tree().list_start(statements));
+  if p.is_declaration {
+    print_references(p, ReferenceKind::File());
+    print_references(p, ReferenceKind::Types());
+    print_references(p, ReferenceKind::Library());
+  }
+  print_list_from(p, file, Field::Statements, statements, first, LIST_LINES, Item::Node());
+  leave_names(p, file);
+  if has_comments_at_end {
+    print_comments_at_end(p, file, p.tree().list_end(statements));
+  }
+  p.skips_comments = skipped_comments;
+}

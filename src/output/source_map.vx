@@ -1,0 +1,142 @@
+// The source map of an output file: which place of the source each place of the output comes from.
+import core::convert;
+import std::vec;
+import tsvx::output::writer;
+import tsvx::text::lines;
+
+pub struct SourceMap {
+  // The text of the `mappings` of the map, but for the last one.
+  mappings: Vec<u8>,
+  has_last: bool,
+  last_line: i32,
+  last_column: i32,
+  last_source_line: i32,
+  last_source_column: i32,
+  // A place that is not written yet, because a better one can come for the same place of the output.
+  has_next: bool,
+  next_line: i32,
+  next_column: i32,
+  next_source_line: i32,
+  next_source_column: i32,
+  // The last place of the source that was looked up, because the next one is most often close to it.
+  known_line: i32,
+  known_at: i32,
+  known_column: i32,
+}
+
+const LETTERS_OF_BASE64 : i32 = 64;
+
+/// The letter that stands for a number below 64 in base 64.
+pub fn base64_letter(value: i32) -> u8 {
+  assert(value >= 0 && value < LETTERS_OF_BASE64);
+  if value < 26 {
+    return (65 + value) as u8;
+  }
+  if value < 52 {
+    return (97 + value - 26) as u8;
+  }
+  if value < 62 {
+    return (48 + value - 52) as u8;
+  }
+  return if value == 62 { 43u8 } else { 47u8 };
+}
+
+impl SourceMap {
+  pub fn new() -> SourceMap {
+    return SourceMap {
+      mappings: Vec<u8>::new(),
+      has_last: false,
+      last_line: 0,
+      last_column: 0,
+      last_source_line: 0,
+      last_source_column: 0,
+      has_next: false,
+      next_line: 0,
+      next_column: 0,
+      next_source_line: 0,
+      next_source_column: 0,
+      known_line: -1,
+      known_at: 0,
+      known_column: 0
+    };
+  }
+
+  /// Notes that `line` and `column` of the output come from byte `at` of the source.
+  pub fn add(
+    self: &mut SourceMap,
+    line: i32,
+    column: i32,
+    text: &Vec<u8>,
+    lines: &Lines,
+    at: i32
+  ) -> void {
+    let source_line = lines.line_of(at);
+    let end = if at < text.len() { at } else { text.len() };
+    let mut source_column = 0;
+    if source_line == self.known_line && end >= self.known_at {
+      source_column = self.known_column + utf16_length(text, self.known_at, end);
+    } else {
+      source_column = utf16_length(text, lines.start(source_line), end);
+    }
+    self.known_line = source_line;
+    self.known_at = end;
+    self.known_column = source_column;
+    source_column += at - end;
+    let goes_back = self.next_source_line > source_line || self.next_source_line == source_line && self.next_source_column > source_column;
+    if !self.has_next || self.next_line != line || self.next_column != column || goes_back {
+      self.write_next();
+      self.next_line = line;
+      self.next_column = column;
+      self.has_next = true;
+    }
+    self.next_source_line = source_line;
+    self.next_source_column = source_column;
+  }
+
+  fn write_next(self: &mut SourceMap) -> void {
+    if !self.has_next {
+      return;
+    }
+    let is_same_line = self.last_line == self.next_line;
+    let is_same_source = self.last_source_line == self.next_source_line && self.last_source_column == self.next_source_column;
+    if self.has_last && is_same_line && self.last_column == self.next_column && is_same_source {
+      return;
+    }
+    if is_same_line {
+      if self.has_last {
+        self.mappings.push(44u8);
+      }
+    } else {
+      while self.last_line < self.next_line {
+        self.mappings.push(59u8);
+        self.last_line += 1;
+      }
+      self.last_column = 0;
+    }
+    self.number(self.next_column - self.last_column);
+    // The map has one source.
+    self.number(0);
+    self.number(self.next_source_line - self.last_source_line);
+    self.number(self.next_source_column - self.last_source_column);
+    self.last_column = self.next_column;
+    self.last_source_line = self.next_source_line;
+    self.last_source_column = self.next_source_column;
+    self.has_last = true;
+  }
+
+  // Writes a number in groups of five bits, the lowest first, with the sign as the lowest bit.
+  fn number(self: &mut SourceMap, value: i32) -> void {
+    let mut rest = if value < 0 { (0 - value) * 2 + 1 } else { value * 2 };
+    while rest > 31 {
+      self.mappings.push(base64_letter(rest % 32 + 32));
+      rest /= 32;
+    }
+    self.mappings.push(base64_letter(rest));
+  }
+
+  /// The text of the `mappings` of the map.
+  pub fn finish(self: &mut SourceMap) -> &Vec<u8> {
+    self.write_next();
+    return &self.mappings;
+  }
+}
