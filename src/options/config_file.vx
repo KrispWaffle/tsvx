@@ -53,12 +53,16 @@ struct ConfigContents {
   patterns: ConfigPatterns,
 }
 
-/// A project.
-pub struct ConfigFile {
+/// `tsconfig.json` with what the program still needs of it when the files are known.
+pub struct Project {
   pub source: ConfigSource,
-  pub settings: Settings,
   pub patterns: ConfigPatterns,
   pub references: Vec<ProjectReference>,
+}
+
+pub struct ConfigFile {
+  pub project: Project,
+  pub settings: Settings,
   // The source files of the project.
   pub files: Vec<Vec<u8>>,
 }
@@ -106,22 +110,25 @@ pub fn read_config_file(
   let open = open_config(path, text, sources);
   reader.take_syntax_errors(&open);
   let contents = reader.read(files, &open, sources);
-  let mut config = ConfigFile {
-    source: open,
-    settings: contents.settings,
-    patterns: contents.patterns,
-    references: Vec<ProjectReference>::new(),
-    files: Vec<Vec<u8>>::new()
-  };
-  config.settings.take_from(command_line);
-  config.settings.config_file = copy_bytes(path);
-  fill_in_folder(&mut config.settings, &reader.table, &config.source.folder);
-  config.references = reader.read_references(&config.source);
-  reader.finish_patterns(files, &mut config);
+  let mut settings = contents.settings;
+  settings.take_from(command_line);
+  settings.config_file = copy_bytes(path);
+  fill_in_folder(&mut settings, &reader.table, &open.folder);
+  let references = reader.read_references(&open);
+  let mut patterns = contents.patterns;
+  let listed = reader.finish_patterns(files, &open, &settings, &mut patterns);
   for i in 0..reader.errors.len() {
     errors.push(reader.errors.get_ref(i).copy());
   }
-  return Option<ConfigFile>::Some(config);
+  return Option<ConfigFile>::Some(ConfigFile {
+    project: Project {
+      source: open,
+      patterns: patterns,
+      references: references
+    },
+    settings: settings,
+    files: listed
+  });
 }
 
 fn open_config(path: &Vec<u8>, text: Vec<u8>, sources: &mut Sources) -> ConfigSource {
@@ -880,48 +887,42 @@ impl ConfigReader {
   }
 
   /// Checks which files the project has, and finds them.
-  fn finish_patterns(self: &mut ConfigReader, files: &Files, config: &mut ConfigFile) -> void {
-    let open = &config.source;
+  fn finish_patterns(
+    self: &mut ConfigReader,
+    files: &Files,
+    open: &ConfigSource,
+    settings: &Settings,
+    patterns: &mut ConfigPatterns
+  ) -> Vec<Vec<u8>> {
     let json = &open.json;
     let root = json_root(json);
     let references = json_field(json, root, "references");
     let has_references = is_json_array(json, references) && json.tree.count(json.tree.elements(references)) > 0;
     let extends = json_field(json, root, "extends");
     let extends_nothing = !extends.exists() || is_null_value(json, extends);
-    if config.patterns.files.is_list && config.patterns.files.texts.is_empty() && !has_references && extends_nothing {
+    if patterns.files.is_list && patterns.files.texts.is_empty() && !has_references && extends_nothing {
       self.report(open, json_field(json, root, "files"), Message::The_files_list_in_config_file_0_is_empty, one(copy_bytes(&open.path)));
     }
-    config.patterns.set_defaults(&config.settings);
-    let include = config.patterns.include.as_json();
-    let exclude = config.patterns.exclude.as_json();
-    let wrong = config.patterns.take_out_wrong(&open.folder);
+    patterns.set_defaults(settings);
+    let include = patterns.include.as_json();
+    let exclude = patterns.exclude.as_json();
+    let wrong = patterns.take_out_wrong(&open.folder);
     for i in 0..wrong.len() {
       let error = wrong.get_ref(i);
       let list = json_property(json, root, &error.list);
-      let place = find_text(json, list, &error.pattern);
+      let place = json_element(json, list, &error.pattern);
       self.report(open, place, error.message, one(copy_bytes(&error.pattern)));
     }
-    config.files = find_project_files(files, &config.patterns, &config.settings, &open.folder);
-    let can_have_none = config.patterns.files.is_given || references.exists();
-    if config.files.is_empty() && !can_have_none {
+    let listed = find_project_files(files, patterns, settings, &open.folder);
+    let can_have_none = patterns.files.is_given || references.exists();
+    if listed.is_empty() && !can_have_none {
       let mut arguments = one(copy_bytes(&open.path));
       arguments.push(include);
       arguments.push(exclude);
       self.errors.push(Diagnostic::general(Message::No_inputs_were_found_in_config_file_0_Specified_include_paths_were_1_and_exclude_paths_were_2, arguments));
     }
+    return listed;
   }
-}
-
-/// The string in an array with these characters, or none.
-fn find_text(json: &SourceFile, array: Node, text: &Vec<u8>) -> Node {
-  if is_json_array(json, array) {
-    for element in json.tree.items(json.tree.elements(array)) {
-      if is_json_text(json, element) && &json_text(json, element) == text {
-        return element;
-      }
-    }
-  }
-  return Node::none();
 }
 
 /// Reads the option `paths`.

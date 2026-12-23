@@ -1,0 +1,495 @@
+// Says why files belong to a program, in messages about them and for the option `explainFiles`.
+import core::option;
+import std::vec;
+import tsvx::diagnostics::diagnostic;
+import tsvx::diagnostics::messages;
+import tsvx::files::path;
+import tsvx::files::pattern;
+import tsvx::options::compiler_options;
+import tsvx::options::config_file;
+import tsvx::options::option_table;
+import tsvx::options::settings;
+import tsvx::output::file_format;
+import tsvx::program::program;
+import tsvx::program::read_program_file;
+import tsvx::program::reason;
+import tsvx::syntax::file_comments;
+import tsvx::syntax::json_file;
+import tsvx::syntax::tree;
+import tsvx::syntax::trivia;
+import tsvx::text::bytes;
+import tsvx::text::characters;
+import tsvx::text::number;
+
+/// The part of a source file that is the reason for another file.
+struct WrittenPlace {
+  file: i32,
+  start: i32,
+  end: i32,
+}
+
+/// Where a reference of one kind is, by its number among those of that kind.
+fn place_of_reference(
+  file: &ProgramFile,
+  number: i32,
+  kind: ReferenceKind,
+  index: i32
+) -> WrittenPlace {
+  let references = &file.bound.file.comments.references;
+  let mut rest = index;
+  for i in 0..references.len() {
+    if is_same_kind(references[i].kind, kind) {
+      if rest == 0 {
+        return WrittenPlace {
+          file: number,
+          start: references[i].start,
+          end: references[i].end
+        };
+      }
+      rest -= 1;
+    }
+  }
+  panic("a reason is about a reference that is not in the file");
+}
+
+fn is_same_kind(a: ReferenceKind, b: ReferenceKind) -> bool {
+  return kind_number(a) == kind_number(b);
+}
+
+fn kind_number(kind: ReferenceKind) -> i32 {
+  return match kind {
+    ReferenceKind::File => {
+      0
+    },
+    ReferenceKind::Types => {
+      1
+    },
+    ReferenceKind::Library => {
+      2
+    }
+  };
+}
+
+/// Where the import or the reference is that is the reason for a file.
+fn place_of(program: &Program, reason: &Reason) -> WrittenPlace {
+  let file = program.files.get_ref(reason.file);
+  return match reason.kind {
+    ReasonKind::ReferencedFile => {
+      place_of_reference(file, reason.file, ReferenceKind::File, reason.index)
+    },
+    ReasonKind::ReferencedTypes => {
+      place_of_reference(file, reason.file, ReferenceKind::Types, reason.index)
+    },
+    ReasonKind::ReferencedLibrary => {
+      place_of_reference(file, reason.file, ReferenceKind::Library, reason.index)
+    },
+    _ => {
+      let count = file.uses.imports.len();
+      let name = if reason.index < count {
+        file.uses.imports[reason.index]
+      } else {
+        file.uses.additions[reason.index - count]
+      };
+      let tree = &file.bound.file.tree;
+      WrittenPlace {
+        file: reason.file,
+        start: skip_trivia(&file.text, tree.start(name)),
+        end: tree.end(name)
+      }
+    }
+  };
+}
+
+fn message_at(place: WrittenPlace, message: Message, arguments: Vec<Vec<u8>>) -> Diagnostic {
+  let mut error = Diagnostic::with(message, place.start, place.end - place.start, arguments);
+  error.file = place.file;
+  return error;
+}
+
+/// A path as the user sees it from `folder`, or the whole path when there is no folder.
+pub fn shown_path(path: &Vec<u8>, folder: &Vec<u8>) -> Vec<u8> {
+  return if folder.is_empty() { copy_bytes(path) } else { relative_path(path, folder) };
+}
+
+/// The name of a version of JavaScript, such as `ES2022`.
+fn name_of_target(target: i32) -> Vec<u8> {
+  if target == TARGET_NEXT {
+    return bytes_of("ESNext");
+  }
+  let mut name = bytes_of("ES");
+  push_decimal(&mut name, if target == TARGET_ES5 { 5u64 } else { target as u64 }, 1);
+  return name;
+}
+
+/// Which pattern of `files` means a file, or -1.
+fn listed_as(project: &Project, path: &Vec<u8>) -> i32 {
+  let texts = &project.patterns.files.texts;
+  for i in 0..texts.len() {
+    if &absolute(texts.get_ref(i), &project.source.folder) == path {
+      return i;
+    }
+  }
+  return -1;
+}
+
+/// Which pattern of `include` means a file, or -1.
+fn included_as(project: &Project, path: &Vec<u8>) -> i32 {
+  let texts = &project.patterns.include.texts;
+  for i in 0..texts.len() {
+    let mut one_text = Vec<Vec<u8>>::new();
+    one_text.push(copy_bytes(texts.get_ref(i)));
+    if FilePatterns::new(&one_text, &project.source.folder).has(path) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+fn explain_root(program: &Program, reason: &Reason, folder: &Vec<u8>) -> Diagnostic {
+  let mut arguments = Vec<Vec<u8>>::new();
+  match &program.project {
+    Option::Some(project) => {
+      let path = program.roots.get_ref(reason.index);
+      if listed_as(project, path) >= 0 {
+        return Diagnostic::general(Message::Part_of_files_list_in_tsconfig_json, arguments);
+      }
+      if project.patterns.includes_all {
+        return Diagnostic::general(Message::Matched_by_default_include_pattern_Asterisk_Asterisk_Slash_Asterisk, arguments);
+      }
+      let pattern = included_as(project, path);
+      if pattern >= 0 {
+        arguments.push(copy_bytes(project.patterns.include.written.get_ref(pattern)));
+        arguments.push(shown_path(&project.source.path, folder));
+        return Diagnostic::general(Message::Matched_by_include_pattern_0_in_1, arguments);
+      }
+    },
+    Option::None => {}
+  }
+  return Diagnostic::general(Message::Root_file_specified_for_compilation, arguments);
+}
+
+/// The message for a reason, which can have a version of a package or not.
+fn with_version(
+  without: Message,
+  with: Message,
+  reason: &Reason,
+  first_arguments: Vec<Vec<u8>>
+) -> Diagnostic {
+  let mut arguments = first_arguments;
+  if reason.version.is_empty() {
+    return Diagnostic::general(without, arguments);
+  }
+  arguments.push(copy_bytes(&reason.version));
+  return Diagnostic::general(with, arguments);
+}
+
+/// Says why a file belongs to the program. Paths are seen from `folder`, unless it is empty.
+fn explain(program: &Program, reason: &Reason, folder: &Vec<u8>) -> Diagnostic {
+  let mut arguments = Vec<Vec<u8>>::new();
+  if reason.file != NO_FILE {
+    if reason.is_written() {
+      let place = place_of(program, reason);
+      arguments.push(part_of(&program.files.get_ref(reason.file).text, place.start, place.end));
+    } else {
+      let mut quoted = bytes_of("\"");
+      push_all(&mut quoted, &reason.name);
+      push_all(&mut quoted, &bytes_of("\""));
+      arguments.push(quoted);
+    }
+    arguments.push(shown_path(&program.files.get_ref(reason.file).path, folder));
+  }
+  return match reason.kind {
+    ReasonKind::Root => {
+      explain_root(program, reason, folder)
+    },
+    ReasonKind::Library => {
+      arguments.push(copy_bytes(program.settings.texts(OPTION_LIB).get_ref(reason.index)));
+      Diagnostic::general(Message::Library_0_specified_in_compilerOptions, arguments)
+    },
+    ReasonKind::DefaultLibrary => {
+      arguments.push(name_of_target(program.options.target));
+      Diagnostic::general(Message::Default_library_for_target_0, arguments)
+    },
+    ReasonKind::AutomaticTypes => {
+      arguments.push(copy_bytes(&reason.name));
+      if has_text(program.settings.texts(OPTION_TYPES), &bytes_of("*")) {
+        with_version(
+          Message::Entry_point_for_implicit_type_library_0,
+          Message::Entry_point_for_implicit_type_library_0_with_packageId_1,
+          reason,
+          arguments
+        )
+      } else {
+        with_version(
+          Message::Entry_point_of_type_library_0_specified_in_compilerOptions,
+          Message::Entry_point_of_type_library_0_specified_in_compilerOptions_with_packageId_1,
+          reason,
+          arguments
+        )
+      }
+    },
+    ReasonKind::Import => {
+      with_version(Message::Imported_via_0_from_file_1, Message::Imported_via_0_from_file_1_with_packageId_2, reason, arguments)
+    },
+    ReasonKind::HelperImport => {
+      with_version(
+        Message::Imported_via_0_from_file_1_to_import_importHelpers_as_specified_in_compilerOptions,
+        Message::Imported_via_0_from_file_1_with_packageId_2_to_import_importHelpers_as_specified_in_compilerOptions,
+        reason,
+        arguments
+      )
+    },
+    ReasonKind::JsxImport => {
+      with_version(
+        Message::Imported_via_0_from_file_1_to_import_jsx_and_jsxs_factory_functions,
+        Message::Imported_via_0_from_file_1_with_packageId_2_to_import_jsx_and_jsxs_factory_functions,
+        reason,
+        arguments
+      )
+    },
+    ReasonKind::ReferencedFile => {
+      Diagnostic::general(Message::Referenced_via_0_from_file_1, arguments)
+    },
+    ReasonKind::ReferencedTypes => {
+      with_version(
+        Message::Type_library_referenced_via_0_from_file_1,
+        Message::Type_library_referenced_via_0_from_file_1_with_packageId_2,
+        reason,
+        arguments
+      )
+    },
+    ReasonKind::ReferencedLibrary => {
+      Diagnostic::general(Message::Library_referenced_via_0_from_file_1, arguments)
+    }
+  };
+}
+
+/// Says which package makes a file a module of Node.js, or none when that does not matter.
+fn explain_format(program: &Program, number: i32, folder: &Vec<u8>) -> Option<Diagnostic> {
+  let file = program.files.get_ref(number);
+  if !file.format.is_module && !file.format.is_commonjs {
+    return Option<Diagnostic>::None;
+  }
+  let implied = implied_format(&file.path, program.options, package_type(&file.package));
+  let type_name = &file.package.format;
+  let message = if implied == MODULE_ESNEXT {
+    if !is_text(type_name, "module") {
+      return Option<Diagnostic>::None;
+    }
+    Message::File_is_ECMAScript_module_because_0_has_field_type_with_value_module
+  } else if implied != MODULE_COMMONJS {
+    return Option<Diagnostic>::None;
+  } else if !type_name.is_empty() {
+    Message::File_is_CommonJS_module_because_0_has_field_type_whose_value_is_not_module
+  } else if !file.package.folder.is_empty() {
+    Message::File_is_CommonJS_module_because_0_does_not_have_field_type
+  } else {
+    Message::File_is_CommonJS_module_because_package_json_was_not_found
+  };
+  let mut arguments = Vec<Vec<u8>>::new();
+  if !file.package.folder.is_empty() {
+    arguments.push(shown_path(&file.package_path(), folder));
+  }
+  return Option<Diagnostic>::Some(Diagnostic::general(message, arguments));
+}
+
+/// A message about an element of a list in `tsconfig.json`, or none when it is not there.
+fn about_element(
+  project: &Project,
+  object: Node,
+  list: *const i8,
+  text: &Vec<u8>,
+  message: Message
+) -> Option<Diagnostic> {
+  let json = &project.source.json;
+  let property = first_json_property(json, object, &bytes_of(list), &bytes_of(list));
+  if !property.exists() {
+    return Option<Diagnostic>::None;
+  }
+  let element = json_element(json, json.tree.initializer(property), text);
+  if !element.exists() {
+    return Option<Diagnostic>::None;
+  }
+  return Option<Diagnostic>::Some(project.source.about(element, message, Vec<Vec<u8>>::new()));
+}
+
+/// The place in `tsconfig.json` that is the reason for a file, or none.
+fn place_in_project(program: &Program, project: &Project, reason: &Reason) -> Option<Diagnostic> {
+  let root = json_root(&project.source.json);
+  let options = json_field(&project.source.json, root, "compilerOptions");
+  return match reason.kind {
+    ReasonKind::Root => {
+      let path = program.roots.get_ref(reason.index);
+      let file = listed_as(project, path);
+      let pattern = if file < 0 && !project.patterns.includes_all {
+        included_as(project, path)
+      } else {
+        -1
+      };
+      if file >= 0 {
+        about_element(project, root, "files", project.patterns.files.written.get_ref(file), Message::File_is_matched_by_files_list_specified_here)
+      } else if pattern >= 0 {
+        about_element(
+          project,
+          root,
+          "include",
+          project.patterns.include.written.get_ref(pattern),
+          Message::File_is_matched_by_include_pattern_specified_here
+        )
+      } else {
+        Option<Diagnostic>::None
+      }
+    },
+    ReasonKind::AutomaticTypes => {
+      if has_text(program.settings.texts(OPTION_TYPES), &bytes_of("*")) {
+        Option<Diagnostic>::None
+      } else {
+        about_element(project, options, "types", &reason.name, Message::File_is_entry_point_of_type_library_specified_here)
+      }
+    },
+    ReasonKind::Library => {
+      about_element(
+        project,
+        options,
+        "lib",
+        program.settings.texts(OPTION_LIB).get_ref(reason.index),
+        Message::File_is_library_specified_here
+      )
+    },
+    _ => {
+      Option<Diagnostic>::None
+    }
+  };
+}
+
+/// The place that is the reason for a file, for a message about something else, or none.
+fn related_place(program: &Program, reason: &Reason) -> Option<Diagnostic> {
+  if !reason.is_written() {
+    return match &program.project {
+      Option::Some(project) => {
+        place_in_project(program, project, reason)
+      },
+      Option::None => {
+        Option<Diagnostic>::None
+      }
+    };
+  }
+  let message = match reason.kind {
+    ReasonKind::ReferencedFile => {
+      Message::File_is_included_via_reference_here
+    },
+    ReasonKind::ReferencedTypes => {
+      Message::File_is_included_via_type_library_reference_here
+    },
+    ReasonKind::ReferencedLibrary => {
+      Message::File_is_included_via_library_reference_here
+    },
+    _ => {
+      Message::File_is_included_via_import_here
+    }
+  };
+  return Option<Diagnostic>::Some(message_at(place_of(program, reason), message, Vec<Vec<u8>>::new()));
+}
+
+fn is_same_reason(a: &Reason, b: &Reason) -> bool {
+  return a.number() == b.number() && a.file == b.file && a.index == b.index && a.name == b.name;
+}
+
+/// The message for something that is wrong with the list of files. It has all reasons for the file.
+pub fn message_for(program: &Program, problem: &FileProblem) -> Diagnostic {
+  let mut reasons = Vec<Reason>::new();
+  // The place of the message is the first one that is written in a source file.
+  let mut main = -1;
+  if problem.file != NO_FILE {
+    let all = &program.files.get_ref(problem.file).reasons;
+    for i in 0..all.len() {
+      reasons.push(all.get_ref(i).copy());
+    }
+  }
+  match &problem.reason {
+    Option::Some(reason) => {
+      let mut place = -1;
+      for i in 0..reasons.len() {
+        if place < 0 && is_same_reason(reasons.get_ref(i), reason) {
+          place = i;
+        }
+      }
+      if place < 0 {
+        place = reasons.len();
+        reasons.push(reason.copy());
+      }
+      if reason.is_written() {
+        main = place;
+      }
+    },
+    Option::None => {}
+  }
+  for i in 0..reasons.len() {
+    if main < 0 && reasons.get_ref(i).is_written() {
+      main = i;
+    }
+  }
+  let mut message = if main >= 0 {
+    message_at(place_of(program, reasons.get_ref(main)), problem.message, copy_texts(&problem.arguments))
+  } else {
+    Diagnostic::general(problem.message, copy_texts(&problem.arguments))
+  };
+  if problem.is_short {
+    return message;
+  }
+  if main < 0 || reasons.len() != 1 {
+    let mut because = Diagnostic::general(Message::The_file_is_in_the_program_because_Colon, Vec<Vec<u8>>::new());
+    for i in 0..reasons.len() {
+      because.explain(explain(program, reasons.get_ref(i), &Vec<u8>::new()));
+    }
+    message.explain(because);
+  }
+  if problem.file != NO_FILE {
+    match explain_format(program, problem.file, &Vec<u8>::new()) {
+      Option::Some(format) => {
+        message.explain(format);
+      },
+      Option::None => {}
+    }
+  }
+  for i in 0..reasons.len() {
+    if i == main {
+      continue;
+    }
+    match related_place(program, reasons.get_ref(i)) {
+      Option::Some(place) => {
+        message.relate(place);
+      },
+      Option::None => {}
+    }
+  }
+  return message;
+}
+
+/// The reasons for a file, for the option `explainFiles`. Paths are seen from `folder`.
+pub fn reasons_for(program: &Program, number: i32, folder: &Vec<u8>) -> Vec<Diagnostic> {
+  let mut list = Vec<Diagnostic>::new();
+  let reasons = &program.files.get_ref(number).reasons;
+  for i in 0..reasons.len() {
+    list.push(explain(program, reasons.get_ref(i), folder));
+  }
+  match explain_format(program, number, folder) {
+    Option::Some(format) => {
+      list.push(format);
+    },
+    Option::None => {}
+  }
+  return list;
+}
+
+/// The same for a file that is left out, because another file is the same.
+pub fn reasons_for_same(program: &Program, file: &SameFile, folder: &Vec<u8>) -> Vec<Diagnostic> {
+  let mut list = Vec<Diagnostic>::new();
+  for i in 0..file.reasons.len() {
+    list.push(explain(program, file.reasons.get_ref(i), folder));
+  }
+  let mut arguments = Vec<Vec<u8>>::new();
+  arguments.push(shown_path(&program.files.get_ref(file.file).path, folder));
+  list.push(Diagnostic::general(Message::File_redirects_to_file_0, arguments));
+  return list;
+}

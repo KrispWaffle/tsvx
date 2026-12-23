@@ -1,0 +1,160 @@
+// Compiles a program: finds its files, shows what is wrong, and writes the output.
+import core::option;
+import std::fs;
+import std::vec;
+import tsvx::command::screen;
+import tsvx::diagnostics::diagnostic;
+import tsvx::diagnostics::order;
+import tsvx::diagnostics::sources;
+import tsvx::options::option_table;
+import tsvx::options::settings;
+import tsvx::program::check_options;
+import tsvx::program::emit;
+import tsvx::program::explain;
+import tsvx::program::file_errors;
+import tsvx::program::loader;
+import tsvx::program::program;
+import tsvx::text::bytes;
+import tsvx::text::characters;
+
+/// How the compiler ends, as the number that it gives to the system.
+pub const ALL_WELL : i32 = 0;
+pub const ERRORS_WITHOUT_OUTPUT : i32 = 1;
+pub const ERRORS_WITH_OUTPUT : i32 = 2;
+
+fn push_errors(list: &mut Vec<Diagnostic>, more: &Vec<Diagnostic>) -> void {
+  for i in 0..more.len() {
+    list.push(more.get_ref(i).copy());
+  }
+}
+
+/// Finds the errors in the program. Those of a later step only show when there are none before.
+fn find_errors(program: &Program, option_errors: &OptionErrors) -> Vec<Diagnostic> {
+  let mut list = Vec<Diagnostic>::new();
+  for i in 0..program.files.len() {
+    push_syntax_errors(&mut list, program, i);
+  }
+  if list.len() > 0 {
+    return list;
+  }
+  for i in 0..option_errors.list.len() {
+    let error = option_errors.list.get_ref(i);
+    // An error about a source file belongs to the errors of that file.
+    if error.file < 0 {
+      list.push(error.copy());
+    }
+  }
+  if list.len() > 0 || program.settings.is_on(OPTION_LIST_FILES_ONLY) {
+    return list;
+  }
+  for i in 0..program.files.len() {
+    push_errors(&mut list, &checked_errors(program, i, &Vec<Diagnostic>::new()));
+    push_errors(&mut list, &list_errors(program, i, &option_errors.list));
+  }
+  return list;
+}
+
+/// The lines for the options `listFiles` and `explainFiles`.
+fn list_files(program: &Program, folder: &Vec<u8>) -> Vec<u8> {
+  let mut out = Vec<u8>::new();
+  let settings = &program.settings;
+  if settings.is_on(OPTION_EXPLAIN_FILES) {
+    let mut same = 0;
+    for i in 0..program.files.len() + 1 {
+      while same < program.same.len() && program.same.get_ref(same).position <= i {
+        let file = program.same.get_ref(same);
+        push_reasons(&mut out, &shown_path(&file.path, folder), &reasons_for_same(program, file, folder));
+        same += 1;
+      }
+      if i < program.files.len() {
+        push_reasons(&mut out, &shown_path(&program.files.get_ref(i).path, folder), &reasons_for(program, i, folder));
+      }
+    }
+  } else if settings.is_on(OPTION_LIST_FILES) || settings.is_on(OPTION_LIST_FILES_ONLY) {
+    for i in 0..program.files.len() {
+      push_all(&mut out, &program.files.get_ref(i).path);
+      out.push(LINE_FEED as u8);
+    }
+  }
+  return out;
+}
+
+/// Compiles what the user asks for, and shows the messages. `errors` are those in `tsconfig.json`.
+/// Gives the number for the system.
+pub fn compile(
+  files: &Files,
+  screen: &mut Screen,
+  wish: Wish,
+  library_folder: Vec<u8>,
+  errors: Vec<Diagnostic>,
+  known_sources: Sources
+) -> i32 {
+  let mut sources = known_sources;
+  let folder = copy_bytes(&screen.folder);
+  let program = load_program(files, wish, library_folder);
+  for i in 0..program.traces.len() {
+    screen.show_line("", program.traces.get_ref(i));
+  }
+  let option_errors = check_options(files, &program, &mut sources);
+  let mut all = errors;
+  push_errors(&mut all, &find_errors(&program, &option_errors));
+  add_sources(&mut sources, &program, &all);
+  let listing = list_files(&program, &folder);
+  let lists_output = program.settings.is_on(OPTION_LIST_EMITTED_FILES);
+  let mut written = Vec<Vec<u8>>::new();
+  let mut is_skipped = program.settings.is_on(OPTION_LIST_FILES_ONLY);
+  if !is_skipped && !program.settings.is_on(OPTION_NO_EMIT) {
+    if program.settings.is_on(OPTION_NO_EMIT_ON_ERROR) && all.len() > 0 {
+      is_skipped = true;
+    } else {
+      let result = emit_program(files, program, &option_errors.blocked);
+      is_skipped = result.is_skipped;
+      push_errors(&mut all, &result.errors);
+      written = result.written;
+    }
+  }
+  let sorted = sorted_messages(&all, &sources);
+  screen.show(&sorted, &sources);
+  if lists_output {
+    for i in 0..written.len() {
+      let mut line = bytes_of("TSFILE: ");
+      push_all(&mut line, written.get_ref(i));
+      line.push(LINE_FEED as u8);
+      screen.write(&line);
+    }
+  }
+  screen.write(&listing);
+  screen.show_summary(&sorted, &sources);
+  if sorted.is_empty() {
+    return ALL_WELL;
+  }
+  return if is_skipped { ERRORS_WITHOUT_OUTPUT } else { ERRORS_WITH_OUTPUT };
+}
+
+fn push_reasons(out: &mut Vec<u8>, path: &Vec<u8>, reasons: &Vec<Diagnostic>) -> void {
+  push_all(out, path);
+  out.push(LINE_FEED as u8);
+  for i in 0..reasons.len() {
+    push_all(out, &bytes_of("   "));
+    push_words(out, reasons.get_ref(i));
+    out.push(LINE_FEED as u8);
+  }
+}
+
+/// Adds the files with errors to the texts that the messages show parts of.
+fn add_sources(sources: &mut Sources, program: &Program, errors: &Vec<Diagnostic>) -> void {
+  for i in 0..errors.len() {
+    let error = errors.get_ref(i);
+    add_source(sources, program, error.file);
+    for j in 0..error.related.len() {
+      add_source(sources, program, error.related.get_ref(j).file);
+    }
+  }
+}
+
+fn add_source(sources: &mut Sources, program: &Program, number: i32) -> void {
+  if number >= 0 && !sources.has(number) {
+    let file = program.files.get_ref(number);
+    sources.add_as(number, copy_bytes(&file.path), copy_bytes(&file.text));
+  }
+}

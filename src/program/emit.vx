@@ -1,0 +1,283 @@
+// Writes the output files of a program.
+import core::convert;
+import core::option;
+import core::result;
+import std::fs;
+import std::vec;
+import tsvx::binding::bound_file;
+import tsvx::checking::one_file;
+import tsvx::diagnostics::diagnostic;
+import tsvx::diagnostics::messages;
+import tsvx::files::path;
+import tsvx::files::write;
+import tsvx::options::compiler_options;
+import tsvx::options::option_table;
+import tsvx::options::settings;
+import tsvx::output::draft;
+import tsvx::output::file_format;
+import tsvx::output::map_text;
+import tsvx::output::print_modules;
+import tsvx::output::printer;
+import tsvx::output::rewrite;
+import tsvx::output::transform_file;
+import tsvx::output::writer;
+import tsvx::program::output_paths;
+import tsvx::program::program;
+import tsvx::syntax::source_file;
+import tsvx::syntax::tree;
+import tsvx::text::bytes;
+import tsvx::text::characters;
+
+/// What became of the output files.
+pub struct Emitted {
+  // The files that are written, in their order.
+  pub written: Vec<Vec<u8>>,
+  pub errors: Vec<Diagnostic>,
+  // Whether there is a file that must not be written.
+  pub is_skipped: bool,
+}
+
+/// What all output files need to know.
+struct Plan {
+  options: CompilerOptions,
+  jsx_names: JsxNames,
+  print: PrintOptions,
+  settings: Settings,
+  // The folder of the program, and the common one of the sources.
+  folder: Vec<u8>,
+  sources: Vec<u8>,
+}
+
+fn print_options_of(settings: &Settings) -> PrintOptions {
+  let mut options = PrintOptions::new();
+  if settings.number(OPTION_NEW_LINE) == NEW_LINE_CRLF {
+    options.layout = Layout::WindowsLines();
+  }
+  options.removes_comments = settings.is_on(OPTION_REMOVE_COMMENTS);
+  options.removes_helpers = settings.is_on(OPTION_NO_EMIT_HELPERS);
+  options.keeps_number_separators = settings.number(OPTION_TARGET) >= TARGET_ES2021;
+  return options;
+}
+
+/// Prints a JSON file, which stays as it is.
+fn print_json(text: Vec<u8>, source: SourceFile, options: PrintOptions) -> Printer {
+  let root = source.root;
+  let mut printer = Printer::for_file(text, &source, Draft::of_file(&source), options);
+  print_file(&mut printer, root);
+  return printer;
+}
+
+/// Changes a file into JavaScript and prints it.
+fn print_script(
+  plan: &Plan,
+  text: Vec<u8>,
+  path: &Vec<u8>,
+  before: BoundFile,
+  format: FileFormat,
+  options: PrintOptions
+) -> Printer {
+  let script = before.file.options.script;
+  let steps = Steps::of(plan.options, script.is_javascript(), script.is_javascript() || script.has_jsx());
+  let (bound, answers) = answer_one_file(&text, before, plan.options, &plan.jsx_names);
+  let (work, root) = transform(&text, path, &bound.file, answers, format, &steps);
+  let mut printer = Printer::for_file(text, &bound.file, work.draft, options);
+  print_file(&mut printer, root);
+  return printer;
+}
+
+/// The folder of the source map, as the option `mapRoot` has it.
+fn map_folder(plan: &Plan, path: &Vec<u8>) -> Vec<u8> {
+  let map_root = plan.settings.text(OPTION_MAP_ROOT);
+  let folder = absolute(&map_root, if is_rooted(&map_root) { &plan.folder } else { &plan.sources });
+  return folder_of(&moved_path(path, &plan.sources, &folder));
+}
+
+/// The way from a folder to a file, or the address of the file when there is none.
+fn address_from(path: &Vec<u8>, folder: &Vec<u8>) -> Vec<u8> {
+  let way = relative_path(path, folder);
+  if code_at(&way, 0) != SLASH {
+    return way;
+  }
+  let mut address = bytes_of("file://");
+  push_all(&mut address, &way);
+  return address;
+}
+
+fn header_of(plan: &Plan, path: &Vec<u8>, script: &Vec<u8>) -> MapHeader {
+  let mut source_root = plan.settings.text(OPTION_SOURCE_ROOT);
+  if !source_root.is_empty() && code_at(&source_root, source_root.len() - 1) != SLASH {
+    source_root.push(SLASH as u8);
+  }
+  let folder = if !source_root.is_empty() {
+    copy_bytes(&plan.sources)
+  } else if plan.settings.has_text(OPTION_MAP_ROOT) {
+    map_folder(plan, path)
+  } else {
+    folder_of(script)
+  };
+  return MapHeader {
+    file: base_name(script),
+    source_root: source_root,
+    source: address_from(path, &folder),
+    has_text: plan.settings.is_on(OPTION_INLINE_SOURCES)
+  };
+}
+
+/// How the output names its source map.
+fn map_address(plan: &Plan, path: &Vec<u8>, paths: &OutputPaths, map: &Vec<u8>) -> Vec<u8> {
+  if plan.settings.is_on(OPTION_INLINE_SOURCE_MAP) {
+    let mut address = bytes_of("data:application/json;base64,");
+    push_base64(&mut address, map);
+    return address;
+  }
+  let name = base_name(&paths.script_map);
+  if !plan.settings.has_text(OPTION_MAP_ROOT) {
+    return path_as_address(&name);
+  }
+  let place = joined(&map_folder(plan, path), &name);
+  if is_rooted(&plan.settings.text(OPTION_MAP_ROOT)) {
+    return path_as_address(&place);
+  }
+  return path_as_address(&address_from(&place, &folder_of(&paths.script)));
+}
+
+/// Why a file could not be written, in words.
+fn reason_of(error: FileError) -> Vec<u8> {
+  return match error {
+    FileError::PermissionDenied => {
+      bytes_of("permission denied")
+    },
+    FileError::NotFound => {
+      bytes_of("no such file or directory")
+    },
+    FileError::AlreadyExists => {
+      bytes_of("file exists")
+    },
+    _ => {
+      bytes_of("the system does not allow it")
+    }
+  };
+}
+
+impl Emitted {
+  fn write(
+    self: &mut Emitted,
+    files: &Files,
+    path: Vec<u8>,
+    text: &Vec<u8>,
+    script: &Vec<u8>
+  ) -> void {
+    match write_file(files, &path, text) {
+      Result::Ok(_) => {
+        self.written.push(path);
+      },
+      Result::Err(error) => {
+        let mut arguments = Vec<Vec<u8>>::new();
+        arguments.push(copy_bytes(script));
+        arguments.push(reason_of(error));
+        self.errors.push(Diagnostic::general(Message::Could_not_write_file_0_Colon_1, arguments));
+      }
+    }
+  }
+
+  /// Writes the JavaScript of one file, and its source map.
+  fn write_script(
+    self: &mut Emitted,
+    files: &Files,
+    plan: &Plan,
+    file: ProgramFile,
+    paths: &OutputPaths
+  ) -> void {
+    let settings = &plan.settings;
+    let format = file.format;
+    let path = file.path;
+    let text = file.text;
+    let bound = file.bound;
+    let has_map = !format.is_json && (settings.is_on(OPTION_SOURCE_MAP) || settings.is_on(OPTION_INLINE_SOURCE_MAP));
+    let source_text = if has_map && settings.is_on(OPTION_INLINE_SOURCES) {
+      copy_bytes(&text)
+    } else {
+      Vec<u8>::new()
+    };
+    let is_windows = settings.number(OPTION_NEW_LINE) == NEW_LINE_CRLF;
+    let mut options = plan.print;
+    options.makes_map = has_map;
+    let mut printer = if format.is_json {
+      print_json(text, bound.file, options)
+    } else {
+      print_script(plan, text, &path, bound, format, options)
+    };
+    let mut out = if settings.is_on(OPTION_EMIT_BOM) { byte_order_mark() } else { Vec<u8>::new() };
+    push_all(&mut out, printer.text());
+    if printer.text().len() > 0 && code_at(&out, out.len() - 1) != LINE_FEED {
+      push_all(&mut out, &if is_windows {
+        bytes_of("\r\n")
+      } else {
+        bytes_of("\n")
+      });
+    }
+    if has_map {
+      let map = map_text(&header_of(plan, &path, &paths.script), printer.mappings(), &source_text);
+      push_all(&mut out, &bytes_of("//# sourceMappingURL="));
+      push_all(&mut out, &map_address(plan, &path, paths, &map));
+      if !paths.script_map.is_empty() {
+        self.write(files, copy_bytes(&paths.script_map), &map, &paths.script);
+      }
+    }
+    self.write(files, copy_bytes(&paths.script), &out, &paths.script);
+  }
+}
+
+/// The bytes that say that a file is UTF-8.
+fn byte_order_mark() -> Vec<u8> {
+  let mut mark = Vec<u8>::new();
+  mark.push(239);
+  mark.push(187);
+  mark.push(191);
+  return mark;
+}
+
+/// Writes the output of all files of a program, except to the paths that are blocked.
+pub fn emit_program(files: &Files, program: Program, blocked: &Vec<Vec<u8>>) -> Emitted {
+  let mut result = Emitted {
+    written: Vec<Vec<u8>>::new(),
+    errors: Vec<Diagnostic>::new(),
+    is_skipped: false
+  };
+  let sources = source_folder(&program);
+  let mut paths = Vec<OutputPaths>::new();
+  for i in 0..program.files.len() {
+    paths.push(if is_written_out(&program, i) {
+      output_paths(&program, i, &sources)
+    } else {
+      OutputPaths::none()
+    });
+  }
+  let plan = Plan {
+    options: program.options,
+    jsx_names: JsxNames::of(&program.settings),
+    print: print_options_of(&program.settings),
+    settings: program.settings,
+    folder: program.folder,
+    sources: sources
+  };
+  // Files leave a list from its end on, so turn it around.
+  let mut waiting = Vec<ProgramFile>::new();
+  let mut rest = program.files;
+  while !rest.is_empty() {
+    waiting.push(rest.pop().expect("the list is not empty"));
+  }
+  for i in 0..paths.len() {
+    let file = waiting.pop().expect("each file has its paths");
+    let place = paths.get_ref(i);
+    if place.script.is_empty() {
+      continue;
+    }
+    if has_text(blocked, &place.script) {
+      result.is_skipped = true;
+    } else {
+      result.write_script(files, &plan, file, place);
+    }
+  }
+  return result;
+}

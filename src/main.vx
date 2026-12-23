@@ -1,0 +1,181 @@
+// The program `tsvx`, which compiles TypeScript.
+import core::option;
+import core::result;
+import std::fs;
+import std::root;
+import std::string;
+import std::vec;
+import tsvx::command::compile;
+import tsvx::command::screen;
+import tsvx::diagnostics::diagnostic;
+import tsvx::diagnostics::messages;
+import tsvx::diagnostics::sources;
+import tsvx::files::disk;
+import tsvx::files::path;
+import tsvx::options::command_line;
+import tsvx::options::config_file;
+import tsvx::options::option_table;
+import tsvx::options::settings;
+import tsvx::program::loader;
+import tsvx::text::bytes;
+
+/// The version of TypeScript that the compiler is like.
+fn version() -> Vec<u8> {
+  return bytes_of("7.1.2");
+}
+
+fn no_arguments() -> Vec<Vec<u8>> {
+  return Vec<Vec<u8>>::new();
+}
+
+fn one(argument: Vec<u8>) -> Vec<Vec<u8>> {
+  let mut arguments = no_arguments();
+  arguments.push(argument);
+  return arguments;
+}
+
+/// The first `tsconfig.json` in a folder or in those around it, or an empty path.
+fn find_config(files: &Files, folder: &Vec<u8>) -> Vec<u8> {
+  let name = bytes_of("tsconfig.json");
+  let mut around = copy_bytes(folder);
+  loop {
+    let path = joined(&around, &name);
+    if has_file(files, &path) {
+      return path;
+    }
+    let next = folder_of(&around);
+    if next == around {
+      return Vec<u8>::new();
+    }
+    around = next;
+  }
+}
+
+/// The `tsconfig.json` that the options and the folder ask for, or an empty path when there is none.
+/// Gives nothing after a message about a mistake.
+fn choose_config(
+  files: &Files,
+  screen: &mut Screen,
+  line: &CommandLine,
+  folder: &Vec<u8>
+) -> Option<Vec<u8>> {
+  let has_files = line.files.len() > 0;
+  let project = line.settings.text(OPTION_PROJECT);
+  if project.is_empty() {
+    let path = if line.settings.is_on(OPTION_IGNORE_CONFIG) && has_files {
+      Vec<u8>::new()
+    } else {
+      find_config(files, folder)
+    };
+    if has_files && !path.is_empty() {
+      let message = Message::X_tsconfig_json_is_present_but_will_not_be_loaded_if_files_are_specified_on_commandline_Use_ignoreConfig_to_skip_this_error;
+      screen.show_general(message, no_arguments());
+      return Option<Vec<u8>>::None;
+    }
+    return Option<Vec<u8>>::Some(path);
+  }
+  if has_files {
+    screen.show_general(Message::Option_project_cannot_be_mixed_with_source_files_on_a_command_line, no_arguments());
+    return Option<Vec<u8>>::None;
+  }
+  if has_folder(files, &project) {
+    let path = joined(&project, &bytes_of("tsconfig.json"));
+    if has_file(files, &path) {
+      return Option<Vec<u8>>::Some(path);
+    }
+    screen.show_general(Message::Cannot_find_a_tsconfig_json_file_at_the_current_directory_Colon_0, one(path));
+    return Option<Vec<u8>>::None;
+  }
+  if has_file(files, &project) {
+    return Option<Vec<u8>>::Some(project);
+  }
+  screen.show_general(Message::The_specified_path_does_not_exist_Colon_0, one(project));
+  return Option<Vec<u8>>::None;
+}
+
+/// Compiles the files that the user names.
+fn compile_files(
+  files: &Files,
+  screen: &mut Screen,
+  line: CommandLine,
+  folder: Vec<u8>,
+  library_folder: Vec<u8>
+) -> i32 {
+  let mut paths = Vec<Vec<u8>>::new();
+  for i in 0..line.files.len() {
+    paths.push(absolute(line.files.get_ref(i), &folder));
+  }
+  let wish = Wish {
+    settings: line.settings,
+    folder: folder,
+    files: paths,
+    written: line.files,
+    project: Option<Project>::None
+  };
+  return compile(files, screen, wish, library_folder, Vec<Diagnostic>::new(), Sources::new());
+}
+
+/// Compiles the files that `tsconfig.json` asks for.
+fn compile_project(
+  files: &Files,
+  screen: &mut Screen,
+  line: CommandLine,
+  path: &Vec<u8>,
+  library_folder: Vec<u8>
+) -> i32 {
+  let mut sources = Sources::new();
+  let mut errors = Vec<Diagnostic>::new();
+  return match read_config_file(files, path, &line.settings, &mut sources, &mut errors) {
+    Option::Some(config) => {
+      let wish = Wish {
+        settings: config.settings,
+        folder: copy_bytes(&config.project.source.folder),
+        files: copy_texts(&config.files),
+        written: config.files,
+        project: Option<Project>::Some(config.project)
+      };
+      compile(files, screen, wish, library_folder, errors, sources)
+    },
+    Option::None => {
+      screen.show(&errors, &sources);
+      ERRORS_WITH_OUTPUT
+    }
+  };
+}
+
+fn main(root: Root, args: Vec<String>) -> i32 {
+  let folder = current_folder(&root.files);
+  let mut arguments = Vec<Vec<u8>>::new();
+  for i in 1..args.len() {
+    arguments.push(args.get_ref(i).to_bytes());
+  }
+  let line = read_command_line(&root.files, &arguments, copy_bytes(&folder));
+  let mut screen = Screen::new(root.stdout, &root.env, copy_bytes(&folder));
+  screen.follow(&line.settings);
+  if line.errors.len() > 0 {
+    screen.show(&line.errors, &Sources::new());
+    return ERRORS_WITHOUT_OUTPUT;
+  }
+  if line.settings.is_on(OPTION_VERSION) {
+    screen.show_line("", &Diagnostic::general(Message::Version_0, one(version())));
+    return ALL_WELL;
+  }
+  // The files with the types of the language are beside the program.
+  let library_folder = folder_of(&real_path(&root.files, &bytes_of("/proc/self/exe")));
+  let config = match choose_config(&root.files, &mut screen, &line, &folder) {
+    Option::Some(path) => {
+      path
+    },
+    Option::None => {
+      return ERRORS_WITHOUT_OUTPUT;
+    }
+  };
+  if !config.is_empty() {
+    return compile_project(&root.files, &mut screen, line, &config, library_folder);
+  }
+  if line.files.is_empty() {
+    screen.show_line("", &Diagnostic::general(Message::Version_0, one(version())));
+    return ERRORS_WITHOUT_OUTPUT;
+  }
+  return compile_files(&root.files, &mut screen, line, folder, library_folder);
+}

@@ -105,6 +105,8 @@ def execute(tsc, base, args, limit):
 def clean(text):
     """The text without the places of the test and of the compiler's libraries."""
     text = re.sub(r'/dev/shm/c\w{8}\b', '/TMP', text)
+    # Which of two parallel lookups comes first differs between two runs of Microsoft's compiler.
+    text = text.replace(' according to earlier cached lookups.', '.')
     return re.sub(r'[\w./-]*/(lib(\.\w+)*\.d\.ts)', r'/LIB/\1', text)
 
 

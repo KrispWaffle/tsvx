@@ -1,0 +1,782 @@
+// Checks which options fit together, and whether they fit the files of the program.
+import core::option;
+import core::result;
+import std::fs;
+import std::hash_map;
+import std::vec;
+import tsvx::diagnostics::diagnostic;
+import tsvx::diagnostics::messages;
+import tsvx::diagnostics::sources;
+import tsvx::files::path;
+import tsvx::options::compiler_options;
+import tsvx::options::config_file;
+import tsvx::options::option_table;
+import tsvx::options::settings;
+import tsvx::program::explain;
+import tsvx::program::output_paths;
+import tsvx::program::program;
+import tsvx::program::reason;
+import tsvx::syntax::json_file;
+import tsvx::syntax::jsx_settings;
+import tsvx::syntax::tree;
+import tsvx::text::bytes;
+import tsvx::text::characters;
+
+/// What is wrong with the options and the list of files.
+pub struct OptionErrors {
+  pub list: Vec<Diagnostic>,
+  // The files that the compiler must not write, because of one of the errors.
+  pub blocked: Vec<Vec<u8>>,
+}
+
+/// The part of `tsconfig.json` that an error is about.
+enum Part {
+  // The name of an option, or its value.
+  Name,
+  Value,
+}
+
+fn no_arguments() -> Vec<Vec<u8>> {
+  return Vec<Vec<u8>>::new();
+}
+
+fn one(argument: Vec<u8>) -> Vec<Vec<u8>> {
+  let mut arguments = no_arguments();
+  arguments.push(argument);
+  return arguments;
+}
+
+fn two(first: Vec<u8>, second: Vec<u8>) -> Vec<Vec<u8>> {
+  let mut arguments = one(first);
+  arguments.push(second);
+  return arguments;
+}
+
+/// Whether an option that belongs to `strict` is on.
+fn is_strict(settings: &Settings, option: i32) -> bool {
+  return if settings.has(option) {
+    settings.is_on(option)
+  } else {
+    !settings.is_off(OPTION_STRICT)
+  };
+}
+
+/// The object with the options in `tsconfig.json`, or none.
+fn options_object(project: &Project) -> Node {
+  let json = &project.source.json;
+  let name = bytes_of("compilerOptions");
+  let property = first_json_property(json, json_root(json), &name, &name);
+  return if property.exists() { json.tree.initializer(property) } else { Node::none() };
+}
+
+/// An error about all options.
+fn about_options(program: &Program, message: Message, arguments: Vec<Vec<u8>>) -> Diagnostic {
+  match &program.project {
+    Option::Some(project) => {
+      let json = &project.source.json;
+      let name = bytes_of("compilerOptions");
+      let property = first_json_property(json, json_root(json), &name, &name);
+      if property.exists() {
+        return project.source.about(json.tree.name(property), message, arguments);
+      }
+    },
+    Option::None => {}
+  }
+  return Diagnostic::general(message, arguments);
+}
+
+/// An error about one of two options, the first that `tsconfig.json` has.
+fn about_option(
+  program: &Program,
+  part: Part,
+  first: *const i8,
+  second: *const i8,
+  message: Message,
+  arguments: Vec<Vec<u8>>
+) -> Diagnostic {
+  match &program.project {
+    Option::Some(project) => {
+      let json = &project.source.json;
+      let property = first_json_property(json, options_object(project), &bytes_of(first), &bytes_of(second));
+      if property.exists() {
+        let place = match part {
+          Part::Name => {
+            json.tree.name(property)
+          },
+          Part::Value => {
+            json.tree.initializer(property)
+          }
+        };
+        return project.source.about(place, message, arguments);
+      }
+    },
+    Option::None => {}
+  }
+  return about_options(program, message, arguments);
+}
+
+/// The property of the option `paths` for a pattern, or none.
+fn path_property(project: &Project, pattern: &Vec<u8>) -> Node {
+  let json = &project.source.json;
+  let name = bytes_of("paths");
+  let property = first_json_property(json, options_object(project), &name, &name);
+  return if property.exists() {
+    first_json_property(json, json.tree.initializer(property), pattern, pattern)
+  } else {
+    Node::none()
+  };
+}
+
+/// Whether the places for a pattern of the option `paths` are a list.
+fn has_target_list(program: &Program, pattern: &Vec<u8>) -> bool {
+  return match &program.project {
+    Option::Some(project) => {
+      let property = path_property(project, pattern);
+      property.exists() && is_json_array(&project.source.json, project.source.json.tree.initializer(property))
+    },
+    Option::None => {
+      true
+    }
+  };
+}
+
+/// An error about a pattern of the option `paths`.
+fn about_pattern(program: &Program, part: Part, pattern: &Vec<u8>, message: Message) -> Diagnostic {
+  let arguments = one(copy_bytes(pattern));
+  match &program.project {
+    Option::Some(project) => {
+      let property = path_property(project, pattern);
+      if property.exists() {
+        let place = match part {
+          Part::Name => {
+            project.source.json.tree.name(property)
+          },
+          Part::Value => {
+            project.source.json.tree.initializer(property)
+          }
+        };
+        return project.source.about(place, message, arguments);
+      }
+    },
+    Option::None => {}
+  }
+  return about_options(program, message, arguments);
+}
+
+/// An error about one of the places that the option `paths` has for a pattern.
+fn about_target(
+  program: &Program,
+  pattern: &Vec<u8>,
+  index: i32,
+  message: Message,
+  arguments: Vec<Vec<u8>>
+) -> Diagnostic {
+  match &program.project {
+    Option::Some(project) => {
+      let json = &project.source.json;
+      let property = path_property(project, pattern);
+      if property.exists() && is_json_array(json, json.tree.initializer(property)) {
+        let elements = json.tree.elements(json.tree.initializer(property));
+        if index < json.tree.count(elements) {
+          return project.source.about(json.tree.item(elements, index), message, arguments);
+        }
+      }
+    },
+    Option::None => {}
+  }
+  return about_options(program, message, arguments);
+}
+
+fn has_two_stars(text: &Vec<u8>) -> bool {
+  let first = find_code(text, 0, ASTERISK);
+  return first >= 0 && find_code(text, first + 1, ASTERISK) >= 0;
+}
+
+/// The word for the option `jsx`, as the user writes it.
+fn jsx_word(jsx: i32) -> Vec<u8> {
+  if jsx == JSX_REACT {
+    return bytes_of("react");
+  }
+  return if jsx == JSX_REACT_JSX { bytes_of("react-jsx") } else { bytes_of("react-jsxdev") };
+}
+
+/// The name of one of the formats of Node.js.
+fn node_format_name(module: i32) -> Vec<u8> {
+  if module == MODULE_NODE16 {
+    return bytes_of("Node16");
+  }
+  if module == MODULE_NODE18 {
+    return bytes_of("Node18");
+  }
+  return if module == MODULE_NODE20 { bytes_of("Node20") } else { bytes_of("NodeNext") };
+}
+
+impl OptionErrors {
+  /// Adds an error about the names of two options, which are also its arguments.
+  fn add(
+    self: &mut OptionErrors,
+    program: &Program,
+    message: Message,
+    first: *const i8,
+    second: *const i8
+  ) -> void {
+    self.list.push(about_option(program, Part::Name(), first, second, message, two(bytes_of(first), bytes_of(second))));
+  }
+
+  /// The same, with one more argument.
+  fn add_with(
+    self: &mut OptionErrors,
+    program: &Program,
+    message: Message,
+    first: *const i8,
+    second: *const i8,
+    more: Vec<u8>
+  ) -> void {
+    let mut arguments = two(bytes_of(first), bytes_of(second));
+    arguments.push(more);
+    self.list.push(about_option(program, Part::Name(), first, second, message, arguments));
+  }
+
+  fn needs(
+    self: &mut OptionErrors,
+    program: &Program,
+    option: *const i8,
+    other: *const i8
+  ) -> void {
+    self.add(program, Message::Option_0_cannot_be_specified_without_specifying_option_1, option, other);
+  }
+
+  fn needs_one_of(
+    self: &mut OptionErrors,
+    program: &Program,
+    option: *const i8,
+    first: *const i8,
+    second: *const i8
+  ) -> void {
+    self.add_with(program, Message::Option_0_cannot_be_specified_without_specifying_option_1_or_option_2, option, first, bytes_of(second));
+  }
+
+  fn excludes(
+    self: &mut OptionErrors,
+    program: &Program,
+    option: *const i8,
+    other: *const i8
+  ) -> void {
+    self.add(program, Message::Option_0_cannot_be_specified_with_option_1, option, other);
+  }
+
+  /// Adds an error about an option that TypeScript does not have any more.
+  fn add_removed(self: &mut OptionErrors, program: &Program, option: *const i8) -> void {
+    let message = Message::Option_0_has_been_removed_Please_remove_it_from_your_configuration;
+    self.list.push(about_option(program, Part::Name(), option, "", message, one(bytes_of(option))));
+  }
+
+  fn add_removed_value(
+    self: &mut OptionErrors,
+    program: &Program,
+    option: *const i8,
+    value: *const i8
+  ) -> void {
+    let message = Message::Option_0_1_has_been_removed_Please_remove_it_from_your_configuration;
+    self.list.push(about_option(program, Part::Value(), option, "", message, two(bytes_of(option), bytes_of(value))));
+  }
+
+  /// Looks for the options that older versions of TypeScript have.
+  fn check_removed(self: &mut OptionErrors, program: &Program) -> void {
+    let settings = &program.settings;
+    if settings.has_text(OPTION_BASE_URL) {
+      self.add_removed(program, "baseUrl");
+      if !settings.config_file.is_empty() {
+        let last = self.list.len() - 1;
+        self.list[last].explain(replacement_for_base(settings));
+      }
+    }
+    if settings.has_text(OPTION_OUT_FILE) {
+      self.add_removed(program, "outFile");
+    }
+    if settings.number(OPTION_TARGET) == TARGET_ES5 {
+      self.add_removed_value(program, "target", "ES5");
+    }
+    let module = settings.number(OPTION_MODULE);
+    if module == MODULE_AMD {
+      self.add_removed_value(program, "module", "AMD");
+    }
+    if module == MODULE_SYSTEM {
+      self.add_removed_value(program, "module", "System");
+    }
+    if module == MODULE_UMD {
+      self.add_removed_value(program, "module", "UMD");
+    }
+    let resolution = settings.number(OPTION_MODULE_RESOLUTION);
+    if resolution == RESOLUTION_CLASSIC {
+      self.add_removed_value(program, "moduleResolution", "Classic");
+    }
+    if resolution == RESOLUTION_NODE10 {
+      self.add_removed_value(program, "moduleResolution", "node10");
+    }
+    if settings.is_off(OPTION_ALWAYS_STRICT) {
+      self.add_removed_value(program, "alwaysStrict", "false");
+    }
+    if settings.is_off(OPTION_ES_MODULE_INTEROP) {
+      self.add_removed_value(program, "esModuleInterop", "false");
+    }
+    if settings.is_off(OPTION_ALLOW_SYNTHETIC_DEFAULT_IMPORTS) {
+      self.add_removed_value(program, "allowSyntheticDefaultImports", "false");
+    }
+    if settings.is_on(OPTION_DOWNLEVEL_ITERATION) || settings.is_off(OPTION_DOWNLEVEL_ITERATION) {
+      self.add_removed(program, "downlevelIteration");
+    }
+  }
+
+  /// Checks the options for types, declaration files and source maps.
+  fn check_output(self: &mut OptionErrors, program: &Program) -> void {
+    let settings = &program.settings;
+    let declares = has_declarations(settings);
+    if !is_strict(settings, OPTION_STRICT_NULL_CHECKS) {
+      if settings.is_on(OPTION_STRICT_PROPERTY_INITIALIZATION) {
+        self.needs(program, "strictPropertyInitialization", "strictNullChecks");
+      }
+      if settings.is_on(OPTION_EXACT_OPTIONAL_PROPERTY_TYPES) {
+        self.needs(program, "exactOptionalPropertyTypes", "strictNullChecks");
+      }
+    }
+    if settings.is_on(OPTION_ISOLATED_DECLARATIONS) {
+      if program.options.allow_js {
+        self.excludes(program, "allowJs", "isolatedDeclarations");
+      }
+      if !declares {
+        self.needs_one_of(program, "isolatedDeclarations", "declaration", "composite");
+      }
+    }
+    let has_map = settings.is_on(OPTION_SOURCE_MAP);
+    if settings.is_on(OPTION_INLINE_SOURCE_MAP) {
+      if has_map {
+        self.excludes(program, "sourceMap", "inlineSourceMap");
+      }
+      if settings.has_text(OPTION_MAP_ROOT) {
+        self.excludes(program, "mapRoot", "inlineSourceMap");
+      }
+    } else if !has_map {
+      let message = Message::Option_0_can_only_be_used_when_either_option_inlineSourceMap_or_option_sourceMap_is_provided;
+      if settings.is_on(OPTION_INLINE_SOURCES) {
+        self.add(program, message, "inlineSources", "");
+      }
+      if settings.has_text(OPTION_SOURCE_ROOT) {
+        self.add(program, message, "sourceRoot", "");
+      }
+    }
+    if settings.has_text(OPTION_MAP_ROOT) && !has_map && !settings.is_on(OPTION_DECLARATION_MAP) {
+      self.needs_one_of(program, "mapRoot", "sourceMap", "declarationMap");
+    }
+    if !declares {
+      if settings.has_text(OPTION_DECLARATION_DIR) {
+        self.needs_one_of(program, "declarationDir", "declaration", "composite");
+      }
+      if settings.is_on(OPTION_DECLARATION_MAP) {
+        self.needs_one_of(program, "declarationMap", "declaration", "composite");
+      }
+      if settings.is_on(OPTION_EMIT_DECLARATION_ONLY) {
+        self.needs_one_of(program, "emitDeclarationOnly", "declaration", "composite");
+      }
+    }
+    if settings.is_on(OPTION_COMPOSITE) {
+      if settings.is_off(OPTION_DECLARATION) {
+        self.add(program, Message::Composite_projects_may_not_disable_declaration_emit, "declaration", "");
+      }
+      if settings.is_off(OPTION_INCREMENTAL) {
+        self.add(program, Message::Composite_projects_may_not_disable_incremental_compilation, "declaration", "");
+      }
+    }
+    if settings.is_on(OPTION_INCREMENTAL) && !settings.has_text(OPTION_TS_BUILD_INFO_FILE) && settings.config_file.is_empty() {
+      let message = Message::Option_incremental_is_only_valid_with_a_known_configuration_file_like_tsconfig_json_or_when_tsBuildInfoFile_is_explicitly_provided;
+      self.list.push(about_options(program, message, no_arguments()));
+    }
+  }
+
+  /// Checks the options for the code itself.
+  fn check_code(self: &mut OptionErrors, program: &Program) -> void {
+    let settings = &program.settings;
+    if settings.has(OPTION_LIB) && settings.is_on(OPTION_NO_LIB) {
+      self.excludes(program, "lib", "noLib");
+    }
+    if settings.is_off(OPTION_PRESERVE_CONST_ENUMS) {
+      let message = Message::Option_preserveConstEnums_cannot_be_disabled_when_0_is_enabled;
+      if settings.is_on(OPTION_VERBATIM_MODULE_SYNTAX) {
+        self.add(program, message, "verbatimModuleSyntax", "preserveConstEnums");
+      } else if settings.is_on(OPTION_ISOLATED_MODULES) {
+        self.add(program, message, "isolatedModules", "preserveConstEnums");
+      }
+    }
+    if settings.is_on(OPTION_CHECK_JS) && !program.options.allow_js {
+      self.needs(program, "checkJs", "allowJs");
+    }
+    if settings.is_on(OPTION_EMIT_DECORATOR_METADATA) && !settings.is_on(OPTION_EXPERIMENTAL_DECORATORS) {
+      self.needs(program, "emitDecoratorMetadata", "experimentalDecorators");
+    }
+    let can_write = !settings.is_on(OPTION_NO_EMIT) && !settings.is_on(OPTION_EMIT_DECLARATION_ONLY);
+    if settings.is_on(OPTION_ALLOW_IMPORTING_TS_EXTENSIONS) && can_write && !settings.is_on(OPTION_REWRITE_RELATIVE_IMPORT_EXTENSIONS) {
+      let message = Message::Option_allowImportingTsExtensions_can_only_be_used_when_one_of_noEmit_emitDeclarationOnly_or_rewriteRelativeImportExtensions_is_set;
+      self.list.push(about_option(program, Part::Value(), "allowImportingTsExtensions", "", message, no_arguments()));
+    }
+  }
+
+  /// Adds an error about an option whose value is not a name.
+  fn add_wrong_name(
+    self: &mut OptionErrors,
+    program: &Program,
+    option: *const i8,
+    message: Message,
+    value: Vec<u8>
+  ) -> void {
+    self.list.push(about_option(program, Part::Value(), option, "", message, one(value)));
+  }
+
+  fn check_jsx(self: &mut OptionErrors, program: &Program) -> void {
+    let settings = &program.settings;
+    let jsx = settings.number(OPTION_JSX);
+    let imports_functions = jsx == JSX_REACT_JSX || jsx == JSX_REACT_JSX_DEV;
+    let factory = settings.text(OPTION_JSX_FACTORY);
+    let fragment = settings.text(OPTION_JSX_FRAGMENT_FACTORY);
+    let namespace = settings.text(OPTION_REACT_NAMESPACE);
+    if !factory.is_empty() {
+      if !namespace.is_empty() {
+        self.excludes(program, "reactNamespace", "jsxFactory");
+      }
+      if imports_functions {
+        self.add_not_with_jsx(program, "jsxFactory", jsx);
+      }
+      if !is_dotted_text(&factory) {
+        let message = Message::Invalid_value_for_jsxFactory_0_is_not_a_valid_identifier_or_qualified_name;
+        self.add_wrong_name(program, "jsxFactory", message, factory);
+      }
+    } else if !namespace.is_empty() && !is_identifier_text(&namespace) {
+      let message = Message::Invalid_value_for_reactNamespace_0_is_not_a_valid_identifier;
+      self.add_wrong_name(program, "reactNamespace", message, copy_bytes(&namespace));
+    }
+    if !fragment.is_empty() {
+      if !settings.has_text(OPTION_JSX_FACTORY) {
+        self.needs(program, "jsxFragmentFactory", "jsxFactory");
+      }
+      if imports_functions {
+        self.add_not_with_jsx(program, "jsxFragmentFactory", jsx);
+      }
+      if !is_dotted_text(&fragment) {
+        let message = Message::Invalid_value_for_jsxFragmentFactory_0_is_not_a_valid_identifier_or_qualified_name;
+        self.add_wrong_name(program, "jsxFragmentFactory", message, fragment);
+      }
+    }
+    if !namespace.is_empty() && imports_functions {
+      self.add_not_with_jsx(program, "reactNamespace", jsx);
+    }
+    if settings.has_text(OPTION_JSX_IMPORT_SOURCE) && jsx == JSX_REACT {
+      self.add_not_with_jsx(program, "jsxImportSource", jsx);
+    }
+  }
+
+  fn add_not_with_jsx(
+    self: &mut OptionErrors,
+    program: &Program,
+    option: *const i8,
+    jsx: i32
+  ) -> void {
+    let arguments = two(bytes_of(option), jsx_word(jsx));
+    // The word can also be the name of an option, but there is none like that.
+    self.list.push(about_option(program, Part::Name(), option, "", Message::Option_0_cannot_be_specified_when_option_jsx_is_1, arguments));
+  }
+
+  /// Checks how modules are found and written.
+  fn check_modules(self: &mut OptionErrors, program: &Program) -> void {
+    let settings = &program.settings;
+    let module = program.options.module_kind();
+    let resolution = resolution_kind(settings, module);
+    let is_node = resolution == RESOLUTION_NODE16 || resolution == RESOLUTION_NODE_NEXT;
+    if !is_node && resolution != RESOLUTION_BUNDLER {
+      let message = Message::Option_0_can_only_be_used_when_moduleResolution_is_set_to_node16_nodenext_or_bundler;
+      if settings.is_on(OPTION_RESOLVE_PACKAGE_JSON_EXPORTS) {
+        self.add(program, message, "resolvePackageJsonExports", "");
+      }
+      if settings.is_on(OPTION_RESOLVE_PACKAGE_JSON_IMPORTS) {
+        self.add(program, message, "resolvePackageJsonImports", "");
+      }
+      if settings.has(OPTION_CUSTOM_CONDITIONS) {
+        self.add(program, message, "customConditions", "");
+      }
+    }
+    let has_node_formats = program.options.has_node_formats();
+    let is_plain = module == MODULE_COMMONJS || module == MODULE_PRESERVE || module >= MODULE_ES2015 && module <= MODULE_ESNEXT;
+    if resolution == RESOLUTION_BUNDLER && !is_plain {
+      let message = Message::Option_0_can_only_be_used_when_module_is_set_to_preserve_commonjs_or_es2015_or_later;
+      self.list.push(about_option(program, Part::Value(), "moduleResolution", "", message, one(bytes_of("bundler"))));
+    }
+    if has_node_formats && !is_node {
+      let needed = if module == MODULE_NODE_NEXT {
+        bytes_of("NodeNext")
+      } else {
+        bytes_of("Node16")
+      };
+      let message = Message::Option_moduleResolution_must_be_set_to_0_or_left_unspecified_when_option_module_is_set_to_1;
+      self.list.push(about_option(program, Part::Value(), "moduleResolution", "", message, two(needed, node_format_name(module))));
+    } else if is_node && !has_node_formats {
+      let name = if resolution == RESOLUTION_NODE16 {
+        bytes_of("Node16")
+      } else {
+        bytes_of("NodeNext")
+      };
+      let message = Message::Option_module_must_be_set_to_0_when_option_moduleResolution_is_set_to_1;
+      self.list.push(about_option(program, Part::Value(), "module", "", message, two(copy_bytes(&name), name)));
+    }
+  }
+
+  /// Checks the option `paths`.
+  fn check_paths(self: &mut OptionErrors, program: &Program) -> void {
+    for i in 0..program.settings.paths.len() {
+      let mapping = program.settings.paths.get_ref(i);
+      let pattern = &mapping.pattern;
+      if has_two_stars(pattern) {
+        self.list.push(about_pattern(program, Part::Name(), pattern, Message::Pattern_0_can_have_at_most_one_Asterisk_character));
+      }
+      if mapping.targets.is_empty() {
+        let message = if has_target_list(program, pattern) {
+          Message::Substitutions_for_pattern_0_shouldn_t_be_an_empty_array
+        } else {
+          Message::Substitutions_for_pattern_0_should_be_an_array
+        };
+        self.list.push(about_pattern(program, Part::Value(), pattern, message));
+      }
+      for j in 0..mapping.targets.len() {
+        let target = mapping.targets.get_ref(j);
+        if has_two_stars(target) {
+          let message = Message::Substitution_0_in_pattern_1_can_have_at_most_one_Asterisk_character;
+          self.list.push(about_target(program, pattern, j, message, two(copy_bytes(target), copy_bytes(pattern))));
+        }
+        if !is_dotted(target) && !is_rooted(target) {
+          let message = Message::Non_relative_paths_are_not_allowed_Did_you_forget_a_leading_Slash;
+          self.list.push(about_target(program, pattern, j, message, no_arguments()));
+        } else if is_network_path(&absolute(target, &program.settings.paths_folder)) {
+          self.list.push(about_target(program, pattern, j, Message::Network_path_0_is_not_supported, one(copy_bytes(target))));
+        }
+      }
+    }
+  }
+
+  /// Checks that the folders of the output fit the source files.
+  fn check_folders(self: &mut OptionErrors, program: &Program) -> void {
+    let settings = &program.settings;
+    let has_own_folder = settings.has_text(OPTION_OUT_DIR) || has_declarations(settings) && settings.has_text(OPTION_DECLARATION_DIR);
+    let needs_folder = has_own_folder || settings.has_text(OPTION_ROOT_DIR) || settings.has_text(OPTION_SOURCE_ROOT) || settings.has_text(OPTION_MAP_ROOT);
+    let folder = source_folder(program);
+    let sources = written_sources(program);
+    let is_chosen = settings.has_text(OPTION_ROOT_DIR) || !settings.config_file.is_empty();
+    if needs_folder {
+      for i in 0..sources.len() {
+        if is_chosen && !is_in_folder(sources.get_ref(i), &folder) {
+          self.list.push(message_for(program, &FileProblem {
+            message: Message::File_0_is_not_under_rootDir_1_rootDir_is_expected_to_contain_all_source_files,
+            arguments: two(copy_bytes(sources.get_ref(i)), copy_bytes(&folder)),
+            file: program.number_of(sources.get_ref(i)),
+            reason: Option<Reason>::None,
+            is_short: false
+          }));
+        }
+      }
+      if settings.has_text(OPTION_OUT_DIR) && folder.is_empty() {
+        self.add(program, Message::Cannot_find_the_common_subdirectory_path_for_the_input_files, "outDir", "");
+      }
+    }
+    let is_free = !settings.is_on(OPTION_NO_EMIT) && !settings.is_on(OPTION_COMPOSITE) && !settings.has_text(OPTION_ROOT_DIR);
+    if !is_free || settings.config_file.is_empty() || !has_own_folder && !settings.has_text(OPTION_OUT_FILE) {
+      return;
+    }
+    let common = if sources.is_empty() {
+      copy_bytes(&program.folder)
+    } else {
+      common_folder(&sources)
+    };
+    if common.is_empty() || common == folder {
+      return;
+    }
+    let mut way = relative_path(&common, &folder_of(&settings.config_file));
+    if !is_dotted(&way) && !is_rooted(&way) {
+      let mut longer = bytes_of("./");
+      push_all(&mut longer, &way);
+      way = longer;
+    }
+    let message = Message::The_common_source_directory_of_0_is_1_The_rootDir_setting_must_be_explicitly_set_to_this_or_another_path_to_adjust_your_output_s_file_layout;
+    let arguments = two(base_name(&settings.config_file), way);
+    let mut error = if settings.has_text(OPTION_OUT_FILE) {
+      about_option(program, Part::Name(), "outFile", "", message, arguments)
+    } else if settings.has_text(OPTION_OUT_DIR) {
+      about_option(program, Part::Name(), "outDir", "declarationDir", message, arguments)
+    } else {
+      about_option(program, Part::Name(), "declarationDir", "", message, arguments)
+    };
+    error.explain(Diagnostic::general(Message::Visit_https_Colon_Slash_Slashaka_ms_Slashts6_for_migration_information, no_arguments()));
+    self.list.push(error);
+  }
+
+  /// Checks that a project names all its files, so that other projects can count on it.
+  fn check_composite(self: &mut OptionErrors, program: &Program) -> void {
+    if !program.settings.is_on(OPTION_COMPOSITE) {
+      return;
+    }
+    let config = match &program.project {
+      Option::Some(project) => {
+        copy_bytes(&project.source.path)
+      },
+      Option::None => {
+        Vec<u8>::new()
+      }
+    };
+    for i in 0..program.files.len() {
+      let path = &program.files.get_ref(i).path;
+      if is_written_out(program, i) && !has_text(&program.roots, path) {
+        self.list.push(message_for(program, &FileProblem {
+          message: Message::File_0_is_not_listed_within_the_file_list_of_project_1_Projects_must_list_all_files_or_use_an_include_pattern,
+          arguments: two(copy_bytes(path), copy_bytes(&config)),
+          file: i,
+          reason: Option<Reason>::None,
+          is_short: false
+        }));
+      }
+    }
+  }
+
+  fn block(self: &mut OptionErrors, path: &Vec<u8>, error: Diagnostic) -> void {
+    self.blocked.push(copy_bytes(path));
+    self.list.push(error);
+  }
+
+  /// Checks that the program does not write a file twice, or over one of its own source files.
+  fn check_written(self: &mut OptionErrors, program: &Program) -> void {
+    if program.settings.is_on(OPTION_NO_EMIT) {
+      return;
+    }
+    let folder = source_folder(program);
+    let mut written = Vec<Vec<u8>>::new();
+    for i in 0..program.files.len() {
+      if is_written_out(program, i) {
+        let paths = output_paths(program, i, &folder);
+        written.push(paths.script);
+        written.push(paths.script_map);
+        written.push(paths.declaration);
+        written.push(paths.declaration_map);
+      }
+    }
+    written.push(build_info_path(&program.settings));
+    let mut seen = HashMap<Vec<u8>, bool>::new();
+    for i in 0..written.len() {
+      let path = written.get_ref(i);
+      if path.is_empty() {
+        continue;
+      }
+      if program.number_of(path) != NO_FILE {
+        let mut error = Diagnostic::general(Message::Cannot_write_file_0_because_it_would_overwrite_input_file, one(copy_bytes(path)));
+        if program.project.is_none() {
+          let hint = Message::Adding_a_tsconfig_json_file_will_help_organize_projects_that_contain_both_TypeScript_and_JavaScript_files_Learn_more_at_https_Colon_Slash_Slashaka_ms_Slashtsconfig;
+          error.explain(Diagnostic::general(hint, no_arguments()));
+        }
+        self.block(path, error);
+      }
+      if seen.insert(copy_bytes(path), true).is_some() {
+        let message = Message::Cannot_write_file_0_because_it_would_be_overwritten_by_multiple_input_files;
+        self.block(path, Diagnostic::general(message, one(copy_bytes(path))));
+      }
+    }
+  }
+
+  /// Checks the projects that `parent` needs, and those that they need.
+  fn check_references(
+    self: &mut OptionErrors,
+    files: &Files,
+    own_build_info: &Vec<u8>,
+    parent: &Project,
+    has_files: bool,
+    seen: &mut Vec<Vec<u8>>,
+    sources: &mut Sources
+  ) -> void {
+    let json = &parent.source.json;
+    let list = json_field(json, json_root(json), "references");
+    for i in 0..parent.references.len() {
+      let reference = parent.references.get_ref(i);
+      let place = json.tree.item(json.tree.elements(list), i);
+      let path = config_path(&reference.path);
+      if has_text(seen, &path) {
+        continue;
+      }
+      seen.push(copy_bytes(&path));
+      let mut ignored = Vec<Diagnostic>::new();
+      match read_config_file(files, &path, &Settings::new(), sources, &mut ignored) {
+        Option::None => {
+          self.list.push(parent.source.about(place, Message::File_0_not_found, one(copy_bytes(&reference.path))));
+        },
+        Option::Some(config) => {
+          if has_files && !config.settings.is_on(OPTION_COMPOSITE) {
+            let message = Message::Referenced_project_0_must_have_setting_composite_Colon_true;
+            self.list.push(parent.source.about(place, message, one(copy_bytes(&reference.path))));
+          }
+          if has_files && config.settings.is_on(OPTION_NO_EMIT) {
+            let message = Message::Referenced_project_0_may_not_disable_emit;
+            self.list.push(parent.source.about(place, message, one(copy_bytes(&reference.path))));
+          }
+          if !own_build_info.is_empty() && own_build_info == &build_info_path(&config.settings) {
+            let message = Message::Cannot_write_file_0_because_it_will_overwrite_tsbuildinfo_file_generated_by_referenced_project_1;
+            let error = parent.source.about(place, message, two(copy_bytes(own_build_info), copy_bytes(&reference.path)));
+            self.block(own_build_info, error);
+          }
+          self.check_references(files, own_build_info, &config.project, config.files.len() > 0, seen, sources);
+        }
+      }
+    }
+  }
+}
+
+/// The `tsconfig.json` that a reference to a project means.
+fn config_path(path: &Vec<u8>) -> Vec<u8> {
+  let is_file = path.len() > 5 && is_text(&part_of(path, path.len() - 5, path.len()), ".json");
+  return if is_file { copy_bytes(path) } else { joined(path, &bytes_of("tsconfig.json")) };
+}
+
+/// Says what to write instead of the option `baseUrl`.
+fn replacement_for_base(settings: &Settings) -> Diagnostic {
+  let way = relative_path(&settings.text(OPTION_BASE_URL), &folder_of(&settings.config_file));
+  let is_above = way.len() > 2 && is_text(&part_of(&way, 0, 3), "../");
+  let mut text = bytes_of("\"paths\": {\"*\": [\"");
+  if !is_above {
+    push_all(&mut text, &bytes_of("./"));
+  }
+  push_all(&mut text, &way);
+  push_all(&mut text, &if way.is_empty() {
+    bytes_of("*\"]}")
+  } else {
+    bytes_of("/*\"]}")
+  });
+  return Diagnostic::general(Message::Use_0_instead, one(text));
+}
+
+/// Finds everything that is wrong with the options and the list of files.
+pub fn check_options(files: &Files, program: &Program, sources: &mut Sources) -> OptionErrors {
+  let mut errors = OptionErrors {
+    list: Vec<Diagnostic>::new(),
+    blocked: Vec<Vec<u8>>::new()
+  };
+  errors.check_removed(program);
+  errors.check_output(program);
+  errors.check_code(program);
+  errors.check_jsx(program);
+  errors.check_modules(program);
+  errors.check_paths(program);
+  errors.check_composite(program);
+  errors.check_folders(program);
+  errors.check_written(program);
+  match &program.project {
+    Option::Some(project) => {
+      let build_info = build_info_path(&program.settings);
+      errors.check_references(files, &build_info, project, program.roots.len() > 0, &mut Vec<Vec<u8>>::new(), sources);
+    },
+    Option::None => {}
+  }
+  for i in 0..program.problems.len() {
+    errors.list.push(message_for(program, program.problems.get_ref(i)));
+  }
+  return errors;
+}

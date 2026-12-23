@@ -1,0 +1,119 @@
+// The file with a source map, and how the output names it.
+import core::convert;
+import std::vec;
+import tsvx::output::source_map;
+import tsvx::text::bytes;
+import tsvx::text::characters;
+import tsvx::text::number;
+
+/// What a source map says beside the places.
+pub struct MapHeader {
+  // The name of the file with the output.
+  pub file: Vec<u8>,
+  // What is before the path of the source, or empty.
+  pub source_root: Vec<u8>,
+  pub source: Vec<u8>,
+  // Whether the text of the source is in the map.
+  pub has_text: bool,
+}
+
+/// The code of a letter that has a short form after a `\` in JSON, or 0.
+fn short_escape(code: i32) -> i32 {
+  if code == DOUBLE_QUOTE || code == BACKSLASH {
+    return code;
+  }
+  if code == BACKSPACE {
+    return LOWER_B;
+  }
+  if code == FORM_FEED {
+    return LOWER_F;
+  }
+  if code == LINE_FEED {
+    return LOWER_N;
+  }
+  if code == CARRIAGE_RETURN {
+    return LOWER_R;
+  }
+  return if code == TAB { LOWER_T } else { 0 };
+}
+
+/// Writes a text in quotes, as JSON has it.
+pub fn push_json_text(out: &mut Vec<u8>, text: &Vec<u8>) -> void {
+  out.push(DOUBLE_QUOTE as u8);
+  for i in 0..text.len() {
+    let code = i32::from(text[i]);
+    let short = short_escape(code);
+    if short != 0 {
+      out.push(BACKSLASH as u8);
+      out.push(short as u8);
+    } else if code < SPACE {
+      push_all(out, &bytes_of("\\u"));
+      push_hex(out, code, 4);
+    } else {
+      out.push(text[i]);
+    }
+  }
+  out.push(DOUBLE_QUOTE as u8);
+}
+
+/// The text of a source map with these places.
+pub fn map_text(header: &MapHeader, mappings: &Vec<u8>, source_text: &Vec<u8>) -> Vec<u8> {
+  let mut out = bytes_of("{\"version\":3,\"file\":");
+  push_json_text(&mut out, &header.file);
+  if !header.source_root.is_empty() {
+    push_all(&mut out, &bytes_of(",\"sourceRoot\":"));
+    push_json_text(&mut out, &header.source_root);
+  }
+  push_all(&mut out, &bytes_of(",\"sources\":["));
+  push_json_text(&mut out, &header.source);
+  push_all(&mut out, &bytes_of("],\"names\":[],\"mappings\":\""));
+  push_all(&mut out, mappings);
+  push_all(&mut out, &bytes_of("\""));
+  if header.has_text {
+    push_all(&mut out, &bytes_of(",\"sourcesContent\":["));
+    push_json_text(&mut out, source_text);
+    push_all(&mut out, &bytes_of("]"));
+  }
+  push_all(&mut out, &bytes_of("}"));
+  return out;
+}
+
+/// Writes bytes in base 64, with `=` at the end when a part is missing.
+pub fn push_base64(out: &mut Vec<u8>, bytes: &Vec<u8>) -> void {
+  let mut at = 0;
+  while at < bytes.len() {
+    let first = i32::from(bytes[at]);
+    let second = if at + 1 < bytes.len() { i32::from(bytes[at + 1]) } else { 0 };
+    let third = if at + 2 < bytes.len() { i32::from(bytes[at + 2]) } else { 0 };
+    out.push(base64_letter(first / 4));
+    out.push(base64_letter(first % 4 * 16 + second / 16));
+    out.push(if at + 1 < bytes.len() {
+      base64_letter(second % 16 * 4 + third / 64)
+    } else {
+      EQUALS as u8
+    });
+    out.push(if at + 2 < bytes.len() { base64_letter(third % 64) } else { EQUALS as u8 });
+    at += 3;
+  }
+}
+
+fn stays_in_address(code: i32) -> bool {
+  return is_ascii_letter(code) || code >= DIGIT_0 && code <= DIGIT_9 || find_code(&bytes_of(";/?:@&=+$,#-_.!~*'()"), 0, code) >= 0;
+}
+
+/// The path as an address has it, such as `my%20file.js.map` for `my file.js.map`.
+pub fn path_as_address(path: &Vec<u8>) -> Vec<u8> {
+  let mut out = Vec<u8>::new();
+  for i in 0..path.len() {
+    let code = i32::from(path[i]);
+    if stays_in_address(code) {
+      out.push(path[i]);
+    } else {
+      out.push(PERCENT as u8);
+      let digits = bytes_of("0123456789ABCDEF");
+      out.push(digits[code / 16]);
+      out.push(digits[code % 16]);
+    }
+  }
+  return out;
+}

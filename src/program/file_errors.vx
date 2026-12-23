@@ -1,0 +1,206 @@
+// The errors of one file: which of those that the parts of the compiler find the user gets to see.
+import core::convert;
+import core::option;
+import std::hash_map;
+import std::vec;
+import tsvx::diagnostics::diagnostic;
+import tsvx::diagnostics::messages;
+import tsvx::options::compiler_options;
+import tsvx::options::option_table;
+import tsvx::program::plain_errors;
+import tsvx::program::program;
+import tsvx::syntax::kind;
+import tsvx::syntax::tree;
+import tsvx::text::characters;
+import tsvx::text::lines;
+
+/// Whether the types of a JavaScript file are checked, because of an option or a comment in it.
+fn is_checked_script(program: &Program, file: &ProgramFile) -> bool {
+  return match &file.bound.file.comments.check {
+    Option::Some(comment) => {
+      comment.is_on
+    },
+    Option::None => {
+      program.settings.is_on(OPTION_CHECK_JS)
+    }
+  };
+}
+
+/// Whether nothing says if a JavaScript file is checked. It then gets only the errors about JavaScript.
+fn is_plain_script(program: &Program, file: &ProgramFile) -> bool {
+  return file.bound.file.options.script.is_javascript() && file.bound.file.comments.check.is_none() && !program.settings.has(OPTION_CHECK_JS);
+}
+
+fn push_copies(list: &mut Vec<Diagnostic>, errors: &Vec<Diagnostic>, number: i32) -> void {
+  for i in 0..errors.len() {
+    let mut error = errors.get_ref(i).copy();
+    error.set_file(number);
+    list.push(error);
+  }
+}
+
+/// Finds decorators of parameters, which only the old kind of decorators has.
+fn push_wrong_decorators(list: &mut Vec<Diagnostic>, tree: &Tree, node: Node, number: i32) -> void {
+  let mut is_first = tree.is(node, SyntaxKind::Parameter);
+  for child in tree.children(node) {
+    if is_first && tree.is(child, SyntaxKind::Decorator) {
+      is_first = false;
+      let start = tree.start(child);
+      let mut error = Diagnostic::new(Message::Decorators_are_not_valid_here, start, tree.end(child) - start);
+      error.file = number;
+      list.push(error);
+    }
+    push_wrong_decorators(list, tree, child, number);
+  }
+}
+
+/// Adds the errors in the syntax of a file.
+pub fn push_syntax_errors(list: &mut Vec<Diagnostic>, program: &Program, number: i32) -> void {
+  let file = program.files.get_ref(number);
+  let source = &file.bound.file;
+  for i in 0..source.errors.len() {
+    let mut error = source.errors.get(i).copy();
+    error.set_file(number);
+    list.push(error);
+  }
+  push_copies(list, &source.javascript_errors, number);
+  let is_script = source.options.script.is_javascript();
+  if is_script && !is_checked_script(program, file) && !program.options.experimental_decorators {
+    push_wrong_decorators(list, &source.tree, source.root, number);
+  }
+}
+
+/// Whether the names and types of a file are not checked.
+pub fn skips_checks(program: &Program, number: i32) -> bool {
+  let file = program.files.get_ref(number);
+  let script = file.bound.file.options.script;
+  let settings = &program.settings;
+  if settings.is_on(OPTION_NO_CHECK) || settings.is_on(OPTION_SKIP_LIB_CHECK) && file.format.is_declaration {
+    return true;
+  }
+  if settings.is_on(OPTION_SKIP_DEFAULT_LIB_CHECK) && file.is_library {
+    return true;
+  }
+  match &file.bound.file.comments.check {
+    Option::Some(comment) => {
+      if !comment.is_on {
+        return true;
+      }
+    },
+    Option::None => {}
+  }
+  if script.is_json() {
+    return true;
+  }
+  return script.is_javascript() && !is_plain_script(program, file) && !is_checked_script(program, file);
+}
+
+/// Whether nothing or only a comment is on the line that starts at a byte.
+fn is_passed_line(text: &Vec<u8>, start: i32) -> bool {
+  let mut at = start;
+  while code_at(text, at) == SPACE || code_at(text, at) == TAB {
+    at += 1;
+  }
+  let code = code_at(text, at);
+  return at >= text.len() || code == CARRIAGE_RETURN || code == LINE_FEED || code == SLASH && code_at(text, at + 1) == SLASH;
+}
+
+/// The number of the last comment on a line that turns errors off, or -1.
+fn directive_on(by_line: &HashMap<i32, i32>, line: i32) -> i32 {
+  return match by_line.get(&line) {
+    Option::Some(found) => {
+      *found
+    },
+    Option::None => {
+      -1
+    }
+  };
+}
+
+/// Leaves out the errors for which there is a `@ts-ignore` or `@ts-expect-error`, and adds one for each
+/// `@ts-expect-error` that has nothing to leave out, if `asks_for_errors`.
+fn follow_directives(
+  file: &ProgramFile,
+  number: i32,
+  errors: Vec<Diagnostic>,
+  asks_for_errors: bool
+) -> Vec<Diagnostic> {
+  let directives = &file.bound.file.directives;
+  if directives.is_empty() {
+    return errors;
+  }
+  let lines = Lines::new(&file.text);
+  let mut by_line = HashMap<i32, i32>::new();
+  let mut is_used = Vec<bool>::new();
+  for i in 0..directives.len() {
+    by_line.insert(lines.line_of(directives[i].start), i);
+    is_used.push(false);
+  }
+  let mut kept = Vec<Diagnostic>::new();
+  for i in 0..errors.len() {
+    let error = errors.get_ref(i);
+    let mut directive = -1;
+    let mut line = lines.line_of(error.start) - 1;
+    while line >= 0 && error.file == number {
+      directive = directive_on(&by_line, line);
+      if directive >= 0 || !is_passed_line(&file.text, lines.start(line)) {
+        break;
+      }
+      line -= 1;
+    }
+    if directive >= 0 {
+      is_used[directive] = true;
+    } else {
+      kept.push(error.copy());
+    }
+  }
+  for i in 0..directives.len() {
+    let directive = directives[i];
+    let is_last = directive_on(&by_line, lines.line_of(directive.start)) == i;
+    if asks_for_errors && directive.expects_error && is_last && !is_used[i] {
+      let mut error = Diagnostic::new(Message::Unused_ts_expect_error_directive, directive.start, directive.end - directive.start);
+      error.file = number;
+      kept.push(error);
+    }
+  }
+  return kept;
+}
+
+/// The errors in the names and types of a file. `found` are those of the type checker.
+pub fn checked_errors(program: &Program, number: i32, found: &Vec<Diagnostic>) -> Vec<Diagnostic> {
+  let mut list = Vec<Diagnostic>::new();
+  if skips_checks(program, number) {
+    return list;
+  }
+  let file = program.files.get_ref(number);
+  push_copies(&mut list, &file.bound.errors, number);
+  push_copies(&mut list, found, number);
+  if is_plain_script(program, file) {
+    let codes = plain_javascript_errors();
+    let mut kept = Vec<Diagnostic>::new();
+    for i in 0..list.len() {
+      if codes.contains_key(&list.get_ref(i).message.code()) {
+        kept.push(list.get_ref(i).copy());
+      }
+    }
+    return kept;
+  }
+  if file.bound.file.options.script.is_javascript() {
+    push_copies(&mut list, &file.bound.file.jsdoc_errors, number);
+  }
+  return follow_directives(file, number, list, true);
+}
+
+/// Those of the errors about the list of files that are in one file, and that the user gets to see.
+pub fn list_errors(program: &Program, number: i32, all: &Vec<Diagnostic>) -> Vec<Diagnostic> {
+  let mut list = Vec<Diagnostic>::new();
+  if skips_checks(program, number) {
+    return list;
+  }
+  for i in 0..all.len() {
+    if all.get_ref(i).file == number {
+      list.push(all.get_ref(i).copy());
+    }
+  }
+  return follow_directives(program.files.get_ref(number), number, list, false);
+}

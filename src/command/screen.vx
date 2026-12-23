@@ -1,0 +1,131 @@
+// Shows messages to the user, with or without colors.
+import core::result;
+import std::env;
+import std::io;
+import std::string;
+import std::vec;
+import tsvx::diagnostics::diagnostic;
+import tsvx::diagnostics::messages;
+import tsvx::diagnostics::print;
+import tsvx::diagnostics::sources;
+import tsvx::options::option_table;
+import tsvx::options::settings;
+import tsvx::text::bytes;
+import tsvx::text::characters;
+
+extern "C" {
+  // The library of Vx does not have this.
+  fn isatty(number: i32) -> i32;
+}
+
+/// Where the messages go, and what they look like.
+pub struct Screen {
+  output: Stdout,
+  // The folder from which the paths are seen.
+  pub get folder: Vec<u8>,
+  // Whether there are colors unless an option says something else.
+  has_colors: bool,
+  is_pretty: bool,
+  is_quiet: bool,
+}
+
+fn variable(env: &Environment, name: *const i8) -> Option<Vec<u8>> {
+  let text = String::from_utf8(&bytes_of(name)).expect("the names are ASCII");
+  return match env.var(&text) {
+    Result::Ok(value) => {
+      Option<Vec<u8>>::Some(value.to_bytes())
+    },
+    Result::Err(_) => {
+      Option<Vec<u8>>::None
+    }
+  };
+}
+
+/// Whether the place where the output goes shows colors.
+fn shows_colors(env: &Environment) -> bool {
+  match variable(env, "FORCE_COLOR") {
+    Option::Some(value) => {
+      let is_number = is_text(&value, "1") || is_text(&value, "2") || is_text(&value, "3");
+      return value.is_empty() || is_number || is_text(&value, "true");
+    },
+    Option::None => {}
+  }
+  let has_no_color = variable(env, "NO_COLOR").unwrap_or(Vec<u8>::new()).len() > 0;
+  let is_simple = is_text(&variable(env, "TERM").unwrap_or(Vec<u8>::new()), "dumb");
+  // The number 1 is always the standard output.
+  let is_terminal = unsafe { isatty(1) } != 0;
+  return is_terminal && !has_no_color && !is_simple;
+}
+
+impl Screen {
+  pub fn new(output: Stdout, env: &Environment, folder: Vec<u8>) -> Screen {
+    let has_colors = shows_colors(env);
+    return Screen {
+      output: output,
+      folder: folder,
+      has_colors: has_colors,
+      is_pretty: has_colors,
+      is_quiet: false
+    };
+  }
+
+  /// Follows the options `pretty` and `quiet`.
+  pub fn follow(self: &mut Screen, settings: &Settings) -> void {
+    self.is_pretty = if settings.has(OPTION_PRETTY) {
+      settings.is_on(OPTION_PRETTY)
+    } else {
+      self.has_colors
+    };
+    self.is_quiet = settings.is_on(OPTION_QUIET);
+  }
+
+  /// Writes text as it is.
+  pub fn write(self: &mut Screen, text: &Vec<u8>) -> void {
+    if text.is_empty() {
+      return;
+    }
+    // Nobody can see a message about it when the output is gone, so go on.
+    let _ = self.output.write_all(text);
+  }
+
+  /// Shows messages about files and options.
+  pub fn show(self: &mut Screen, errors: &Vec<Diagnostic>, sources: &Sources) -> void {
+    if self.is_quiet {
+      return;
+    }
+    let mut out = Vec<u8>::new();
+    for i in 0..errors.len() {
+      if self.is_pretty {
+        push_pretty(&mut out, errors.get_ref(i), sources, &self.folder);
+      } else {
+        push_plain(&mut out, errors.get_ref(i), sources, &self.folder);
+      }
+    }
+    self.write(&out);
+  }
+
+  /// Shows one message about no file.
+  pub fn show_general(self: &mut Screen, message: Message, arguments: Vec<Vec<u8>>) -> void {
+    let mut list = Vec<Diagnostic>::new();
+    list.push(Diagnostic::general(message, arguments));
+    self.show(&list, &Sources::new());
+  }
+
+  /// Shows how many errors there are, when there are colors.
+  pub fn show_summary(self: &mut Screen, errors: &Vec<Diagnostic>, sources: &Sources) -> void {
+    if !self.is_pretty {
+      return;
+    }
+    let mut out = Vec<u8>::new();
+    push_summary(&mut out, errors, sources, &self.folder);
+    self.write(&out);
+  }
+
+  /// Shows a message as a line of its own, without its kind and number.
+  pub fn show_line(self: &mut Screen, indent: *const i8, message: &Diagnostic) -> void {
+    let mut out = bytes_of(indent);
+    push_words(&mut out, message);
+    out.push(LINE_FEED as u8);
+    self.write(&out);
+  }
+}

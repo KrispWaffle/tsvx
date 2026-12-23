@@ -1,0 +1,213 @@
+// Changes a source file into JavaScript, one step after the other.
+import std::vec;
+import tsvx::options::compiler_options;
+import tsvx::output::answers;
+import tsvx::output::async_functions;
+import tsvx::output::class_fields;
+import tsvx::output::commonjs;
+import tsvx::output::const_enums;
+import tsvx::output::draft;
+import tsvx::output::erase_types;
+import tsvx::output::es_module;
+import tsvx::output::file_format;
+import tsvx::output::for_await;
+import tsvx::output::jsx_code;
+import tsvx::output::new_decorators;
+import tsvx::output::object_rests;
+import tsvx::output::old_decorators;
+import tsvx::output::old_operators;
+import tsvx::output::optional_chain_code;
+import tsvx::output::rewrite;
+import tsvx::output::runtime_syntax;
+import tsvx::output::tagged_templates;
+import tsvx::output::type_metadata;
+import tsvx::output::unused_imports;
+import tsvx::output::use_strict;
+import tsvx::output::using_code;
+import tsvx::syntax::source_file;
+import tsvx::syntax::tree;
+import tsvx::text::characters;
+import tsvx::text::lines;
+
+/// The changes to make, which run in the order of the fields.
+pub struct Steps {
+  pub options: CompilerOptions,
+  pub adds_metadata: bool,
+  pub erases_types: bool,
+  pub removes_imports: bool,
+  pub replaces_enums: bool,
+  pub replaces_old_decorators: bool,
+  pub replaces_jsx: bool,
+  pub replaces_using: bool,
+  pub replaces_decorators: bool,
+  pub replaces_class_fields: bool,
+  pub replaces_logical_assignment: bool,
+  pub replaces_nullish: bool,
+  pub replaces_optional_chain: bool,
+  pub replaces_optional_catch: bool,
+  pub replaces_rest_spread: bool,
+  pub replaces_for_await: bool,
+  pub replaces_tagged_template: bool,
+  pub replaces_async: bool,
+  pub replaces_power: bool,
+  pub makes_strict: bool,
+  pub changes_module: bool,
+  pub replaces_const_enums: bool,
+}
+
+impl Steps {
+  /// What the options ask for. `is_script` is for JavaScript files, and `has_jsx` for files that can have JSX.
+  pub fn of(options: CompilerOptions, is_javascript: bool, has_jsx: bool) -> Steps {
+    let target = options.target;
+    return Steps {
+      options: options,
+      adds_metadata: options.emit_decorator_metadata,
+      erases_types: true,
+      removes_imports: !options.verbatim_module_syntax && !is_javascript,
+      replaces_enums: true,
+      replaces_old_decorators: options.experimental_decorators,
+      replaces_jsx: options.replaces_jsx() && has_jsx,
+      replaces_using: target != TARGET_NEXT,
+      replaces_decorators: true,
+      replaces_class_fields: true,
+      replaces_logical_assignment: target < TARGET_ES2021,
+      replaces_nullish: target < TARGET_ES2020,
+      replaces_optional_chain: target < TARGET_ES2020,
+      replaces_optional_catch: target < TARGET_ES2019,
+      replaces_rest_spread: target < TARGET_ES2018,
+      replaces_for_await: target < TARGET_ES2018,
+      replaces_tagged_template: target < TARGET_ES2018,
+      replaces_async: target < TARGET_ES2017,
+      replaces_power: target < TARGET_ES2016,
+      makes_strict: true,
+      changes_module: true,
+      replaces_const_enums: !options.isolated_modules && !options.verbatim_module_syntax
+    };
+  }
+}
+
+/// Changes a file with the steps. Gives the new tree and its first node.
+pub fn transform(
+  text: &Vec<u8>,
+  path: &Vec<u8>,
+  file: &SourceFile,
+  first_answers: Answers,
+  format: FileFormat,
+  steps: &Steps
+) -> (Rewrite, Node) {
+  let mut answers = first_answers;
+  let mut state = (Rewrite::new(Draft::of_file(file)), file.root);
+  if steps.adds_metadata {
+    let (work, root) = state;
+    let (new_work, same_answers, new_root) = add_type_metadata(work, steps.options, answers, root);
+    answers = same_answers;
+    state = (new_work, new_root);
+  }
+  if steps.erases_types {
+    let (work, root) = state;
+    state = erase_types(work, steps.options, root);
+  }
+  if steps.removes_imports {
+    let (work, root) = state;
+    let (new_work, same_answers, new_root) = remove_unused_imports(work, answers, root);
+    answers = same_answers;
+    state = (new_work, new_root);
+  }
+  if steps.replaces_enums {
+    let (work, root) = state;
+    let (new_work, same_answers, new_root) = replace_runtime_syntax(work, steps.options, answers, root);
+    answers = same_answers;
+    state = (new_work, new_root);
+  }
+  if steps.replaces_old_decorators {
+    let (work, root) = state;
+    let (new_work, same_answers, new_root) = replace_old_decorators(work, steps.options, answers, root);
+    answers = same_answers;
+    state = (new_work, new_root);
+  }
+  if steps.replaces_jsx {
+    let (work, root) = state;
+    let mut source = JsxSource {
+      text: Vec<u8>::new(),
+      path: Vec<u8>::new(),
+      lines: Lines::new(text)
+    };
+    push_range(&mut source.text, text, 0, text.len());
+    push_range(&mut source.path, path, 0, path.len());
+    let (new_work, same_answers, new_root) = replace_jsx(work, steps.options, answers, format, source, root);
+    answers = same_answers;
+    state = (new_work, new_root);
+  }
+  if steps.replaces_using {
+    let (work, root) = state;
+    state = replace_using(work, root);
+  }
+  if steps.replaces_decorators && !format.is_declaration {
+    let (work, root) = state;
+    state = replace_new_decorators(work, steps.options, root);
+  }
+  if steps.replaces_class_fields && !format.is_declaration {
+    let (work, root) = state;
+    let (new_work, same_answers, new_root) = replace_class_fields(work, steps.options, answers, root);
+    answers = same_answers;
+    state = (new_work, new_root);
+  }
+  if steps.replaces_logical_assignment {
+    let (work, root) = state;
+    state = replace_operator(work, OldOperator::LogicalAssignment, root);
+  }
+  if steps.replaces_nullish {
+    let (work, root) = state;
+    state = replace_operator(work, OldOperator::Nullish, root);
+  }
+  if steps.replaces_optional_chain {
+    let (work, root) = state;
+    state = replace_optional_chains(work, root);
+  }
+  if steps.replaces_optional_catch {
+    let (work, root) = state;
+    state = replace_operator(work, OldOperator::BareCatch, root);
+  }
+  if steps.replaces_rest_spread {
+    let (work, root) = state;
+    state = replace_object_rests(work, root);
+  }
+  if steps.replaces_for_await {
+    let (work, root) = state;
+    state = replace_for_await(work, root);
+  }
+  if steps.replaces_tagged_template {
+    let (work, root) = state;
+    state = replace_tagged_templates(work, text, format, root);
+  }
+  if steps.replaces_async {
+    let (work, root) = state;
+    state = replace_async(work, root);
+  }
+  if steps.replaces_power {
+    let (work, root) = state;
+    state = replace_operator(work, OldOperator::Power, root);
+  }
+  if steps.makes_strict {
+    let (work, root) = state;
+    let mut strict_work = work;
+    let strict_root = add_use_strict(&mut strict_work.draft, steps.options, format, root);
+    state = (strict_work, strict_root);
+  }
+  if steps.changes_module {
+    let (work, root) = state;
+    if steps.options.module_kind() == MODULE_PRESERVE || format.is_es_module() {
+      state = finish_es_module(work, steps.options, format, root);
+    } else {
+      let (new_work, same_answers, new_root) = use_commonjs(work, steps.options, answers, format, root);
+      answers = same_answers;
+      state = (new_work, new_root);
+    }
+  }
+  if steps.replaces_const_enums {
+    let (work, root) = state;
+    let (new_work, _answers, new_root) = replace_const_enums(work, answers, text, root);
+    state = (new_work, new_root);
+  }
+  return state;
+}

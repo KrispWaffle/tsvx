@@ -16,6 +16,7 @@ import tsvx::modules::found;
 import tsvx::modules::package_file;
 import tsvx::modules::resolver;
 import tsvx::options::compiler_options;
+import tsvx::options::config_file;
 import tsvx::options::library_names;
 import tsvx::options::option_table;
 import tsvx::options::settings;
@@ -196,9 +197,12 @@ impl Loader {
     return Option<NamedFile>::Some(no_file(Message::File_0_has_an_unsupported_extension_The_only_supported_extensions_are_1, arguments));
   }
 
-  /// Finds the file at `path`, which the user or a source file writes as `written`. The extension can
+  /// Finds the file at `path`, which the user or a source file writes as `text`. The extension can
   /// be missing.
-  fn find_named_file(self: &Loader, files: &Files, path: &Vec<u8>, written: &Vec<u8>) -> NamedFile {
+  fn find_named_file(self: &Loader, files: &Files, path: &Vec<u8>, text: &Vec<u8>) -> NamedFile {
+    // Messages show the path with `/`, even when the user writes `\`.
+    let shown = joined(&Vec<u8>::new(), text);
+    let written = &shown;
     if is_network_path(path) {
       return no_file(Message::Network_path_0_is_not_supported, one(written));
     }
@@ -644,7 +648,25 @@ impl Loader {
       if library.len() > 0 {
         self.add_library(files, number, &library, why);
       } else {
-        self.add_problem(number, Message::Cannot_find_lib_definition_for_0, one(&lower_case(&reference.name)), why, true);
+        let name = lower_case(&reference.name);
+        let start = if starts_with(&name, 0, &String::from_literal("lib.")) { 4 } else { 0 };
+        let end = if has_ending(&name, String::from_literal(".d.ts")) {
+          name.len() - 5
+        } else {
+          name.len()
+        };
+        let guess = if start < end {
+          guess_library(&self.library_names, &part_of(&name, start, end))
+        } else {
+          Vec<u8>::new()
+        };
+        let mut arguments = one(&name);
+        if guess.is_empty() {
+          self.add_problem(number, Message::Cannot_find_lib_definition_for_0, arguments, why, true);
+        } else {
+          arguments.push(guess);
+          self.add_problem(number, Message::Cannot_find_lib_definition_for_0_Did_you_mean_1, arguments, why, true);
+        }
       }
     }
   }
@@ -936,6 +958,8 @@ pub struct Wish {
   // The source files, and how the user writes them.
   pub files: Vec<Vec<u8>>,
   pub written: Vec<Vec<u8>>,
+  // `tsconfig.json`, when there is one.
+  pub project: Option<Project>,
 }
 
 /// Finds all files of a program. The library that comes with the compiler is in `library_folder`.
@@ -943,7 +967,7 @@ pub fn load_program(files: &Files, wish: Wish, library_folder: Vec<u8>) -> Progr
   let settings = wish.settings;
   let options = CompilerOptions::of(&settings);
   let resolver = Resolver::new(&settings, &wish.folder);
-  let jsx_names = jsx_names_of(&settings);
+  let jsx_names = JsxNames::of(&settings);
   let max_depth = settings.number(OPTION_MAX_NODE_MODULE_JS_DEPTH);
   let mut loader = Loader {
     settings: settings,
@@ -968,16 +992,7 @@ pub fn load_program(files: &Files, wish: Wish, library_folder: Vec<u8>) -> Progr
     loader.add_automatic_types(files);
   }
   loader.run(files);
-  return collect_program(loader);
-}
-
-fn jsx_names_of(settings: &Settings) -> JsxNames {
-  return JsxNames {
-    factory: settings.text(OPTION_JSX_FACTORY),
-    fragment_factory: settings.text(OPTION_JSX_FRAGMENT_FACTORY),
-    namespace: settings.text(OPTION_REACT_NAMESPACE),
-    import_source: settings.text(OPTION_JSX_IMPORT_SOURCE)
-  };
+  return collect_program(loader, wish.files, wish.project);
 }
 
 /// What the program still lacks to use a file that an import leads to, or none.
