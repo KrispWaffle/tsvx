@@ -1,0 +1,748 @@
+// Finds the module that a string such as `"./a"` in an import means, and reports when there is none.
+import core::option;
+import std::string;
+import std::vec;
+import tsvx::binding::bound_file;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::import_attributes;
+import tsvx::checking::merge_symbols;
+import tsvx::checking::module_formats;
+import tsvx::checking::resolve_alias;
+import tsvx::checking::stubs;
+import tsvx::diagnostics::diagnostic;
+import tsvx::diagnostics::messages;
+import tsvx::files::kinds;
+import tsvx::files::path;
+import tsvx::modules::found;
+import tsvx::modules::resolver;
+import tsvx::options::compiler_options;
+import tsvx::options::option_table;
+import tsvx::program::loader;
+import tsvx::program::module_uses;
+import tsvx::program::output_paths;
+import tsvx::syntax::kind;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::text::bytes;
+import tsvx::text::characters;
+import tsvx::types::numbers;
+
+/// What an import asks for.
+struct Request {
+  // The node that needs the module.
+  place: Node,
+  // The string that names it.
+  specifier: Node,
+  text: Vec<u8>,
+  file: i32,
+  mode: ImportMode,
+  // The error for a module that is not there. None when the caller does not need to know.
+  not_found: Option<Message>,
+  // Whether anything is reported at all.
+  has_errors: bool,
+  // Whether it is the name of a `declare module` that adds to another module.
+  is_addition: bool,
+  attributes: Type,
+}
+
+/// The module that the string `specifier` names, or none. `attributes` is the type of what comes after
+/// `with`, or none.
+pub fn module_named(
+  c: &mut Checker,
+  place: Node,
+  specifier: Node,
+  ignores_errors: bool,
+  attributes: Type
+) -> Symbol {
+  if ignores_errors || c.program.settings.is_on(OPTION_NO_CHECK) {
+    return find_module(c, place, specifier, Option<Message>::None, false, false, attributes);
+  }
+  let message = if is_node_module(&c.names.bytes(c.tree.text(specifier))) {
+    if has_all_types(c) {
+      Message::Cannot_find_name_0_Do_you_need_to_install_type_definitions_for_node_Try_npm_i_save_dev_types_Slashnode
+    } else {
+      Message::Cannot_find_name_0_Do_you_need_to_install_type_definitions_for_node_Try_npm_i_save_dev_types_Slashnode_and_then_add_node_to_the_types_field_in_your_tsconfig
+    }
+  } else {
+    Message::Cannot_find_module_0_or_its_corresponding_type_declarations
+  };
+  return find_module(c, place, specifier, Option<Message>::Some(message), true, false, attributes);
+}
+
+/// The module that `declare module "name"` adds to, or none.
+pub fn module_to_add_to(c: &mut Checker, name: Node, not_found: Option<Message>) -> Symbol {
+  return find_module(c, name, name, not_found, true, true, Type::none());
+}
+
+/// Whether the option `types` has `*`, which means all types that are installed.
+pub fn has_all_types(c: &Checker) -> bool {
+  return has_text(c.program.settings.texts(OPTION_TYPES), &bytes_of("*"));
+}
+
+const NODE_MODULES_COUNT : i32 = 4;
+
+fn node_module_line(index: i32) -> *const i8 {
+  return match index {
+    0 => {
+      "assert assert/strict async_hooks buffer child_process cluster console constants crypto dgram diagnostics_channel dns dns/promises domain events"
+    },
+    1 => {
+      "fs fs/promises http http2 https inspector inspector/promises module net os path path/posix path/win32 perf_hooks process punycode querystring"
+    },
+    2 => {
+      "readline readline/promises repl stream stream/consumers stream/promises stream/web string_decoder sys timers timers/promises tls trace_events tty"
+    },
+    _ => {
+      "url util util/types v8 vm wasi worker_threads zlib"
+    }
+  };
+}
+
+/// Whether Node.js has a module with this name.
+fn is_node_module(name: &Vec<u8>) -> bool {
+  let prefix = bytes_of("node:");
+  let has_prefix = find_text(name, &prefix, 0) == 0;
+  let own = if has_prefix { part_of(name, prefix.len(), name.len()) } else { copy_bytes(name) };
+  if own.len() == 0 {
+    return false;
+  }
+  for i in 0..NODE_MODULES_COUNT {
+    if is_one_of(&own, node_module_line(i)) {
+      return true;
+    }
+  }
+  return has_prefix && is_one_of(&own, "quic sea sqlite test test/reporters");
+}
+
+/// `declare module "name"` that all files see, or none.
+fn declared_module(c: &mut Checker, name: &Vec<u8>) -> Symbol {
+  if is_relative_name(name) {
+    return Symbol::none();
+  }
+  let mut quoted = bytes_of("\"");
+  push_all(&mut quoted, name);
+  quoted.push(DOUBLE_QUOTE as u8);
+  let key = c.names.intern_all(&quoted);
+  let symbol = symbol_in(c, c.globals, key, SYMBOL_VALUE_MODULE);
+  return merged_symbol(c, symbol);
+}
+
+/// The string that says how the import at `place` works, or none.
+fn string_with_mode(tree: &Tree, place: Node) -> Node {
+  let kind = tree.kind(place);
+  let parent = tree.parent(place);
+  if is_string_literal(kind) || tree.is(parent, SyntaxKind::ModuleDeclaration) && tree.name(parent) == place {
+    return place;
+  }
+  if kind == SyntaxKind::ModuleDeclaration {
+    return tree.name(place);
+  }
+  if kind == SyntaxKind::ImportType && tree.is(tree.argument(place), SyntaxKind::LiteralType) {
+    return tree.literal(tree.argument(place));
+  }
+  if kind == SyntaxKind::VariableDeclaration && tree.has_flag(place, NODE_JAVASCRIPT_FILE) {
+    let mut call = tree.initializer(place);
+    while is_access(tree.kind(call)) {
+      call = tree.expression(call);
+    }
+    if tree.is(call, SyntaxKind::CallExpression) {
+      return tree.item(tree.arguments(call), 0);
+    }
+  }
+  let mut at = place;
+  while at.exists() {
+    if tree.is(at, SyntaxKind::CallExpression) && is_import_call(tree, at) {
+      return tree.item(tree.arguments(at), 0);
+    }
+    at = tree.parent(at);
+  }
+  at = place;
+  while at.exists() {
+    let own = tree.kind(at);
+    if own == SyntaxKind::ImportDeclaration || own == SyntaxKind::JSImportDeclaration || own == SyntaxKind::ExportDeclaration {
+      return tree.module_specifier(at);
+    }
+    if own == SyntaxKind::ImportEqualsDeclaration {
+      let reference = tree.module_reference(at);
+      return if tree.is(reference, SyntaxKind::ExternalModuleReference) {
+        tree.expression(reference)
+      } else {
+        Node::none()
+      };
+    }
+    at = tree.parent(at);
+  }
+  return Node::none();
+}
+
+fn find_module(
+  c: &mut Checker,
+  place: Node,
+  specifier: Node,
+  not_found: Option<Message>,
+  has_errors: bool,
+  is_addition: bool,
+  attributes: Type
+) -> Symbol {
+  if !is_string_literal(c.tree.kind(specifier)) || is_source_import(&c.tree, specifier) {
+    return Symbol::none();
+  }
+  let file = file_of(c, place);
+  let mode_string = string_with_mode(&c.tree, place);
+  let mode = if is_string_literal(c.tree.kind(mode_string)) {
+    search_mode(c, mode_string)
+  } else {
+    mode_of_statements(c.program.files.get_ref(file).format)
+  };
+  let request = Request {
+    place: place,
+    specifier: specifier,
+    text: c.names.bytes(c.tree.text(specifier)),
+    file: file,
+    mode: mode,
+    not_found: not_found,
+    has_errors: has_errors,
+    is_addition: is_addition,
+    attributes: if attributes.exists() { attributes } else { c.empty_object_type }
+  };
+  return answer(c, &request);
+}
+
+/// What the program found for the import, or nothing.
+fn found_file(c: &Checker, request: &Request) -> Found {
+  let modules = &c.program.files.get_ref(request.file).modules;
+  for i in 0..modules.len() {
+    let resolved = modules.get_ref(i);
+    if resolved.name == request.text && resolved.mode.is_same(request.mode) {
+      return resolved.answer.found.copy();
+    }
+  }
+  return Found::never();
+}
+
+fn report(c: &mut Checker, request: &Request, message: Message, other: &Vec<u8>) -> void {
+  error2(c, request.specifier, message, copy_bytes(&request.text), copy_bytes(other));
+}
+
+fn answer(c: &mut Checker, request: &Request) -> Symbol {
+  let types_prefix = bytes_of("@types/");
+  if request.has_errors && find_text(&request.text, &types_prefix, 0) == 0 {
+    let name = part_of(&request.text, types_prefix.len(), request.text.len());
+    error2(c, request.specifier, Message::Cannot_import_type_declaration_files_Consider_importing_0_instead_of_1, name, copy_bytes(&request.text));
+  }
+  let declared = declared_module(c, &request.text);
+  if declared.exists() {
+    return with_pattern(c, declared, request);
+  }
+  let found = found_file(c, request);
+  let mut problem = Option<Message>::None;
+  if request.has_errors && found.has_file() {
+    let is_declaration = c.files.get_ref(request.file).is_declaration;
+    problem = import_problem(&c.program.settings, c.options, &found, is_declaration);
+  }
+  let needs_jsx = is_jsx_problem(&problem);
+  let number = if found.has_file() && (problem.is_none() || needs_jsx) {
+    c.program.number_of(&found.path)
+  } else {
+    NO_FILE
+  };
+  if number != NO_FILE {
+    if needs_jsx {
+      report(c, request, Message::Module_0_was_resolved_to_1_but_jsx_is_not_set, &found.path);
+    }
+    if request.has_errors {
+      check_extension(c, request, &found, number);
+    }
+    return module_of_file(c, request, &found, number);
+  }
+  let by_pattern = with_pattern(c, Symbol::none(), request);
+  if !by_pattern.exists() && request.has_errors {
+    report_missing(c, request, &found, &problem);
+  }
+  return by_pattern;
+}
+
+fn is_jsx_problem(problem: &Option<Message>) -> bool {
+  return match problem {
+    Option::Some(message) => {
+      message.code() == Message::Module_0_was_resolved_to_1_but_jsx_is_not_set.code()
+    },
+    Option::None => {
+      false
+    }
+  };
+}
+
+/// Whether the import only runs the module, as `import "./a"` does.
+fn is_import_without_names(tree: &Tree, node: Node) -> bool {
+  let around = nearest(tree, node, SyntaxKind::ImportDeclaration);
+  return around.exists() && !tree.import_clause(around).exists();
+}
+
+fn module_of_file(c: &mut Checker, request: &Request, found: &Found, number: i32) -> Symbol {
+  let symbol = c.nodes.symbol(c.files.get_ref(number).root);
+  if symbol.exists() {
+    if request.has_errors && (c.module_kind == MODULE_NODE16 || c.module_kind == MODULE_NODE18) {
+      check_format(c, request, number);
+    }
+    let merged = merged_symbol(c, symbol);
+    return with_pattern(c, merged, request);
+  }
+  if !is_empty_object_type(c, request.attributes) {
+    let by_pattern = with_pattern(c, Symbol::none(), request);
+    if by_pattern.exists() {
+      return by_pattern;
+    }
+  }
+  if request.has_errors && request.not_found.is_some() && !is_import_without_names(&c.tree, request.specifier) {
+    error1(c, request.specifier, Message::File_0_is_not_a_module, copy_bytes(&found.path));
+  }
+  return Symbol::none();
+}
+
+/// Whether the import or export at `node`, or around it, is still there in the output.
+fn is_in_kept_import(tree: &Tree, node: Node) -> bool {
+  let mut at = node;
+  while at.exists() {
+    let kind = tree.kind(at);
+    let is_kept = kind == SyntaxKind::ImportDeclaration && tree.import_clause(at).exists() && tree.token(tree.import_clause(at)) != SyntaxKind::TypeKeyword || (kind == SyntaxKind::ExportDeclaration || kind == SyntaxKind::ImportEqualsDeclaration) && !tree.has_detail(at, TYPE_ONLY) || kind == SyntaxKind::CallExpression && is_import_call(tree, at);
+    if is_kept {
+      return true;
+    }
+    at = tree.parent(at);
+  }
+  return false;
+}
+
+/// The part of a name of a module from the first `.` of its extension on, for the endings of
+/// TypeScript. Empty when it has none of them.
+fn typescript_extension(text: &Vec<u8>) -> Vec<u8> {
+  let mut i = 0;
+  while i < 7 {
+    let ending = bytes_of(match i {
+      0 => {
+        ".d.ts"
+      },
+      1 => {
+        ".d.mts"
+      },
+      2 => {
+        ".d.cts"
+      },
+      3 => {
+        ".tsx"
+      },
+      4 => {
+        ".ts"
+      },
+      5 => {
+        ".mts"
+      },
+      _ => {
+        ".cts"
+      }
+    });
+    if text.len() > ending.len() && part_of(text, text.len() - ending.len(), text.len()) == ending {
+      return ending;
+    }
+    i += 1;
+  }
+  return Vec<u8>::new();
+}
+
+fn is_module_extension(ending: &Vec<u8>) -> bool {
+  return is_one_of(ending, ".mts .d.mts");
+}
+
+/// The name of the module with the extension that it has when it runs.
+fn better_name(c: &Checker, request: &Request, ending: &Vec<u8>) -> Vec<u8> {
+  let mut name = part_of(&request.text, 0, request.text.len() - ending.len());
+  let has_own_format = c.module_kind >= MODULE_ES2015 && c.module_kind <= MODULE_ESNEXT;
+  if !has_own_format && !request.mode.is_es_module() {
+    return name;
+  }
+  let keeps_types = is_declaration_file(&request.text) && allows_ts_extensions(c, request.file);
+  let last = if is_module_extension(ending) {
+    if keeps_types {
+      ".mts"
+    } else {
+      ".mjs"
+    }
+  } else if is_one_of(ending, ".cts .d.cts") {
+    if keeps_types {
+      ".cts"
+    } else {
+      ".cjs"
+    }
+  } else if keeps_types {
+    ".ts"
+  } else {
+    ".js"
+  };
+  push_all(&mut name, &bytes_of(last));
+  return name;
+}
+
+fn allows_ts_extensions(c: &Checker, file: i32) -> bool {
+  let settings = &c.program.settings;
+  let is_allowed = settings.is_on(OPTION_ALLOW_IMPORTING_TS_EXTENSIONS) || c.options.rewrite_relative_import_extensions;
+  return is_allowed || c.files.get_ref(file).is_declaration;
+}
+
+fn is_for_types(tree: &Tree, node: Node) -> bool {
+  let mut at = node;
+  while at.exists() {
+    let kind = tree.kind(at);
+    if kind == SyntaxKind::ImportType {
+      return true;
+    }
+    if kind == SyntaxKind::ExportDeclaration || kind == SyntaxKind::ExportSpecifier || kind == SyntaxKind::ImportEqualsDeclaration || kind == SyntaxKind::ImportSpecifier {
+      if tree.has_detail(at, TYPE_ONLY) {
+        return true;
+      }
+    }
+    if kind == SyntaxKind::ImportClause && tree.token(at) == SyntaxKind::TypeKeyword {
+      return true;
+    }
+    if kind == SyntaxKind::ImportDeclaration {
+      let clause = tree.import_clause(at);
+      return clause.exists() && tree.token(clause) == SyntaxKind::TypeKeyword;
+    }
+    at = tree.parent(at);
+  }
+  return false;
+}
+
+/// Reports an import whose extension only the compiler understands.
+fn check_extension(c: &mut Checker, request: &Request, found: &Found, number: i32) -> void {
+  let ending = typescript_extension(&request.text);
+  let is_declaration = is_declaration_file(&request.text);
+  if found.uses_ts_extension && is_declaration {
+    if is_in_kept_import(&c.tree, request.place) {
+      let name = better_name(c, request, &ending);
+      error1(c, request.specifier, Message::A_declaration_file_cannot_be_imported_without_import_type_Did_you_mean_to_import_an_implementation_file_0_instead, name);
+    }
+    return;
+  }
+  if found.uses_ts_extension && !allows_ts_extensions(c, request.file) {
+    if is_in_kept_import(&c.tree, request.place) {
+      error1(c, request.specifier, Message::An_import_path_can_only_end_with_a_0_extension_when_allowImportingTsExtensions_is_enabled, ending);
+    }
+    return;
+  }
+  let is_plain = !c.options.rewrite_relative_import_extensions || c.tree.has_flag(request.place, NODE_AMBIENT);
+  if is_plain || is_declaration || is_for_types(&c.tree, request.place) {
+    return;
+  }
+  let is_rewritten = is_relative_name(&request.text) && ending.len() > 0;
+  if !found.uses_ts_extension && is_rewritten {
+    let folder = folder_of(&c.program.files.get_ref(request.file).path);
+    let mut target = relative_path(&found.path, &folder);
+    if !is_dotted(&target) {
+      let mut dotted = bytes_of("./");
+      push_all(&mut dotted, &target);
+      target = dotted;
+    }
+    error1(c, request.specifier, Message::This_relative_import_path_is_unsafe_to_rewrite_because_it_looks_like_a_file_name_but_actually_resolves_to_0, target);
+  } else if found.uses_ts_extension && !is_rewritten && is_written_out(&c.program, number) {
+    let at = find_last_code(&request.text, request.text.len(), DOT);
+    let own = part_of(&request.text, at, request.text.len());
+    error1(c, request.specifier, Message::This_import_uses_a_0_extension_to_resolve_to_an_input_TypeScript_file_but_will_not_be_rewritten_during_emit_because_it_is_not_a_relative_path, own);
+  }
+}
+
+/// Reports a CommonJS module that imports an ES module, which Node.js 16 and 18 cannot do.
+fn check_format(c: &mut Checker, request: &Request, number: i32) -> void {
+  let is_equals = nearest(&c.tree, request.place, SyntaxKind::ImportEqualsDeclaration).exists();
+  let mut call = nearest(&c.tree, request.place, SyntaxKind::CallExpression);
+  while call.exists() && !is_import_call(&c.tree, call) {
+    call = nearest(&c.tree, c.tree.parent(call), SyntaxKind::CallExpression);
+  }
+  let waits = is_commonjs_file(c, request.file) && !call.exists() || is_equals;
+  if !waits || !is_es_module_file(c, number) {
+    return;
+  }
+  let mut host = request.place;
+  while host.exists() {
+    let kind = c.tree.kind(host);
+    if kind == SyntaxKind::ImportType || kind == SyntaxKind::ExportDeclaration || kind == SyntaxKind::ImportDeclaration || kind == SyntaxKind::JSImportDeclaration {
+      break;
+    }
+    host = c.tree.parent(host);
+  }
+  if host.exists() && has_resolution_mode(c, host) {
+    return;
+  }
+  let text = copy_bytes(&request.text);
+  if is_equals {
+    error1(c, request.specifier, Message::Module_0_cannot_be_imported_using_this_construct_The_specifier_only_resolves_to_an_ES_module_which_cannot_be_imported_with_require_Use_an_ECMAScript_import_instead, text);
+    return;
+  }
+  let kind = c.tree.kind(host);
+  let clause = c.tree.import_clause(host);
+  let message = if kind == SyntaxKind::ImportDeclaration && clause.exists() && c.tree.token(clause) == SyntaxKind::TypeKeyword {
+    Message::Type_only_import_of_an_ECMAScript_module_from_a_CommonJS_module_must_have_a_resolution_mode_attribute
+  } else if kind == SyntaxKind::ImportType {
+    Message::Type_import_of_an_ECMAScript_module_from_a_CommonJS_module_must_have_a_resolution_mode_attribute
+  } else {
+    Message::The_current_file_is_a_CommonJS_module_whose_imports_will_produce_require_calls_however_the_referenced_file_is_an_ECMAScript_module_and_cannot_be_imported_with_require_Consider_writing_a_dynamic_import_0_call_instead
+  };
+  let mut found = message_at(c, request.specifier, message, texts1(text));
+  let path = &c.program.files.get_ref(request.file).path;
+  let is_plain = has_ending(path, String::from_literal(".ts")) || has_ending(path, String::from_literal(".js")) || has_ending(path, String::from_literal(".tsx")) || has_ending(path, String::from_literal(".jsx"));
+  if is_plain {
+    found.explain(how_to_be_module(c, request.file));
+  }
+  add_error(c, found);
+}
+
+/// Whether the attributes of an import have `resolution-mode` with `import` or `require`.
+pub fn has_resolution_mode(c: &Checker, node: Node) -> bool {
+  let attributes = c.tree.attributes(node);
+  if !attributes.exists() {
+    return false;
+  }
+  let file = c.program.files.get_ref(file_of(c, node));
+  return !written_mode(&file.bound.file, own_node(c, attributes)).is_unset();
+}
+
+/// What to change to make the file an ES module.
+fn how_to_be_module(c: &Checker, number: i32) -> Diagnostic {
+  let file = c.program.files.get_ref(number);
+  let better = if has_ending(&file.path, String::from_literal(".ts")) {
+    ".mts"
+  } else if has_ending(&file.path, String::from_literal(".js")) {
+    ".mjs"
+  } else {
+    ""
+  };
+  let extension = bytes_of(better);
+  let has_package = file.package.folder.len() > 0 && file.package.format.len() == 0;
+  if has_package {
+    let path = file.package_path();
+    return if extension.len() > 0 {
+      Diagnostic::general(Message::To_convert_this_file_to_an_ECMAScript_module_change_its_file_extension_to_0_or_add_the_field_type_Colon_module_to_1, texts2(extension, path))
+    } else {
+      Diagnostic::general(Message::To_convert_this_file_to_an_ECMAScript_module_add_the_field_type_Colon_module_to_0, texts1(path))
+    };
+  }
+  return if extension.len() > 0 {
+    Diagnostic::general(Message::To_convert_this_file_to_an_ECMAScript_module_change_its_file_extension_to_0_or_create_a_local_package_json_file_with_type_Colon_module, texts1(extension))
+  } else {
+    Diagnostic::general(Message::To_convert_this_file_to_an_ECMAScript_module_create_a_local_package_json_file_with_type_Colon_module, Vec<Vec<u8>>::new())
+  };
+}
+
+fn report_missing(
+  c: &mut Checker,
+  request: &Request,
+  found: &Found,
+  problem: &Option<Message>
+) -> void {
+  let has_code = found.has_file() && !is_one_of(&found.extension, ".ts .tsx .d.ts .mts .d.mts .cts .d.cts .json");
+  let is_untyped = match problem {
+    Option::Some(message) => {
+      message.code() == Message::Could_not_find_a_declaration_file_for_module_0_1_implicitly_has_an_any_type.code()
+    },
+    Option::None => {
+      has_code
+    }
+  };
+  if is_untyped {
+    if request.is_addition {
+      report(c, request, Message::Invalid_module_name_in_augmentation_Module_0_resolves_to_an_untyped_module_at_1_which_cannot_be_augmented, &found.path);
+    } else if c.no_implicit_any && request.not_found.is_some() {
+      report_untyped(c, request, found);
+    }
+    return;
+  }
+  let not_found = match &request.not_found {
+    Option::Some(message) => {
+      *message
+    },
+    Option::None => {
+      return;
+    }
+  };
+  match problem {
+    Option::Some(message) => {
+      report(c, request, *message, &found.path);
+      return;
+    },
+    Option::None => {}
+  }
+  let is_json = request.text.len() > 5 && has_ending(&request.text, String::from_literal(".json"));
+  if !c.options.resolve_json && is_json {
+    error1(c, request.specifier, Message::Cannot_find_module_0_Consider_using_resolveJsonModule_to_import_module_with_json_extension, copy_bytes(&request.text));
+    return;
+  }
+  let is_node = c.resolution_kind == RESOLUTION_NODE16 || c.resolution_kind == RESOLUTION_NODE_NEXT;
+  let has_extension = find_code(&base_name(&request.text), 0, DOT) >= 0;
+  if request.mode.is_es_module() && is_node && is_relative_name(&request.text) && !has_extension {
+    if found.lacking_extension.len() > 0 {
+      let mut name = copy_bytes(&request.text);
+      if is_text(&found.lacking_extension, ".tsx") {
+        push_all(&mut name, &bytes_of(if c.options.keeps_jsx() { ".jsx" } else { ".js" }));
+      } else {
+        push_all(&mut name, &found.lacking_extension);
+      }
+      error1(c, request.specifier, Message::Relative_import_paths_need_explicit_file_extensions_in_ECMAScript_imports_when_moduleResolution_is_node16_or_nodenext_Did_you_mean_0, name);
+    } else {
+      error(c, request.specifier, Message::Relative_import_paths_need_explicit_file_extensions_in_ECMAScript_imports_when_moduleResolution_is_node16_or_nodenext_Consider_adding_an_extension_to_the_import_path);
+    }
+    return;
+  }
+  let mut missing = message_at(c, request.specifier, not_found, texts1(copy_bytes(&request.text)));
+  if found.hidden_types.len() > 0 {
+    missing.explain(why_no_types(c, request, found, &request.text));
+  }
+  add_error(c, missing);
+}
+
+/// Reports a package in JavaScript that has no types.
+fn report_untyped(c: &mut Checker, request: &Request, found: &Found) -> void {
+  if is_import_without_names(&c.tree, request.specifier) {
+    return;
+  }
+  let mut untyped = message_at(c, request.specifier, Message::Could_not_find_a_declaration_file_for_module_0_1_implicitly_has_an_any_type, texts2(copy_bytes(&request.text), copy_bytes(&found.path)));
+  if !is_relative_name(&request.text) && found.version.name.len() > 0 {
+    untyped.explain(why_no_types(c, request, found, &found.version.name));
+  }
+  add_error(c, untyped);
+}
+
+/// `@a/b` as `a__b`, as the packages with types are called.
+fn name_for_types(name: &Vec<u8>) -> Vec<u8> {
+  let slash = find_code(name, 0, SLASH);
+  if code_at(name, 0) != AT || slash < 0 {
+    return copy_bytes(name);
+  }
+  let mut out = part_of(name, 1, slash);
+  push_all(&mut out, &bytes_of("__"));
+  push_range(&mut out, name, slash + 1, name.len());
+  return out;
+}
+
+/// Where the user could get types for a package.
+fn why_no_types(c: &Checker, request: &Request, found: &Found, package: &Vec<u8>) -> Diagnostic {
+  let mut types_name = bytes_of("@types/");
+  push_all(&mut types_name, &name_for_types(package));
+  if found.hidden_types.len() > 0 {
+    let is_from_types = find_text(&lower_case(&found.hidden_types), &bytes_of("/node_modules/@types/"), 0) >= 0;
+    let library = if is_from_types { types_name } else { copy_bytes(package) };
+    return Diagnostic::general(Message::There_are_types_at_0_but_this_result_could_not_be_resolved_when_respecting_package_json_exports_The_1_library_may_need_to_update_its_package_json_or_typings, texts2(copy_bytes(&found.hidden_types), library));
+  }
+  let mut has_types_package = false;
+  let mut has_own_types = false;
+  for i in 0..c.program.files.len() {
+    let modules = &c.program.files.get_ref(i).modules;
+    for j in 0..modules.len() {
+      let other = &modules.get_ref(j).answer.found;
+      has_types_package = has_types_package || other.version.name == types_name;
+      has_own_types = has_own_types || &other.version.name == package && is_text(&other.extension, ".d.ts");
+    }
+  }
+  if has_types_package {
+    return Diagnostic::general(Message::If_the_0_package_actually_exposes_this_module_consider_sending_a_pull_request_to_amend_https_Colon_Slash_Slashgithub_com_SlashDefinitelyTyped_SlashDefinitelyTyped_Slashtree_Slashmaster_Slashtypes_Slash_1, texts2(copy_bytes(package), name_for_types(package)));
+  }
+  if has_own_types {
+    return Diagnostic::general(Message::If_the_0_package_actually_exposes_this_module_try_adding_a_new_declaration_d_ts_file_containing_declare_module_1, texts2(copy_bytes(package), copy_bytes(&request.text)));
+  }
+  return Diagnostic::general(Message::Try_npm_i_save_dev_types_Slash_1_if_it_exists_or_add_a_new_declaration_d_ts_file_containing_declare_module_0, texts2(copy_bytes(&request.text), name_for_types(package)));
+}
+
+/// The type of the attributes that a `declare module` asks for.
+pub fn type_of_module_attributes(c: &mut Checker, module: Symbol) -> Type {
+  let nodes = c.symbols.all_declarations(module);
+  for i in 0..nodes.len() {
+    let node = nodes[i];
+    if c.tree.is(node, SyntaxKind::ModuleDeclaration) && c.tree.is(c.tree.name(node), SyntaxKind::StringLiteral) {
+      let attributes = c.tree.attributes(node);
+      let t = type_of_import_attributes(c, attributes);
+      return if t.exists() { t } else { c.empty_object_type };
+    }
+  }
+  return c.empty_object_type;
+}
+
+/// The text of a name such as `*.css`.
+fn pattern_text(c: &Checker, module: PatternModule) -> Vec<u8> {
+  return c.names.bytes(c.tree.text(module.node));
+}
+
+/// Whether the name is the pattern with some text in the place of `*`.
+fn fits_pattern(pattern: &Vec<u8>, name: &Vec<u8>) -> bool {
+  let star = find_code(pattern, 0, ASTERISK);
+  if star < 0 {
+    return pattern == name;
+  }
+  let after = pattern.len() - star - 1;
+  if name.len() < pattern.len() - 1 {
+    return false;
+  }
+  let ends_same = part_of(name, name.len() - after, name.len()) == part_of(pattern, star + 1, pattern.len());
+  return ends_same && part_of(name, 0, star) == part_of(pattern, 0, star);
+}
+
+/// The `declare module "*.css"` that fits the import best. A module that was found comes first, unless
+/// the import has attributes.
+fn with_pattern(c: &mut Checker, module: Symbol, request: &Request) -> Symbol {
+  if module.exists() && is_empty_object_type(c, request.attributes) {
+    return module;
+  }
+  let mut fitting = Vec<PatternModule>::new();
+  for i in 0..c.pattern_modules.len() {
+    let candidate = c.pattern_modules[i];
+    if !fits_pattern(&pattern_text(c, candidate), &request.text) {
+      continue;
+    }
+    let asked = type_of_module_attributes(c, candidate.symbol);
+    if is_type_assignable_to(c, request.attributes, asked) {
+      fitting.push(candidate);
+    }
+  }
+  if fitting.len() == 0 {
+    return module;
+  }
+  let mut best = Vec<PatternModule>::new();
+  for i in 0..fitting.len() {
+    if fitting.len() == 1 || is_most_exact(c, &fitting, i) {
+      best.push(fitting[i]);
+    }
+  }
+  let mut chosen = best[0];
+  let mut length = find_code(&pattern_text(c, chosen), 0, ASTERISK);
+  for i in 1..best.len() {
+    let other = find_code(&pattern_text(c, best[i]), 0, ASTERISK);
+    if other > length {
+      chosen = best[i];
+      length = other;
+    }
+  }
+  let merged = merged_symbol(c, chosen.symbol);
+  let key = c.tree.text(request.specifier);
+  let addition = c.symbols.find(c.pattern_additions, key);
+  if addition.exists() && c.symbols.find(c.pattern_targets, key) == merged {
+    return merged_symbol(c, addition);
+  }
+  return merged;
+}
+
+/// Whether no other module that fits asks for more attributes.
+fn is_most_exact(c: &mut Checker, fitting: &Vec<PatternModule>, index: i32) -> bool {
+  let own = type_of_module_attributes(c, fitting[index].symbol);
+  for i in 0..fitting.len() {
+    if i == index {
+      continue;
+    }
+    let other = type_of_module_attributes(c, fitting[i].symbol);
+    if is_type_strict_subtype_of(c, other, own) && !is_type_identical_to(c, other, own) {
+      return false;
+    }
+  }
+  return true;
+}

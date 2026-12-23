@@ -1,0 +1,504 @@
+// The type checker, which finds out what type everything in a program has.
+//
+// It holds the tables of the whole program and what it has found out so far. Nearly everything it
+// finds out is asked for first: the type of a variable needs the type of its value, which can be a call
+// of a function in another file. So the functions of the checker are plain functions that take the
+// checker, `type_of_symbol(c, symbol)`, and remember their answers in its tables.
+//
+// The names of these functions follow those of TypeScript: `getTypeOfSymbol` there is `type_of_symbol`
+// here, and `isTypeAssignableTo` is `is_type_assignable_to`.
+import core::cmp;
+import core::marker;
+import std::hash_map;
+import std::vec;
+import tsvx::binding::bound_file;
+import tsvx::binding::flow;
+import tsvx::binding::node_tables;
+import tsvx::binding::symbols;
+import tsvx::checking::find_name;
+import tsvx::checking::late_members;
+import tsvx::checking::resolve_alias;
+import tsvx::checking::resolve_name;
+import tsvx::checking::whole_program;
+import tsvx::diagnostics::diagnostic;
+import tsvx::options::compiler_options;
+import tsvx::program::program;
+import tsvx::syntax::tree;
+import tsvx::text::names;
+import tsvx::types::cache;
+import tsvx::types::link_records;
+import tsvx::types::links;
+import tsvx::types::lists;
+import tsvx::types::numbers;
+import tsvx::types::types;
+
+/// Something that the checker is finding out, which must not depend on itself.
+pub enum Question {
+  TypeOfSymbol,
+  WriteTypeOfSymbol,
+  BaseConstructor,
+  BaseTypes,
+  BaseConstraint,
+  TypeArguments,
+  DeclaredType,
+  ReturnType,
+  AliasTarget,
+  UndefinedInitializer,
+}
+
+impl Copy for Question {}
+
+impl PartialEq for Question {
+  fn eq(self: &Question, other: &Question) -> bool {
+    return self.code() == other.code();
+  }
+}
+
+impl Question {
+  fn code(self: &Question) -> i32 {
+    return match *self {
+      Question::TypeOfSymbol => {
+        0
+      },
+      Question::WriteTypeOfSymbol => {
+        1
+      },
+      Question::BaseConstructor => {
+        2
+      },
+      Question::BaseTypes => {
+        3
+      },
+      Question::BaseConstraint => {
+        4
+      },
+      Question::TypeArguments => {
+        5
+      },
+      Question::DeclaredType => {
+        6
+      },
+      Question::ReturnType => {
+        7
+      },
+      Question::AliasTarget => {
+        8
+      },
+      Question::UndefinedInitializer => {
+        9
+      }
+    };
+  }
+}
+
+pub struct Resolving {
+  pub question: Question,
+  // The number of the symbol, type, signature or node that the question is about.
+  pub about: i32,
+  // Whether nothing has asked for it a second time before it was known.
+  pub is_fine: bool,
+}
+
+impl Copy for Resolving {}
+
+pub struct Checker {
+  // The files as they were read, for what does not depend on the tables below.
+  pub program: Program,
+  pub options: CompilerOptions,
+  // All files of the program, in the same order.
+  pub files: Vec<WholeFile>,
+  pub tree: Tree,
+  pub names: Names,
+  pub symbols: Symbols,
+  pub nodes: NodeTables,
+  pub flows: FlowGraph,
+  pub types: Types,
+  pub lists: Lists<Type, TypeList>,
+  pub symbol_lists: Lists<Symbol, SymbolList>,
+  pub signature_lists: Lists<Signature, SignatureList>,
+  pub info_lists: Lists<IndexInfo, IndexInfoList>,
+  pub node_lists: Lists<Node, NodeSet>,
+  pub text_lists: Lists<Name, TextList>,
+  // The types that can be found again by what they are made of.
+  pub cache: Cache,
+  // What is known about symbols.
+  pub values: Links<ValueLinks>,
+  pub origins: Links<OriginLinks>,
+  pub deferred: Links<DeferredLinks>,
+  pub aliases: Links<AliasRecords>,
+  pub modules: Links<ModuleLinks>,
+  pub late_symbols: Links<Symbol>,
+  pub export_types: Links<ExportTypeLinks>,
+  pub member_tables: Links<MemberLinks>,
+  pub declared: Links<DeclaredLinks>,
+  // The `VARIANCE_..` flags for each type parameter of a type, as if they were types.
+  pub variances: Links<TypeList>,
+  pub assignments: Links<AssignmentLinks>,
+  // The `SYMBOL_..` flags of the meanings in which a symbol was used.
+  pub references: Links<i32>,
+  // The symbol that has all declarations of a thing, when they are in several files.
+  pub merged: Links<Symbol>,
+  // The `MADE_..` flags of symbols.
+  pub made_flags: Links<i32>,
+  // What is known about nodes.
+  pub node_links: Links<NodeLinks>,
+  pub signature_links: Links<SignatureLinks>,
+  pub enum_members: Links<EnumMemberLinks>,
+  pub assertion_types: Links<Type>,
+  pub errors: Vec<Diagnostic>,
+  pub suggestions: Vec<Diagnostic>,
+  // The number of the last error that starts at a place, and for each error the one before it there.
+  pub error_places: HashMap<i64, i32>,
+  pub errors_before: Vec<i32>,
+  // Whether a search for a name takes a similar one, to put it into a message.
+  pub is_suggesting: bool,
+  // Whether errors are left out, because the checker only looks at types to write them down.
+  pub is_silent: bool,
+  // The names that all files can see.
+  pub globals: Scope,
+  pub module_kind: i32,
+  pub resolution_kind: i32,
+  pub target: i32,
+  // The options that decide how strict the checker is.
+  pub legacy_decorators: bool,
+  pub emit_standard_class_fields: bool,
+  pub strict_null_checks: bool,
+  pub strict_function_types: bool,
+  pub strict_bind_call_apply: bool,
+  pub strict_property_initialization: bool,
+  pub strict_builtin_iterator_return: bool,
+  pub no_implicit_any: bool,
+  pub no_implicit_this: bool,
+  pub use_unknown_in_catch_variables: bool,
+  pub exact_optional_property_types: bool,
+  pub isolated_modules: bool,
+  pub no_unchecked_indexed_access: bool,
+  // Symbols that no file declares.
+  pub undefined_symbol: Symbol,
+  pub arguments_symbol: Symbol,
+  pub require_symbol: Symbol,
+  pub unknown_symbol: Symbol,
+  pub global_this_symbol: Symbol,
+  // Types that the checker needs all the time.
+  pub any_type: Type,
+  pub auto_type: Type,
+  pub wildcard_type: Type,
+  pub blocked_string_type: Type,
+  pub error_type: Type,
+  pub unresolved_type: Type,
+  pub non_inferrable_any_type: Type,
+  pub intrinsic_marker_type: Type,
+  pub unknown_type: Type,
+  pub undefined_type: Type,
+  pub undefined_widening_type: Type,
+  pub missing_type: Type,
+  pub undefined_or_missing_type: Type,
+  pub optional_type: Type,
+  pub null_type: Type,
+  pub null_widening_type: Type,
+  pub string_type: Type,
+  pub number_type: Type,
+  pub bigint_type: Type,
+  pub regular_false_type: Type,
+  pub false_type: Type,
+  pub regular_true_type: Type,
+  pub true_type: Type,
+  pub boolean_type: Type,
+  pub symbol_type: Type,
+  pub void_type: Type,
+  pub never_type: Type,
+  pub silent_never_type: Type,
+  pub implicit_never_type: Type,
+  pub unreachable_never_type: Type,
+  pub non_primitive_type: Type,
+  pub string_or_number_type: Type,
+  pub string_number_symbol_type: Type,
+  pub number_or_bigint_type: Type,
+  pub template_constraint_type: Type,
+  pub numeric_string_type: Type,
+  pub unique_literal_type: Type,
+  pub empty_object_type: Type,
+  pub empty_jsx_object_type: Type,
+  pub empty_fresh_jsx_object_type: Type,
+  pub empty_type_literal_type: Type,
+  pub unknown_empty_object_type: Type,
+  pub unknown_union_type: Type,
+  pub empty_generic_type: Type,
+  pub any_function_type: Type,
+  pub no_constraint_type: Type,
+  pub circular_constraint_type: Type,
+  pub resolving_default_type: Type,
+  pub marker_super_type: Type,
+  pub marker_sub_type: Type,
+  pub marker_other_type: Type,
+  pub marker_super_type_for_check: Type,
+  pub marker_sub_type_for_check: Type,
+  pub global_object_type: Type,
+  pub global_function_type: Type,
+  pub global_callable_function_type: Type,
+  pub global_newable_function_type: Type,
+  pub global_array_type: Type,
+  pub global_readonly_array_type: Type,
+  pub global_string_type: Type,
+  pub global_number_type: Type,
+  pub global_boolean_type: Type,
+  pub global_regexp_type: Type,
+  pub global_this_type: Type,
+  pub any_array_type: Type,
+  pub auto_array_type: Type,
+  pub any_readonly_array_type: Type,
+  pub empty_string_type: Type,
+  pub zero_type: Type,
+  pub zero_bigint_type: Type,
+  pub typeof_type: Type,
+  pub nan_type: Type,
+  pub variance_type_parameter: Type,
+  pub unique_literal_mapper: Mapper,
+  pub report_unreliable_mapper: Mapper,
+  pub report_unmeasurable_mapper: Mapper,
+  pub restrictive_mapper: Mapper,
+  pub permissive_mapper: Mapper,
+  pub any_signature: Signature,
+  pub unknown_signature: Signature,
+  pub resolving_signature: Signature,
+  pub silent_never_signature: Signature,
+  pub no_predicate: TypePredicate,
+  pub enum_number_info: IndexInfo,
+  pub any_base_type_info: IndexInfo,
+  // `declare module "*.css"`
+  pub pattern_modules: Vec<PatternModule>,
+  pub pattern_additions: Scope,
+  pub pattern_targets: Scope,
+  // What the checker is finding out right now, to notice when something depends on itself.
+  pub resolutions: Vec<Resolving>,
+  pub resolution_start: i32,
+  pub instantiation_depth: i32,
+  pub instantiation_count: i32,
+  // How deep the constraints of conditional types are nested that it looks at.
+  pub conditional_depth: i32,
+  // The statement or expression that is being checked.
+  pub current_node: Node,
+  pub reliability: i32,
+}
+
+/// The tables of a checker for the program, before it knows anything about it.
+pkg fn empty_checker(program: Program) -> Checker {
+  let whole = put_together(&program);
+  let options = program.options;
+  let none = Type::none();
+  return Checker {
+    program: program,
+    options: options,
+    files: whole.files,
+    tree: whole.tree,
+    names: whole.names,
+    symbols: whole.symbols,
+    nodes: whole.nodes,
+    flows: whole.flows,
+    types: Types::new(),
+    lists: Lists<Type, TypeList>::new(),
+    symbol_lists: Lists<Symbol, SymbolList>::new(),
+    signature_lists: Lists<Signature, SignatureList>::new(),
+    info_lists: Lists<IndexInfo, IndexInfoList>::new(),
+    node_lists: Lists<Node, NodeSet>::new(),
+    text_lists: Lists<Name, TextList>::new(),
+    cache: Cache::new(),
+    values: Links<ValueLinks>::new(no_value_links()),
+    origins: Links<OriginLinks>::new(no_origin_links()),
+    deferred: Links<DeferredLinks>::new(no_deferred_links()),
+    aliases: Links<AliasRecords>::new(no_alias_links()),
+    modules: Links<ModuleLinks>::new(ModuleLinks {
+      exports: Scope::none(),
+      is_checked: false
+    }),
+    late_symbols: Links<Symbol>::new(Symbol::none()),
+    export_types: Links<ExportTypeLinks>::new(ExportTypeLinks {
+      target: Symbol::none(),
+      import_node: Node::none()
+    }),
+    member_tables: Links<MemberLinks>::new(MemberLinks {
+      exports: Scope::none(),
+      members: Scope::none()
+    }),
+    declared: Links<DeclaredLinks>::new(no_declared_links()),
+    variances: Links<TypeList>::new(TypeList::none()),
+    assignments: Links<AssignmentLinks>::new(AssignmentLinks { last: 0, is_definite: false }),
+    references: Links<i32>::new(0),
+    merged: Links<Symbol>::new(Symbol::none()),
+    made_flags: Links<i32>::new(0),
+    node_links: Links<NodeLinks>::new(no_node_links()),
+    signature_links: Links<SignatureLinks>::new(SignatureLinks {
+      resolved: Signature::none(),
+      effects: Signature::none(),
+      decorator: Signature::none()
+    }),
+    enum_members: Links<EnumMemberLinks>::new(no_enum_member()),
+    assertion_types: Links<Type>::new(Type::none()),
+    errors: Vec<Diagnostic>::new(),
+    suggestions: Vec<Diagnostic>::new(),
+    error_places: HashMap<i64, i32>::new(),
+    errors_before: Vec<i32>::new(),
+    is_suggesting: false,
+    is_silent: false,
+    globals: Scope::none(),
+    module_kind: 0,
+    resolution_kind: 0,
+    target: options.target,
+    legacy_decorators: false,
+    emit_standard_class_fields: false,
+    strict_null_checks: false,
+    strict_function_types: false,
+    strict_bind_call_apply: false,
+    strict_property_initialization: false,
+    strict_builtin_iterator_return: false,
+    no_implicit_any: false,
+    no_implicit_this: false,
+    use_unknown_in_catch_variables: false,
+    exact_optional_property_types: false,
+    isolated_modules: false,
+    no_unchecked_indexed_access: false,
+    undefined_symbol: Symbol::none(),
+    arguments_symbol: Symbol::none(),
+    require_symbol: Symbol::none(),
+    unknown_symbol: Symbol::none(),
+    global_this_symbol: Symbol::none(),
+    any_type: none,
+    auto_type: none,
+    wildcard_type: none,
+    blocked_string_type: none,
+    error_type: none,
+    unresolved_type: none,
+    non_inferrable_any_type: none,
+    intrinsic_marker_type: none,
+    unknown_type: none,
+    undefined_type: none,
+    undefined_widening_type: none,
+    missing_type: none,
+    undefined_or_missing_type: none,
+    optional_type: none,
+    null_type: none,
+    null_widening_type: none,
+    string_type: none,
+    number_type: none,
+    bigint_type: none,
+    regular_false_type: none,
+    false_type: none,
+    regular_true_type: none,
+    true_type: none,
+    boolean_type: none,
+    symbol_type: none,
+    void_type: none,
+    never_type: none,
+    silent_never_type: none,
+    implicit_never_type: none,
+    unreachable_never_type: none,
+    non_primitive_type: none,
+    string_or_number_type: none,
+    string_number_symbol_type: none,
+    number_or_bigint_type: none,
+    template_constraint_type: none,
+    numeric_string_type: none,
+    unique_literal_type: none,
+    empty_object_type: none,
+    empty_jsx_object_type: none,
+    empty_fresh_jsx_object_type: none,
+    empty_type_literal_type: none,
+    unknown_empty_object_type: none,
+    unknown_union_type: none,
+    empty_generic_type: none,
+    any_function_type: none,
+    no_constraint_type: none,
+    circular_constraint_type: none,
+    resolving_default_type: none,
+    marker_super_type: none,
+    marker_sub_type: none,
+    marker_other_type: none,
+    marker_super_type_for_check: none,
+    marker_sub_type_for_check: none,
+    global_object_type: none,
+    global_function_type: none,
+    global_callable_function_type: none,
+    global_newable_function_type: none,
+    global_array_type: none,
+    global_readonly_array_type: none,
+    global_string_type: none,
+    global_number_type: none,
+    global_boolean_type: none,
+    global_regexp_type: none,
+    global_this_type: none,
+    any_array_type: none,
+    auto_array_type: none,
+    any_readonly_array_type: none,
+    empty_string_type: none,
+    zero_type: none,
+    zero_bigint_type: none,
+    typeof_type: none,
+    nan_type: none,
+    variance_type_parameter: none,
+    unique_literal_mapper: Mapper::none(),
+    report_unreliable_mapper: Mapper::none(),
+    report_unmeasurable_mapper: Mapper::none(),
+    restrictive_mapper: Mapper::none(),
+    permissive_mapper: Mapper::none(),
+    any_signature: Signature::none(),
+    unknown_signature: Signature::none(),
+    resolving_signature: Signature::none(),
+    silent_never_signature: Signature::none(),
+    no_predicate: TypePredicate::none(),
+    enum_number_info: IndexInfo::none(),
+    any_base_type_info: IndexInfo::none(),
+    pattern_modules: Vec<PatternModule>::new(),
+    pattern_additions: Scope::none(),
+    pattern_targets: Scope::none(),
+    resolutions: Vec<Resolving>::new(),
+    resolution_start: 0,
+    instantiation_depth: 0,
+    instantiation_count: 0,
+    conditional_depth: 0,
+    current_node: Node::none(),
+    reliability: 0
+  };
+}
+
+impl Scoping for Checker {
+  fn tree(self: &Checker) -> &Tree {
+    return &self.tree;
+  }
+
+  fn symbols(self: &Checker) -> &Symbols {
+    return &self.symbols;
+  }
+
+  fn nodes(self: &Checker) -> &NodeTables {
+    return &self.nodes;
+  }
+
+  fn options(self: &Checker) -> CompilerOptions {
+    return self.options;
+  }
+
+  fn is_module(self: &Checker, file: Node) -> bool {
+    return self.files.get_ref(file_of_node(&self.files, file)).is_module();
+  }
+
+  fn is_commonjs(self: &Checker, file: Node) -> bool {
+    return self.files.get_ref(file_of_node(&self.files, file)).commonjs_mark.exists();
+  }
+
+  fn symbol_of(self: &mut Checker, declaration: Node) -> Symbol {
+    return symbol_of(self, declaration);
+  }
+
+  fn look_up(self: &mut Checker, scope: Scope, name: Name, flags: i32) -> Symbol {
+    return if self.is_suggesting {
+      look_up_similar(self, scope, name, flags)
+    } else {
+      symbol_in(self, scope, name, flags)
+    };
+  }
+
+  fn look_up_global(self: &mut Checker, name: Name, flags: i32) -> Symbol {
+    let globals = self.globals;
+    return self.look_up(globals, name, flags);
+  }
+}

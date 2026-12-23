@@ -1,0 +1,169 @@
+// All files of a program in one syntax tree, with one table of names and one of symbols.
+//
+// Each file is read on its own, so its nodes, symbols and names have numbers that only count there. The
+// type checker goes from a name in one file to its declaration in another one all the time. So it puts
+// the tables of all files after each other first, and then a node is a node, whatever file it is in.
+import core::convert;
+import std::vec;
+import tsvx::binding::bound_file;
+import tsvx::binding::flow;
+import tsvx::binding::node_tables;
+import tsvx::binding::offsets;
+import tsvx::binding::symbols;
+import tsvx::program::program;
+import tsvx::syntax::known_names;
+import tsvx::syntax::script;
+import tsvx::syntax::tree;
+import tsvx::text::bytes;
+import tsvx::text::characters;
+import tsvx::text::names;
+import tsvx::text::number;
+
+/// What the type checker asks about a file.
+pub struct WholeFile {
+  pub root: Node,
+  // Where the nodes of the file start, before the root.
+  pub get start: Offsets,
+  pub script: ScriptKind,
+  pub is_declaration: bool,
+  // A part of the library that comes with the compiler.
+  pub is_library: bool,
+  // What makes the file a module, or none.
+  pub module_mark: Node,
+  // What makes a JavaScript file a CommonJS module, or none.
+  pub commonjs_mark: Node,
+  // The names that `export as namespace` gives to all other files.
+  pub global_exports: Scope,
+  pub pattern_modules: Vec<PatternModule>,
+  // The strings that name the modules that the file imports.
+  pub imports: Vec<Node>,
+  // The names of the `declare module` that add something to another module.
+  pub additions: Vec<Node>,
+}
+
+impl WholeFile {
+  /// Whether only the file sees what it declares, unless it is exported.
+  pub fn is_module(self: &WholeFile) -> bool {
+    return self.module_mark.exists() || self.commonjs_mark.exists();
+  }
+}
+
+pub struct WholeProgram {
+  pub tree: Tree,
+  pub names: Names,
+  pub symbols: Symbols,
+  pub nodes: NodeTables,
+  pub flows: FlowGraph,
+  pub files: Vec<WholeFile>,
+}
+
+/// The name in the program for each name of a file.
+///
+/// The name of a `#member` has the number of the symbol of its class in it, and the name of some modules
+/// has the number of a node. These become the numbers in the tables of the program.
+fn names_in_program(names: &mut Names, file: &Names, start: &Offsets) -> Vec<Name> {
+  let mut list = Vec<Name>::with_capacity(file.len());
+  for i in 0..file.len() {
+    let text = file.bytes(Name::at(i));
+    let second = if code_at(&text, 0) == MADE_UP_NAME_MARK { code_at(&text, 1) } else { -1 };
+    if second == HASH {
+      let end = find_code(&text, 2, AT);
+      let mut own = part_of(&text, 0, 2);
+      push_decimal(&mut own, (number_at(&text, 2, end) + start.symbols) as u64, 1);
+      push_range(&mut own, &text, end, text.len());
+      list.push(names.intern_all(&own));
+    } else if second == DOUBLE_QUOTE {
+      let end = find_last_code(&text, text.len(), AT) + 1;
+      let mut own = part_of(&text, 0, end);
+      push_decimal(&mut own, (number_at(&text, end, text.len()) + start.nodes) as u64, 1);
+      list.push(names.intern_all(&own));
+    } else {
+      list.push(names.intern_all(&text));
+    }
+  }
+  return list;
+}
+
+fn number_at(text: &Vec<u8>, from: i32, to: i32) -> i32 {
+  let mut number = 0;
+  for i in from..to {
+    number = number * 10 + i32::from(text[i]) - DIGIT_0;
+  }
+  return number;
+}
+
+/// Puts the tables of all files of the program together. The files of the program stay as they are.
+pub fn put_together(program: &Program) -> WholeProgram {
+  let mut whole = WholeProgram {
+    tree: Tree::new(),
+    names: names_of_file(),
+    symbols: Symbols::new(),
+    nodes: NodeTables::new(1),
+    flows: FlowGraph::new(),
+    files: Vec<WholeFile>::new()
+  };
+  for i in 0..program.files.len() {
+    add_file(&mut whole, program.files.get_ref(i));
+  }
+  return whole;
+}
+
+fn add_file(whole: &mut WholeProgram, file: &ProgramFile) -> void {
+  let bound = &file.bound;
+  let start = Offsets {
+    nodes: whole.tree.len() - 1,
+    symbols: whole.symbols.len() - 1,
+    scopes: whole.symbols.scope_count() - 1,
+    // Step 1 of each file is step 1 of the program.
+    flows: whole.flows.len() - 2
+  };
+  let names = names_in_program(&mut whole.names, &bound.file.names, &start);
+  whole.tree.append(&bound.file.tree, &names);
+  whole.symbols.append(&bound.symbols, &start, &names);
+  whole.nodes.append(&bound.nodes, &start);
+  whole.flows.append(&bound.flows, &start);
+  let mut patterns = Vec<PatternModule>::new();
+  for i in 0..bound.pattern_modules.len() {
+    let pattern = bound.pattern_modules[i];
+    patterns.push(PatternModule {
+      node: start.node(pattern.node),
+      symbol: start.symbol(pattern.symbol)
+    });
+  }
+  whole.files.push(WholeFile {
+    root: start.node(bound.file.root),
+    start: start,
+    script: bound.file.options.script,
+    is_declaration: bound.file.options.is_declaration,
+    is_library: file.is_library,
+    module_mark: start.node(bound.file.module_mark),
+    commonjs_mark: start.node(bound.file.commonjs_mark),
+    global_exports: start.scope(bound.global_exports),
+    pattern_modules: patterns,
+    imports: moved_nodes(&file.uses.imports, &start),
+    additions: moved_nodes(&file.uses.additions, &start)
+  });
+}
+
+fn moved_nodes(nodes: &Vec<Node>, start: &Offsets) -> Vec<Node> {
+  let mut moved = Vec<Node>::with_capacity(nodes.len());
+  for i in 0..nodes.len() {
+    moved.push(start.node(nodes[i]));
+  }
+  return moved;
+}
+
+/// The number of the file that the node is in.
+pub fn file_of_node(files: &Vec<WholeFile>, node: Node) -> i32 {
+  let mut low = 0;
+  let mut high = files.len() - 1;
+  while low < high {
+    let middle = (low + high + 1) / 2;
+    if files.get_ref(middle).start.nodes < node.index() {
+      low = middle;
+    } else {
+      high = middle - 1;
+    }
+  }
+  return low;
+}

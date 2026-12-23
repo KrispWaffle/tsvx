@@ -1,0 +1,99 @@
+// Notices when something depends on itself, such as the type of `a` in `let a = [a]`.
+//
+// The checker writes down what it is finding out. When the same question comes up again before the
+// answer is known, all questions since then go round in a circle, and none of them gets an answer.
+import core::option;
+import tsvx::binding::symbols;
+import tsvx::checking::checker;
+import tsvx::syntax::numbered;
+import tsvx::syntax::tree;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+
+/// Starts to find out something about a symbol, type, signature or node. It gives false when that is
+/// already going on.
+pub fn start_resolving(c: &mut Checker, about: i32, question: Question) -> bool {
+  let start = circle_start(c, about, question);
+  if start >= 0 {
+    for i in start..c.resolutions.len() {
+      c.resolutions[i].is_fine = false;
+    }
+    return false;
+  }
+  c.resolutions.push(Resolving {
+    question: question,
+    about: about,
+    is_fine: true
+  });
+  return true;
+}
+
+/// Ends what `start_resolving` started. It gives false when the answer depends on itself.
+pub fn end_resolving(c: &mut Checker) -> bool {
+  return match c.resolutions.pop() {
+    Option::Some(last) => {
+      last.is_fine
+    },
+    Option::None => {
+      true
+    }
+  };
+}
+
+/// Whether the checker is finding out something at the moment.
+pub fn is_resolving(c: &Checker, about: i32, question: Question) -> bool {
+  return circle_start(c, about, question) >= 0;
+}
+
+/// Where a question was asked before, or -1. An answer that has become known since then breaks the
+/// circle.
+fn circle_start(c: &Checker, about: i32, question: Question) -> i32 {
+  let mut i = c.resolutions.len() - 1;
+  while i >= c.resolution_start {
+    let resolving = c.resolutions[i];
+    if is_answered(c, resolving) {
+      return -1;
+    }
+    if resolving.about == about && resolving.question == question {
+      return i;
+    }
+    i -= 1;
+  }
+  return -1;
+}
+
+fn is_answered(c: &Checker, resolving: Resolving) -> bool {
+  let about = resolving.about;
+  return match resolving.question {
+    Question::TypeOfSymbol => {
+      c.values.get(Symbol::at(about)).resolved.exists()
+    },
+    Question::WriteTypeOfSymbol => {
+      c.values.get(Symbol::at(about)).write.exists()
+    },
+    Question::DeclaredType => {
+      c.declared.get(Symbol::at(about)).declared.exists()
+    },
+    Question::AliasTarget => {
+      c.aliases.get(Symbol::at(about)).target.exists()
+    },
+    Question::TypeArguments => {
+      c.types.shape(Type::of_number(about)).arguments.exists()
+    },
+    Question::BaseTypes => {
+      c.types.interface(Type::of_number(about)).has_base_types
+    },
+    Question::BaseConstructor => {
+      c.types.interface(Type::of_number(about)).base_constructor.exists()
+    },
+    Question::BaseConstraint => {
+      c.types.base_constraint(Type::of_number(about)).exists()
+    },
+    Question::ReturnType => {
+      c.types.signature(Signature::of_number(about)).return_type.exists()
+    },
+    Question::UndefinedInitializer => {
+      c.node_links.get(Node::at(about)).flags & NODE_CHECK_INITIALIZER_IS_UNDEFINED_COMPUTED != 0
+    }
+  };
+}

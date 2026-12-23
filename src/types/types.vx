@@ -1,0 +1,1128 @@
+// The types of a program, and all that belongs to them: signatures, index signatures and mappers.
+//
+// Each type has a record with its flags and its symbol. What only some kinds of types have is in a table
+// of its own for each kind, and the record says where. The flags say which kind it is, so the code that
+// asks for the parts of a union has looked at the flags before.
+//
+// A record is small and holds only numbers. So reading one gives a copy, and the tables can grow while
+// code looks at a type.
+import core::marker;
+import std::vec;
+import tsvx::binding::symbols;
+import tsvx::syntax::numbered;
+import tsvx::syntax::tree;
+import tsvx::text::names;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+
+struct TypeRecord {
+  flags: i32,
+  object_flags: i32,
+  symbol: Symbol,
+  alias: TypeAlias,
+  // What the type can stand for at most, once the checker has found that out.
+  base_constraint: Type,
+  // The place in `shapes`, or 0 for a type that has no members of its own.
+  shape: i32,
+  // The place in the table for this kind of type.
+  more: i32,
+}
+
+impl Copy for TypeRecord {}
+
+/// The members of an object type, a union or an intersection, and where an object type comes from.
+pub struct Shape {
+  pub members: Scope,
+  pub properties: SymbolList,
+  pub calls: SignatureList,
+  pub constructs: SignatureList,
+  pub infos: IndexInfoList,
+  // The same type without its abstract construct signatures.
+  pub without_abstract: Type,
+  // The generic type that this one is an instance of, and what its type parameters stand for.
+  pub target: Type,
+  pub mapper: Mapper,
+  // The node that the type arguments come from, when they are not known from the start.
+  pub node: Node,
+  pub arguments: TypeList,
+}
+
+impl Copy for Shape {}
+
+/// The value of a literal type.
+pub enum LiteralValue {
+  // An enum member whose value is only known when the program runs.
+  Computed,
+  Text(Name),
+  Number(f64),
+  // The digits, with a `-` before them for a negative number.
+  Bigint(Name),
+  Flag(bool),
+}
+
+impl Copy for LiteralValue {}
+
+impl LiteralValue {
+  /// The text of a string literal or the digits of a bigint, or empty.
+  pub fn name(self: LiteralValue) -> Name {
+    return match self {
+      LiteralValue::Text(name) => {
+        name
+      },
+      LiteralValue::Bigint(name) => {
+        name
+      },
+      _ => {
+        Name::empty()
+      }
+    };
+  }
+
+  /// The value of a number literal, or 0.
+  pub fn number(self: LiteralValue) -> f64 {
+    return match self {
+      LiteralValue::Number(number) => {
+        number
+      },
+      _ => {
+        0.0
+      }
+    };
+  }
+
+  /// Whether it is the literal `true`.
+  pub fn is_true(self: LiteralValue) -> bool {
+    return match self {
+      LiteralValue::Flag(flag) => {
+        flag
+      },
+      _ => {
+        false
+      }
+    };
+  }
+}
+
+pub struct LiteralType {
+  pub value: LiteralValue,
+  // The type of the literal where it is written, which can still widen to `string` or `number`.
+  pub fresh: Type,
+  pub regular: Type,
+}
+
+impl Copy for LiteralType {}
+
+/// A class or interface, or the target of a tuple type.
+pub struct InterfaceType {
+  // The type parameters of the code around it, then its own, then `this`.
+  pub all_parameters: TypeList,
+  pub outer_count: i32,
+  pub this_type: Type,
+  pub has_base_types: bool,
+  pub has_declared_members: bool,
+  pub base_constructor: Type,
+  pub base_types: TypeList,
+  pub declared_members: Scope,
+  pub declared_calls: SignatureList,
+  pub declared_constructs: SignatureList,
+  pub declared_infos: IndexInfoList,
+  // The place in the table of tuples, or 0.
+  pub tuple: i32,
+}
+
+impl Copy for InterfaceType {}
+
+/// What is special about the target of a tuple type.
+pub struct TupleType {
+  // Where the elements are.
+  first: i32,
+  pub get count: i32,
+  // How many elements must be there.
+  pub get min_length: i32,
+  // How many elements come before the first one that can be there any number of times.
+  pub get fixed_length: i32,
+  // All `ELEMENT_..` flags of the elements.
+  pub get combined_flags: i32,
+  pub get is_readonly: bool,
+}
+
+impl Copy for TupleType {}
+
+pub struct TupleElement {
+  // An `ELEMENT_..` flag.
+  pub flags: i32,
+  // The declaration that gives the element a name, or none.
+  pub label: Node,
+}
+
+impl Copy for TupleElement {}
+
+pub struct MappedType {
+  pub declaration: Node,
+  pub type_parameter: Type,
+  pub constraint_type: Type,
+  pub name_type: Type,
+  pub template_type: Type,
+  pub modifiers_type: Type,
+  pub apparent_type: Type,
+  pub contains_error: bool,
+}
+
+impl Copy for MappedType {}
+
+/// The type that a mapped type was made from, as an inference finds it.
+pub struct ReverseMappedType {
+  pub source: Type,
+  pub mapped_type: Type,
+  pub constraint_type: Type,
+}
+
+impl Copy for ReverseMappedType {}
+
+/// The type of an array variable without a type, which grows with what the code puts in it.
+pub struct EvolvingArrayType {
+  pub element_type: Type,
+  pub final_type: Type,
+}
+
+impl Copy for EvolvingArrayType {}
+
+/// A union or an intersection.
+pub struct UnionType {
+  pub types: TypeList,
+  // The properties that were asked for already.
+  pub property_cache: Scope,
+  pub property_cache_without_function: Scope,
+  pub all_properties: SymbolList,
+  pub reduced: Type,
+  pub regular: Type,
+  // The union, intersection or `keyof` that the union was written as.
+  pub origin: Type,
+  // The property whose value tells the types of the union apart.
+  pub has_key_property: bool,
+  pub key_property: Name,
+  pub apparent_type: Type,
+  pub unique_instance: Type,
+}
+
+impl Copy for UnionType {}
+
+pub struct TypeParameter {
+  pub constraint: Type,
+  pub target: Type,
+  pub mapper: Mapper,
+  pub is_this: bool,
+  pub is_distributed: bool,
+  pub default_type: Type,
+  pub distributed: Type,
+}
+
+impl Copy for TypeParameter {}
+
+/// `keyof target`
+pub struct IndexType {
+  pub target: Type,
+  // The `INDEX_..` flags.
+  pub flags: i32,
+}
+
+impl Copy for IndexType {}
+
+/// `object[index]`
+pub struct IndexedAccessType {
+  pub object: Type,
+  pub index: Type,
+  // The `ACCESS_..` flags.
+  pub flags: i32,
+  pub constraint: Type,
+}
+
+impl Copy for IndexedAccessType {}
+
+/// A template with types in it. There is always one text more than there are types.
+pub struct TemplateType {
+  pub texts: TextList,
+  pub types: TypeList,
+}
+
+impl Copy for TemplateType {}
+
+/// A type that is known to be a `constraint` as well where it is written.
+pub struct SubstitutionType {
+  pub base: Type,
+  pub constraint: Type,
+}
+
+impl Copy for SubstitutionType {}
+
+/// `check extends extended ? .. : ..`
+pub struct ConditionalType {
+  pub root: ConditionalRoot,
+  pub check: Type,
+  pub extended: Type,
+  pub true_type: Type,
+  pub false_type: Type,
+  pub inferred_true_type: Type,
+  pub default_constraint: Type,
+  pub has_distributive_constraint: bool,
+  pub distributive_constraint: Type,
+  pub mapper: Mapper,
+  // `mapper` with what `infer` stands for.
+  pub combined_mapper: Mapper,
+}
+
+impl Copy for ConditionalType {}
+
+/// A conditional type as it is written. Its instances share it.
+pub struct RootRecord {
+  pub node: Node,
+  pub check: Type,
+  pub extended: Type,
+  pub is_distributive: bool,
+  pub infer_parameters: TypeList,
+  pub outer_parameters: TypeList,
+  pub alias: TypeAlias,
+}
+
+impl Copy for RootRecord {}
+
+/// The name of a type that was written as an alias, with its type arguments.
+pub struct AliasRecord {
+  pub symbol: Symbol,
+  pub arguments: TypeList,
+}
+
+impl Copy for AliasRecord {}
+
+pub struct SignatureRecord {
+  // The `SIGNATURE_..` flags.
+  pub flags: i32,
+  pub min_count: i32,
+  // `min_count` without the parameters at the end that can be `void`, or -1 when it is not known.
+  pub resolved_min_count: i32,
+  pub declaration: Node,
+  pub type_parameters: TypeList,
+  pub this_parameter: Symbol,
+  pub parameters: SymbolList,
+  pub return_type: Type,
+  pub predicate: TypePredicate,
+  pub target: Signature,
+  pub mapper: Mapper,
+  pub isolated_type: Type,
+  // The signatures of the types of a union or intersection that this one was made from.
+  pub composite: SignatureList,
+  pub is_of_union: bool,
+}
+
+impl Copy for SignatureRecord {}
+
+pub struct IndexInfoRecord {
+  pub key: Type,
+  pub value: Type,
+  pub is_readonly: bool,
+  pub declaration: Node,
+  pub symbol: Symbol,
+  // The members with computed names that the index signature stands for.
+  pub components: NodeSet,
+}
+
+impl Copy for IndexInfoRecord {}
+
+pub enum PredicateKind {
+  This,
+  Identifier,
+  AssertsThis,
+  AssertsIdentifier,
+}
+
+impl Copy for PredicateKind {}
+
+/// `parameter is type`, or `asserts parameter`.
+pub struct PredicateRecord {
+  pub kind: PredicateKind,
+  pub parameter: i32,
+  pub name: Name,
+  pub is_type: Type,
+}
+
+impl Copy for PredicateRecord {}
+
+/// How a mapper finds what a type stands for.
+pub enum MapperKind {
+  // `source` stands for `target`.
+  One,
+  // Each type of `sources` stands for the one at the same place of `targets`.
+  Many,
+  // Each type of `sources` stands for `target`.
+  AllToOne,
+  // `first`, then `second` for what it gives.
+  Merged,
+  // `first`, then an instance with `second` of what it gives.
+  Composite,
+  // What an inference has found, which ends the inference when it is asked.
+  Fixing,
+  NotFixing,
+  // The functions that change all types in some way.
+  UniqueLiteral,
+  Unreliable,
+  Unmeasurable,
+  Restrictive,
+  Permissive,
+  // The type arguments of the reference at `node`, which are only looked up when they are asked for.
+  Deferred,
+}
+
+impl Copy for MapperKind {}
+
+pub struct MapperRecord {
+  pub kind: MapperKind,
+  pub source: Type,
+  pub target: Type,
+  pub sources: TypeList,
+  pub targets: TypeList,
+  pub first: Mapper,
+  pub second: Mapper,
+  pub context: InferenceContext,
+  pub node: Node,
+}
+
+impl Copy for MapperRecord {}
+
+/// All types of a program.
+pub struct Types {
+  records: Vec<TypeRecord>,
+  shapes: Vec<Shape>,
+  names: Vec<Name>,
+  literals: Vec<LiteralType>,
+  interfaces: Vec<InterfaceType>,
+  tuples: Vec<TupleType>,
+  tuple_elements: Vec<TupleElement>,
+  mapped_types: Vec<MappedType>,
+  reverse_mapped_types: Vec<ReverseMappedType>,
+  evolving_arrays: Vec<EvolvingArrayType>,
+  unions: Vec<UnionType>,
+  parameters: Vec<TypeParameter>,
+  indexes: Vec<IndexType>,
+  accesses: Vec<IndexedAccessType>,
+  templates: Vec<TemplateType>,
+  substitutions: Vec<SubstitutionType>,
+  conditionals: Vec<ConditionalType>,
+  roots: Vec<RootRecord>,
+  aliases: Vec<AliasRecord>,
+  signatures: Vec<SignatureRecord>,
+  infos: Vec<IndexInfoRecord>,
+  predicates: Vec<PredicateRecord>,
+  mappers: Vec<MapperRecord>,
+}
+
+fn no_shape() -> Shape {
+  return Shape {
+    members: Scope::none(),
+    properties: SymbolList::none(),
+    calls: SignatureList::none(),
+    constructs: SignatureList::none(),
+    infos: IndexInfoList::none(),
+    without_abstract: Type::none(),
+    target: Type::none(),
+    mapper: Mapper::none(),
+    node: Node::none(),
+    arguments: TypeList::none()
+  };
+}
+
+fn no_interface() -> InterfaceType {
+  return InterfaceType {
+    all_parameters: TypeList::none(),
+    outer_count: 0,
+    this_type: Type::none(),
+    has_base_types: false,
+    has_declared_members: false,
+    base_constructor: Type::none(),
+    base_types: TypeList::none(),
+    declared_members: Scope::none(),
+    declared_calls: SignatureList::none(),
+    declared_constructs: SignatureList::none(),
+    declared_infos: IndexInfoList::none(),
+    tuple: 0
+  };
+}
+
+/// A signature without parameters, whose fields can be changed before it is added.
+pub fn no_signature() -> SignatureRecord {
+  return SignatureRecord {
+    flags: SIGNATURE_NONE,
+    min_count: 0,
+    resolved_min_count: -1,
+    declaration: Node::none(),
+    type_parameters: TypeList::none(),
+    this_parameter: Symbol::none(),
+    parameters: SymbolList::none(),
+    return_type: Type::none(),
+    predicate: TypePredicate::none(),
+    target: Signature::none(),
+    mapper: Mapper::none(),
+    isolated_type: Type::none(),
+    composite: SignatureList::none(),
+    is_of_union: false
+  };
+}
+
+fn no_mapper(kind: MapperKind) -> MapperRecord {
+  return MapperRecord {
+    kind: kind,
+    source: Type::none(),
+    target: Type::none(),
+    sources: TypeList::none(),
+    targets: TypeList::none(),
+    first: Mapper::none(),
+    second: Mapper::none(),
+    context: InferenceContext::none(),
+    node: Node::none()
+  };
+}
+
+/// `T[]` with the first record, so that place 0 stands for no record.
+fn started<T>(first: T) -> Vec<T> {
+  let mut records = Vec<T>::new();
+  records.push(first);
+  return records;
+}
+
+impl Types {
+  /// Tables without types. `Type::none()` has no flags.
+  pub fn new() -> Types {
+    let none = Type::none();
+    return Types {
+      records: started(TypeRecord {
+        flags: TYPE_NONE,
+        object_flags: OBJECT_NONE,
+        symbol: Symbol::none(),
+        alias: TypeAlias::none(),
+        base_constraint: none,
+        shape: 0,
+        more: 0
+      }),
+      shapes: started(no_shape()),
+      names: started(Name::empty()),
+      literals: started(LiteralType {
+        value: LiteralValue::Computed,
+        fresh: none,
+        regular: none
+      }),
+      interfaces: started(no_interface()),
+      tuples: started(TupleType {
+        first: 0,
+        count: 0,
+        min_length: 0,
+        fixed_length: 0,
+        combined_flags: ELEMENT_NONE,
+        is_readonly: false
+      }),
+      tuple_elements: Vec<TupleElement>::new(),
+      mapped_types: started(MappedType {
+        declaration: Node::none(),
+        type_parameter: none,
+        constraint_type: none,
+        name_type: none,
+        template_type: none,
+        modifiers_type: none,
+        apparent_type: none,
+        contains_error: false
+      }),
+      reverse_mapped_types: started(ReverseMappedType {
+        source: none,
+        mapped_type: none,
+        constraint_type: none
+      }),
+      evolving_arrays: started(EvolvingArrayType { element_type: none, final_type: none }),
+      unions: started(UnionType {
+        types: TypeList::none(),
+        property_cache: Scope::none(),
+        property_cache_without_function: Scope::none(),
+        all_properties: SymbolList::none(),
+        reduced: none,
+        regular: none,
+        origin: none,
+        has_key_property: false,
+        key_property: Name::empty(),
+        apparent_type: none,
+        unique_instance: none
+      }),
+      parameters: started(TypeParameter {
+        constraint: none,
+        target: none,
+        mapper: Mapper::none(),
+        is_this: false,
+        is_distributed: false,
+        default_type: none,
+        distributed: none
+      }),
+      indexes: started(IndexType { target: none, flags: INDEX_NONE }),
+      accesses: started(IndexedAccessType {
+        object: none,
+        index: none,
+        flags: ACCESS_NONE,
+        constraint: none
+      }),
+      templates: started(TemplateType {
+        texts: TextList::none(),
+        types: TypeList::none()
+      }),
+      substitutions: started(SubstitutionType { base: none, constraint: none }),
+      conditionals: started(ConditionalType {
+        root: ConditionalRoot::none(),
+        check: none,
+        extended: none,
+        true_type: none,
+        false_type: none,
+        inferred_true_type: none,
+        default_constraint: none,
+        has_distributive_constraint: false,
+        distributive_constraint: none,
+        mapper: Mapper::none(),
+        combined_mapper: Mapper::none()
+      }),
+      roots: started(RootRecord {
+        node: Node::none(),
+        check: none,
+        extended: none,
+        is_distributive: false,
+        infer_parameters: TypeList::none(),
+        outer_parameters: TypeList::none(),
+        alias: TypeAlias::none()
+      }),
+      aliases: started(AliasRecord {
+        symbol: Symbol::none(),
+        arguments: TypeList::none()
+      }),
+      signatures: started(no_signature()),
+      infos: started(IndexInfoRecord {
+        key: none,
+        value: none,
+        is_readonly: false,
+        declaration: Node::none(),
+        symbol: Symbol::none(),
+        components: NodeSet::none()
+      }),
+      predicates: started(PredicateRecord {
+        kind: PredicateKind::This,
+        parameter: 0,
+        name: Name::empty(),
+        is_type: none
+      }),
+      mappers: started(no_mapper(MapperKind::One))
+    };
+  }
+
+  /// How many types there are, with type 0.
+  pub fn len(self: &Types) -> i32 {
+    return self.records.len();
+  }
+
+  /// The `TYPE_..` flags, which say what kind of type it is.
+  pub fn flags(self: &Types, t: Type) -> i32 {
+    return self.records[t.number()].flags;
+  }
+
+  /// Whether the type has one of the `TYPE_..` flags.
+  pub fn is(self: &Types, t: Type, flags: i32) -> bool {
+    return self.records[t.number()].flags & flags != 0;
+  }
+
+  /// The `OBJECT_..` flags.
+  pub fn object_flags(self: &Types, t: Type) -> i32 {
+    return self.records[t.number()].object_flags;
+  }
+
+  /// Whether the type has one of the `OBJECT_..` flags.
+  pub fn has(self: &Types, t: Type, flags: i32) -> bool {
+    return self.records[t.number()].object_flags & flags != 0;
+  }
+
+  pub fn is_object(self: &Types, t: Type, flags: i32) -> bool {
+    let record = self.records[t.number()];
+    return record.flags & TYPE_OBJECT != 0 && record.object_flags & flags != 0;
+  }
+
+  pub fn symbol(self: &Types, t: Type) -> Symbol {
+    return self.records[t.number()].symbol;
+  }
+
+  pub fn alias(self: &Types, t: Type) -> TypeAlias {
+    return self.records[t.number()].alias;
+  }
+
+  pub fn base_constraint(self: &Types, t: Type) -> Type {
+    return self.records[t.number()].base_constraint;
+  }
+
+  pub fn add_flags(self: &mut Types, t: Type, flags: i32) -> void {
+    self.records[t.number()].flags |= flags;
+  }
+
+  pub fn add_object_flags(self: &mut Types, t: Type, flags: i32) -> void {
+    self.records[t.number()].object_flags |= flags;
+  }
+
+  pub fn set_object_flags(self: &mut Types, t: Type, flags: i32) -> void {
+    self.records[t.number()].object_flags = flags;
+  }
+
+  pub fn set_symbol(self: &mut Types, t: Type, symbol: Symbol) -> void {
+    self.records[t.number()].symbol = symbol;
+  }
+
+  pub fn set_alias(self: &mut Types, t: Type, alias: TypeAlias) -> void {
+    self.records[t.number()].alias = alias;
+  }
+
+  pub fn set_base_constraint(self: &mut Types, t: Type, constraint: Type) -> void {
+    self.records[t.number()].base_constraint = constraint;
+  }
+
+  /// The members of an object type, a union or an intersection.
+  pub fn shape(self: &Types, t: Type) -> Shape {
+    return self.shapes[self.records[t.number()].shape];
+  }
+
+  pub fn edit_shape(self: &mut Types, t: Type) -> &mut Shape {
+    let place = self.records[t.number()].shape;
+    return &mut self.shapes[place];
+  }
+
+  /// The generic type that an object type is an instance of, or none.
+  pub fn target(self: &Types, t: Type) -> Type {
+    let record = self.records[t.number()];
+    if record.flags & TYPE_OBJECT != 0 {
+      return self.shapes[record.shape].target;
+    }
+    if record.flags & TYPE_TYPE_PARAMETER != 0 {
+      return self.parameters[record.more].target;
+    }
+    if record.flags & (TYPE_INDEX | TYPE_STRING_MAPPING) != 0 {
+      return self.indexes[record.more].target;
+    }
+    return Type::none();
+  }
+
+  /// What the type parameters of the target stand for.
+  pub fn mapper(self: &Types, t: Type) -> Mapper {
+    let record = self.records[t.number()];
+    if record.flags & TYPE_OBJECT != 0 {
+      return self.shapes[record.shape].mapper;
+    }
+    if record.flags & TYPE_TYPE_PARAMETER != 0 {
+      return self.parameters[record.more].mapper;
+    }
+    if record.flags & TYPE_CONDITIONAL != 0 {
+      return self.conditionals[record.more].mapper;
+    }
+    return Mapper::none();
+  }
+
+  /// The types of a union, an intersection or a template.
+  pub fn types_of(self: &Types, t: Type) -> TypeList {
+    let record = self.records[t.number()];
+    if record.flags & TYPE_UNION_OR_INTERSECTION != 0 {
+      return self.unions[record.more].types;
+    }
+    if record.flags & TYPE_TEMPLATE_LITERAL != 0 {
+      return self.templates[record.more].types;
+    }
+    return TypeList::none();
+  }
+
+  /// The name of a type such as `string`, or of a `unique symbol`.
+  pub fn name(self: &Types, t: Type) -> Name {
+    return self.names[self.records[t.number()].more];
+  }
+
+  fn add(self: &mut Types, flags: i32, object_flags: i32, symbol: Symbol, more: i32) -> Type {
+    let t = Type::of_number(self.records.len());
+    let shape = if flags & TYPE_STRUCTURED_TYPE != 0 { self.shapes.len() } else { 0 };
+    if shape != 0 {
+      self.shapes.push(no_shape());
+    }
+    self.records.push(TypeRecord {
+      flags: flags,
+      object_flags: object_flags,
+      symbol: symbol,
+      alias: TypeAlias::none(),
+      base_constraint: Type::none(),
+      shape: shape,
+      more: more
+    });
+    return t;
+  }
+
+  /// Adds a type such as `string`, or a `unique symbol`.
+  pub fn add_named(
+    self: &mut Types,
+    flags: i32,
+    object_flags: i32,
+    symbol: Symbol,
+    name: Name
+  ) -> Type {
+    self.names.push(name);
+    return self.add(flags, object_flags, symbol, self.names.len() - 1);
+  }
+
+  /// Adds a literal type. Without a `regular` type, it is that itself.
+  pub fn add_literal(
+    self: &mut Types,
+    flags: i32,
+    symbol: Symbol,
+    value: LiteralValue,
+    regular: Type
+  ) -> Type {
+    let place = self.literals.len();
+    let t = self.add(flags, OBJECT_NONE, symbol, place);
+    self.literals.push(LiteralType {
+      value: value,
+      fresh: Type::none(),
+      regular: if regular.exists() { regular } else { t }
+    });
+    return t;
+  }
+
+  /// Adds an object type of the kind that the flags say.
+  pub fn add_object(self: &mut Types, object_flags: i32, symbol: Symbol) -> Type {
+    let mut more = 0;
+    if object_flags & (OBJECT_CLASS_OR_INTERFACE | OBJECT_TUPLE) != 0 {
+      more = self.interfaces.len();
+      self.interfaces.push(no_interface());
+    } else if object_flags & OBJECT_REVERSE_MAPPED != 0 {
+      more = self.reverse_mapped_types.len();
+      let nothing = self.reverse_mapped_types[0];
+      self.reverse_mapped_types.push(nothing);
+    } else if object_flags & OBJECT_MAPPED != 0 {
+      more = self.mapped_types.len();
+      let nothing = self.mapped_types[0];
+      self.mapped_types.push(nothing);
+    } else if object_flags & OBJECT_EVOLVING_ARRAY != 0 {
+      more = self.evolving_arrays.len();
+      let nothing = self.evolving_arrays[0];
+      self.evolving_arrays.push(nothing);
+    }
+    return self.add(TYPE_OBJECT, object_flags, symbol, more);
+  }
+
+  /// Says what the elements of a tuple are. `t` is the target of the tuple types.
+  pub fn set_tuple(
+    self: &mut Types,
+    t: Type,
+    elements: &Vec<TupleElement>,
+    is_readonly: bool
+  ) -> void {
+    let first = self.tuple_elements.len();
+    let mut combined = ELEMENT_NONE;
+    let mut min_length = 0;
+    let mut fixed_length = -1;
+    for i in 0..elements.len() {
+      let flags = elements[i].flags;
+      combined |= flags;
+      if flags & (ELEMENT_REQUIRED | ELEMENT_VARIADIC) != 0 {
+        min_length += 1;
+      }
+      if flags & ELEMENT_VARIABLE != 0 && fixed_length < 0 {
+        fixed_length = i;
+      }
+      self.tuple_elements.push(elements[i]);
+    }
+    let place = self.tuples.len();
+    self.tuples.push(TupleType {
+      first: first,
+      count: elements.len(),
+      min_length: min_length,
+      fixed_length: if fixed_length < 0 { elements.len() } else { fixed_length },
+      combined_flags: combined,
+      is_readonly: is_readonly
+    });
+    self.interfaces[self.records[t.number()].more].tuple = place;
+  }
+
+  /// What is special about a tuple type. `t` is the target.
+  pub fn tuple(self: &Types, t: Type) -> TupleType {
+    return self.tuples[self.interfaces[self.records[t.number()].more].tuple];
+  }
+
+  pub fn tuple_element(self: &Types, tuple: TupleType, index: i32) -> TupleElement {
+    return self.tuple_elements[tuple.first + index];
+  }
+
+  pub fn add_union(self: &mut Types, flags: i32, object_flags: i32, types: TypeList) -> Type {
+    let mut record = self.unions[0];
+    record.types = types;
+    self.unions.push(record);
+    return self.add(flags, object_flags, Symbol::none(), self.unions.len() - 1);
+  }
+
+  pub fn add_type_parameter(self: &mut Types, symbol: Symbol) -> Type {
+    let nothing = self.parameters[0];
+    self.parameters.push(nothing);
+    return self.add(TYPE_TYPE_PARAMETER, OBJECT_NONE, symbol, self.parameters.len() - 1);
+  }
+
+  /// Adds `keyof target`.
+  pub fn add_index(self: &mut Types, target: Type, flags: i32) -> Type {
+    self.indexes.push(IndexType { target: target, flags: flags });
+    return self.add(TYPE_INDEX, OBJECT_NONE, Symbol::none(), self.indexes.len() - 1);
+  }
+
+  /// Adds a type such as `Uppercase<target>`.
+  pub fn add_string_mapping(self: &mut Types, symbol: Symbol, target: Type) -> Type {
+    self.indexes.push(IndexType { target: target, flags: INDEX_NONE });
+    return self.add(TYPE_STRING_MAPPING, OBJECT_NONE, symbol, self.indexes.len() - 1);
+  }
+
+  pub fn add_indexed_access(self: &mut Types, object: Type, index: Type, flags: i32) -> Type {
+    self.accesses.push(IndexedAccessType {
+      object: object,
+      index: index,
+      flags: flags,
+      constraint: Type::none()
+    });
+    return self.add(TYPE_INDEXED_ACCESS, OBJECT_NONE, Symbol::none(), self.accesses.len() - 1);
+  }
+
+  pub fn add_template(self: &mut Types, texts: TextList, types: TypeList) -> Type {
+    self.templates.push(TemplateType { texts: texts, types: types });
+    return self.add(TYPE_TEMPLATE_LITERAL, OBJECT_NONE, Symbol::none(), self.templates.len() - 1);
+  }
+
+  pub fn add_substitution(self: &mut Types, base: Type, constraint: Type) -> Type {
+    self.substitutions.push(SubstitutionType { base: base, constraint: constraint });
+    return self.add(TYPE_SUBSTITUTION, OBJECT_NONE, Symbol::none(), self.substitutions.len() - 1);
+  }
+
+  pub fn add_conditional(
+    self: &mut Types,
+    root: ConditionalRoot,
+    check: Type,
+    extended: Type,
+    mapper: Mapper,
+    combined_mapper: Mapper
+  ) -> Type {
+    let mut record = self.conditionals[0];
+    record.root = root;
+    record.check = check;
+    record.extended = extended;
+    record.mapper = mapper;
+    record.combined_mapper = combined_mapper;
+    self.conditionals.push(record);
+    return self.add(TYPE_CONDITIONAL, OBJECT_NONE, Symbol::none(), self.conditionals.len() - 1);
+  }
+
+  pub fn root(self: &Types, root: ConditionalRoot) -> RootRecord {
+    return self.roots[root.number()];
+  }
+
+  pub fn add_root(self: &mut Types, record: RootRecord) -> ConditionalRoot {
+    self.roots.push(record);
+    return ConditionalRoot::of_number(self.roots.len() - 1);
+  }
+
+  pub fn set_root_outer_parameters(
+    self: &mut Types,
+    root: ConditionalRoot,
+    list: TypeList
+  ) -> void {
+    self.roots[root.number()].outer_parameters = list;
+  }
+
+  /// The alias with these type arguments, or none without a symbol.
+  pub fn add_alias(self: &mut Types, symbol: Symbol, arguments: TypeList) -> TypeAlias {
+    if !symbol.exists() {
+      return TypeAlias::none();
+    }
+    self.aliases.push(AliasRecord { symbol: symbol, arguments: arguments });
+    return TypeAlias::of_number(self.aliases.len() - 1);
+  }
+
+  pub fn alias_symbol(self: &Types, alias: TypeAlias) -> Symbol {
+    return self.aliases[alias.number()].symbol;
+  }
+
+  pub fn alias_arguments(self: &Types, alias: TypeAlias) -> TypeList {
+    return self.aliases[alias.number()].arguments;
+  }
+
+  // Signatures.
+
+  pub fn signature(self: &Types, signature: Signature) -> SignatureRecord {
+    return self.signatures[signature.number()];
+  }
+
+  pub fn edit_signature(self: &mut Types, signature: Signature) -> &mut SignatureRecord {
+    return &mut self.signatures[signature.number()];
+  }
+
+  pub fn add_signature(self: &mut Types, record: SignatureRecord) -> Signature {
+    self.signatures.push(record);
+    return Signature::of_number(self.signatures.len() - 1);
+  }
+
+  /// Whether the signature has one of the `SIGNATURE_..` flags.
+  pub fn signature_has(self: &Types, signature: Signature, flags: i32) -> bool {
+    return self.signatures[signature.number()].flags & flags != 0;
+  }
+
+  // Index signatures.
+
+  pub fn info(self: &Types, info: IndexInfo) -> IndexInfoRecord {
+    return self.infos[info.number()];
+  }
+
+  pub fn edit_info(self: &mut Types, info: IndexInfo) -> &mut IndexInfoRecord {
+    return &mut self.infos[info.number()];
+  }
+
+  /// Adds the index signature `[x: key]: value`.
+  pub fn add_info(
+    self: &mut Types,
+    key: Type,
+    value: Type,
+    is_readonly: bool,
+    declaration: Node
+  ) -> IndexInfo {
+    self.infos.push(IndexInfoRecord {
+      key: key,
+      value: value,
+      is_readonly: is_readonly,
+      declaration: declaration,
+      symbol: Symbol::none(),
+      components: NodeSet::none()
+    });
+    return IndexInfo::of_number(self.infos.len() - 1);
+  }
+
+  // Type predicates.
+
+  pub fn predicate(self: &Types, predicate: TypePredicate) -> PredicateRecord {
+    return self.predicates[predicate.number()];
+  }
+
+  pub fn add_predicate(
+    self: &mut Types,
+    kind: PredicateKind,
+    name: Name,
+    parameter: i32,
+    is_type: Type
+  ) -> TypePredicate {
+    self.predicates.push(PredicateRecord {
+      kind: kind,
+      parameter: parameter,
+      name: name,
+      is_type: is_type
+    });
+    return TypePredicate::of_number(self.predicates.len() - 1);
+  }
+
+  // Mappers.
+
+  pub fn mapper_record(self: &Types, mapper: Mapper) -> MapperRecord {
+    return self.mappers[mapper.number()];
+  }
+
+  fn add_mapper(self: &mut Types, record: MapperRecord) -> Mapper {
+    self.mappers.push(record);
+    return Mapper::of_number(self.mappers.len() - 1);
+  }
+
+  /// A mapper for one of the functions that change all types in some way.
+  pub fn map_with(self: &mut Types, kind: MapperKind) -> Mapper {
+    return self.add_mapper(no_mapper(kind));
+  }
+
+  /// The mapper for which `source` stands for `target`.
+  pub fn map_one(self: &mut Types, source: Type, target: Type) -> Mapper {
+    let mut record = no_mapper(MapperKind::One);
+    record.source = source;
+    record.target = target;
+    return self.add_mapper(record);
+  }
+
+  /// The mapper for which each type of `sources` stands for the one at the same place of `targets`.
+  pub fn map_many(self: &mut Types, sources: TypeList, targets: TypeList) -> Mapper {
+    let mut record = no_mapper(MapperKind::Many);
+    record.sources = sources;
+    record.targets = targets;
+    return self.add_mapper(record);
+  }
+
+  /// The mapper for which each type of `sources` stands for `target`.
+  pub fn map_all_to(self: &mut Types, sources: TypeList, target: Type) -> Mapper {
+    let mut record = no_mapper(MapperKind::AllToOne);
+    record.sources = sources;
+    record.target = target;
+    return self.add_mapper(record);
+  }
+
+  /// The mapper for which each type of `sources` stands for a type that is found when it is asked for.
+  pub fn map_deferred(self: &mut Types, sources: TypeList, node: Node) -> Mapper {
+    let mut record = no_mapper(MapperKind::Deferred);
+    record.sources = sources;
+    record.node = node;
+    return self.add_mapper(record);
+  }
+
+  /// `first`, then `second` for what it gives.
+  pub fn map_merged(self: &mut Types, first: Mapper, second: Mapper) -> Mapper {
+    if !first.exists() {
+      return second;
+    }
+    let mut record = no_mapper(MapperKind::Merged);
+    record.first = first;
+    record.second = second;
+    return self.add_mapper(record);
+  }
+
+  /// `first`, then an instance with `second` of what it gives.
+  pub fn map_composite(self: &mut Types, first: Mapper, second: Mapper) -> Mapper {
+    if !first.exists() {
+      return second;
+    }
+    let mut record = no_mapper(MapperKind::Composite);
+    record.first = first;
+    record.second = second;
+    return self.add_mapper(record);
+  }
+
+  /// What an inference finds for its type parameters. With `is_fixing`, a type that was asked for does
+  /// not change any more.
+  pub fn map_inferred(self: &mut Types, context: InferenceContext, is_fixing: bool) -> Mapper {
+    let mut record = no_mapper(if is_fixing { MapperKind::Fixing } else { MapperKind::NotFixing });
+    record.context = context;
+    return self.add_mapper(record);
+  }
+}
+
+// `types.$get(t)` reads what only this kind of type has, and `types.$edit(t)` gives it to change it.
+macro_rules table_of_kind {
+  ($record : ident , $table : ident , $get : ident , $edit : ident) => {
+    impl Types {
+      pub fn $get(self : &Types, t : Type) -> $record {
+        return self.$table[self.records[t.number()].more];
+      }
+
+      pub fn $edit(self : &mut Types, t : Type) -> &mut $record {
+        let place = self.records[t.number()].more;
+        return &mut self.$table[place];
+      }
+    }
+  };
+}
+
+table_of_kind!(LiteralType, literals, literal, edit_literal);
+table_of_kind!(InterfaceType, interfaces, interface, edit_interface);
+table_of_kind!(MappedType, mapped_types, mapped, edit_mapped);
+table_of_kind!(ReverseMappedType, reverse_mapped_types, reverse_mapped, edit_reverse_mapped);
+table_of_kind!(EvolvingArrayType, evolving_arrays, evolving_array, edit_evolving_array);
+table_of_kind!(UnionType, unions, union_of, edit_union);
+table_of_kind!(TypeParameter, parameters, parameter, edit_parameter);
+table_of_kind!(IndexType, indexes, index, edit_index);
+table_of_kind!(IndexedAccessType, accesses, access, edit_access);
+table_of_kind!(TemplateType, templates, template, edit_template);
+table_of_kind!(SubstitutionType, substitutions, substitution, edit_substitution);
+table_of_kind!(ConditionalType, conditionals, conditional, edit_conditional);

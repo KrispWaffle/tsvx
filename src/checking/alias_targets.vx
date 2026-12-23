@@ -1,0 +1,580 @@
+// What the declaration of an alias names: the part of a module that an import takes, or what comes
+// after `=` or `as`. That can be another alias.
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::aliases;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::entity_names;
+import tsvx::checking::import_attributes;
+import tsvx::checking::late_members;
+import tsvx::checking::merge_symbols;
+import tsvx::checking::module_exports;
+import tsvx::checking::module_formats;
+import tsvx::checking::module_names;
+import tsvx::checking::module_values;
+import tsvx::checking::resolve_alias;
+import tsvx::checking::stubs;
+import tsvx::checking::type_text;
+import tsvx::diagnostics::messages;
+import tsvx::options::compiler_options;
+import tsvx::options::option_table;
+import tsvx::syntax::declarations;
+import tsvx::syntax::kind;
+import tsvx::syntax::known_names;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::text::bytes;
+import tsvx::text::names;
+import tsvx::types::numbers;
+
+/// What an alias declaration names, or none. With `is_immediate`, `import * as a` gives what the module
+/// gives with `export =` even if that is an alias.
+pub fn target_of_alias_declaration(c: &mut Checker, node: Node, is_immediate: bool) -> Symbol {
+  let kind = c.tree.kind(node);
+  if kind == SyntaxKind::ImportEqualsDeclaration || kind == SyntaxKind::VariableDeclaration {
+    return target_of_import_equals(c, node);
+  }
+  if kind == SyntaxKind::ImportClause {
+    return target_of_import_clause(c, node);
+  }
+  if kind == SyntaxKind::NamespaceImport || kind == SyntaxKind::NamespaceExport {
+    let owner = if kind == SyntaxKind::NamespaceImport {
+      c.tree.parent(c.tree.parent(node))
+    } else {
+      c.tree.parent(node)
+    };
+    let specifier = c.tree.module_specifier(owner);
+    if !specifier.exists() {
+      return Symbol::none();
+    }
+    let attributes = type_of_import_attributes(c, c.tree.attributes(owner));
+    let module = module_named(c, node, specifier, false, attributes);
+    let target = module_namespace(c, module, node, specifier, is_immediate);
+    note_type_only(c, node, Node::none());
+    return target;
+  }
+  if kind == SyntaxKind::ImportSpecifier || kind == SyntaxKind::BindingElement {
+    return target_of_import_specifier(c, node);
+  }
+  if kind == SyntaxKind::ExportSpecifier {
+    return target_of_export_specifier(c, node, SYMBOL_ANY_MEANING, true);
+  }
+  if kind == SyntaxKind::ExportAssignment || kind == SyntaxKind::BinaryExpression {
+    if kind == SyntaxKind::ExportAssignment && is_in_namespace(&c.tree, node) {
+      return Symbol::none();
+    }
+    let value = if kind == SyntaxKind::ExportAssignment {
+      c.tree.expression(node)
+    } else {
+      c.tree.right(node)
+    };
+    let target = target_of_value(c, value);
+    note_type_only(c, node, Node::none());
+    return target;
+  }
+  if kind == SyntaxKind::NamespaceExportDeclaration {
+    let target = module_value(c, c.nodes.symbol(c.tree.parent(node)), true);
+    note_type_only(c, node, Node::none());
+    return target;
+  }
+  if kind == SyntaxKind::ShorthandPropertyAssignment {
+    return look_up_entity(c, c.tree.name(node), SYMBOL_ANY_MEANING, true, Node::none());
+  }
+  if kind == SyntaxKind::PropertyAssignment {
+    return target_of_value(c, c.tree.initializer(node));
+  }
+  let parent = c.tree.parent(node);
+  if binary_operator(&c.tree, parent) == SyntaxKind::EqualsToken && c.tree.left(parent) == node {
+    return target_of_value(c, c.tree.right(parent));
+  }
+  return Symbol::none();
+}
+
+/// Whether `export =` or `export default` is in a namespace, where it is an error.
+fn is_in_namespace(tree: &Tree, node: Node) -> bool {
+  let mut around = tree.parent(node);
+  if !tree.is(around, SyntaxKind::SourceFile) {
+    around = tree.parent(around);
+  }
+  return tree.is(around, SyntaxKind::ModuleDeclaration) && !is_ambient_module(tree, around);
+}
+
+/// The string in `let a = require("b")`, or none for other nodes.
+pub fn required_module(tree: &Tree, node: Node) -> Node {
+  return if is_variable_of_require(tree, node) {
+    tree.item(tree.arguments(tree.initializer(node)), 0)
+  } else {
+    Node::none()
+  };
+}
+
+fn target_of_import_equals(c: &mut Checker, node: Node) -> Symbol {
+  let reference = c.tree.module_reference(node);
+  let is_variable = c.tree.is(node, SyntaxKind::VariableDeclaration);
+  if !is_variable && !c.tree.is(reference, SyntaxKind::ExternalModuleReference) {
+    let target = target_of_reference(c, reference);
+    check_type_only_reference(c, node);
+    return target;
+  }
+  let specifier = if is_variable {
+    required_module(&c.tree, node)
+  } else {
+    c.tree.expression(reference)
+  };
+  let module = module_named(c, node, specifier, false, Type::none());
+  let value = module_value(c, module, true);
+  if value.exists() && can_require_es_modules(c) {
+    let exported = export_of_module(c, value, Name::at(NAME_MODULE_EXPORTS), node, true);
+    if exported.exists() {
+      return exported;
+    }
+  }
+  note_type_only(c, node, Node::none());
+  return value;
+}
+
+/// What the name after `=` in `import a = b.c` stands for, or a part of that name.
+pub fn target_of_reference(c: &mut Checker, node: Node) -> Symbol {
+  let parent = c.tree.parent(node);
+  let is_name = c.tree.is(node, SyntaxKind::Identifier);
+  let is_right = c.tree.is(parent, SyntaxKind::QualifiedName) && c.tree.right(parent) == node;
+  if is_name && !is_right || c.tree.is(parent, SyntaxKind::QualifiedName) && !is_name {
+    return resolve_entity(c, node, SYMBOL_NAMESPACE, true, Node::none());
+  }
+  let entity = if is_right { parent } else { node };
+  let is_part = c.tree.is(c.tree.parent(entity), SyntaxKind::QualifiedName);
+  let flags = if is_part { SYMBOL_NAMESPACE } else { SYMBOL_ANY_MEANING };
+  return resolve_entity(c, entity, flags, true, Node::none());
+}
+
+/// Reports `import a = b.c` when a part of it is there for types only.
+fn check_type_only_reference(c: &mut Checker, node: Node) -> void {
+  let reference = c.tree.module_reference(node);
+  let mut name = reference;
+  while name.exists() {
+    let symbol = look_up_entity(c, name, SYMBOL_ANY_MEANING, true, Node::none());
+    let declaration = type_only_alias(c, symbol);
+    if declaration.exists() {
+      let kind = c.tree.kind(declaration);
+      let is_exported = kind == SyntaxKind::ExportSpecifier || kind == SyntaxKind::ExportDeclaration;
+      let message = if is_exported {
+        Message::An_import_alias_cannot_reference_a_declaration_that_was_exported_using_export_type
+      } else {
+        Message::An_import_alias_cannot_reference_a_declaration_that_was_imported_using_import_type
+      };
+      let place_message = if is_exported {
+        Message::X_0_was_exported_here
+      } else {
+        Message::X_0_was_imported_here
+      };
+      let text = if kind == SyntaxKind::ExportDeclaration {
+        bytes_of("*")
+      } else {
+        text_of(c, c.tree.text(c.tree.name(declaration)))
+      };
+      let number = error(c, reference, message);
+      relate1(c, number, declaration, place_message, text);
+      return;
+    }
+    name = if c.tree.is(name, SyntaxKind::QualifiedName) {
+      c.tree.left(name)
+    } else {
+      Node::none()
+    };
+  }
+}
+
+/// `import a from "b"`
+fn target_of_import_clause(c: &mut Checker, node: Node) -> Symbol {
+  if c.tree.token(node) == SyntaxKind::SourceKeyword {
+    let alias = symbol_of(c, node);
+    let known = c.aliases.get(alias).immediate;
+    if known.exists() {
+      return known;
+    }
+    let symbol = new_symbol(c, SYMBOL_FUNCTION_SCOPED_VARIABLE, c.tree.text(c.tree.name(node)));
+    let nodes = c.symbols.all_declarations(alias);
+    for i in 0..nodes.len() {
+      c.symbols.add_declaration(symbol, nodes[i]);
+    }
+    let name = name_of(c, "AbstractModuleSource");
+    let source_type = global_type(c, name, 0, true);
+    c.values.edit(symbol).set_resolved(source_type);
+    c.aliases.edit(alias).set_immediate(symbol);
+    return symbol;
+  }
+  let owner = c.tree.parent(node);
+  let attributes = type_of_import_attributes(c, c.tree.attributes(owner));
+  let module = module_named(c, node, c.tree.module_specifier(owner), false, attributes);
+  return if module.exists() { default_of_module(c, module, node, true) } else { module };
+}
+
+/// The string that names the module for a part of an import or export.
+pub fn module_string_of(tree: &Tree, node: Node) -> Node {
+  let kind = tree.kind(node);
+  if kind == SyntaxKind::ImportEqualsDeclaration {
+    let reference = tree.module_reference(node);
+    return if tree.is(reference, SyntaxKind::ExternalModuleReference) {
+      tree.expression(reference)
+    } else {
+      Node::none()
+    };
+  }
+  return tree.module_specifier(statement_of_part(tree, node));
+}
+
+/// The import or export that a part such as `a as b` is in.
+fn statement_of_part(tree: &Tree, node: Node) -> Node {
+  let mut at = node;
+  while at.exists() {
+    let kind = tree.kind(at);
+    if kind == SyntaxKind::ImportDeclaration || kind == SyntaxKind::JSImportDeclaration || kind == SyntaxKind::ExportDeclaration {
+      return at;
+    }
+    at = tree.parent(at);
+  }
+  return at;
+}
+
+/// Whether the module is `declare module "a";`, so that nothing is known about it.
+pub fn is_shorthand_module(c: &Checker, module: Symbol) -> bool {
+  let node = c.symbols.value_declaration(module);
+  return c.tree.is(node, SyntaxKind::ModuleDeclaration) && !c.tree.body(node).exists();
+}
+
+/// What a module gives as `default` to the import or export at `node`.
+fn default_of_module(c: &mut Checker, module: Symbol, node: Node, keeps_alias: bool) -> Symbol {
+  let file = file_of_module(c, module);
+  let specifier = module_string_of(&c.tree, node);
+  let is_shorthand = is_shorthand_module(c, module);
+  if !is_shorthand && file.exists() && can_require_es_modules(c) && emit_mode(c, specifier).is_commonjs() && is_es_module_file(c, file_of(c, file)) {
+    let exports = export_named(c, module, Name::at(NAME_MODULE_EXPORTS), node, keeps_alias);
+    if exports.exists() {
+      note_type_only(c, node, Node::none());
+      return exports;
+    }
+  }
+  let exported = if is_shorthand {
+    Symbol::none()
+  } else {
+    export_named(c, module, Name::at(NAME_DEFAULT), node, keeps_alias)
+  };
+  if !specifier.exists() {
+    return exported;
+  }
+  let attributes = type_of_import_attributes(c, c.tree.attributes(statement_of_part(&c.tree, node)));
+  let has_only_default = is_only_default(c, specifier, module, attributes);
+  let has_default = can_have_default(c, file, module, keeps_alias, specifier);
+  if has_default || has_only_default {
+    let mut value = module_value(c, module, keeps_alias);
+    if !value.exists() {
+      value = resolve_symbol_or_keep(c, module, keeps_alias);
+    }
+    note_type_only(c, node, Node::none());
+    return value;
+  }
+  if !exported.exists() {
+    if c.tree.is(node, SyntaxKind::ImportClause) {
+      report_no_default(c, module, node);
+    } else {
+      report_no_member(c, module, module, node, name_before_as(&c.tree, node));
+    }
+  }
+  note_type_only(c, node, Node::none());
+  return exported;
+}
+
+fn report_no_default(c: &mut Checker, module: Symbol, node: Node) -> void {
+  let own = c.nodes.symbol(node);
+  let module_text = symbol_text(c, module);
+  if c.symbols.find(c.symbols.exports(module), c.symbols.name(own)).exists() {
+    let text = symbol_text(c, own);
+    error2(c, node, Message::Module_0_has_no_default_export_Did_you_mean_to_use_import_1_from_0_instead, module_text, text);
+    return;
+  }
+  let number = error1(c, c.tree.name(node), Message::Module_0_has_no_default_export, module_text);
+  let stars = c.symbols.all_declarations(own_export(c, module, NAME_FOR_EXPORT_STAR));
+  for i in 0..stars.len() {
+    let star = stars[i];
+    let specifier = c.tree.module_specifier(star);
+    if !specifier.exists() {
+      continue;
+    }
+    let attributes = type_of_import_attributes(c, c.tree.attributes(star));
+    let other = module_named(c, star, specifier, false, attributes);
+    if own_export(c, other, NAME_DEFAULT).exists() {
+      relate(c, number, star, Message::X_export_Asterisk_does_not_re_export_a_default, Vec<Vec<u8>>::new());
+      return;
+    }
+  }
+}
+
+/// `a as b` in `import { a as b } from "c"`, or in `let { a: b } = require("c")`.
+fn target_of_import_specifier(c: &mut Checker, node: Node) -> Symbol {
+  let is_variable = c.tree.is(node, SyntaxKind::BindingElement);
+  let root = if is_variable {
+    root_declaration(&c.tree, node)
+  } else {
+    statement_of_part(&c.tree, node)
+  };
+  let is_default = !is_variable && c.tree.text(name_before_as(&c.tree, node)).is(NAME_DEFAULT);
+  if is_default && c.tree.module_specifier(root).exists() {
+    let attributes = type_of_import_attributes(c, c.tree.attributes(root));
+    let module = module_named(c, node, c.tree.module_specifier(root), false, attributes);
+    if module.exists() {
+      return default_of_module(c, module, node, true);
+    }
+  }
+  let target = member_of_module(c, root, node, true);
+  note_type_only(c, node, Node::none());
+  return target;
+}
+
+/// What the part `node` of the import or export `statement` takes from the module.
+pub fn member_of_module(c: &mut Checker, statement: Node, node: Node, keeps_alias: bool) -> Symbol {
+  let is_variable = is_variable_of_require(&c.tree, statement);
+  let specifier = if is_variable {
+    required_module(&c.tree, statement)
+  } else {
+    module_string_of(&c.tree, statement)
+  };
+  let attributes = if is_variable {
+    Type::none()
+  } else {
+    type_of_import_attributes(c, c.tree.attributes(statement))
+  };
+  let module = module_named(c, statement, specifier, false, attributes);
+  let name = if c.tree.is(node, SyntaxKind::PropertyAccessExpression) {
+    c.tree.name(node)
+  } else {
+    name_before_as(&c.tree, node)
+  };
+  let is_string = c.tree.is(name, SyntaxKind::StringLiteral);
+  if !c.tree.is(name, SyntaxKind::Identifier) && !is_string {
+    return Symbol::none();
+  }
+  let text = c.tree.text(name);
+  let target = module_namespace(c, module, node, specifier, false);
+  if !target.exists() || text == Name::empty() && !is_string {
+    return Symbol::none();
+  }
+  if is_shorthand_module(c, module) {
+    return module;
+  }
+  let has_assigned = own_export(c, module, NAME_EXPORT_EQUALS).exists();
+  let property = if has_assigned {
+    let t = type_of_symbol(c, target);
+    property_of_type_with(c, t, text, true, false)
+  } else {
+    property_of_variable(c, target, text)
+  };
+  let from_variable = resolve_symbol_or_keep(c, property, keeps_alias);
+  let container = if has_assigned { module } else { target };
+  let mut from_module = export_of_module(c, container, text, node, keeps_alias);
+  if !from_module.exists() && text.is(NAME_DEFAULT) {
+    let file = file_of_module(c, module);
+    if is_only_default(c, specifier, module, attributes) || can_have_default(c, file, module, keeps_alias, specifier) {
+      from_module = module_value(c, module, keeps_alias);
+      if !from_module.exists() {
+        from_module = resolve_symbol_or_keep(c, module, keeps_alias);
+      }
+    }
+  }
+  let symbol = if from_module.exists() && from_variable.exists() {
+    value_and_type(c, from_variable, from_module)
+  } else if from_module.exists() {
+    from_module
+  } else {
+    from_variable
+  };
+  let is_part = c.tree.is(node, SyntaxKind::ImportSpecifier) || c.tree.is(node, SyntaxKind::ExportSpecifier);
+  if is_part && !text.is(NAME_DEFAULT) && is_only_default(c, specifier, module, attributes) {
+    let kind = module_kind_text(c.module_kind);
+    error1(c, name, Message::Named_imports_from_a_JSON_file_into_an_ECMAScript_module_are_not_allowed_when_module_is_set_to_0, kind);
+  } else if !symbol.exists() {
+    report_no_member(c, module, target, statement, name);
+  }
+  return symbol;
+}
+
+fn module_kind_text(kind: i32) -> Vec<u8> {
+  return bytes_of(if kind == MODULE_NODE16 {
+    "Node16"
+  } else if kind == MODULE_NODE18 {
+    "Node18"
+  } else if kind == MODULE_NODE20 {
+    "Node20"
+  } else {
+    "NodeNext"
+  });
+}
+
+fn property_of_variable(c: &mut Checker, symbol: Symbol, name: Name) -> Symbol {
+  let written = c.tree.type_node(c.symbols.value_declaration(symbol));
+  if !c.symbols.has_flag(symbol, SYMBOL_VARIABLE) || !written.exists() {
+    return Symbol::none();
+  }
+  let t = type_from_node(c, written);
+  let property = property_of_type(c, t, name);
+  return resolve_symbol(c, property);
+}
+
+/// A symbol that is the value of the first and the type of the second.
+fn value_and_type(c: &mut Checker, value: Symbol, t: Symbol) -> Symbol {
+  if c.symbols.has_flag(t, SYMBOL_VALUE) || t == c.unknown_symbol && value == t {
+    return t;
+  }
+  if c.symbols.has_flag(value, SYMBOL_TYPE | SYMBOL_NAMESPACE) {
+    return value;
+  }
+  let result = new_symbol(c, c.symbols.flags(value) | c.symbols.flags(t), c.symbols.name(value));
+  let nodes = c.symbols.all_declarations(value);
+  let others = c.symbols.all_declarations(t);
+  for i in 0..nodes.len() {
+    c.symbols.add_declaration(result, nodes[i]);
+  }
+  for i in 0..others.len() {
+    if i > 0 || nodes.len() == 0 || nodes[nodes.len() - 1] != others[0] {
+      c.symbols.add_declaration(result, others[i]);
+    }
+  }
+  let parent = c.symbols.parent(value);
+  c.symbols.set_parent(result, if parent.exists() { parent } else { c.symbols.parent(t) });
+  c.symbols.set_value_declaration(result, c.symbols.value_declaration(value));
+  let members = c.symbols.copy_scope(c.symbols.members(t));
+  c.symbols.set_members(result, members);
+  let exports = c.symbols.copy_scope(c.symbols.exports(value));
+  c.symbols.set_exports(result, exports);
+  return result;
+}
+
+/// Reports that a module does not export `name`.
+fn report_no_member(
+  c: &mut Checker,
+  module: Symbol,
+  target: Symbol,
+  node: Node,
+  name: Node
+) -> void {
+  if c.program.settings.is_on(OPTION_NO_CHECK) {
+    return;
+  }
+  let module_text = full_name(c, module, node);
+  let own_text = written_name(c, name);
+  let similar = if c.tree.is(name, SyntaxKind::Identifier) {
+    similar_export(c, name, target)
+  } else {
+    Symbol::none()
+  };
+  if similar.exists() {
+    let better = symbol_text(c, similar);
+    let number = error3(c, name, Message::X_0_has_no_exported_member_named_1_Did_you_mean_2, module_text, own_text, copy_bytes(&better));
+    let declaration = c.symbols.value_declaration(similar);
+    if declaration.exists() {
+      relate1(c, number, declaration, Message::X_0_is_declared_here, better);
+    }
+    return;
+  }
+  if own_export(c, module, NAME_DEFAULT).exists() {
+    error2(c, name, Message::Module_0_has_no_exported_member_1_Did_you_mean_to_use_import_1_from_0_instead, module_text, own_text);
+    return;
+  }
+  report_local_member(c, module, name, own_text, module_text);
+}
+
+/// Reports a name that the module does not export, but perhaps declares.
+fn report_local_member(
+  c: &mut Checker,
+  module: Symbol,
+  name: Node,
+  own_text: Vec<u8>,
+  module_text: Vec<u8>
+) -> void {
+  let locals = c.nodes.locals(c.symbols.value_declaration(module));
+  let local = c.symbols.find(locals, c.tree.text(name));
+  let assigned = own_export(c, module, NAME_EXPORT_EQUALS);
+  if !local.exists() || assigned.exists() && !is_same_reference(c, assigned, local) {
+    error2(c, name, Message::Module_0_has_no_exported_member_1, module_text, own_text);
+    return;
+  }
+  if assigned.exists() {
+    if c.module_kind >= MODULE_ES2015 {
+      error1(c, name, Message::X_0_can_only_be_imported_by_using_a_default_import, own_text);
+    } else if c.tree.has_flag(name, NODE_JAVASCRIPT_FILE) {
+      error1(c, name, Message::X_0_can_only_be_imported_by_using_a_require_call_or_by_using_a_default_import, own_text);
+    } else {
+      error3(c, name, Message::X_0_can_only_be_imported_by_using_import_1_require_2_or_a_default_import, copy_bytes(&own_text), own_text, module_text);
+    }
+    return;
+  }
+  let bindings = c.symbols.bindings(c.symbols.exports(module));
+  let mut exported = Symbol::none();
+  for i in 0..bindings.len() {
+    if is_same_reference(c, bindings[i].symbol, local) {
+      exported = bindings[i].symbol;
+      break;
+    }
+  }
+  let number = if exported.exists() {
+    let other_name = symbol_text(c, exported);
+    error3(c, name, Message::Module_0_declares_1_locally_but_it_is_exported_as_2, module_text, copy_bytes(&own_text), other_name)
+  } else {
+    error2(c, name, Message::Module_0_declares_1_locally_but_it_is_not_exported, module_text, copy_bytes(&own_text))
+  };
+  let nodes = c.symbols.all_declarations(local);
+  for i in 0..nodes.len() {
+    if i == 0 {
+      relate1(c, number, nodes[i], Message::X_0_is_declared_here, copy_bytes(&own_text));
+    } else {
+      relate(c, number, nodes[i], Message::X_and_here, Vec<Vec<u8>>::new());
+    }
+  }
+}
+
+/// `a as b` in `export { a as b }` or in `export { a as b } from "c"`.
+pub fn target_of_export_specifier(
+  c: &mut Checker,
+  node: Node,
+  flags: i32,
+  keeps_alias: bool
+) -> Symbol {
+  let export = statement_of_part(&c.tree, node);
+  let specifier = c.tree.module_specifier(export);
+  let name = name_before_as(&c.tree, node);
+  if c.tree.text(name).is(NAME_DEFAULT) && specifier.exists() {
+    let attributes = type_of_import_attributes(c, c.tree.attributes(export));
+    let module = module_named(c, node, specifier, false, attributes);
+    if module.exists() {
+      return default_of_module(c, module, node, keeps_alias);
+    }
+  }
+  let target = if specifier.exists() {
+    member_of_module(c, export, node, keeps_alias)
+  } else if c.tree.is(name, SyntaxKind::StringLiteral) {
+    Symbol::none()
+  } else {
+    resolve_entity(c, name, flags, keeps_alias, Node::none())
+  };
+  note_type_only(c, node, Node::none());
+  return target;
+}
+
+/// What the value stands for in `export default a` or `exports.a = b`, if it is a name or a class.
+fn target_of_value(c: &mut Checker, value: Node) -> Symbol {
+  if c.tree.is(value, SyntaxKind::ClassExpression) {
+    let t = check_expression_cached(c, value);
+    return c.types.symbol(t);
+  }
+  if !is_entity_name(&c.tree, value) && !c.tree.is(value, SyntaxKind::QualifiedName) {
+    return Symbol::none();
+  }
+  let target = look_up_entity(c, value, SYMBOL_ANY_MEANING, true, Node::none());
+  if target.exists() {
+    return target;
+  }
+  check_expression_cached(c, value);
+  return c.node_links.get(value).symbol;
+}

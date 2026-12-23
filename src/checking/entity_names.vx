@@ -1,0 +1,315 @@
+// What a name with dots between its parts stands for, as in the type `a.b.C` or in `import d = a.b`.
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::find_name;
+import tsvx::checking::late_members;
+import tsvx::checking::merge_symbols;
+import tsvx::checking::module_exports;
+import tsvx::checking::module_names;
+import tsvx::checking::module_values;
+import tsvx::checking::resolve_alias;
+import tsvx::checking::stubs;
+import tsvx::checking::type_text;
+import tsvx::diagnostics::messages;
+import tsvx::options::compiler_options;
+import tsvx::syntax::assigned_members;
+import tsvx::syntax::kind;
+import tsvx::syntax::known_names;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::tree;
+import tsvx::text::bytes;
+import tsvx::types::numbers;
+
+/// The first name in `a.b.c`.
+pub fn first_name(tree: &Tree, node: Node) -> Node {
+  let mut at = node;
+  while at.exists() && !tree.is(at, SyntaxKind::Identifier) {
+    at = if tree.is(at, SyntaxKind::QualifiedName) {
+      tree.left(at)
+    } else if tree.is(at, SyntaxKind::PropertyAccessExpression) {
+      tree.expression(at)
+    } else {
+      Node::none()
+    };
+  }
+  return at;
+}
+
+/// Finds something with one of the `SYMBOL_..` flags, and reports when there is no such thing. The names
+/// count as if they were written at `place`, or where they are when that is none.
+pub fn resolve_entity(
+  c: &mut Checker,
+  name: Node,
+  flags: i32,
+  keeps_alias: bool,
+  place: Node
+) -> Symbol {
+  return find_entity_name(c, name, flags, false, keeps_alias, place);
+}
+
+/// The same without errors.
+pub fn look_up_entity(
+  c: &mut Checker,
+  name: Node,
+  flags: i32,
+  keeps_alias: bool,
+  place: Node
+) -> Symbol {
+  return find_entity_name(c, name, flags, true, keeps_alias, place);
+}
+
+pub fn find_entity_name(
+  c: &mut Checker,
+  name: Node,
+  flags: i32,
+  ignores_errors: bool,
+  keeps_alias: bool,
+  place: Node
+) -> Symbol {
+  if c.tree.is_missing(name) {
+    return Symbol::none();
+  }
+  let kind = c.tree.kind(name);
+  let mut symbol = if kind == SyntaxKind::Identifier {
+    let start = if place.exists() { place } else { name };
+    find_first_name(c, name, start, flags, ignores_errors)
+  } else if kind == SyntaxKind::QualifiedName {
+    find_member(c, name, c.tree.left(name), c.tree.right(name), flags, ignores_errors, place)
+  } else {
+    find_member(c, name, c.tree.expression(name), c.tree.name(name), flags, ignores_errors, place)
+  };
+  if !symbol.exists() || symbol == c.unknown_symbol {
+    return symbol;
+  }
+  let is_name = kind == SyntaxKind::Identifier || kind == SyntaxKind::QualifiedName;
+  if is_name && (c.symbols.has_flag(symbol, SYMBOL_ALIAS) || c.tree.is(c.tree.parent(name), SyntaxKind::ExportAssignment)) {
+    note_type_only(c, alias_around_name(&c.tree, name), Node::none());
+  }
+  while !keeps_alias && !c.symbols.has_flag(symbol, flags) && c.symbols.has_flag(symbol, SYMBOL_ALIAS) {
+    symbol = resolve_alias(c, symbol);
+  }
+  return symbol;
+}
+
+fn find_first_name(
+  c: &mut Checker,
+  name: Node,
+  place: Node,
+  flags: i32,
+  ignores_errors: bool
+) -> Symbol {
+  let text = c.tree.text(name);
+  if flags != SYMBOL_NAMESPACE {
+    let found = if ignores_errors {
+      find_name(c, place, text, flags)
+    } else {
+      let message = message_for_missing_name(c, first_name(&c.tree, name));
+      find_name_or_report(c, place, text, flags, message)
+    };
+    return merged_symbol(c, found);
+  }
+  let found = find_name(c, place, text, flags);
+  let mut symbol = merged_symbol(c, found);
+  if !symbol.exists() {
+    let other = find_name(c, place, text, SYMBOL_ALIAS);
+    let alias = merged_symbol(c, other);
+    if alias.exists() && c.symbols.name(alias).is(NAME_EXPORT_EQUALS) {
+      symbol = c.symbols.parent(alias);
+    }
+  }
+  if !symbol.exists() && !ignores_errors {
+    find_name_or_report(c, place, text, flags, Message::Cannot_find_namespace_0);
+  }
+  return symbol;
+}
+
+/// The import or export whose name, or the start of it, `node` is. None for other names.
+fn alias_around_name(tree: &Tree, node: Node) -> Node {
+  let parent = tree.parent(node);
+  let kind = tree.kind(parent);
+  if kind == SyntaxKind::QualifiedName {
+    return alias_around_name(tree, parent);
+  }
+  let is_import = kind == SyntaxKind::ImportClause || kind == SyntaxKind::ImportSpecifier || kind == SyntaxKind::NamespaceImport || kind == SyntaxKind::ImportEqualsDeclaration;
+  let is_export = kind == SyntaxKind::ExportSpecifier || kind == SyntaxKind::ExportAssignment || kind == SyntaxKind::NamespaceExport;
+  return if is_import || is_export { parent } else { Node::none() };
+}
+
+fn find_member(
+  c: &mut Checker,
+  node: Node,
+  left: Node,
+  right: Node,
+  flags: i32,
+  ignores_errors: bool,
+  place: Node
+) -> Symbol {
+  let mut namespace = find_entity_name(c, left, SYMBOL_NAMESPACE, ignores_errors, false, place);
+  if !namespace.exists() || c.tree.is_missing(right) {
+    return Symbol::none();
+  }
+  if namespace == c.unknown_symbol {
+    return namespace;
+  }
+  let value = c.symbols.value_declaration(namespace);
+  if c.tree.has_flag(value, NODE_JAVASCRIPT_FILE) && c.resolution_kind != RESOLUTION_BUNDLER && c.tree.is(value, SyntaxKind::VariableDeclaration) {
+    let call = c.tree.initializer(value);
+    if call.exists() && is_commonjs_require(c, call) {
+      let specifier = c.tree.item(c.tree.arguments(call), 0);
+      let module = module_named(c, specifier, specifier, false, Type::none());
+      let whole = module_value(c, module, false);
+      if whole.exists() {
+        namespace = whole;
+      }
+    }
+  }
+  let name = c.tree.text(right);
+  let exports = exports_of_symbol(c, namespace);
+  let found = symbol_in(c, exports, name, flags);
+  let mut symbol = merged_symbol(c, found);
+  if !symbol.exists() && c.symbols.has_flag(namespace, SYMBOL_ALIAS) {
+    let target = resolve_alias(c, namespace);
+    let more = exports_of_symbol(c, target);
+    let other = symbol_in(c, more, name, flags);
+    symbol = merged_symbol(c, other);
+  }
+  if !symbol.exists() && !ignores_errors {
+    report_missing_member(c, node, right, namespace, flags);
+  }
+  return symbol;
+}
+
+/// Reports that a namespace does not have what is after the dot.
+fn report_missing_member(
+  c: &mut Checker,
+  node: Node,
+  right: Node,
+  namespace: Symbol,
+  flags: i32
+) -> void {
+  let namespace_name = full_name(c, namespace, Node::none());
+  let own_name = written_name(c, right);
+  let similar = similar_export(c, right, namespace);
+  if similar.exists() {
+    let better = symbol_text(c, similar);
+    error3(c, right, Message::X_0_has_no_exported_member_named_1_Did_you_mean_2, namespace_name, own_name, better);
+    return;
+  }
+  let mut whole = node;
+  while c.tree.is(c.tree.parent(whole), SyntaxKind::QualifiedName) {
+    whole = c.tree.parent(whole);
+  }
+  let is_type = c.global_object_type.exists() && flags & SYMBOL_TYPE != 0 && c.tree.is(node, SyntaxKind::QualifiedName);
+  if is_type && !c.tree.is(c.tree.parent(whole), SyntaxKind::TypeOfExpression) && stands_for_value(c, whole) {
+    let text = dotted_text(c, whole);
+    error1(c, whole, Message::X_0_refers_to_a_value_but_is_being_used_as_a_type_here_Did_you_mean_typeof_0, text);
+    return;
+  }
+  let parent = c.tree.parent(node);
+  if flags & SYMBOL_NAMESPACE != 0 && c.tree.is(parent, SyntaxKind::QualifiedName) {
+    let exports = exports_of_symbol(c, namespace);
+    let t = symbol_in(c, exports, c.tree.text(right), SYMBOL_TYPE);
+    if t.exists() {
+      let type_name = symbol_text(c, merged_symbol(c, t));
+      let member = c.tree.right(parent);
+      let member_name = text_of(c, c.tree.text(member));
+      error2(c, member, Message::Cannot_access_0_1_because_0_is_a_type_but_not_a_namespace_Did_you_mean_to_retrieve_the_type_of_the_property_1_in_0_with_0_1, type_name, member_name);
+      return;
+    }
+  }
+  error2(c, right, Message::Namespace_0_has_no_exported_member_1, namespace_name, own_name);
+}
+
+/// `a.b.c` as text.
+pub fn dotted_text(c: &Checker, node: Node) -> Vec<u8> {
+  let kind = c.tree.kind(node);
+  if kind == SyntaxKind::QualifiedName || kind == SyntaxKind::PropertyAccessExpression {
+    let is_type = kind == SyntaxKind::QualifiedName;
+    let mut text = dotted_text(c, if is_type {
+      c.tree.left(node)
+    } else {
+      c.tree.expression(node)
+    });
+    text.push(46u8);
+    push_all(&mut text, &dotted_text(c, if is_type {
+      c.tree.right(node)
+    } else {
+      c.tree.name(node)
+    }));
+    return text;
+  }
+  return if kind == SyntaxKind::ThisKeyword {
+    bytes_of("this")
+  } else {
+    text_of(c, c.tree.text(node))
+  };
+}
+
+/// Whether `a.b.c` stands for a value.
+fn stands_for_value(c: &mut Checker, node: Node) -> bool {
+  let first = first_name(&c.tree, node);
+  let mut symbol = find_name(c, first, c.tree.text(first), SYMBOL_VALUE);
+  let mut at = c.tree.parent(first);
+  while symbol.exists() && c.tree.is(at, SyntaxKind::QualifiedName) {
+    let t = type_of_symbol(c, symbol);
+    symbol = property_of_type(c, t, c.tree.text(c.tree.right(at)));
+    at = c.tree.parent(at);
+  }
+  return symbol.exists();
+}
+
+/// What a module exports with a name like this one, for a name that it does not export.
+pub fn similar_export(c: &mut Checker, name: Node, module: Symbol) -> Symbol {
+  let exports = exports_of_module(c, module);
+  let bindings = c.symbols.bindings(exports);
+  let mut symbols = Vec<Symbol>::with_capacity(bindings.len());
+  for i in 0..bindings.len() {
+    symbols.push(bindings[i].symbol);
+  }
+  let text = text_of(c, c.tree.text(name));
+  return similar_symbol(c, &text, &symbols, SYMBOL_MODULE_MEMBER);
+}
+
+/// The name of a symbol with those of the modules and namespaces around it.
+pub fn full_name(c: &mut Checker, symbol: Symbol, place: Node) -> Vec<u8> {
+  let parent = c.symbols.parent(symbol);
+  if !parent.exists() {
+    return plain_symbol_text(c, symbol, place);
+  }
+  let mut text = full_name(c, parent, place);
+  text.push(46u8);
+  push_all(&mut text, &symbol_text(c, symbol));
+  return text;
+}
+
+/// Whether a call of `require` in a JavaScript file loads a module, and is not a call of something else
+/// that has the name.
+pub fn is_commonjs_require(c: &mut Checker, call: Node) -> bool {
+  if !is_require_of_literal(&c.tree, call) {
+    return false;
+  }
+  let name = c.tree.expression(call);
+  let symbol = find_name(c, name, c.tree.text(name), SYMBOL_VALUE);
+  if symbol == c.require_symbol {
+    return true;
+  }
+  if !symbol.exists() || c.symbols.has_flag(symbol, SYMBOL_ALIAS) {
+    return false;
+  }
+  let kind = if c.symbols.has_flag(symbol, SYMBOL_FUNCTION) {
+    SyntaxKind::FunctionDeclaration
+  } else if c.symbols.has_flag(symbol, SYMBOL_VARIABLE) {
+    SyntaxKind::VariableDeclaration
+  } else {
+    return false;
+  };
+  for node in c.symbols.declarations(symbol) {
+    if c.tree.is(node, kind) {
+      return c.tree.has_flag(node, NODE_AMBIENT);
+    }
+  }
+  return false;
+}

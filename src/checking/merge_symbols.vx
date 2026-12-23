@@ -1,0 +1,349 @@
+// Makes one symbol of what several files declare together: an interface in two scripts, or a module and
+// the `declare module` that adds to it.
+//
+// The first file to add something gets a copy of the symbol, so that what the files declare on their own
+// stays as it is. `merged` leads from each old symbol to the one that has all declarations.
+import core::option;
+import std::vec;
+import tsvx::binding::declare;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::late_members;
+import tsvx::checking::module_names;
+import tsvx::checking::module_values;
+import tsvx::checking::resolve_alias;
+import tsvx::checking::type_text;
+import tsvx::diagnostics::messages;
+import tsvx::options::compiler_options;
+import tsvx::syntax::declarations;
+import tsvx::syntax::known_names;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::tree;
+import tsvx::text::bytes;
+import tsvx::text::names;
+import tsvx::types::checker_flags;
+
+/// Adds a symbol that no file declares.
+pub fn new_symbol(c: &mut Checker, flags: i32, name: Name) -> Symbol {
+  return c.symbols.add(flags | SYMBOL_TRANSIENT, name);
+}
+
+/// Adds a symbol with `MADE_..` flags.
+pub fn new_symbol_with(c: &mut Checker, flags: i32, name: Name, made_flags: i32) -> Symbol {
+  let symbol = new_symbol(c, flags, name);
+  if made_flags != MADE_NONE {
+    set_made_flags(c, symbol, made_flags);
+  }
+  return symbol;
+}
+
+/// The `MADE_..` flags of a symbol.
+pub fn made_flags(c: &Checker, symbol: Symbol) -> i32 {
+  return c.made_flags.get(symbol);
+}
+
+pub fn set_made_flags(c: &mut Checker, symbol: Symbol, flags: i32) -> void {
+  let known = c.made_flags.edit(symbol);
+  *known = flags;
+}
+
+/// The symbol that has all declarations of the same thing.
+pub fn merged_symbol(c: &Checker, symbol: Symbol) -> Symbol {
+  let merged = c.merged.get(symbol);
+  return if merged.exists() { merged } else { symbol };
+}
+
+fn note_merged(c: &mut Checker, target: Symbol, source: Symbol) -> void {
+  let known = c.merged.edit(source);
+  *known = target;
+}
+
+pub fn clone_symbol(c: &mut Checker, symbol: Symbol) -> Symbol {
+  let copy = new_symbol(c, c.symbols.flags(symbol), c.symbols.name(symbol));
+  for node in c.symbols.all_declarations(symbol).iter() {
+    c.symbols.add_declaration(copy, *node);
+  }
+  c.symbols.set_parent(copy, c.symbols.parent(symbol));
+  c.symbols.set_value_declaration(copy, c.symbols.value_declaration(symbol));
+  let members = c.symbols.copy_scope(c.symbols.members(symbol));
+  c.symbols.set_members(copy, members);
+  let exports = c.symbols.copy_scope(c.symbols.exports(symbol));
+  c.symbols.set_exports(copy, exports);
+  note_merged(c, copy, symbol);
+  return copy;
+}
+
+/// Adds a name of a script to those that all files see.
+pub fn merge_global_symbol(c: &mut Checker, symbol: Symbol) -> void {
+  let name = c.symbols.name(symbol);
+  let global = c.symbols.find(c.globals, name);
+  let merged = if global.exists() {
+    merge_symbol(c, global, symbol, false)
+  } else {
+    merged_symbol(c, symbol)
+  };
+  c.symbols.put(c.globals, name, merged);
+}
+
+/// Adds the names of `source` to `target`.
+pub fn merge_scope(
+  c: &mut Checker,
+  target: Scope,
+  source: Scope,
+  is_one_way: bool,
+  parent: Symbol
+) -> void {
+  let bindings = c.symbols.bindings(source);
+  for i in 0..bindings.len() {
+    let binding = bindings[i];
+    let there = c.symbols.find(target, binding.name);
+    let merged = if there.exists() {
+      merge_symbol(c, there, binding.symbol, is_one_way)
+    } else {
+      merged_symbol(c, binding.symbol)
+    };
+    if parent.exists() && there.exists() && c.symbols.has_flag(merged, SYMBOL_TRANSIENT) {
+      c.symbols.set_parent(merged, parent);
+    }
+    c.symbols.put(target, binding.name, merged);
+  }
+}
+
+/// A scope with the names of both.
+pub fn combine_scopes(c: &mut Checker, first: Scope, second: Scope) -> Scope {
+  if c.symbols.count(first) == 0 {
+    return second;
+  }
+  if c.symbols.count(second) == 0 {
+    return first;
+  }
+  let both = c.symbols.add_scope();
+  merge_scope(c, both, first, false, Symbol::none());
+  merge_scope(c, both, second, false, Symbol::none());
+  return both;
+}
+
+fn can_merge(c: &Checker, target: Symbol, source: Symbol) -> bool {
+  let flags = c.symbols.flags(source);
+  let target_flags = c.symbols.flags(target);
+  return target_flags & excluded_flags(flags) == 0 || (flags | target_flags) & SYMBOL_ASSIGNMENT != 0;
+}
+
+/// The symbol with the declarations of both. It is `target`, or a copy of it when that comes from a
+/// file. With `is_one_way`, `source` does not become a part of it for good.
+pub fn merge_symbol(c: &mut Checker, first: Symbol, source: Symbol, is_one_way: bool) -> Symbol {
+  let mut target = first;
+  if !can_merge(c, target, source) {
+    if c.symbols.has_flag(target, SYMBOL_NAMESPACE_MODULE) {
+      if target != c.global_this_symbol {
+        let place = name_of_declaration(&c.tree, c.symbols.first_declaration(source));
+        let text = symbol_text(c, target);
+        error1(c, place, Message::Cannot_augment_module_0_with_value_exports_because_it_resolves_to_a_non_module_entity, text);
+      }
+    } else {
+      report_clash(c, target, source);
+    }
+    return target;
+  }
+  if source == target {
+    return target;
+  }
+  if !c.symbols.has_flag(target, SYMBOL_TRANSIENT) {
+    let resolved = resolve_symbol(c, target);
+    if resolved == c.unknown_symbol {
+      return source;
+    }
+    if !can_merge(c, resolved, source) {
+      report_clash(c, target, source);
+      return source;
+    }
+    target = clone_symbol(c, resolved);
+  }
+  let mut flags = c.symbols.flags(source);
+  let mut target_flags = c.symbols.flags(target);
+  let are_modules = flags & target_flags & SYMBOL_VALUE_MODULE != 0;
+  if are_modules && target_flags & SYMBOL_CONST_ENUM_ONLY_MODULE != 0 && flags & SYMBOL_CONST_ENUM_ONLY_MODULE == 0 {
+    target_flags &= !SYMBOL_CONST_ENUM_ONLY_MODULE;
+  }
+  if target_flags & SYMBOL_CONST_ENUM_ONLY_MODULE == 0 {
+    flags &= !SYMBOL_CONST_ENUM_ONLY_MODULE;
+  }
+  c.symbols.set_flags(target, target_flags | flags);
+  let value = c.symbols.value_declaration(source);
+  if value.exists() {
+    note_value_declaration(&c.tree, &mut c.symbols, target, value);
+  }
+  let declarations = c.symbols.all_declarations(source);
+  for i in 0..declarations.len() {
+    c.symbols.add_declaration(target, declarations[i]);
+  }
+  if c.symbols.members(source).exists() {
+    let members = c.symbols.members_for(target);
+    merge_scope(c, members, c.symbols.members(source), is_one_way, Symbol::none());
+  }
+  if c.symbols.exports(source).exists() {
+    let exports = c.symbols.exports_for(target);
+    merge_scope(c, exports, c.symbols.exports(source), is_one_way, target);
+  }
+  if !is_one_way {
+    note_merged(c, target, source);
+  }
+  return target;
+}
+
+fn excluded_by(flags: i32, kind: i32, excluded: i32) -> i32 {
+  return if flags & kind != 0 { excluded } else { 0 };
+}
+
+/// The flags that a symbol cannot have together with one with these flags.
+pub fn excluded_flags(flags: i32) -> i32 {
+  let mut result = 0;
+  result |= excluded_by(flags, SYMBOL_BLOCK_SCOPED_VARIABLE, NOT_WITH_BLOCK_SCOPED_VARIABLE);
+  result |= excluded_by(flags, SYMBOL_FUNCTION_SCOPED_VARIABLE, NOT_WITH_FUNCTION_SCOPED_VARIABLE);
+  result |= excluded_by(flags, SYMBOL_PROPERTY, NOT_WITH_PROPERTY);
+  result |= excluded_by(flags, SYMBOL_ENUM_MEMBER, NOT_WITH_ENUM_MEMBER);
+  result |= excluded_by(flags, SYMBOL_FUNCTION, NOT_WITH_FUNCTION);
+  result |= excluded_by(flags, SYMBOL_CLASS, NOT_WITH_CLASS);
+  result |= excluded_by(flags, SYMBOL_INTERFACE, NOT_WITH_INTERFACE);
+  result |= excluded_by(flags, SYMBOL_REGULAR_ENUM, NOT_WITH_REGULAR_ENUM);
+  result |= excluded_by(flags, SYMBOL_CONST_ENUM, NOT_WITH_CONST_ENUM);
+  result |= excluded_by(flags, SYMBOL_VALUE_MODULE, NOT_WITH_VALUE_MODULE);
+  result |= excluded_by(flags, SYMBOL_METHOD, NOT_WITH_METHOD);
+  result |= excluded_by(flags, SYMBOL_GET_ACCESSOR, NOT_WITH_GET_ACCESSOR);
+  result |= excluded_by(flags, SYMBOL_SET_ACCESSOR, NOT_WITH_SET_ACCESSOR);
+  result |= excluded_by(flags, SYMBOL_TYPE_PARAMETER, NOT_WITH_TYPE_PARAMETER);
+  result |= excluded_by(flags, SYMBOL_TYPE_ALIAS, NOT_WITH_TYPE_ALIAS);
+  result |= excluded_by(flags, SYMBOL_ALIAS, NOT_WITH_ALIAS);
+  if flags & SYMBOL_REPLACEABLE_BY_METHOD != 0 {
+    result &= !SYMBOL_METHOD;
+  }
+  return result;
+}
+
+/// Whether the file is JavaScript that the options do not ask to check.
+pub fn is_plain_javascript(c: &Checker, node: Node) -> bool {
+  let file = c.program.files.get_ref(file_of(c, node));
+  return file.bound.file.options.script.is_javascript() && file.bound.file.comments.check.is_none() && c.options.check_js == Choice::Unset;
+}
+
+fn report_clash(c: &mut Checker, target: Symbol, source: Symbol) -> void {
+  let flags = c.symbols.flags(target) | c.symbols.flags(source);
+  let message = if flags & SYMBOL_ENUM != 0 {
+    Message::Enum_declarations_can_only_merge_with_namespace_or_other_enum_declarations
+  } else if flags & SYMBOL_BLOCK_SCOPED_VARIABLE != 0 {
+    Message::Cannot_redeclare_block_scoped_variable_0
+  } else {
+    Message::Duplicate_identifier_0
+  };
+  let name = symbol_text(c, source);
+  let is_source_plain = is_plain_javascript(c, c.symbols.first_declaration(source));
+  let is_target_plain = is_plain_javascript(c, c.symbols.first_declaration(target));
+  if !is_source_plain {
+    report_duplicates(c, source, message, &name, target);
+  }
+  if !is_target_plain {
+    report_duplicates(c, target, message, &name, source);
+  }
+}
+
+fn report_duplicates(
+  c: &mut Checker,
+  symbol: Symbol,
+  message: Message,
+  name: &Vec<u8>,
+  other: Symbol
+) -> void {
+  let nodes = c.symbols.all_declarations(symbol);
+  let others = c.symbols.all_declarations(other);
+  for i in 0..nodes.len() {
+    report_duplicate(c, nodes[i], message, name, &others);
+  }
+}
+
+pub fn name_or_self(c: &Checker, node: Node) -> Node {
+  let name = name_of_declaration(&c.tree, node);
+  return if name.exists() { name } else { node };
+}
+
+/// Reports a declaration whose name is taken, with the other declarations.
+pub fn report_duplicate(
+  c: &mut Checker,
+  node: Node,
+  message: Message,
+  name: &Vec<u8>,
+  others: &Vec<Node>
+) -> void {
+  let place = name_or_self(c, node);
+  let number = error1(c, place, message, copy_bytes(name));
+  for i in 0..others.len() {
+    let other = name_or_self(c, others[i]);
+    if other == place {
+      continue;
+    }
+    let first = message_at(c, other, Message::X_0_was_also_declared_here, texts1(copy_bytes(name)));
+    let next = message_at(c, other, Message::X_and_here, Vec<Vec<u8>>::new());
+    if related_count(c, number) >= 5 || is_related(c, number, &first) || is_related(c, number, &next) {
+      continue;
+    }
+    if related_count(c, number) == 0 {
+      relate1(c, number, other, Message::X_0_was_also_declared_here, copy_bytes(name));
+    } else {
+      relate(c, number, other, Message::X_and_here, Vec<Vec<u8>>::new());
+    }
+  }
+}
+
+/// Adds what `declare module "name"` or `declare global` declares. `name` is the name in it.
+pub fn merge_addition(c: &mut Checker, name: Node) -> void {
+  let module = c.tree.parent(name);
+  let symbol = c.nodes.symbol(module);
+  // The binder made one symbol of all that the file adds to a module.
+  if c.symbols.first_declaration(symbol) != module {
+    return;
+  }
+  if is_global_augmentation(&c.tree, module) {
+    merge_scope(c, c.globals, c.symbols.exports(symbol), false, Symbol::none());
+    return;
+  }
+  let message = if c.tree.has_flag(c.tree.parent(module), NODE_AMBIENT) {
+    Option<Message>::None
+  } else {
+    Option<Message>::Some(Message::Invalid_module_name_in_augmentation_module_0_cannot_be_found)
+  };
+  let named = module_to_add_to(c, name, message);
+  if !named.exists() {
+    return;
+  }
+  let main = module_value(c, named, false);
+  let text = c.names.bytes(c.tree.text(name));
+  if !c.symbols.has_flag(main, SYMBOL_NAMESPACE) {
+    error1(c, name, Message::Cannot_augment_module_0_because_it_resolves_to_a_non_module_entity, text);
+    return;
+  }
+  let mut is_pattern = false;
+  for i in 0..c.pattern_modules.len() {
+    is_pattern = is_pattern || main == merged_symbol(c, c.pattern_modules[i].symbol);
+  }
+  if is_pattern {
+    let merged = merge_symbol(c, symbol, main, true);
+    c.symbols.put(c.pattern_additions, c.tree.text(name), merged);
+    c.symbols.put(c.pattern_targets, c.tree.text(name), main);
+    return;
+  }
+  let added = c.symbols.exports(symbol);
+  let has_star = c.symbols.find(c.symbols.exports(main), Name::at(NAME_FOR_EXPORT_STAR)).exists();
+  if has_star && c.symbols.count(added) != 0 {
+    let exports = exports_with_late(c, main);
+    let bindings = c.symbols.bindings(added);
+    for i in 0..bindings.len() {
+      let binding = bindings[i];
+      let there = c.symbols.find(exports, binding.name);
+      if there.exists() && !c.symbols.find(c.symbols.exports(main), binding.name).exists() {
+        merge_symbol(c, there, binding.symbol, false);
+      }
+    }
+  }
+  merge_symbol(c, main, symbol, false);
+}

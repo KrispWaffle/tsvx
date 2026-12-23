@@ -1,0 +1,322 @@
+// The members and exports of a symbol, with those whose names are computed: `[a]: number`, where `a` is
+// a constant with a literal type or a unique symbol. The binder cannot know those names, so the checker
+// adds them when it has the types.
+import std::vec;
+import tsvx::binding::declare;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::merge_symbols;
+import tsvx::checking::module_exports;
+import tsvx::checking::stubs;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::declarations;
+import tsvx::syntax::kind;
+import tsvx::syntax::known_names;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::numbered;
+import tsvx::syntax::tree;
+import tsvx::text::bytes;
+import tsvx::text::names;
+import tsvx::types::checker_flags;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+
+/// The symbol that a declaration declares, with all others of the same thing. None for a node that
+/// declares nothing.
+pub fn symbol_of(c: &mut Checker, node: Node) -> Symbol {
+  let symbol = late_symbol(c, c.nodes.symbol(node));
+  return merged_symbol(c, symbol);
+}
+
+/// The class, type or module that a symbol is a member of.
+pub fn parent_symbol(c: &mut Checker, symbol: Symbol) -> Symbol {
+  let parent = late_symbol(c, c.symbols.parent(symbol));
+  return merged_symbol(c, parent);
+}
+
+/// The symbol with the computed name for one that the binder made for a member such as `[a]`.
+pub fn late_symbol(c: &mut Checker, symbol: Symbol) -> Symbol {
+  if !c.symbols.has_flag(symbol, SYMBOL_CLASS_MEMBER) || !c.symbols.name(symbol).is(NAME_FOR_COMPUTED) {
+    return symbol;
+  }
+  let known = c.late_symbols.get(symbol);
+  if known.exists() {
+    return known;
+  }
+  let nodes = c.symbols.all_declarations(symbol);
+  let mut is_bindable = false;
+  let mut is_static_member = false;
+  for i in 0..nodes.len() {
+    is_bindable = is_bindable || has_late_name(c, nodes[i]);
+    is_static_member = is_static_member || is_static(&c.tree, nodes[i]);
+  }
+  if is_bindable && !c.late_symbols.get(symbol).exists() {
+    let parent = merged_symbol(c, c.symbols.parent(symbol));
+    if is_static_member {
+      exports_of_symbol(c, parent);
+    } else {
+      members_of_symbol(c, parent);
+    }
+  }
+  if !c.late_symbols.get(symbol).exists() {
+    note_late_symbol(c, symbol, symbol);
+  }
+  return c.late_symbols.get(symbol);
+}
+
+fn note_late_symbol(c: &mut Checker, early: Symbol, late: Symbol) -> void {
+  let known = c.late_symbols.edit(early);
+  *known = late;
+}
+
+/// All that a class, a type or a module exports, or the static members of a class.
+pub fn exports_of_symbol(c: &mut Checker, symbol: Symbol) -> Scope {
+  if c.symbols.has_flag(symbol, SYMBOL_LATE_BINDING_CONTAINER) {
+    return exports_with_late(c, symbol);
+  }
+  if c.symbols.has_flag(symbol, SYMBOL_MODULE) {
+    return exports_of_module(c, symbol);
+  }
+  return c.symbols.exports(symbol);
+}
+
+/// The members of a class or a type that are not static.
+pub fn members_of_symbol(c: &mut Checker, symbol: Symbol) -> Scope {
+  let early = c.symbols.members(symbol);
+  if !c.symbols.has_flag(symbol, SYMBOL_LATE_BINDING_CONTAINER) {
+    return early;
+  }
+  let known = c.member_tables.get(symbol).members;
+  if known.exists() {
+    return known;
+  }
+  let start = if early.exists() { early } else { c.symbols.add_scope() };
+  c.member_tables.edit(symbol).set_members(start);
+  let late = late_members(c, symbol, start, false);
+  let all = combine_scopes(c, start, late);
+  c.member_tables.edit(symbol).set_members(all);
+  return all;
+}
+
+/// The exports of a class, a type or a module that can have static members with computed names.
+pub fn exports_with_late(c: &mut Checker, symbol: Symbol) -> Scope {
+  let known = c.member_tables.get(symbol).exports;
+  if known.exists() {
+    return known;
+  }
+  let mut early = c.symbols.exports(symbol);
+  if c.symbols.has_flag(symbol, SYMBOL_MODULE) {
+    early = all_exports(c, symbol).exports;
+  }
+  if !early.exists() {
+    early = c.symbols.add_scope();
+  }
+  c.member_tables.edit(symbol).set_exports(early);
+  let late = late_members(c, symbol, early, true);
+  let assigned = c.symbols.find(c.symbols.exports(symbol), Name::at(NAME_FOR_ASSIGNMENT));
+  let nodes = c.symbols.all_declarations(assigned);
+  for i in 0..nodes.len() {
+    if has_late_name(c, nodes[i]) {
+      bind_late_member(c, symbol, early, late, nodes[i]);
+    }
+  }
+  let all = combine_scopes(c, early, late);
+  c.member_tables.edit(symbol).set_exports(all);
+  return all;
+}
+
+/// The members of a declaration that can have computed names.
+pub fn members_of_declaration(tree: &Tree, node: Node) -> NodeList {
+  let kind = tree.kind(node);
+  if kind == SyntaxKind::InterfaceDeclaration || is_class(kind) || kind == SyntaxKind::TypeLiteral {
+    return tree.members(node);
+  }
+  return if kind == SyntaxKind::ObjectLiteralExpression {
+    tree.properties(node)
+  } else {
+    NodeList::none()
+  };
+}
+
+fn late_members(c: &mut Checker, symbol: Symbol, early: Scope, wants_static: bool) -> Scope {
+  let late = c.symbols.add_scope();
+  let nodes = c.symbols.all_declarations(symbol);
+  for i in 0..nodes.len() {
+    let members = members_of_declaration(&c.tree, nodes[i]);
+    for j in 0..c.tree.count(members) {
+      let member = c.tree.item(members, j);
+      if is_static(&c.tree, member) != wants_static {
+        continue;
+      }
+      if has_late_name(c, member) {
+        bind_late_member(c, symbol, early, late, member);
+      } else if has_late_index_name(c, member) {
+        bind_late_index(c, early, late, member);
+      }
+    }
+  }
+  return late;
+}
+
+/// The expression that computes a name, or none if it can only be known when the program runs.
+fn expression_of_name(tree: &Tree, name: Node) -> Node {
+  let value = if tree.is(name, SyntaxKind::ComputedPropertyName) {
+    tree.expression(name)
+  } else if tree.is(name, SyntaxKind::ElementAccessExpression) {
+    tree.argument_expression(name)
+  } else {
+    Node::none()
+  };
+  return if is_entity_name(tree, value) { value } else { Node::none() };
+}
+
+/// The type of what is in the brackets of a name.
+fn type_of_name(c: &mut Checker, name: Node) -> Type {
+  if c.tree.is(name, SyntaxKind::ComputedPropertyName) {
+    return check_computed_name(c, name);
+  }
+  return check_expression_cached(c, c.tree.argument_expression(name));
+}
+
+/// Whether the declaration has a computed name that is known.
+pub fn has_late_name(c: &mut Checker, node: Node) -> bool {
+  let name = name_of_declaration(&c.tree, node);
+  return is_late_name(c, name);
+}
+
+/// Whether a computed name is known: the type of what is in the brackets is one literal or symbol.
+pub fn is_late_name(c: &mut Checker, name: Node) -> bool {
+  if !expression_of_name(&c.tree, name).exists() {
+    return false;
+  }
+  let t = type_of_name(c, name);
+  return can_name_property(c, t);
+}
+
+/// Whether the declaration has a computed name with a type such as `string`, so that it stands for an
+/// index signature.
+pub fn has_late_index_name(c: &mut Checker, node: Node) -> bool {
+  let name = name_of_declaration(&c.tree, node);
+  if !expression_of_name(&c.tree, name).exists() {
+    return false;
+  }
+  let t = type_of_name(c, name);
+  return is_late_index_type(c, t);
+}
+
+/// Whether the type is that of exactly one property name.
+pub fn can_name_property(c: &Checker, t: Type) -> bool {
+  return c.types.is(t, TYPE_STRING_OR_NUMBER_LITERAL_OR_UNIQUE);
+}
+
+/// The name of the property that a literal type or a unique symbol stands for.
+pub fn property_name_of(c: &mut Checker, t: Type) -> Name {
+  if c.types.is(t, TYPE_UNIQUE_SYMBOL) {
+    return c.types.name(t);
+  }
+  let value = c.types.literal(t).value;
+  if c.types.is(t, TYPE_NUMBER_LITERAL) {
+    let text = number_text(value.number());
+    return c.names.intern_all(&text);
+  }
+  return value.name();
+}
+
+fn bind_late_member(
+  c: &mut Checker,
+  parent: Symbol,
+  early: Scope,
+  late: Scope,
+  node: Node
+) -> Symbol {
+  let known = c.node_links.get(node).symbol;
+  if known.exists() {
+    return known;
+  }
+  let own = c.nodes.symbol(node);
+  c.node_links.edit(node).set_symbol(own);
+  let name_node = if c.tree.is(node, SyntaxKind::BinaryExpression) {
+    c.tree.left(node)
+  } else {
+    name_of_declaration(&c.tree, node)
+  };
+  let t = type_of_name(c, name_node);
+  if !can_name_property(c, t) {
+    return own;
+  }
+  let name = property_name_of(c, t);
+  let flags = c.symbols.flags(own);
+  let mut symbol = c.symbols.find(late, name);
+  if !symbol.exists() {
+    symbol = new_symbol_with(c, SYMBOL_NONE, name, MADE_LATE);
+    c.symbols.put(late, name, symbol);
+  }
+  if c.symbols.flags(symbol) & excluded_flags(flags) != 0 {
+    let text = if c.types.is(t, TYPE_UNIQUE_SYMBOL) {
+      written_name(c, name_node)
+    } else {
+      text_of(c, name)
+    };
+    let others = c.symbols.all_declarations(c.symbols.find(early, name));
+    report_same_name(c, &others, &text);
+    let earlier = c.symbols.all_declarations(symbol);
+    report_same_name(c, &earlier, &text);
+    error1(c, name_node, Message::Duplicate_identifier_0, text);
+    symbol = new_symbol_with(c, SYMBOL_NONE, name, MADE_LATE);
+  }
+  c.values.edit(symbol).set_name(t);
+  add_to_late_symbol(c, symbol, node, own, flags);
+  if !c.symbols.parent(symbol).exists() {
+    c.symbols.set_parent(symbol, parent);
+  }
+  c.node_links.edit(node).set_symbol(symbol);
+  return symbol;
+}
+
+fn report_same_name(c: &mut Checker, nodes: &Vec<Node>, text: &Vec<u8>) -> void {
+  for i in 0..nodes.len() {
+    let place = name_or_self(c, nodes[i]);
+    error1(c, place, Message::Duplicate_identifier_0, copy_bytes(text));
+  }
+}
+
+fn add_to_late_symbol(
+  c: &mut Checker,
+  symbol: Symbol,
+  node: Node,
+  own: Symbol,
+  flags: i32
+) -> void {
+  note_late_symbol(c, own, symbol);
+  let is_replaceable = c.symbols.has_flag(own, SYMBOL_REPLACEABLE_BY_METHOD);
+  if !c.symbols.first_declaration(symbol).exists() || !is_replaceable {
+    c.symbols.add_flags(symbol, flags);
+    c.symbols.add_declaration(symbol, node);
+  }
+  if flags & SYMBOL_VALUE != 0 {
+    note_value_declaration(&c.tree, &mut c.symbols, symbol, node);
+  }
+}
+
+/// Adds a member to those that stand for the index signature of its class or type.
+fn bind_late_index(c: &mut Checker, early: Scope, late: Scope, node: Node) -> void {
+  let name = Name::at(NAME_FOR_INDEX);
+  let mut symbol = c.symbols.find(late, name);
+  if !symbol.exists() {
+    let declared = c.symbols.find(early, name);
+    symbol = if declared.exists() {
+      let copy = clone_symbol(c, declared);
+      set_made_flags(c, copy, made_flags(c, copy) | MADE_LATE);
+      copy
+    } else {
+      new_symbol_with(c, SYMBOL_NONE, name, MADE_LATE)
+    };
+    c.symbols.put(late, name, symbol);
+  }
+  let is_replaceable = c.symbols.has_flag(c.nodes.symbol(node), SYMBOL_REPLACEABLE_BY_METHOD);
+  if !c.symbols.first_declaration(symbol).exists() || !is_replaceable {
+    c.symbols.add_declaration(symbol, node);
+  }
+}

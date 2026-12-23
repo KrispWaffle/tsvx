@@ -2,15 +2,16 @@
 // `/// <reference types>` means.
 import core::convert;
 import core::marker;
+import core::option;
 import std::fs;
 import std::hash_map;
-import std::string;
 import std::vec;
 import tsvx::diagnostics::diagnostic;
 import tsvx::diagnostics::messages;
 import tsvx::files::disk;
 import tsvx::files::path;
 import tsvx::modules::found;
+import tsvx::modules::package_exports;
 import tsvx::modules::package_file;
 import tsvx::modules::resolve_files;
 import tsvx::modules::resolve_packages;
@@ -47,6 +48,10 @@ impl ImportMode {
 
   pub fn is_es_module(self: &ImportMode) -> bool {
     return self.digit() == 2;
+  }
+
+  pub fn is_commonjs(self: &ImportMode) -> bool {
+    return self.digit() == 1;
   }
 
   pub fn is_unset(self: &ImportMode) -> bool {
@@ -633,6 +638,21 @@ pkg fn search_like_node(r: &mut Resolver, files: &Files) -> Found {
   return found;
 }
 
+/// The extension for the output of a file that is there with some other extension, or empty. The options
+/// decide what `.tsx` becomes.
+fn lacking_extension(files: &Files, stem: &Vec<u8>) -> Vec<u8> {
+  let sources = split_at_code(&bytes_of(".mts .ts .cts .mjs .js .cjs .tsx .jsx .json"), SPACE);
+  let outputs = split_at_code(&bytes_of(".mjs .js .cjs .mjs .js .cjs .tsx .jsx .json"), SPACE);
+  for i in 0..sources.len() {
+    let mut path = copy_bytes(stem);
+    push_all(&mut path, sources.get_ref(i));
+    if has_file(files, &path) {
+      return copy_bytes(outputs.get_ref(i));
+    }
+  }
+  return Vec<u8>::new();
+}
+
 fn search_once(r: &mut Resolver, files: &Files) -> Found {
   let name = copy_bytes(&r.search.name);
   let by_options = find_by_options(r, files);
@@ -643,6 +663,9 @@ fn search_once(r: &mut Resolver, files: &Files) -> Found {
     let place = place_for_commonjs(&name, &r.search.folder);
     let mut found = load_relative(r, files, r.search.wanted, &place, true);
     found.is_in_packages = is_in_node_modules(&found.path);
+    if !found.has_file() && r.search.is_es_module && find_code(&base_name(&name), 0, DOT) < 0 {
+      found.lacking_extension = lacking_extension(files, &absolute(&name, &r.search.folder));
+    }
     return found;
   }
   if r.options.has_imports && find_code(&name, 0, HASH) == 0 {

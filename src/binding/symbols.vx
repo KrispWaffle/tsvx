@@ -7,12 +7,13 @@
 // module, or the variables of a block. All scopes share one hash table, with the scope and the name as
 // the key, so the many scopes with one or two names in them need no table of their own.
 import core::cmp;
-import core::convert;
 import core::iter;
 import core::marker;
 import core::option;
 import std::vec;
+import tsvx::binding::offsets;
 import tsvx::binding::symbol_flags;
+import tsvx::syntax::numbered;
 import tsvx::syntax::tree;
 import tsvx::text::names;
 
@@ -29,13 +30,23 @@ impl PartialEq for Symbol {
   }
 }
 
+impl Numbered for Symbol {
+  fn number(self: Symbol) -> i32 {
+    return self.number;
+  }
+
+  fn of_number(number: i32) -> Symbol {
+    return Symbol { number: number };
+  }
+}
+
 impl Symbol {
   pub fn none() -> Symbol {
     return Symbol { number: 0 };
   }
 
   /// The symbol with this place in the tables, or none for 0.
-  pkg fn at(number: i32) -> Symbol {
+  pub fn at(number: i32) -> Symbol {
     return Symbol { number: number };
   }
 
@@ -55,6 +66,22 @@ pub struct Scope {
 }
 
 impl Copy for Scope {}
+
+impl Numbered for Scope {
+  fn number(self: Scope) -> i32 {
+    return self.number;
+  }
+
+  fn of_number(number: i32) -> Scope {
+    return Scope { number: number };
+  }
+}
+
+impl PartialEq for Scope {
+  fn eq(self: &Scope, other: &Scope) -> bool {
+    return self.number == other.number;
+  }
+}
 
 impl Scope {
   pub fn none() -> Scope {
@@ -136,6 +163,11 @@ fn hash_of(scope: Scope, name: Name) -> u32 {
   return mixed ^ mixed >> 15;
 }
 
+/// The place in the tables of the program of what a file has at `place`, or 0.
+fn place_after(place: i32, first: i32) -> i32 {
+  return if place == 0 { 0 } else { place + first };
+}
+
 impl Symbols {
   pub fn new() -> Symbols {
     let mut symbols = Symbols {
@@ -156,6 +188,64 @@ impl Symbols {
       next: 0
     });
     return symbols;
+  }
+
+  /// How many scopes there are, with scope 0.
+  pub fn scope_count(self: &Symbols) -> i32 {
+    return self.scopes.len();
+  }
+
+  /// Adds all symbols and scopes of a file. `names` gives the name in this program for each name of the
+  /// file.
+  pub fn append(self: &mut Symbols, other: &Symbols, start: &Offsets, names: &Vec<Name>) -> void {
+    let first_declaration = self.declarations.len() - 1;
+    let first_entry = self.entries.len() - 1;
+    for i in 1..other.records.len() {
+      let record = other.records[i];
+      self.records.push(SymbolRecord {
+        flags: record.flags,
+        name: names[record.name.index()],
+        first_declaration: place_after(record.first_declaration, first_declaration),
+        last_declaration: place_after(record.last_declaration, first_declaration),
+        value_declaration: start.node(record.value_declaration),
+        parent: start.symbol(record.parent),
+        members: start.scope(record.members),
+        exports: start.scope(record.exports),
+        export_symbol: start.symbol(record.export_symbol)
+      });
+    }
+    for i in 1..other.declarations.len() {
+      let declaration = other.declarations[i];
+      self.declarations.push(Declaration {
+        node: start.node(declaration.node),
+        next: place_after(declaration.next, first_declaration)
+      });
+    }
+    for i in 1..other.scopes.len() {
+      let scope = other.scopes[i];
+      self.scopes.push(ScopeRecord {
+        first: place_after(scope.first, first_entry),
+        last: place_after(scope.last, first_entry),
+        count: scope.count
+      });
+    }
+    for i in 1..other.entries.len() {
+      let entry = other.entries[i];
+      let place = self.entries.len();
+      let scope = start.scope(entry.scope);
+      let name = names[entry.name.index()];
+      self.entries.push(Entry {
+        scope: scope,
+        name: name,
+        symbol: start.symbol(entry.symbol),
+        next: place_after(entry.next, first_entry)
+      });
+      let slot = self.slot_of(scope, name);
+      self.slots[slot] = place;
+      if place * 2 > self.slots.len() {
+        self.grow();
+      }
+    }
   }
 
   /// How many symbols there are, with symbol 0.
@@ -284,7 +374,72 @@ impl Symbols {
     self.records[symbol.number].last_declaration = place;
   }
 
+  /// Adds a symbol that has all of another one, but other flags. They share the declarations, so neither
+  /// can get more of them.
+  pub fn add_like(self: &mut Symbols, symbol: Symbol, flags: i32) -> Symbol {
+    let mut record = self.records[symbol.number];
+    record.flags = flags;
+    self.records.push(record);
+    return Symbol { number: self.records.len() - 1 };
+  }
+
+  pub fn set_name(self: &mut Symbols, symbol: Symbol, name: Name) -> void {
+    self.records[symbol.number].name = name;
+  }
+
+  pub fn set_members(self: &mut Symbols, symbol: Symbol, members: Scope) -> void {
+    self.records[symbol.number].members = members;
+  }
+
+  pub fn set_exports(self: &mut Symbols, symbol: Symbol, exports: Scope) -> void {
+    self.records[symbol.number].exports = exports;
+  }
+
+  /// All declarations of the symbol, for code that changes the tables on the way.
+  pub fn all_declarations(self: &Symbols, symbol: Symbol) -> Vec<Node> {
+    let mut nodes = Vec<Node>::new();
+    let mut at = self.records[symbol.number].first_declaration;
+    while at != 0 {
+      nodes.push(self.declarations[at].node);
+      at = self.declarations[at].next;
+    }
+    return nodes;
+  }
+
+  /// Whether the symbol has more than one declaration.
+  pub fn has_many_declarations(self: &Symbols, symbol: Symbol) -> bool {
+    let record = self.records[symbol.number];
+    return record.first_declaration != record.last_declaration;
+  }
+
   // Scopes.
+
+  /// A scope with the same names. Without a scope there is none again.
+  pub fn copy_scope(self: &mut Symbols, scope: Scope) -> Scope {
+    if !scope.exists() {
+      return scope;
+    }
+    let copy = self.add_scope();
+    let mut at = self.scopes[scope.number].first;
+    while at != 0 {
+      let entry = self.entries[at];
+      self.put(copy, entry.name, entry.symbol);
+      at = entry.next;
+    }
+    return copy;
+  }
+
+  /// All names of the scope with their symbols, for code that changes the tables on the way.
+  pub fn bindings(self: &Symbols, scope: Scope) -> Vec<Binding> {
+    let mut list = Vec<Binding>::with_capacity(self.scopes[scope.number].count);
+    let mut at = self.scopes[scope.number].first;
+    while at != 0 {
+      let entry = self.entries[at];
+      list.push(Binding { name: entry.name, symbol: entry.symbol });
+      at = entry.next;
+    }
+    return list;
+  }
 
   pub fn add_scope(self: &mut Symbols) -> Scope {
     let scope = Scope { number: self.scopes.len() };

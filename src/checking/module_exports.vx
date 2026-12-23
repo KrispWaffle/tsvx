@@ -1,0 +1,208 @@
+// All that a module exports: what it declares with `export`, and what comes from `export * from "a"`.
+import core::marker;
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::import_attributes;
+import tsvx::checking::module_names;
+import tsvx::checking::module_values;
+import tsvx::checking::resolve_alias;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::known_names;
+import tsvx::syntax::tree;
+import tsvx::text::names;
+import tsvx::types::cache;
+
+/// A name that comes from an `export type * from "a"`, and from nowhere else.
+pub struct TypeOnlyName {
+  pub name: Name,
+  // The export declaration.
+  pub star: Node,
+}
+
+impl Copy for TypeOnlyName {}
+
+pub struct AllExports {
+  pub exports: Scope,
+  pub type_only: Vec<TypeOnlyName>,
+}
+
+/// A name that an `export *` gives, and the others that give something else for it.
+struct Collision {
+  name: Name,
+  // The first export that gives the name.
+  first: Node,
+  others: Vec<Node>,
+}
+
+struct ExportSearch {
+  // The modules that it has been to.
+  visited: Vec<i32>,
+  type_only: Vec<TypeOnlyName>,
+  // Names that are exported for more than types.
+  value_names: Vec<i32>,
+}
+
+/// All names that a module exports.
+pub fn exports_of_module(c: &mut Checker, module: Symbol) -> Scope {
+  let known = c.modules.get(module).exports;
+  if known.exists() {
+    return known;
+  }
+  let all = all_exports(c, module);
+  c.modules.edit(module).set_exports(all.exports);
+  for i in 0..all.type_only.len() {
+    let entry = all.type_only[i];
+    c.cache.put_number(key2(CACHED_TYPE_ONLY_STAR, module, entry.name), entry.star.index());
+  }
+  return all.exports;
+}
+
+/// The `export type *` that gives a module the name, or none. It is only known after
+/// `exports_of_module`.
+pub fn type_only_star(c: &Checker, module: Symbol, name: Name) -> Node {
+  return Node::at(c.cache.number(key2(CACHED_TYPE_ONLY_STAR, module, name)));
+}
+
+/// What a module exports under one of the names in `known_names.vx`, without `export *`.
+pub fn own_export(c: &Checker, module: Symbol, name: i32) -> Symbol {
+  return c.symbols.find(c.symbols.exports(module), Name::at(name));
+}
+
+/// Finds all exports of a module. Only `exports_of_module` keeps them.
+pub fn all_exports(c: &mut Checker, module: Symbol) -> AllExports {
+  let mut search = ExportSearch {
+    visited: Vec<i32>::new(),
+    type_only: Vec<TypeOnlyName>::new(),
+    value_names: Vec<i32>::new()
+  };
+  let assigned = resolve_symbol(c, own_export(c, module, NAME_EXPORT_EQUALS));
+  let value = module_value(c, module, false);
+  let mut exports = visit_module(c, &mut search, value, Node::none(), false);
+  if !exports.exists() {
+    exports = c.symbols.add_scope();
+  }
+  // With `export = a`, the module can still export types of its own.
+  if assigned.exists() && c.symbols.count(c.symbols.exports(module)) > 1 {
+    let bindings = c.symbols.bindings(c.symbols.exports(module));
+    for i in 0..bindings.len() {
+      let name = c.symbols.name(bindings[i].symbol);
+      if name.is(NAME_EXPORT_EQUALS) || name.is(NAME_FOR_EXPORT_STAR) {
+        continue;
+      }
+      let flags = symbol_flags(c, bindings[i].symbol);
+      let is_type = flags & (SYMBOL_TYPE | SYMBOL_NAMESPACE) != 0 && flags & SYMBOL_VALUE == 0;
+      if is_type && !c.symbols.find(exports, name).exists() {
+        c.symbols.put(exports, name, bindings[i].symbol);
+      }
+    }
+  }
+  let mut type_only = Vec<TypeOnlyName>::new();
+  for i in 0..search.type_only.len() {
+    if !has_number(&search.value_names, search.type_only[i].name.index()) {
+      type_only.push(search.type_only[i]);
+    }
+  }
+  return AllExports { exports: exports, type_only: type_only };
+}
+
+/// A new scope with the exports of `module`, or none if the search has been there. `star` is the export
+/// that leads to the module.
+fn visit_module(
+  c: &mut Checker,
+  search: &mut ExportSearch,
+  module: Symbol,
+  star: Node,
+  is_type_only: bool
+) -> Scope {
+  let own = c.symbols.exports(module);
+  let bindings = c.symbols.bindings(own);
+  if !is_type_only {
+    for i in 0..bindings.len() {
+      search.value_names.push(bindings[i].name.index());
+    }
+  }
+  if !own.exists() || has_number(&search.visited, module.index()) {
+    return Scope::none();
+  }
+  search.visited.push(module.index());
+  let exports = c.symbols.copy_scope(own);
+  let stars = c.symbols.all_declarations(own_export(c, module, NAME_FOR_EXPORT_STAR));
+  if stars.len() > 0 {
+    let nested = c.symbols.add_scope();
+    let mut collisions = Vec<Collision>::new();
+    for i in 0..stars.len() {
+      let node = stars[i];
+      let attributes = type_of_import_attributes(c, c.tree.attributes(node));
+      let target = module_named(c, node, c.tree.module_specifier(node), false, attributes);
+      let is_for_types = is_type_only || c.tree.has_detail(node, TYPE_ONLY);
+      let found = visit_module(c, search, target, node, is_for_types);
+      add_star_exports(c, nested, found, &mut collisions, node);
+    }
+    report_collisions(c, exports, &collisions);
+    let more = c.symbols.bindings(nested);
+    for i in 0..more.len() {
+      let is_new = !c.symbols.find(exports, more[i].name).exists();
+      if is_new && !more[i].name.is(NAME_DEFAULT) {
+        c.symbols.put(exports, more[i].name, more[i].symbol);
+      }
+    }
+  }
+  if star.exists() && c.tree.has_detail(star, TYPE_ONLY) {
+    let names = c.symbols.bindings(exports);
+    for i in 0..names.len() {
+      search.type_only.push(TypeOnlyName { name: names[i].name, star: star });
+    }
+  }
+  return exports;
+}
+
+fn add_star_exports(
+  c: &mut Checker,
+  target: Scope,
+  source: Scope,
+  collisions: &mut Vec<Collision>,
+  node: Node
+) -> void {
+  let bindings = c.symbols.bindings(source);
+  for i in 0..bindings.len() {
+    let binding = bindings[i];
+    if binding.name.is(NAME_DEFAULT) {
+      continue;
+    }
+    let there = c.symbols.find(target, binding.name);
+    if !there.exists() {
+      c.symbols.put(target, binding.name, binding.symbol);
+      collisions.push(Collision {
+        name: binding.name,
+        first: node,
+        others: Vec<Node>::new()
+      });
+      continue;
+    }
+    let first = resolve_symbol(c, there);
+    if first != resolve_symbol(c, binding.symbol) {
+      for j in 0..collisions.len() {
+        if collisions.get_ref(j).name == binding.name {
+          collisions[j].others.push(node);
+        }
+      }
+    }
+  }
+}
+
+fn report_collisions(c: &mut Checker, exports: Scope, collisions: &Vec<Collision>) -> void {
+  for i in 0..collisions.len() {
+    let collision = collisions.get_ref(i);
+    if collision.name.is(NAME_EXPORT_EQUALS) || c.symbols.find(exports, collision.name).exists() {
+      continue;
+    }
+    for j in 0..collision.others.len() {
+      let module = text_of_node(c, c.tree.module_specifier(collision.first));
+      let name = text_of(c, collision.name);
+      error2(c, collision.others[j], Message::Module_0_has_already_exported_a_member_named_1_Consider_explicitly_re_exporting_to_resolve_the_ambiguity, module, name);
+    }
+  }
+}

@@ -1,0 +1,62 @@
+// The types of `with { type: "json" }` after an import, and of the same words in `declare module "*"
+// with { .. }`. A module that is declared with a pattern can ask for them.
+import tsvx::binding::symbol_flags;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::merge_symbols;
+import tsvx::checking::stubs;
+import tsvx::syntax::kind;
+import tsvx::syntax::known_names;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::text::names;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+
+/// The type of the attributes of an import, or none without them.
+pub fn type_of_import_attributes(c: &mut Checker, node: Node) -> Type {
+  if !node.exists() {
+    return Type::none();
+  }
+  if !c.tree.is(node, SyntaxKind::ImportAttributes) {
+    return check_expression_cached(c, node);
+  }
+  let known = c.node_links.get(node).resolved;
+  if known.exists() {
+    return known;
+  }
+  let symbol = new_symbol(c, SYMBOL_OBJECT_LITERAL, Name::at(NAME_FOR_IMPORT_ATTRIBUTES));
+  let members = c.symbols.add_scope();
+  let list = c.tree.attribute_list(node);
+  for i in 0..c.tree.count(list) {
+    let attribute = c.tree.item(list, i);
+    let name = c.tree.text(c.tree.name(attribute));
+    let member = new_symbol(c, SYMBOL_PROPERTY, name);
+    let value = check_expression_cached(c, c.tree.value(attribute));
+    let regular = regular_type(c, value);
+    c.values.edit(member).set_resolved(regular);
+    c.symbols.put(members, name, member);
+  }
+  let t = anonymous_type(c, symbol, members, SignatureList::none(), SignatureList::none(), IndexInfoList::none());
+  c.types.add_object_flags(t, OBJECT_OBJECT_LITERAL | OBJECT_NON_INFERRABLE_TYPE);
+  c.node_links.edit(node).set_resolved(t);
+  return t;
+}
+
+/// The attributes of the import, export or `import(..)` whose module `specifier` names, or none.
+pub fn attributes_of_specifier(c: &mut Checker, specifier: Node) -> Type {
+  let parent = c.tree.parent(specifier);
+  let kind = c.tree.kind(parent);
+  if kind == SyntaxKind::ImportDeclaration || kind == SyntaxKind::JSImportDeclaration || kind == SyntaxKind::ExportDeclaration {
+    return type_of_import_attributes(c, c.tree.attributes(parent));
+  }
+  if kind == SyntaxKind::LiteralType && c.tree.is(c.tree.parent(parent), SyntaxKind::ImportType) {
+    return type_of_import_attributes(c, c.tree.attributes(c.tree.parent(parent)));
+  }
+  if kind == SyntaxKind::CallExpression && is_import_call(&c.tree, parent) && c.tree.count(c.tree.arguments(parent)) > 1 {
+    let options = check_expression_cached(c, c.tree.item(c.tree.arguments(parent), 1));
+    let name = name_of(c, "with");
+    return type_of_property(c, options, name);
+  }
+  return Type::none();
+}

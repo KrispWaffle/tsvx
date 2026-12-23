@@ -1,0 +1,864 @@
+// Finds what a name in the source stands for, and reports when it cannot be used there.
+//
+// `resolve_name.vx` has the rules of the search. A name that it does not find is often close to one
+// that is there: a type where a value has to be, or a word with a typing mistake. The errors say so.
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::declared_before_use;
+import tsvx::checking::entity_names;
+import tsvx::checking::late_members;
+import tsvx::checking::library_features;
+import tsvx::checking::merge_symbols;
+import tsvx::checking::module_names;
+import tsvx::checking::module_values;
+import tsvx::checking::resolve_alias;
+import tsvx::checking::resolve_name;
+import tsvx::checking::stubs;
+import tsvx::checking::type_text;
+import tsvx::diagnostics::messages;
+import tsvx::modules::found;
+import tsvx::options::option_table;
+import tsvx::syntax::assigned_members;
+import tsvx::syntax::declarations;
+import tsvx::syntax::decorators;
+import tsvx::syntax::kind;
+import tsvx::syntax::known_names;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::syntax::value_places;
+import tsvx::text::bytes;
+import tsvx::text::characters;
+import tsvx::text::names;
+import tsvx::text::spelling;
+import tsvx::types::type_flags;
+
+/// What `name` stands for at `place`, among what has one of the `SYMBOL_..` flags, or none.
+pub fn find_name(c: &mut Checker, place: Node, name: Name, flags: i32) -> Symbol {
+  let found = search(c, place, name, flags);
+  return if has_type_problem(&found) { Symbol::none() } else { found.symbol };
+}
+
+/// The same. When there is no such thing, or it cannot be used at `place`, this is reported.
+/// `not_found` is the usual message for that.
+pub fn find_name_or_report(
+  c: &mut Checker,
+  place: Node,
+  name: Name,
+  flags: i32,
+  not_found: Message
+) -> Symbol {
+  let found = search(c, place, name, flags);
+  if has_type_problem(&found) {
+    let message = match found.problem {
+      NameProblem::InStaticMember => {
+        Message::Static_members_cannot_reference_class_type_parameters
+      },
+      NameProblem::InBaseClass => {
+        Message::Base_class_expressions_cannot_reference_class_type_parameters
+      },
+      _ => {
+        Message::A_computed_property_name_cannot_reference_a_type_parameter_from_its_containing_type
+      }
+    };
+    error(c, place, message);
+    return Symbol::none();
+  }
+  if found.enum_around.exists() && found.symbol.exists() {
+    check_enum_file(c, place, name, &found);
+  }
+  if found.field.exists() && !c.emit_standard_class_fields {
+    if !found.symbol.exists() && report_missing_prefix(c, place, name) {
+      return Symbol::none();
+    }
+    let field_name = written_name(c, c.tree.name(found.field));
+    let field_type = c.tree.type_node(found.field);
+    let is_in_type = field_type.exists() && c.tree.start(place) >= c.tree.start(field_type) && c.tree.start(place) <= c.tree.end(field_type);
+    let message = if is_in_type {
+      Message::Type_of_instance_member_variable_0_cannot_reference_identifier_1_declared_in_the_constructor
+    } else {
+      Message::Initializer_of_instance_member_variable_0_cannot_reference_identifier_1_declared_in_the_constructor
+    };
+    error2(c, place, message, field_name, text_of(c, name));
+    return Symbol::none();
+  }
+  if found.symbol.exists() {
+    check_found_name(c, place, &found, flags);
+  } else {
+    report_unknown_name(c, place, name, flags, not_found);
+  }
+  return found.symbol;
+}
+
+fn has_type_problem(found: &FoundName) -> bool {
+  return match found.problem {
+    NameProblem::None => {
+      false
+    },
+    _ => {
+      true
+    }
+  };
+}
+
+fn search(c: &mut Checker, place: Node, name: Name, flags: i32) -> FoundName {
+  let mut found = resolve_name(c, place, name, flags);
+  if found.is_arguments {
+    found.symbol = c.arguments_symbol;
+  }
+  let is_call = c.tree.has_flag(place, NODE_JAVASCRIPT_FILE) && is_require_call(&c.tree, c.tree.parent(place));
+  if !found.symbol.exists() && is_call {
+    found.symbol = c.require_symbol;
+  }
+  if found.symbol.exists() && !found.is_in_itself {
+    let known = c.references.edit(found.symbol);
+    *known = *known | flags;
+  }
+  return found;
+}
+
+/// Reports a member of an enum that is used without the name of the enum, from another file.
+fn check_enum_file(c: &mut Checker, place: Node, name: Name, found: &FoundName) -> void {
+  let around = found.enum_around;
+  let declaration = c.symbols.value_declaration(found.symbol);
+  let is_isolated = c.options.has_isolated_modules() && !c.tree.has_flag(around, NODE_AMBIENT);
+  if !is_isolated || file_of(c, around) == file_of(c, declaration) {
+    return;
+  }
+  let option = if c.options.verbatim_module_syntax {
+    "verbatimModuleSyntax"
+  } else {
+    "isolatedModules"
+  };
+  let mut better = text_of(c, c.tree.text(c.tree.name(around)));
+  better.push(DOT as u8);
+  push_all(&mut better, &text_of(c, name));
+  error3(c, place, Message::Cannot_access_0_from_another_file_without_qualification_when_1_is_enabled_Use_2_instead, text_of(c, name), bytes_of(option), better);
+}
+
+/// The message for a name that nothing in the program has.
+pub fn message_for_missing_name(c: &Checker, node: Node) -> Message {
+  let text = c.names.bytes(c.tree.text(node));
+  let has_all = has_all_types(c);
+  if is_one_of(&text, "document console") {
+    return Message::Cannot_find_name_0_Do_you_need_to_change_your_target_library_Try_changing_the_lib_compiler_option_to_include_dom;
+  }
+  if is_text(&text, "$") {
+    return if has_all {
+      Message::Cannot_find_name_0_Do_you_need_to_install_type_definitions_for_jQuery_Try_npm_i_save_dev_types_Slashjquery
+    } else {
+      Message::Cannot_find_name_0_Do_you_need_to_install_type_definitions_for_jQuery_Try_npm_i_save_dev_types_Slashjquery_and_then_add_jquery_to_the_types_field_in_your_tsconfig
+    };
+  }
+  if is_one_of(&text, "beforeEach describe suite it test") {
+    return if has_all {
+      Message::Cannot_find_name_0_Do_you_need_to_install_type_definitions_for_a_test_runner_Try_npm_i_save_dev_types_Slashjest_or_npm_i_save_dev_types_Slashmocha
+    } else {
+      Message::Cannot_find_name_0_Do_you_need_to_install_type_definitions_for_a_test_runner_Try_npm_i_save_dev_types_Slashjest_or_npm_i_save_dev_types_Slashmocha_and_then_add_jest_or_mocha_to_the_types_field_in_your_tsconfig
+    };
+  }
+  if is_one_of(&text, "process require Buffer module NodeJS") {
+    return if has_all {
+      Message::Cannot_find_name_0_Do_you_need_to_install_type_definitions_for_node_Try_npm_i_save_dev_types_Slashnode
+    } else {
+      Message::Cannot_find_name_0_Do_you_need_to_install_type_definitions_for_node_Try_npm_i_save_dev_types_Slashnode_and_then_add_node_to_the_types_field_in_your_tsconfig
+    };
+  }
+  if is_text(&text, "Bun") {
+    return if has_all {
+      Message::Cannot_find_name_0_Do_you_need_to_install_type_definitions_for_Bun_Try_npm_i_save_dev_types_Slashbun
+    } else {
+      Message::Cannot_find_name_0_Do_you_need_to_install_type_definitions_for_Bun_Try_npm_i_save_dev_types_Slashbun_and_then_add_bun_to_the_types_field_in_your_tsconfig
+    };
+  }
+  if is_one_of(&text, "Map Set Promise Symbol WeakMap WeakSet Iterator AsyncIterator SharedArrayBuffer Atomics AsyncIterable AsyncIterableIterator AsyncGenerator AsyncGeneratorFunction BigInt Reflect BigInt64Array BigUint64Array") {
+    return Message::Cannot_find_name_0_Do_you_need_to_change_your_target_library_Try_changing_the_lib_compiler_option_to_1_or_later;
+  }
+  if is_text(&text, "await") && c.tree.is(c.tree.parent(node), SyntaxKind::CallExpression) {
+    return Message::Cannot_find_name_0_Did_you_mean_to_write_this_in_an_async_function;
+  }
+  if c.tree.is(c.tree.parent(node), SyntaxKind::ShorthandPropertyAssignment) {
+    return Message::No_value_exists_in_scope_for_the_shorthand_property_0_Either_declare_one_or_provide_an_initializer;
+  }
+  return Message::Cannot_find_name_0;
+}
+
+/// Whether the node is the name in `as const`.
+fn is_const_of_assertion(tree: &Tree, node: Node) -> bool {
+  let parent = tree.parent(node);
+  let around = tree.kind(tree.parent(parent));
+  let is_assertion = around == SyntaxKind::AsExpression || around == SyntaxKind::TypeAssertionExpression;
+  return is_assertion && is_const_reference(tree, parent);
+}
+
+/// Whether a type is `const`, as in `a as const`.
+pub fn is_const_reference(tree: &Tree, node: Node) -> bool {
+  if !tree.is(node, SyntaxKind::TypeReference) || tree.count(tree.type_arguments(node)) > 0 {
+    return false;
+  }
+  let name = tree.type_name(node);
+  return tree.is(name, SyntaxKind::Identifier) && tree.text(name).is(NAME_CONST);
+}
+
+/// The symbol that would be found with other flags, followed to what it stands for.
+fn other_meaning(c: &mut Checker, place: Node, name: Name, flags: i32) -> Symbol {
+  let found = resolve_name(c, place, name, flags);
+  return if has_type_problem(&found) { Symbol::none() } else { resolve_symbol(c, found.symbol) };
+}
+
+fn report_unknown_name(
+  c: &mut Checker,
+  place: Node,
+  name: Name,
+  flags: i32,
+  not_found: Message
+) -> void {
+  if is_const_of_assertion(&c.tree, place) || c.tree.is(c.tree.parent(place), SyntaxKind::JSDocLink) {
+    return;
+  }
+  let is_explained = report_missing_prefix(c, place, name) || report_extended_interface(c, place) || report_type_as_namespace(c, place, name, flags) || report_exported_keyword(c, place, name) || report_namespace(c, place, name, flags) || report_type_as_value(c, place, name, flags) || report_value_as_type(c, place, name, flags);
+  if is_explained {
+    return;
+  }
+  let is_same_text = c.tree.is(place, SyntaxKind::Identifier) && c.tree.text(place) == name;
+  let written = if is_same_text { written_name(c, place) } else { text_of(c, name) };
+  let library = library_with(&text_of(c, name));
+  if library.len() > 0 {
+    error2(c, place, not_found, written, library);
+    return;
+  }
+  let similar = similar_name(c, place, name, flags);
+  let declaration = c.symbols.value_declaration(similar);
+  let is_global_block = is_ambient_module(&c.tree, declaration) && is_global_augmentation(&c.tree, declaration);
+  if !similar.exists() || is_global_block {
+    error1(c, place, not_found, written);
+    return;
+  }
+  if is_hint_for_javascript(c, place, similar, false) {
+    return;
+  }
+  let better = symbol_text(c, similar);
+  let message = if flags == SYMBOL_NAMESPACE {
+    Message::Cannot_find_namespace_0_Did_you_mean_1
+  } else {
+    Message::Cannot_find_name_0_Did_you_mean_1
+  };
+  let number = error2(c, place, message, written, copy_bytes(&better));
+  if declaration.exists() {
+    relate1(c, number, declaration, Message::X_0_is_declared_here, better);
+  }
+}
+
+/// Whether a better name is only a hint, and not an error, because it is for a JavaScript file that is
+/// not checked.
+pub fn is_hint_for_javascript(
+  c: &Checker,
+  node: Node,
+  symbol: Symbol,
+  skips_classes: bool
+) -> bool {
+  if !is_plain_javascript(c, node) {
+    return false;
+  }
+  let file = file_of(c, node);
+  let first = c.symbols.first_declaration(symbol);
+  let declaration = c.symbols.value_declaration(symbol);
+  let is_open = !is_class(c.tree.kind(declaration)) || has_base_class(&c.tree, declaration) || has_constructor_decorator_of(&c.tree, declaration);
+  if first.exists() && file_of(c, first) != file && !c.files.get_ref(file_of(c, first)).is_module() {
+    return false;
+  }
+  if skips_classes && c.symbols.has_flag(symbol, SYMBOL_CLASS) && is_open {
+    return false;
+  }
+  let is_of_this = c.tree.is(node, SyntaxKind::PropertyAccessExpression) && c.tree.is(c.tree.expression(node), SyntaxKind::ThisKeyword);
+  return !(skips_classes && is_of_this && is_open);
+}
+
+fn has_base_class(tree: &Tree, class: Node) -> bool {
+  for clause in tree.items(tree.heritage_clauses(class)) {
+    if tree.token(clause) == SyntaxKind::ExtendsKeyword && tree.count(tree.types(clause)) > 0 {
+      return true;
+    }
+  }
+  return false;
+}
+
+fn has_constructor_decorator_of(tree: &Tree, class: Node) -> bool {
+  return is_class(tree.kind(class)) && (has_class_decorator(tree, class, true) || has_constructor_decorator(tree, class));
+}
+
+/// Something that is there and has a name like this one, or none.
+fn similar_name(c: &mut Checker, place: Node, name: Name, flags: i32) -> Symbol {
+  c.is_suggesting = true;
+  let found = resolve_name(c, place, name, flags);
+  c.is_suggesting = false;
+  return if has_type_problem(&found) { Symbol::none() } else { found.symbol };
+}
+
+/// What stands for the name in the scope, or for a name like it.
+pkg fn look_up_similar(c: &mut Checker, scope: Scope, name: Name, flags: i32) -> Symbol {
+  let exact = symbol_in(c, scope, name, flags);
+  if exact.exists() || flags == SYMBOL_NONE {
+    return exact;
+  }
+  let bindings = c.symbols.bindings(scope);
+  let mut symbols = Vec<Symbol>::with_capacity(bindings.len());
+  for i in 0..bindings.len() {
+    symbols.push(bindings[i].symbol);
+  }
+  if scope == c.globals {
+    for i in 0..6 {
+      let words = primitive_and_class(i);
+      let class = name_of(c, words.class);
+      if c.symbols.find(scope, class).exists() {
+        let keyword = name_of(c, words.keyword);
+        let symbol = new_symbol(c, SYMBOL_TYPE_ALIAS, keyword);
+        symbols.push(symbol);
+      }
+    }
+  }
+  let text = text_of(c, name);
+  return similar_symbol(c, &text, &symbols, flags);
+}
+
+/// A type such as `string` and the class for it.
+struct PrimitiveWords {
+  keyword: *const i8,
+  class: *const i8,
+}
+
+fn primitive_and_class(index: i32) -> PrimitiveWords {
+  return match index {
+    0 => {
+      PrimitiveWords { keyword: "string", class: "String" }
+    },
+    1 => {
+      PrimitiveWords { keyword: "number", class: "Number" }
+    },
+    2 => {
+      PrimitiveWords { keyword: "boolean", class: "Boolean" }
+    },
+    3 => {
+      PrimitiveWords { keyword: "object", class: "Object" }
+    },
+    4 => {
+      PrimitiveWords { keyword: "bigint", class: "BigInt" }
+    },
+    _ => {
+      PrimitiveWords { keyword: "symbol", class: "Symbol" }
+    }
+  };
+}
+
+/// Which of two symbols comes first in the program. Those that no file declares come last.
+pub fn is_symbol_before(c: &Checker, a: Symbol, b: Symbol) -> bool {
+  let first = c.symbols.first_declaration(a);
+  let second = c.symbols.first_declaration(b);
+  if first.exists() && second.exists() && first != second {
+    let file_a = file_of(c, first);
+    let file_b = file_of(c, second);
+    if file_a != file_b {
+      return file_a < file_b;
+    }
+    if c.tree.start(first) != c.tree.start(second) {
+      return c.tree.start(first) < c.tree.start(second);
+    }
+  } else if first.exists() != second.exists() {
+    return first.exists();
+  }
+  let text_a = c.names.bytes(c.symbols.name(a));
+  let text_b = c.names.bytes(c.symbols.name(b));
+  return if text_a == text_b { a.index() < b.index() } else { is_before(&text_a, &text_b) };
+}
+
+/// The one of the symbols whose name is the closest to a text, or none. Only those with one of the flags
+/// count.
+pub fn similar_symbol(
+  c: &mut Checker,
+  text: &Vec<u8>,
+  symbols: &Vec<Symbol>,
+  flags: i32
+) -> Symbol {
+  let mut best = Symbol::none();
+  let mut speller = Speller::new(text);
+  for i in 0..symbols.len() {
+    let symbol = symbols[i];
+    let own = plain_name(c, symbol);
+    let start = code_at(&own, 0);
+    if own.len() == 0 || start == DOUBLE_QUOTE || start == MADE_UP_NAME_MARK {
+      continue;
+    }
+    if !c.symbols.has_flag(symbol, flags) {
+      if !c.symbols.has_flag(symbol, SYMBOL_ALIAS) {
+        continue;
+      }
+      let target = try_resolve_alias(c, symbol);
+      if !target.exists() || !c.symbols.has_flag(target, flags) {
+        continue;
+      }
+    }
+    match speller.try_word(&own) {
+      Fit::Better => {
+        best = symbol;
+      },
+      Fit::Same => {
+        if is_symbol_before(c, symbol, best) {
+          best = symbol;
+        }
+      },
+      Fit::Worse => {}
+    }
+  }
+  return best;
+}
+
+/// The name of a symbol. That of a `#member` is without the number of its class.
+pub fn plain_name(c: &Checker, symbol: Symbol) -> Vec<u8> {
+  let declaration = c.symbols.value_declaration(symbol);
+  let name = c.tree.name(declaration);
+  if c.tree.is(name, SyntaxKind::PrivateIdentifier) {
+    return c.names.bytes(c.tree.text(name));
+  }
+  return c.names.bytes(c.symbols.name(symbol));
+}
+
+/// Reports a member of the class that lacks `this.` or the name of the class.
+fn report_missing_prefix(c: &mut Checker, place: Node, name: Name) -> bool {
+  if !c.tree.is(place, SyntaxKind::Identifier) || c.tree.text(place) != name || is_in_type_query(&c.tree, place) {
+    return false;
+  }
+  let mut around = place;
+  while c.tree.is(c.tree.parent(around), SyntaxKind::QualifiedName) {
+    around = c.tree.parent(around);
+  }
+  if c.tree.is(c.tree.parent(around), SyntaxKind::TypeReference) {
+    return false;
+  }
+  let container = this_container(&c.tree, place, false, false);
+  let mut at = container;
+  while c.tree.parent(at).exists() {
+    let class = c.tree.parent(at);
+    if is_class(c.tree.kind(class)) {
+      let symbol = symbol_of(c, class);
+      let constructor_type = type_of_symbol(c, symbol);
+      if property_of_type(c, constructor_type, name).exists() {
+        let class_text = symbol_text(c, symbol);
+        error2(c, place, Message::Cannot_find_name_0_Did_you_mean_the_static_member_1_0, text_of(c, name), class_text);
+        return true;
+      }
+      if at == container && !is_static(&c.tree, at) {
+        let declared = declared_type_of_symbol(c, symbol);
+        let instance = c.types.interface(declared).this_type;
+        if property_of_type(c, instance, name).exists() {
+          error1(c, place, Message::Cannot_find_name_0_Did_you_mean_the_instance_member_this_0, text_of(c, name));
+          return true;
+        }
+      }
+    }
+    at = class;
+  }
+  return false;
+}
+
+/// The name before the type arguments in `class A extends B<C>`, for a part of it, or none.
+fn heritage_name(tree: &Tree, node: Node) -> Node {
+  let mut at = node;
+  while is_entity_name(tree, at) || tree.is(at, SyntaxKind::QualifiedName) {
+    at = tree.parent(at);
+  }
+  if tree.is(at, SyntaxKind::TypeReference) {
+    return tree.type_name(at);
+  }
+  let is_name = tree.is(at, SyntaxKind::ExpressionWithTypeArguments) && is_entity_name(tree, tree.expression(at));
+  return if is_name { tree.expression(at) } else { Node::none() };
+}
+
+fn report_extended_interface(c: &mut Checker, place: Node) -> bool {
+  let name = heritage_name(&c.tree, place);
+  if !name.exists() || !look_up_entity(c, name, SYMBOL_INTERFACE, false, Node::none()).exists() {
+    return false;
+  }
+  let text = text_of_node(c, name);
+  error1(c, place, Message::Cannot_extend_an_interface_0_Did_you_mean_implements, text);
+  return true;
+}
+
+fn report_type_as_namespace(c: &mut Checker, place: Node, name: Name, flags: i32) -> bool {
+  if flags != SYMBOL_NAMESPACE {
+    return false;
+  }
+  let symbol = other_meaning(c, place, name, SYMBOL_TYPE & !SYMBOL_NAMESPACE);
+  if !symbol.exists() {
+    return false;
+  }
+  let parent = c.tree.parent(place);
+  if c.tree.is(parent, SyntaxKind::QualifiedName) {
+    let member = c.tree.text(c.tree.right(parent));
+    let t = declared_type_of_symbol(c, symbol);
+    if property_of_type(c, t, member).exists() {
+      error2(c, parent, Message::Cannot_access_0_1_because_0_is_a_type_but_not_a_namespace_Did_you_mean_to_retrieve_the_type_of_the_property_1_in_0_with_0_1, text_of(c, name), text_of(c, member));
+      return true;
+    }
+  }
+  error1(c, place, Message::X_0_only_refers_to_a_type_but_is_being_used_as_a_namespace_here, text_of(c, name));
+  return true;
+}
+
+fn is_primitive_name(c: &Checker, name: Name) -> bool {
+  return is_one_of(&text_of(c, name), "any string number boolean never unknown");
+}
+
+fn report_exported_keyword(c: &mut Checker, place: Node, name: Name) -> bool {
+  if !c.tree.is(c.tree.parent(place), SyntaxKind::ExportSpecifier) || !is_primitive_name(c, name) {
+    return false;
+  }
+  error1(c, place, Message::Cannot_export_0_Only_local_declarations_can_be_exported_from_a_module, text_of(c, name));
+  return true;
+}
+
+/// Whether the node is in the name after `export default` or `export =`.
+fn is_in_export_assignment(tree: &Tree, node: Node) -> bool {
+  let mut at = node;
+  while tree.is(tree.parent(at), SyntaxKind::PropertyAccessExpression) || tree.is(tree.parent(at), SyntaxKind::QualifiedName) {
+    at = tree.parent(at);
+  }
+  let parent = tree.parent(at);
+  return tree.is(parent, SyntaxKind::ExportAssignment) && tree.expression(parent) == at;
+}
+
+fn report_namespace(c: &mut Checker, place: Node, name: Name, flags: i32) -> bool {
+  if flags & SYMBOL_VALUE & !SYMBOL_TYPE != 0 {
+    if !other_meaning(c, place, name, SYMBOL_NAMESPACE_MODULE).exists() {
+      return false;
+    }
+    if !is_in_export_assignment(&c.tree, place) {
+      error1(c, place, Message::Cannot_use_namespace_0_as_a_value, text_of(c, name));
+    }
+    return true;
+  }
+  if flags & SYMBOL_TYPE & !SYMBOL_VALUE != 0 && other_meaning(c, place, name, SYMBOL_MODULE).exists() {
+    error1(c, place, Message::Cannot_use_namespace_0_as_a_type, text_of(c, name));
+    return true;
+  }
+  return false;
+}
+
+fn report_type_as_value(c: &mut Checker, place: Node, name: Name, flags: i32) -> bool {
+  if flags & SYMBOL_VALUE == 0 {
+    return false;
+  }
+  let text = text_of(c, name);
+  if is_primitive_name(c, name) {
+    report_primitive_as_value(c, place, text);
+    return true;
+  }
+  let symbol = other_meaning(c, place, name, SYMBOL_TYPE & !SYMBOL_VALUE);
+  if !symbol.exists() || symbol_flags(c, symbol) & SYMBOL_VALUE != 0 {
+    return false;
+  }
+  if is_in_export_assignment(&c.tree, place) {
+    return true;
+  }
+  if is_one_of(&text, "Promise Symbol Map WeakMap Set WeakSet") {
+    error1(c, place, Message::X_0_only_refers_to_a_type_but_is_being_used_as_a_value_here_Do_you_need_to_change_your_target_library_Try_changing_the_lib_compiler_option_to_es2015_or_later, text);
+  } else if can_be_mapped_type(c, place, symbol) {
+    let parameter = if is_text(&text, "K") { "P" } else { "K" };
+    error2(c, place, Message::X_0_only_refers_to_a_type_but_is_being_used_as_a_value_here_Did_you_mean_to_use_1_in_0, text, bytes_of(parameter));
+  } else {
+    error1(c, place, Message::X_0_only_refers_to_a_type_but_is_being_used_as_a_value_here, text);
+  }
+  return true;
+}
+
+fn report_primitive_as_value(c: &mut Checker, place: Node, text: Vec<u8>) -> void {
+  let clause = c.tree.parent(c.tree.parent(place));
+  if !c.tree.is(clause, SyntaxKind::HeritageClause) {
+    error1(c, place, Message::X_0_only_refers_to_a_type_but_is_being_used_as_a_value_here, text);
+    return;
+  }
+  let extends = c.tree.token(clause) == SyntaxKind::ExtendsKeyword;
+  let owner = c.tree.kind(c.tree.parent(clause));
+  if owner == SyntaxKind::InterfaceDeclaration && extends {
+    error1(c, place, Message::An_interface_cannot_extend_a_primitive_type_like_0_It_can_only_extend_other_named_object_types, text);
+  } else if is_class(owner) && extends {
+    error1(c, place, Message::A_class_cannot_extend_a_primitive_type_like_0_Classes_can_only_extend_constructable_values, text);
+  } else if is_class(owner) {
+    error1(c, place, Message::A_class_cannot_implement_a_primitive_type_like_0_It_can_only_implement_other_named_object_types, text);
+  }
+}
+
+/// Whether `{ [K]: a }` could mean `{ [P in K]: a }`.
+fn can_be_mapped_type(c: &mut Checker, node: Node, symbol: Symbol) -> bool {
+  let mut at = c.tree.parent(node);
+  while c.tree.is(at, SyntaxKind::ComputedPropertyName) || c.tree.is(at, SyntaxKind::PropertySignature) {
+    at = c.tree.parent(at);
+  }
+  if !c.tree.is(at, SyntaxKind::TypeLiteral) || c.tree.count(c.tree.members(at)) != 1 {
+    return false;
+  }
+  let t = declared_type_of_symbol(c, symbol);
+  return c.types.is(t, TYPE_UNION) && are_all_types_of_kind(c, t, TYPE_STRING_OR_NUMBER_LITERAL, true);
+}
+
+fn report_value_as_type(c: &mut Checker, place: Node, name: Name, flags: i32) -> bool {
+  if flags & SYMBOL_TYPE & !SYMBOL_NAMESPACE == 0 {
+    return false;
+  }
+  let symbol = other_meaning(c, place, name, SYMBOL_VALUE & !SYMBOL_TYPE);
+  if !symbol.exists() || c.symbols.has_flag(symbol, SYMBOL_NAMESPACE) {
+    return false;
+  }
+  error1(c, place, Message::X_0_refers_to_a_value_but_is_being_used_as_a_type_here_Did_you_mean_typeof_0, text_of(c, name));
+  return true;
+}
+
+/// Reports a name that is there, but not usable at `place`.
+fn check_found_name(c: &mut Checker, place: Node, found: &FoundName, flags: i32) -> void {
+  let symbol = found.symbol;
+  let wants_value = flags & SYMBOL_VALUE == SYMBOL_VALUE;
+  if flags & SYMBOL_BLOCK_SCOPED_VARIABLE != 0 || flags & (SYMBOL_CLASS | SYMBOL_ENUM) != 0 && wants_value {
+    let exported = exported_value(c, symbol);
+    if c.symbols.has_flag(exported, SYMBOL_BLOCK_SCOPED_VARIABLE | SYMBOL_CLASS | SYMBOL_ENUM) {
+      check_order(c, exported, place);
+    }
+  }
+  let is_in_module = c.tree.is(found.last, SyntaxKind::SourceFile) && c.files.get_ref(file_of(c, found.last)).is_module();
+  if is_in_module && wants_value && !c.tree.has_flag(place, NODE_JSDOC) {
+    check_umd_name(c, place, symbol);
+  }
+  if found.parameter.exists() && !found.is_deferred && wants_value {
+    check_parameter_order(c, place, symbol, found.parameter, flags);
+  }
+  if flags & SYMBOL_VALUE != 0 && c.symbols.has_flag(symbol, SYMBOL_ALIAS) && !c.symbols.has_flag(symbol, SYMBOL_VALUE) && !can_be_type_only(&c.tree, place) {
+    let node = type_only_alias_of(c, symbol, SYMBOL_VALUE);
+    if node.exists() {
+      let text = text_of(c, c.symbols.name(symbol));
+      let message = if is_export(c.tree.kind(node)) {
+        Message::X_0_cannot_be_used_as_a_value_because_it_was_exported_using_export_type
+      } else {
+        Message::X_0_cannot_be_used_as_a_value_because_it_was_imported_using_import_type
+      };
+      let number = error1(c, place, message, copy_bytes(&text));
+      relate_type_only(c, number, node, text);
+    }
+  }
+  if c.isolated_modules && is_in_module && wants_value {
+    check_import_of_global(c, symbol, flags, found.last);
+  }
+}
+
+fn is_export(kind: SyntaxKind) -> bool {
+  return kind == SyntaxKind::ExportSpecifier || kind == SyntaxKind::ExportDeclaration || kind == SyntaxKind::NamespaceExport;
+}
+
+/// Adds where the word `type` is that makes something unusable as a value.
+pub fn relate_type_only(c: &mut Checker, number: ErrorNumber, node: Node, text: Vec<u8>) -> void {
+  let message = if is_export(c.tree.kind(node)) {
+    Message::X_0_was_exported_here
+  } else {
+    Message::X_0_was_imported_here
+  };
+  relate1(c, number, node, message, text);
+}
+
+fn check_umd_name(c: &mut Checker, place: Node, symbol: Symbol) -> void {
+  let merged = merged_symbol(c, symbol);
+  let nodes = c.symbols.all_declarations(merged);
+  let mut is_umd = nodes.len() > 0;
+  for i in 0..nodes.len() {
+    let is_file = c.tree.is(nodes[i], SyntaxKind::SourceFile) && c.files.get_ref(file_of(c, nodes[i])).global_exports.exists();
+    is_umd = is_umd && (is_file || c.tree.is(nodes[i], SyntaxKind::NamespaceExportDeclaration));
+  }
+  if is_umd && !c.program.settings.is_on(OPTION_ALLOW_UMD_GLOBAL_ACCESS) {
+    let text = text_of(c, c.symbols.name(symbol));
+    error1(c, place, Message::X_0_refers_to_a_UMD_global_but_the_current_file_is_a_module_Consider_adding_an_import_instead, text);
+  }
+}
+
+/// Reports a parameter whose default value needs itself or a later one.
+fn check_parameter_order(
+  c: &mut Checker,
+  place: Node,
+  symbol: Symbol,
+  parameter: Node,
+  flags: i32
+) -> void {
+  let late = late_symbol(c, symbol);
+  let candidate = merged_symbol(c, late);
+  let own_name = written_name(c, c.tree.name(parameter));
+  if candidate == symbol_of(c, parameter) {
+    error1(c, place, Message::Parameter_0_cannot_reference_itself, own_name);
+    return;
+  }
+  let declaration = c.symbols.value_declaration(candidate);
+  if !declaration.exists() || c.tree.start(declaration) <= c.tree.start(parameter) {
+    return;
+  }
+  let locals = c.nodes.locals(c.tree.parent(root_declaration(&c.tree, parameter)));
+  if locals.exists() && symbol_in(c, locals, c.symbols.name(candidate), flags) == candidate {
+    error2(c, place, Message::Parameter_0_cannot_reference_identifier_1_declared_after_it, own_name, written_name(c, place));
+  }
+}
+
+/// Reports a value that all files see and that has the name of a type that the file imports.
+fn check_import_of_global(c: &mut Checker, symbol: Symbol, flags: i32, root: Node) -> void {
+  let name = c.symbols.name(symbol);
+  if symbol_in(c, c.globals, name, flags) != symbol {
+    return;
+  }
+  let local = symbol_in(c, c.nodes.locals(root), name, !SYMBOL_VALUE);
+  let nodes = c.symbols.all_declarations(local);
+  for i in 0..nodes.len() {
+    let node = nodes[i];
+    let kind = c.tree.kind(node);
+    if kind == SyntaxKind::ImportSpecifier || kind == SyntaxKind::ImportClause || kind == SyntaxKind::NamespaceImport || kind == SyntaxKind::ImportEqualsDeclaration {
+      if !is_type_only_import(&c.tree, node) {
+        error1(c, node, Message::Import_0_conflicts_with_global_value_used_in_this_file_so_must_be_declared_with_a_type_only_import_when_isolatedModules_is_enabled, text_of(c, name));
+      }
+      return;
+    }
+  }
+}
+
+/// Reports a `let`, class or enum that is used before it is declared.
+fn check_order(c: &mut Checker, symbol: Symbol, place: Node) -> void {
+  let flags = c.symbols.flags(symbol);
+  if flags & (SYMBOL_FUNCTION | SYMBOL_FUNCTION_SCOPED_VARIABLE | SYMBOL_ASSIGNMENT) != 0 && flags & SYMBOL_CLASS != 0 {
+    return;
+  }
+  let mut declaration = Node::none();
+  for node in c.symbols.declarations(symbol) {
+    let kind = c.tree.kind(node);
+    let is_catch_variable = c.tree.is(c.tree.parent(root_declaration(&c.tree, node)), SyntaxKind::CatchClause);
+    if is_block_scoped(&c.tree, node) || is_catch_variable || is_class(kind) || kind == SyntaxKind::EnumDeclaration {
+      declaration = node;
+      break;
+    }
+  }
+  if !declaration.exists() || c.tree.has_flag(declaration, NODE_AMBIENT) || is_before_use(c, declaration, place) {
+    return;
+  }
+  let message = if flags & SYMBOL_BLOCK_SCOPED_VARIABLE != 0 {
+    Message::Block_scoped_variable_0_used_before_its_declaration
+  } else if flags & SYMBOL_CLASS != 0 {
+    Message::Class_0_used_before_its_declaration
+  } else {
+    Message::Enum_0_used_before_its_declaration
+  };
+  if flags & (SYMBOL_BLOCK_SCOPED_VARIABLE | SYMBOL_CLASS | SYMBOL_REGULAR_ENUM) == 0 && !c.options.has_isolated_modules() {
+    return;
+  }
+  let text = written_name(c, name_of_declaration(&c.tree, declaration));
+  let number = error1(c, place, message, copy_bytes(&text));
+  relate1(c, number, declaration, Message::X_0_is_declared_here, text);
+}
+
+/// Whether a declaration has run when the program gets to `usage`.
+pub fn is_before_use(c: &mut Checker, declaration: Node, usage: Node) -> bool {
+  if file_of(c, declaration) != file_of(c, usage) {
+    return true;
+  }
+  if c.tree.has_flag(usage, NODE_JSDOC) || is_in_type_query(&c.tree, usage) || is_in_ambient_or_type(&c.tree, usage) {
+    return true;
+  }
+  return is_declared_before_use(&c.tree, &c.options, declaration, usage);
+}
+
+/// Whether a part of a name is in `typeof a.b` as a type.
+pub fn is_in_type_query(tree: &Tree, node: Node) -> bool {
+  let mut at = node;
+  while tree.is(at, SyntaxKind::Identifier) || tree.is(at, SyntaxKind::QualifiedName) {
+    at = tree.parent(at);
+  }
+  return tree.is(at, SyntaxKind::TypeQuery);
+}
+
+/// Whether the node is in a type, or in code that is only declared.
+pub fn is_in_ambient_or_type(tree: &Tree, node: Node) -> bool {
+  if tree.has_flag(node, NODE_AMBIENT) {
+    return true;
+  }
+  let mut at = node;
+  while at.exists() {
+    let kind = tree.kind(at);
+    if kind == SyntaxKind::InterfaceDeclaration || kind == SyntaxKind::TypeAliasDeclaration || kind == SyntaxKind::JSTypeAliasDeclaration || kind == SyntaxKind::TypeLiteral {
+      return true;
+    }
+    at = tree.parent(at);
+  }
+  return false;
+}
+
+/// Whether an alias for types only can be used where the name is, because nothing of it is left when the
+/// program runs.
+pub fn can_be_type_only(tree: &Tree, node: Node) -> bool {
+  if tree.has_flag(node, NODE_AMBIENT | NODE_JSDOC) || is_in_type_query(tree, node) {
+    return true;
+  }
+  let mut at = node;
+  while tree.is(at, SyntaxKind::PropertyAccessExpression) || tree.is(at, SyntaxKind::ExpressionWithTypeArguments) || at == node {
+    at = tree.parent(at);
+  }
+  if tree.is(node, SyntaxKind::Identifier) && tree.is(at, SyntaxKind::HeritageClause) {
+    if tree.token(at) == SyntaxKind::ImplementsKeyword || tree.is(tree.parent(at), SyntaxKind::InterfaceDeclaration) {
+      return true;
+    }
+  }
+  at = node;
+  while tree.is(at, SyntaxKind::Identifier) || tree.is(at, SyntaxKind::PropertyAccessExpression) {
+    at = tree.parent(at);
+  }
+  if tree.is(at, SyntaxKind::ComputedPropertyName) {
+    let member = tree.parent(at);
+    let owner = tree.kind(tree.parent(member));
+    if has_modifier(tree, member, MODIFIER_ABSTRACT) || owner == SyntaxKind::InterfaceDeclaration || owner == SyntaxKind::TypeLiteral {
+      return true;
+    }
+  }
+  let parent = tree.parent(node);
+  let is_shorthand = tree.is(parent, SyntaxKind::ShorthandPropertyAssignment) && tree.name(parent) == node;
+  return !is_shorthand && !is_expression_node(tree, node);
+}
+
+/// The function, class member, module or file whose `this` the node sees.
+pub fn this_container(
+  tree: &Tree,
+  node: Node,
+  counts_arrows: bool,
+  counts_computed_names: bool
+) -> Node {
+  let mut at = tree.parent(node);
+  while at.exists() {
+    let kind = tree.kind(at);
+    if kind == SyntaxKind::ComputedPropertyName {
+      let owner = tree.parent(tree.parent(at));
+      if counts_computed_names && is_class(tree.kind(owner)) {
+        return at;
+      }
+      at = owner;
+    } else if kind == SyntaxKind::Decorator {
+      let parent = tree.parent(at);
+      if tree.is(parent, SyntaxKind::Parameter) && is_class_member(tree.kind(tree.parent(parent))) {
+        at = tree.parent(parent);
+      } else if is_class_member(tree.kind(parent)) {
+        at = parent;
+      }
+    } else if kind == SyntaxKind::ArrowFunction {
+      if counts_arrows {
+        return at;
+      }
+    } else {
+      let is_signature = kind == SyntaxKind::PropertySignature || kind == SyntaxKind::MethodSignature || kind == SyntaxKind::CallSignature || kind == SyntaxKind::ConstructSignature || kind == SyntaxKind::IndexSignature;
+      let is_block = kind == SyntaxKind::ModuleDeclaration || kind == SyntaxKind::ClassStaticBlockDeclaration || kind == SyntaxKind::EnumDeclaration || kind == SyntaxKind::SourceFile;
+      if is_signature || is_block || kind == SyntaxKind::FunctionDeclaration || kind == SyntaxKind::FunctionExpression || kind == SyntaxKind::PropertyDeclaration || kind == SyntaxKind::Constructor || is_method_or_accessor(kind) {
+        return at;
+      }
+    }
+    at = tree.parent(at);
+  }
+  return at;
+}

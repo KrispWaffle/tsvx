@@ -13,7 +13,8 @@ options, but it does not check types yet.
 | Options | The command line and `tsconfig.json` are done, with the same values, files and errors as TypeScript |
 | Finding modules | Done. It finds the same files as TypeScript, with the same `--traceResolution` steps: `exports`, `imports`, `typesVersions`, `paths`, `rootDirs`, `typeRoots` and more |
 | Programs | Done, with the same files, order and reasons as TypeScript, the same checks of the options and the same messages. `--build`, `--watch`, `--init`, `--help`, `--showConfig` and `.tsbuildinfo` files are not there yet |
-| Declaration files, checker | Not started |
+| Checker | In progress: all files of a program are put together, with the names, imports and exports of each. No other part uses it yet |
+| Declaration files | Not started |
 
 ## Where the output is not the same
 
@@ -53,7 +54,8 @@ supported.
 - `src/modules/`: which file an `import` means, and reading `package.json`
 - `src/program/`: all files of a program, why each of them belongs to it, and writing the output
 - `src/command/`: what the program `tsvx` does with its arguments, and showing messages
-- `src/checking/`: what each name stands for, and the values of constants. The type checker will be here
+- `src/checking/`: what each name stands for, and the values of constants. The type checker is here
+- `src/types/`: the tables of the type checker for types, signatures and what is known about symbols
 - `src/output/`: the changes that turn TypeScript into JavaScript, and the text of the result with its comments and source map
 - `src/files/`: reading files and folders, the parts of their paths, and patterns such as `src/**/*.ts`
 - `tests/`: programs that print what one part of the compiler does

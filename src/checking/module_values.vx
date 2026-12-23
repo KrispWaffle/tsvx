@@ -1,0 +1,362 @@
+// What a module is as a whole: what it gives with `export =`, or the module itself.
+//
+// An ES module that imports a CommonJS module gets all that the module exports as `default`. The types
+// in this file have such a `default` added to them.
+import std::string;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::import_attributes;
+import tsvx::checking::late_members;
+import tsvx::checking::merge_symbols;
+import tsvx::checking::module_exports;
+import tsvx::checking::module_formats;
+import tsvx::checking::module_names;
+import tsvx::checking::resolve_alias;
+import tsvx::checking::stubs;
+import tsvx::files::kinds;
+import tsvx::options::compiler_options;
+import tsvx::syntax::declarations;
+import tsvx::syntax::kind;
+import tsvx::syntax::known_names;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::text::names;
+import tsvx::types::cache;
+import tsvx::types::numbers;
+import tsvx::types::type_flags;
+
+/// What `export =` gives, or the module itself.
+pub fn module_value(c: &mut Checker, module: Symbol, keeps_alias: bool) -> Symbol {
+  let assigned = own_export(c, module, NAME_EXPORT_EQUALS);
+  let value = resolve_symbol_or_keep(c, assigned, keeps_alias);
+  return if value.exists() { merged_symbol(c, value) } else { module };
+}
+
+/// The part `* as a` of an import, or none.
+fn namespace_import(tree: &Tree, node: Node) -> Node {
+  if !tree.is(node, SyntaxKind::ImportDeclaration) {
+    return Node::none();
+  }
+  let bindings = tree.named_bindings(tree.import_clause(node));
+  return if tree.is(bindings, SyntaxKind::NamespaceImport) { bindings } else { Node::none() };
+}
+
+/// What `import * as a from "b"` or `import("b")` gives. `node` is the declaration of the alias.
+pub fn module_namespace(
+  c: &mut Checker,
+  module: Symbol,
+  node: Node,
+  specifier: Node,
+  is_immediate: bool
+) -> Symbol {
+  let mut symbol = module_value(c, module, true);
+  if is_immediate || !symbol.exists() {
+    return symbol;
+  }
+  if is_only_alias_of_any(c, symbol) {
+    let own = symbol_of(c, node);
+    let target = resolve_indirection(c, own, symbol);
+    symbol = merged_symbol(c, target);
+  }
+  let parent = c.tree.parent(specifier);
+  let star = namespace_import(&c.tree, parent);
+  if !star.exists() && !(c.tree.is(parent, SyntaxKind::CallExpression) && is_import_call(&c.tree, parent)) {
+    return symbol;
+  }
+  let t = type_of_symbol(c, symbol);
+  let default_only = type_with_only_default(c, t, symbol, module, specifier);
+  if default_only.exists() {
+    return copy_as_module(c, symbol, default_only, parent);
+  }
+  let mode = emit_mode(c, specifier);
+  let target_file = file_of_module(c, module);
+  let target_format = if target_file.exists() {
+    format_of_file(c, file_of(c, target_file))
+  } else {
+    MODULE_UNSET
+  };
+  if star.exists() && target_format == MODULE_ESNEXT && can_require_es_modules(c) && mode.is_commonjs() {
+    let exported = export_of_module(c, symbol, Name::at(NAME_MODULE_EXPORTS), star, true);
+    if exported.exists() {
+      return if has_signatures(c, t) { copy_as_module(c, exported, t, parent) } else { exported };
+    }
+  }
+  let is_other_format = mode.is_es_module() && target_format == MODULE_COMMONJS;
+  if is_other_format || has_signatures(c, t) || property_of_type_with(c, t, Name::at(NAME_DEFAULT), true, false).exists() {
+    let module_type = if c.types.is(t, TYPE_STRUCTURED_TYPE) {
+      type_with_default(c, t, symbol, module, specifier)
+    } else {
+      let around = c.symbols.parent(symbol);
+      default_wrapper(c, symbol, around, Symbol::none())
+    };
+    return copy_as_module(c, symbol, module_type, parent);
+  }
+  return symbol;
+}
+
+fn is_only_alias_of_any(c: &Checker, symbol: Symbol) -> bool {
+  return c.symbols.has_flag(symbol, SYMBOL_ALIAS) && (!c.symbols.has_flag(symbol, SYMBOL_ANY_MEANING) || c.symbols.has_flag(symbol, SYMBOL_ASSIGNMENT));
+}
+
+/// Whether the type can be called or used with `new`.
+pub fn has_signatures(c: &mut Checker, t: Type) -> bool {
+  let calls = signatures_of_structured(c, t, false);
+  if !c.signature_lists.is_empty(calls) {
+    return true;
+  }
+  let constructs = signatures_of_structured(c, t, true);
+  return !c.signature_lists.is_empty(constructs);
+}
+
+/// For a module that an ES module can only import as a whole: `{ default: t }`. None for others.
+pub fn type_with_only_default(
+  c: &mut Checker,
+  t: Type,
+  symbol: Symbol,
+  module: Symbol,
+  specifier: Node
+) -> Type {
+  let attributes = attributes_of_specifier(c, specifier);
+  if !is_only_default(c, specifier, Symbol::none(), attributes) || !t.exists() || is_error_type(c, t) {
+    return Type::none();
+  }
+  let key = key1(CACHED_DEFAULT_ONLY_TYPE, t);
+  let known = c.cache.get(key);
+  if known.exists() {
+    return known;
+  }
+  let result = default_wrapper(c, symbol, module, Symbol::none());
+  c.cache.put(key, result);
+  return result;
+}
+
+/// The type with a `default` that is the type itself, if an import of the module has that.
+pub fn type_with_default(
+  c: &mut Checker,
+  t: Type,
+  symbol: Symbol,
+  module: Symbol,
+  specifier: Node
+) -> Type {
+  if !t.exists() || is_error_type(c, t) {
+    return t;
+  }
+  let key = key1(CACHED_SYNTHETIC_TYPE, t);
+  let known = c.cache.get(key);
+  if known.exists() {
+    return known;
+  }
+  let mut result = t;
+  let file = file_of_module(c, module);
+  if can_have_default(c, file, module, false, specifier) {
+    let holder = symbol_like_module(c, module, SYMBOL_TYPE_LITERAL, NAME_FOR_TYPE);
+    let wrapper = default_wrapper(c, symbol, module, holder);
+    c.values.edit(holder).set_resolved(wrapper);
+    result = if is_valid_spread_type(c, t) {
+      spread_type(c, t, wrapper, holder, 0, false)
+    } else {
+      wrapper
+    };
+  }
+  c.cache.put(key, result);
+  return result;
+}
+
+fn symbol_like_module(c: &mut Checker, module: Symbol, flags: i32, name: i32) -> Symbol {
+  let symbol = new_symbol(c, flags, Name::at(name));
+  let nodes = c.symbols.all_declarations(module);
+  for i in 0..nodes.len() {
+    c.symbols.add_declaration(symbol, nodes[i]);
+  }
+  return symbol;
+}
+
+/// The type `{ default: symbol }`.
+fn default_wrapper(c: &mut Checker, symbol: Symbol, module: Symbol, holder: Symbol) -> Type {
+  let name = Name::at(NAME_DEFAULT);
+  let members = c.symbols.add_scope();
+  let member = new_symbol(c, SYMBOL_ALIAS, name);
+  c.symbols.set_parent(member, module);
+  let name_type = string_literal_type(c, name);
+  c.values.edit(member).set_name(name_type);
+  let target = resolve_symbol(c, symbol);
+  c.aliases.edit(member).set_target(target);
+  c.symbols.put(members, name, member);
+  let owner = if !holder.exists() && module.exists() {
+    symbol_like_module(c, module, SYMBOL_OBJECT_LITERAL, NAME_FOR_OBJECT)
+  } else {
+    holder
+  };
+  return anonymous_type(c, owner, members, SignatureList::none(), SignatureList::none(), IndexInfoList::none());
+}
+
+/// A symbol like that of a module, but with another type. `import_node` is what made it necessary.
+fn copy_as_module(c: &mut Checker, symbol: Symbol, module_type: Type, import_node: Node) -> Symbol {
+  let result = new_symbol(c, c.symbols.flags(symbol), c.symbols.name(symbol));
+  let nodes = c.symbols.all_declarations(symbol);
+  for i in 0..nodes.len() {
+    c.symbols.add_declaration(result, nodes[i]);
+  }
+  c.symbols.set_value_declaration(result, c.symbols.value_declaration(symbol));
+  let members = c.symbols.copy_scope(c.symbols.members(symbol));
+  c.symbols.set_members(result, members);
+  let exports = c.symbols.copy_scope(c.symbols.exports(symbol));
+  c.symbols.set_exports(result, exports);
+  c.symbols.set_parent(result, c.symbols.parent(symbol));
+  c.export_types.edit(result).set(symbol, import_node);
+  resolve_members(c, module_type);
+  let shape = c.types.shape(module_type);
+  let t = anonymous_type(c, result, shape.members, SignatureList::none(), SignatureList::none(), shape.infos);
+  c.values.edit(result).set_resolved(t);
+  return result;
+}
+
+/// Whether an ES module can only import the module as a whole, because it is a JSON file. Without a
+/// `module`, it is the one that the string `specifier` names.
+pub fn is_only_default(c: &mut Checker, specifier: Node, module: Symbol, attributes: Type) -> bool {
+  if !has_node_modules(c) || !emit_mode(c, specifier).is_es_module() {
+    return false;
+  }
+  let target = if module.exists() {
+    module
+  } else {
+    module_named(c, specifier, specifier, true, attributes)
+  };
+  if !target.exists() {
+    return false;
+  }
+  let mut node = c.symbols.value_declaration(target);
+  if !node.exists() {
+    node = c.symbols.first_declaration(target);
+  }
+  let file = file_of(c, node);
+  return c.files.get_ref(file).script.is_json() || has_ending(&c.program.files.get_ref(file).path, String::from_literal(".d.json.ts"));
+}
+
+/// Whether the node exports something as `default` in a way that anyone can see.
+fn is_written_default(tree: &Tree, node: Node) -> bool {
+  let kind = tree.kind(node);
+  if kind == SyntaxKind::ExportAssignment && !tree.has_detail(node, EXPORT_EQUALS) {
+    return true;
+  }
+  return has_modifier(tree, node, MODIFIER_DEFAULT) || kind == SyntaxKind::ExportSpecifier || kind == SyntaxKind::NamespaceExport;
+}
+
+/// Whether an import can take the whole module as its `default`. `file` is the root of its file or none.
+pub fn can_have_default(
+  c: &mut Checker,
+  file: Node,
+  module: Symbol,
+  keeps_alias: bool,
+  specifier: Node
+) -> bool {
+  let number = if file.exists() { file_of(c, file) } else { 0 };
+  if file.exists() {
+    let mode = emit_mode(c, specifier);
+    let format = format_of_file(c, number);
+    if mode.is_es_module() && format == MODULE_COMMONJS && has_node_modules(c) {
+      return true;
+    }
+    if mode.is_es_module() && format == MODULE_ESNEXT {
+      return false;
+    }
+  }
+  let marks_module = Name::at(NAME_ES_MODULE);
+  if !file.exists() || c.files.get_ref(number).is_declaration {
+    let exported = export_named(c, module, Name::at(NAME_DEFAULT), Node::none(), true);
+    for node in c.symbols.declarations(exported) {
+      if is_written_default(&c.tree, node) {
+        return false;
+      }
+    }
+    return !export_named(c, module, marks_module, Node::none(), keeps_alias).exists();
+  }
+  if !c.files.get_ref(number).script.is_javascript() {
+    return own_export(c, module, NAME_EXPORT_EQUALS).exists();
+  }
+  let mark = c.files.get_ref(number).module_mark;
+  return (!mark.exists() || mark == file) && !export_named(c, module, marks_module, Node::none(), keeps_alias).exists();
+}
+
+/// What a module exports under a name, also as a property of what it gives with `export =`. `node` is
+/// the import that asks.
+pub fn export_named(
+  c: &mut Checker,
+  module: Symbol,
+  name: Name,
+  node: Node,
+  keeps_alias: bool
+) -> Symbol {
+  let assigned = own_export(c, module, NAME_EXPORT_EQUALS);
+  let exported = if assigned.exists() {
+    let t = type_of_symbol(c, assigned);
+    property_of_type_with(c, t, name, true, false)
+  } else {
+    c.symbols.find(c.symbols.exports(module), name)
+  };
+  let resolved = resolve_symbol_or_keep(c, exported, keeps_alias);
+  note_type_only(c, node, Node::none());
+  return resolved;
+}
+
+/// What the module exports under a name, also with `export *`.
+pub fn export_of_module(
+  c: &mut Checker,
+  module: Symbol,
+  name: Name,
+  node: Node,
+  keeps_alias: bool
+) -> Symbol {
+  if !c.symbols.has_flag(module, SYMBOL_MODULE) {
+    return Symbol::none();
+  }
+  let exports = exports_of_symbol(c, module);
+  let resolved = resolve_symbol_or_keep(c, c.symbols.find(exports, name), keeps_alias);
+  note_type_only(c, node, type_only_star(c, module, name));
+  return resolved;
+}
+
+/// Notes that an alias is one for types, because of the word `type` in its declaration or because of
+/// `star`, an `export type *` that it comes through. The first reason counts.
+pub fn note_type_only(c: &mut Checker, node: Node, star: Node) -> void {
+  if !node.exists() || !c.nodes.symbol(node).exists() {
+    return;
+  }
+  let symbol = symbol_of(c, node);
+  if c.aliases.get(symbol).type_only.exists() {
+    return;
+  }
+  if is_type_only_declaration(&c.tree, node) {
+    c.aliases.edit(symbol).set_type_only(node);
+  } else if star.exists() {
+    c.aliases.edit(symbol).set_type_only(star);
+  }
+}
+
+/// Whether an import has the word `type`.
+pub fn is_type_only_import(tree: &Tree, node: Node) -> bool {
+  let kind = tree.kind(node);
+  return kind == SyntaxKind::ImportSpecifier && (tree.has_detail(node, TYPE_ONLY) || has_type_clause(tree, tree.parent(tree.parent(node)))) || kind == SyntaxKind::NamespaceImport && has_type_clause(tree, tree.parent(node)) || kind == SyntaxKind::ImportClause && has_type_clause(tree, node) || kind == SyntaxKind::ImportEqualsDeclaration && tree.has_detail(node, TYPE_ONLY);
+}
+
+fn has_type_clause(tree: &Tree, clause: Node) -> bool {
+  return tree.token(clause) == SyntaxKind::TypeKeyword;
+}
+
+/// Whether an import or export has the word `type`.
+pub fn is_type_only_declaration(tree: &Tree, node: Node) -> bool {
+  let kind = tree.kind(node);
+  if kind == SyntaxKind::ExportSpecifier {
+    return tree.has_detail(node, TYPE_ONLY) || tree.has_detail(tree.parent(tree.parent(node)), TYPE_ONLY);
+  }
+  if kind == SyntaxKind::ExportDeclaration {
+    return tree.has_detail(node, TYPE_ONLY) && tree.module_specifier(node).exists() && !tree.export_clause(node).exists();
+  }
+  if kind == SyntaxKind::NamespaceExport {
+    return tree.has_detail(tree.parent(node), TYPE_ONLY);
+  }
+  return is_type_only_import(tree, node);
+}

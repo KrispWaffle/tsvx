@@ -1,0 +1,243 @@
+// What an alias stands for: `a` in `import { a } from "b"`, `export { a }` or `import a = b.c`.
+//
+// An alias can stand for another alias in another file, and so on. Any of them can have the word
+// `type`, and then code that runs cannot use what comes after it.
+import std::vec;
+import tsvx::binding::symbol_flags;
+import tsvx::binding::symbols;
+import tsvx::checking::alias_targets;
+import tsvx::checking::aliases;
+import tsvx::checking::checker;
+import tsvx::checking::checker_errors;
+import tsvx::checking::merge_symbols;
+import tsvx::checking::resolutions;
+import tsvx::checking::type_text;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::assigned_members;
+import tsvx::syntax::declarations;
+import tsvx::syntax::kind;
+import tsvx::syntax::modifier_flags;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::node_groups;
+import tsvx::syntax::tree;
+import tsvx::text::names;
+
+/// What the symbol stands for when it is an alias and nothing else, or the symbol itself.
+pub fn resolve_symbol(c: &mut Checker, symbol: Symbol) -> Symbol {
+  return if is_only_alias(&c.symbols, symbol, SYMBOL_ANY_MEANING) {
+    resolve_alias(c, symbol)
+  } else {
+    symbol
+  };
+}
+
+/// The same, unless `keeps_alias`.
+pub fn resolve_symbol_or_keep(c: &mut Checker, symbol: Symbol, keeps_alias: bool) -> Symbol {
+  return if keeps_alias { symbol } else { resolve_symbol(c, symbol) };
+}
+
+/// Whether the node is `let a = require("b")` in a JavaScript file.
+pub fn is_variable_of_require(tree: &Tree, node: Node) -> bool {
+  if !tree.is(node, SyntaxKind::VariableDeclaration) || !tree.has_flag(node, NODE_JAVASCRIPT_FILE) || tree.type_node(node).exists() {
+    return false;
+  }
+  let is_exported = has_modifier(tree, tree.parent(tree.parent(node)), MODIFIER_EXPORT);
+  return !is_exported && is_require_of_literal(tree, tree.initializer(node));
+}
+
+/// Whether the value makes `export default` or `exports.a =` an alias.
+pub fn is_alias_value(tree: &Tree, value: Node) -> bool {
+  return is_entity_name(tree, value) || tree.is(value, SyntaxKind::ClassExpression);
+}
+
+fn declares_alias(tree: &Tree, node: Node) -> bool {
+  let kind = tree.kind(node);
+  if kind == SyntaxKind::VariableDeclaration {
+    return is_variable_of_require(tree, node);
+  }
+  if kind == SyntaxKind::BindingElement {
+    return is_variable_of_require(tree, tree.parent(tree.parent(node)));
+  }
+  if kind == SyntaxKind::BinaryExpression {
+    let member = assigned_member(tree, node);
+    let is_export = member == AssignedMember::ModuleExports || member == AssignedMember::Export;
+    return is_export && is_alias_value(tree, tree.right(node));
+  }
+  return is_alias_declaration(tree, node);
+}
+
+/// The declaration that makes a symbol an alias, or none. The last one counts.
+pub fn declaration_of_alias(c: &Checker, symbol: Symbol) -> Node {
+  let mut last = Node::none();
+  for node in c.symbols.declarations(symbol) {
+    if declares_alias(&c.tree, node) {
+      last = node;
+    }
+  }
+  return last;
+}
+
+/// What an alias stands for in the end, or the unknown symbol.
+pub fn resolve_alias(c: &mut Checker, symbol: Symbol) -> Symbol {
+  let known = c.aliases.get(symbol).target;
+  if known.exists() {
+    return known;
+  }
+  if !start_resolving(c, symbol.index(), Question::AliasTarget) {
+    return c.unknown_symbol;
+  }
+  let node = declaration_of_alias(c, symbol);
+  let mut target = target_of_alias_declaration(c, node, false);
+  if is_only_alias(&c.symbols, target, SYMBOL_ANY_MEANING) {
+    target = resolve_indirection(c, symbol, target);
+  }
+  if !target.exists() {
+    target = c.unknown_symbol;
+  }
+  c.aliases.edit(symbol).set_target(target);
+  if !end_resolving(c) {
+    let text = symbol_text(c, symbol);
+    error1(c, node, Message::Circular_definition_of_import_alias_0, text);
+    let unknown = c.unknown_symbol;
+    c.aliases.edit(symbol).set_target(unknown);
+  }
+  return c.aliases.get(symbol).target;
+}
+
+/// Follows `source`, which stands for the alias `target`. When that one is only for types, both are.
+pub fn resolve_indirection(c: &mut Checker, source: Symbol, target: Symbol) -> Symbol {
+  let resolved = resolve_alias(c, target);
+  let result = merged_symbol(c, resolved);
+  let type_only = c.aliases.get(target).type_only;
+  if type_only.exists() && !c.aliases.get(source).type_only.exists() {
+    c.aliases.edit(source).set_type_only(type_only);
+  }
+  return result;
+}
+
+/// What an alias stands for, or none while that is being found out.
+pub fn try_resolve_alias(c: &mut Checker, symbol: Symbol) -> Symbol {
+  if c.aliases.get(symbol).target.exists() || !is_resolving(c, symbol.index(), Question::AliasTarget) {
+    return resolve_alias(c, symbol);
+  }
+  return Symbol::none();
+}
+
+/// What an alias stands for, which can be an alias too, or none.
+pub fn immediate_target(c: &mut Checker, symbol: Symbol) -> Symbol {
+  let known = c.aliases.get(symbol).immediate;
+  if known.exists() {
+    return known;
+  }
+  let node = declaration_of_alias(c, symbol);
+  let target = target_of_alias_declaration(c, node, true);
+  c.aliases.edit(symbol).set_immediate(target);
+  return target;
+}
+
+/// The `SYMBOL_..` flags of a symbol and of all that it is an alias of. All flags stand for an alias of
+/// something unknown.
+///
+/// An alias is only followed up to a symbol that is also something else. So `a` in `import { a } from
+/// "b"` can still be more than what `resolve_alias` gives, if "b" has `export { a } from "c"` and
+/// `export type a = number`.
+pub fn symbol_flags(c: &mut Checker, symbol: Symbol) -> i32 {
+  return symbol_flags_with(c, symbol, false, false);
+}
+
+/// The same. `skips_type_only` leaves out what an alias for types stands for, and `skips_own` what the
+/// symbol is besides an alias.
+pub fn symbol_flags_with(
+  c: &mut Checker,
+  symbol: Symbol,
+  skips_type_only: bool,
+  skips_own: bool
+) -> i32 {
+  let mut flags = if skips_own { SYMBOL_NONE } else { c.symbols.flags(symbol) };
+  let mut current = symbol;
+  let mut seen = Vec<i32>::new();
+  while c.symbols.has_flag(current, SYMBOL_ALIAS) {
+    if skips_type_only && type_only_alias(c, current).exists() {
+      break;
+    }
+    let resolved = resolve_alias(c, current);
+    let target = exported_value(c, resolved);
+    if target == c.unknown_symbol {
+      return SYMBOL_ALL;
+    }
+    if c.symbols.has_flag(target, SYMBOL_ALIAS) {
+      seen.push(current.index());
+      if has_number(&seen, target.index()) {
+        break;
+      }
+    }
+    flags |= c.symbols.flags(target);
+    current = target;
+  }
+  return flags;
+}
+
+/// Whether the number is in the list.
+pub fn has_number(list: &Vec<i32>, number: i32) -> bool {
+  for i in 0..list.len() {
+    if list[i] == number {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// The declaration with `type` that makes an alias one for types, or none.
+pub fn type_only_alias(c: &mut Checker, symbol: Symbol) -> Node {
+  if !c.symbols.has_flag(symbol, SYMBOL_ALIAS) {
+    return Node::none();
+  }
+  resolve_alias(c, symbol);
+  return c.aliases.get(symbol).type_only;
+}
+
+/// The same, where only the aliases count that do not have one of the flags themselves.
+pub fn type_only_alias_of(c: &mut Checker, symbol: Symbol, flags: i32) -> Node {
+  let mut current = symbol;
+  while c.symbols.has_flag(current, SYMBOL_ALIAS) && !c.symbols.has_flag(current, flags) {
+    let resolved = resolve_alias(c, current);
+    let node = c.aliases.get(current).type_only;
+    if node.exists() {
+      return node;
+    }
+    current = resolved;
+  }
+  return Node::none();
+}
+
+/// What a symbol is for code outside of the module that exports it.
+pub fn exported_value(c: &Checker, symbol: Symbol) -> Symbol {
+  return merged_symbol(c, exported_symbol(&c.symbols, symbol));
+}
+
+/// What an exported name stands for, whatever other names it has.
+fn final_symbol(c: &mut Checker, symbol: Symbol) -> Symbol {
+  let resolved = resolve_symbol(c, merged_symbol(c, symbol));
+  return merged_symbol(c, resolved);
+}
+
+/// Whether both stand for the same.
+pub fn is_same_reference(c: &mut Checker, a: Symbol, b: Symbol) -> bool {
+  let first = final_symbol(c, a);
+  return first == final_symbol(c, b);
+}
+
+/// What the name is in the scope if it has one of the `SYMBOL_..` flags, or none.
+pub fn symbol_in(c: &mut Checker, scope: Scope, name: Name, flags: i32) -> Symbol {
+  if flags & SYMBOL_ALL == 0 {
+    return Symbol::none();
+  }
+  let symbol = merged_symbol(c, c.symbols.find(scope, name));
+  if !symbol.exists() || c.symbols.has_flag(symbol, flags) {
+    return symbol;
+  }
+  if c.symbols.has_flag(symbol, SYMBOL_ALIAS) && symbol_flags(c, symbol) & flags != 0 {
+    return symbol;
+  }
+  return Symbol::none();
+}

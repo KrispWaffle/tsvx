@@ -1,0 +1,214 @@
+// How the type checker reports what is wrong.
+//
+// An error that is found twice is kept once. Each function gives the number of the error, so that more
+// can be added to it.
+import core::marker;
+import core::option;
+import std::vec;
+import tsvx::checking::checker;
+import tsvx::checking::whole_program;
+import tsvx::diagnostics::diagnostic;
+import tsvx::diagnostics::messages;
+import tsvx::syntax::error_range;
+import tsvx::syntax::tree;
+import tsvx::syntax::trivia;
+import tsvx::text::bytes;
+import tsvx::text::names;
+
+/// The number of an error of the checker.
+pub struct ErrorNumber {
+  number: i32,
+}
+
+impl Copy for ErrorNumber {}
+
+pub fn texts1(a: Vec<u8>) -> Vec<Vec<u8>> {
+  let mut texts = Vec<Vec<u8>>::new();
+  texts.push(a);
+  return texts;
+}
+
+pub fn texts2(a: Vec<u8>, b: Vec<u8>) -> Vec<Vec<u8>> {
+  let mut texts = texts1(a);
+  texts.push(b);
+  return texts;
+}
+
+pub fn texts3(a: Vec<u8>, b: Vec<u8>, c: Vec<u8>) -> Vec<Vec<u8>> {
+  let mut texts = texts2(a, b);
+  texts.push(c);
+  return texts;
+}
+
+/// The number of the file that the node is in.
+pub fn file_of(c: &Checker, node: Node) -> i32 {
+  return file_of_node(&c.files, node);
+}
+
+/// The text of a node, as it is written.
+pub fn text_of_node(c: &Checker, node: Node) -> Vec<u8> {
+  let text = &c.program.files.get_ref(file_of(c, node)).text;
+  let start = c.tree.start(node);
+  if start < 0 {
+    return c.names.bytes(c.tree.text(node));
+  }
+  return part_of(text, skip_trivia(text, start), c.tree.end(node));
+}
+
+/// The name of a declaration, as it is written.
+pub fn written_name(c: &Checker, name: Node) -> Vec<u8> {
+  if !name.exists() || c.tree.start(name) == c.tree.end(name) {
+    return bytes_of("(Missing)");
+  }
+  return text_of_node(c, name);
+}
+
+/// A message about a node, or about no place without one.
+pub fn message_at(
+  c: &Checker,
+  node: Node,
+  message: Message,
+  arguments: Vec<Vec<u8>>
+) -> Diagnostic {
+  if !node.exists() {
+    return Diagnostic::general(message, arguments);
+  }
+  let file = file_of(c, node);
+  let text = &c.program.files.get_ref(file).text;
+  let range = error_range(text, c.files.get_ref(file).script, &c.tree, node);
+  let mut found = Diagnostic::with(message, range.start, range.end - range.start, arguments);
+  found.set_file(file);
+  return found;
+}
+
+/// Keeps an error, unless there is an equal one.
+pub fn add_error(c: &mut Checker, error: Diagnostic) -> ErrorNumber {
+  let place = (error.file as i64 + 1) * 4294967296i64 + error.start as i64;
+  let mut found = match c.error_places.get(&place) {
+    Option::Some(number) => {
+      *number
+    },
+    Option::None => {
+      -1
+    }
+  };
+  let last = found;
+  while found >= 0 {
+    if is_same_error(c.errors.get_ref(found), &error) {
+      return ErrorNumber { number: found };
+    }
+    found = c.errors_before[found];
+  }
+  let number = c.errors.len();
+  c.errors.push(error);
+  c.errors_before.push(last);
+  c.error_places.insert(place, number);
+  return ErrorNumber { number: number };
+}
+
+fn is_same_error(a: &Diagnostic, b: &Diagnostic) -> bool {
+  let is_same = a.file == b.file && a.start == b.start && a.length == b.length && a.related.len() == b.related.len();
+  return is_same && is_same_message(a, b);
+}
+
+fn is_same_message(a: &Diagnostic, b: &Diagnostic) -> bool {
+  if a.message.code() != b.message.code() || a.arguments != b.arguments || a.details.len() != b.details.len() {
+    return false;
+  }
+  for i in 0..a.details.len() {
+    if !is_same_message(a.details.get_ref(i), b.details.get_ref(i)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/// Reports a message whose text has no `{0}`.
+pub fn error(c: &mut Checker, node: Node, message: Message) -> ErrorNumber {
+  return error_with(c, node, message, Vec<Vec<u8>>::new());
+}
+
+pub fn error_with(
+  c: &mut Checker,
+  node: Node,
+  message: Message,
+  arguments: Vec<Vec<u8>>
+) -> ErrorNumber {
+  let found = message_at(c, node, message, arguments);
+  return add_error(c, found);
+}
+
+/// Reports a message with one text in it.
+pub fn error1(c: &mut Checker, node: Node, message: Message, a: Vec<u8>) -> ErrorNumber {
+  return error_with(c, node, message, texts1(a));
+}
+
+pub fn error2(
+  c: &mut Checker,
+  node: Node,
+  message: Message,
+  a: Vec<u8>,
+  b: Vec<u8>
+) -> ErrorNumber {
+  return error_with(c, node, message, texts2(a, b));
+}
+
+pub fn error3(
+  c: &mut Checker,
+  node: Node,
+  message: Message,
+  a: Vec<u8>,
+  b: Vec<u8>,
+  d: Vec<u8>
+) -> ErrorNumber {
+  return error_with(c, node, message, texts3(a, b, d));
+}
+
+/// Adds another place to an error, with a message about it.
+pub fn relate(
+  c: &mut Checker,
+  number: ErrorNumber,
+  node: Node,
+  message: Message,
+  arguments: Vec<Vec<u8>>
+) -> void {
+  let more = message_at(c, node, message, arguments);
+  c.errors[number.number].relate(more);
+}
+
+pub fn relate1(
+  c: &mut Checker,
+  number: ErrorNumber,
+  node: Node,
+  message: Message,
+  a: Vec<u8>
+) -> void {
+  relate(c, number, node, message, texts1(a));
+}
+
+/// How many places have been added to an error.
+pub fn related_count(c: &Checker, number: ErrorNumber) -> i32 {
+  return c.errors.get_ref(number.number).related.len();
+}
+
+/// Whether the error has this message about the place of a node already.
+pub fn is_related(c: &Checker, number: ErrorNumber, other: &Diagnostic) -> bool {
+  let error = c.errors.get_ref(number.number);
+  for i in 0..error.related.len() {
+    if is_same_error(error.related.get_ref(i), other) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// The bytes of a name.
+pub fn text_of(c: &Checker, name: Name) -> Vec<u8> {
+  return c.names.bytes(name);
+}
+
+/// The name of a word in the source of the compiler.
+pub fn name_of(c: &mut Checker, word: *const i8) -> Name {
+  let text = bytes_of(word);
+  return c.names.intern_all(&text);
+}

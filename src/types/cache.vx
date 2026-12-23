@@ -1,0 +1,192 @@
+// Finds a type again that the checker has made before from the same parts.
+//
+// All kinds of types share one hash table. The key is the kind of the question and up to four numbers,
+// such as those of the object and of the index of `T[K]`.
+import core::marker;
+import std::vec;
+import tsvx::syntax::numbered;
+import tsvx::types::numbers;
+
+/// The `export type *` that gives a module a name.
+pub const CACHED_TYPE_ONLY_STAR : i32 = 1;
+/// `{ default: T }` for a module that has nothing else.
+pub const CACHED_DEFAULT_ONLY_TYPE : i32 = 2;
+/// A module with a `default` added to it.
+pub const CACHED_SYNTHETIC_TYPE : i32 = 3;
+
+struct CacheEntry {
+  kind: i32,
+  a: i32,
+  b: i32,
+  c: i32,
+  d: i32,
+  value: i32,
+}
+
+impl Copy for CacheEntry {}
+
+pub struct Cache {
+  entries: Vec<CacheEntry>,
+  // Places in `entries`, or 0. The length is a power of two.
+  slots: Vec<i32>,
+}
+
+/// The key of an answer: what kind of question it is, and the numbers that it is about.
+pub struct Key {
+  kind: i32,
+  a: i32,
+  b: i32,
+  c: i32,
+  d: i32,
+}
+
+impl Copy for Key {}
+
+/// A key with one number. `kind` is one of the `CACHED_..` numbers.
+pub fn key1<A: Numbered>(kind: i32, a: A) -> Key {
+  return Key {
+    kind: kind,
+    a: a.number(),
+    b: 0,
+    c: 0,
+    d: 0
+  };
+}
+
+pub fn key2<A: Numbered, B: Numbered>(kind: i32, a: A, b: B) -> Key {
+  return Key {
+    kind: kind,
+    a: a.number(),
+    b: b.number(),
+    c: 0,
+    d: 0
+  };
+}
+
+pub fn key3<A: Numbered, B: Numbered, C: Numbered>(kind: i32, a: A, b: B, c: C) -> Key {
+  return Key {
+    kind: kind,
+    a: a.number(),
+    b: b.number(),
+    c: c.number(),
+    d: 0
+  };
+}
+
+pub fn key4<A: Numbered, B: Numbered, C: Numbered, D: Numbered>(
+  kind: i32,
+  a: A,
+  b: B,
+  c: C,
+  d: D
+) -> Key {
+  return Key {
+    kind: kind,
+    a: a.number(),
+    b: b.number(),
+    c: c.number(),
+    d: d.number()
+  };
+}
+
+const FIRST_CACHE_SLOTS : i32 = 4096;
+
+fn mixed(hash: u32, number: i32) -> u32 {
+  let next = (hash ^ number as u32) * 2654435769u32;
+  return next ^ next >> 15;
+}
+
+fn hash_of_key(key: Key) -> u32 {
+  return mixed(mixed(mixed(mixed(mixed(17u32, key.kind), key.a), key.b), key.c), key.d);
+}
+
+fn no_slots(count: i32) -> Vec<i32> {
+  let mut slots = Vec<i32>::with_capacity(count);
+  for _i in 0..count {
+    slots.push(0);
+  }
+  return slots;
+}
+
+impl Cache {
+  pub fn new() -> Cache {
+    let mut cache = Cache {
+      entries: Vec<CacheEntry>::new(),
+      slots: no_slots(FIRST_CACHE_SLOTS)
+    };
+    cache.entries.push(CacheEntry {
+      kind: 0,
+      a: 0,
+      b: 0,
+      c: 0,
+      d: 0,
+      value: 0
+    });
+    return cache;
+  }
+
+  fn slot_of(self: &Cache, key: Key) -> i32 {
+    let mask = self.slots.len() - 1;
+    let mut slot = hash_of_key(key) as i32 & mask;
+    while self.slots[slot] != 0 {
+      let entry = self.entries[self.slots[slot]];
+      if entry.a == key.a && entry.b == key.b && entry.kind == key.kind && entry.c == key.c && entry.d == key.d {
+        break;
+      }
+      slot = slot + 1 & mask;
+    }
+    return slot;
+  }
+
+  /// The number that was put for the key, or 0.
+  pub fn number(self: &Cache, key: Key) -> i32 {
+    return self.entries[self.slots[self.slot_of(key)]].value;
+  }
+
+  /// The type for the key, or none.
+  pub fn get(self: &Cache, key: Key) -> Type {
+    return Type::of_number(self.number(key));
+  }
+
+  /// Whether something was put for the key, even if it is none.
+  pub fn has(self: &Cache, key: Key) -> bool {
+    return self.slots[self.slot_of(key)] != 0;
+  }
+
+  pub fn put(self: &mut Cache, key: Key, value: Type) -> void {
+    self.put_number(key, value.number());
+  }
+
+  pub fn put_number(self: &mut Cache, key: Key, value: i32) -> void {
+    let slot = self.slot_of(key);
+    let found = self.slots[slot];
+    if found != 0 {
+      self.entries[found].value = value;
+      return;
+    }
+    let place = self.entries.len();
+    self.entries.push(CacheEntry {
+      kind: key.kind,
+      a: key.a,
+      b: key.b,
+      c: key.c,
+      d: key.d,
+      value: value
+    });
+    self.slots[slot] = place;
+    if place * 2 > self.slots.len() {
+      self.slots = no_slots(self.slots.len() * 2);
+      for i in 1..self.entries.len() {
+        let entry = self.entries[i];
+        let free = self.slot_of(Key {
+          kind: entry.kind,
+          a: entry.a,
+          b: entry.b,
+          c: entry.c,
+          d: entry.d
+        });
+        self.slots[free] = i;
+      }
+    }
+  }
+}

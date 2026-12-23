@@ -1,0 +1,359 @@
+// What the type checker finds out about symbols and nodes. A record starts with nothing known.
+import core::cmp;
+import core::marker;
+import tsvx::binding::symbols;
+import tsvx::syntax::tree;
+import tsvx::types::numbers;
+import tsvx::types::types;
+
+/// The type of a variable, a property, or anything else that is a value.
+pub struct ValueLinks {
+  pub resolved: Type,
+  // The type that can be written to a property, when it is not the one that is read.
+  pub write: Type,
+  // For a property with a computed name: the type of the name.
+  pub name: Type,
+  // The mapped type, union or intersection that a property was made for.
+  pub containing: Type,
+  // The symbol that this one is an instance of, and what the type parameters stand for in it.
+  pub target: Symbol,
+  pub mapper: Mapper,
+}
+
+impl Copy for ValueLinks {}
+
+impl ValueLinks {
+  pub fn set_resolved(self: &mut ValueLinks, t: Type) -> void {
+    self.resolved = t;
+  }
+
+  pub fn set_write(self: &mut ValueLinks, t: Type) -> void {
+    self.write = t;
+  }
+
+  pub fn set_name(self: &mut ValueLinks, t: Type) -> void {
+    self.name = t;
+  }
+
+  pub fn set_containing(self: &mut ValueLinks, t: Type) -> void {
+    self.containing = t;
+  }
+
+  pub fn set_target(self: &mut ValueLinks, symbol: Symbol) -> void {
+    self.target = symbol;
+  }
+
+  pub fn set_mapper(self: &mut ValueLinks, mapper: Mapper) -> void {
+    self.mapper = mapper;
+  }
+}
+
+pub fn no_value_links() -> ValueLinks {
+  return ValueLinks {
+    resolved: Type::none(),
+    write: Type::none(),
+    name: Type::none(),
+    containing: Type::none(),
+    target: Symbol::none(),
+    mapper: Mapper::none()
+  };
+}
+
+/// A property of a mapped type, of a spread or of a reverse mapped type.
+pub struct OriginLinks {
+  // The type of the key of a mapped type that the property is for.
+  pub key: Type,
+  // The property that this one was made from.
+  pub origin: Symbol,
+  // The two properties that a spread makes one of.
+  pub left: Symbol,
+  pub right: Symbol,
+  // For a property of a reverse mapped type.
+  pub property_type: Type,
+  pub mapped_type: Type,
+  pub constraint_type: Type,
+}
+
+impl Copy for OriginLinks {}
+
+pub fn no_origin_links() -> OriginLinks {
+  return OriginLinks {
+    key: Type::none(),
+    origin: Symbol::none(),
+    left: Symbol::none(),
+    right: Symbol::none(),
+    property_type: Type::none(),
+    mapped_type: Type::none(),
+    constraint_type: Type::none()
+  };
+}
+
+/// A property of a union or intersection whose type is only put together when it is asked for.
+pub struct DeferredLinks {
+  pub parent: Type,
+  pub parts: TypeList,
+  pub write_parts: TypeList,
+}
+
+impl Copy for DeferredLinks {}
+
+pub fn no_deferred_links() -> DeferredLinks {
+  return DeferredLinks {
+    parent: Type::none(),
+    parts: TypeList::none(),
+    write_parts: TypeList::none()
+  };
+}
+
+pub struct AliasRecords {
+  // What the alias stands for, which can be another alias.
+  pub immediate: Symbol,
+  // What it stands for in the end.
+  pub target: Symbol,
+  pub is_referenced: bool,
+  // The first declaration on the way that is for types only.
+  pub type_only: Node,
+}
+
+impl Copy for AliasRecords {}
+
+impl AliasRecords {
+  pub fn set_target(self: &mut AliasRecords, target: Symbol) -> void {
+    self.target = target;
+  }
+
+  pub fn set_immediate(self: &mut AliasRecords, target: Symbol) -> void {
+    self.immediate = target;
+  }
+
+  pub fn set_type_only(self: &mut AliasRecords, declaration: Node) -> void {
+    self.type_only = declaration;
+  }
+
+  pub fn set_referenced(self: &mut AliasRecords) -> void {
+    self.is_referenced = true;
+  }
+}
+
+pub fn no_alias_links() -> AliasRecords {
+  return AliasRecords {
+    immediate: Symbol::none(),
+    target: Symbol::none(),
+    is_referenced: false,
+    type_only: Node::none()
+  };
+}
+
+pub struct ModuleLinks {
+  // All that the module exports, with what comes from `export *`.
+  pub exports: Scope,
+  pub is_checked: bool,
+}
+
+impl Copy for ModuleLinks {}
+
+impl ModuleLinks {
+  pub fn set_exports(self: &mut ModuleLinks, exports: Scope) -> void {
+    self.exports = exports;
+  }
+
+  pub fn set_checked(self: &mut ModuleLinks, is_checked: bool) -> void {
+    self.is_checked = is_checked;
+  }
+}
+
+/// The members and exports of a class or a type, with those that have computed names.
+pub struct MemberLinks {
+  pub exports: Scope,
+  pub members: Scope,
+}
+
+impl Copy for MemberLinks {}
+
+impl MemberLinks {
+  pub fn set_exports(self: &mut MemberLinks, exports: Scope) -> void {
+    self.exports = exports;
+  }
+
+  pub fn set_members(self: &mut MemberLinks, members: Scope) -> void {
+    self.members = members;
+  }
+}
+
+/// The type that a class, an interface, an enum, an alias or a type parameter declares.
+pub struct DeclaredLinks {
+  pub declared: Type,
+  // The type parameters of an alias.
+  pub parameters: TypeList,
+  pub is_interface_checked: bool,
+  pub are_index_signatures_checked: bool,
+  pub are_type_parameters_checked: bool,
+  pub is_enum_checked: bool,
+}
+
+impl Copy for DeclaredLinks {}
+
+impl DeclaredLinks {
+  pub fn set_declared(self: &mut DeclaredLinks, t: Type) -> void {
+    self.declared = t;
+  }
+
+  pub fn set_parameters(self: &mut DeclaredLinks, list: TypeList) -> void {
+    self.parameters = list;
+  }
+}
+
+pub fn no_declared_links() -> DeclaredLinks {
+  return DeclaredLinks {
+    declared: Type::none(),
+    parameters: TypeList::none(),
+    is_interface_checked: false,
+    are_index_signatures_checked: false,
+    are_type_parameters_checked: false,
+    is_enum_checked: false
+  };
+}
+
+/// For the symbol of a module that was made to add a `default` to it.
+pub struct ExportTypeLinks {
+  pub target: Symbol,
+  // The import that made the symbol, when it cannot be called although the module can.
+  pub import_node: Node,
+}
+
+impl Copy for ExportTypeLinks {}
+
+impl ExportTypeLinks {
+  pub fn set(self: &mut ExportTypeLinks, target: Symbol, import_node: Node) -> void {
+    self.target = target;
+    self.import_node = import_node;
+  }
+}
+
+/// Where the last assignment to a variable is.
+pub struct AssignmentLinks {
+  pub last: i32,
+  pub is_definite: bool,
+}
+
+impl Copy for AssignmentLinks {}
+
+/// Yes, no, or not found out yet.
+pub enum Known {
+  Unknown,
+  No,
+  Yes,
+}
+
+impl Copy for Known {}
+
+impl PartialEq for Known {
+  fn eq(self: &Known, other: &Known) -> bool {
+    return self.code() == other.code();
+  }
+}
+
+impl Known {
+  fn code(self: &Known) -> i32 {
+    return match *self {
+      Known::Unknown => {
+        0
+      },
+      Known::No => {
+        1
+      },
+      Known::Yes => {
+        2
+      }
+    };
+  }
+}
+
+impl Known {
+  pub fn of(answer: bool) -> Known {
+    return if answer { Known::Yes } else { Known::No };
+  }
+
+  pub fn is_yes(self: Known) -> bool {
+    return self == Known::Yes;
+  }
+
+  pub fn is_known(self: Known) -> bool {
+    return self != Known::Unknown;
+  }
+}
+
+pub struct NodeLinks {
+  // The `NODE_CHECK_..` flags.
+  pub flags: i32,
+  pub needs_scope_change: Known,
+  pub has_ambient_error: bool,
+  pub symbol: Symbol,
+  // The type that a type node or an expression stands for.
+  pub resolved: Type,
+  pub has_outer_parameters: bool,
+  pub outer_parameters: TypeList,
+}
+
+impl Copy for NodeLinks {}
+
+impl NodeLinks {
+  pub fn add_flags(self: &mut NodeLinks, flags: i32) -> void {
+    self.flags |= flags;
+  }
+
+  pub fn set_outer_parameters(self: &mut NodeLinks, list: TypeList) -> void {
+    self.has_outer_parameters = true;
+    self.outer_parameters = list;
+  }
+
+  pub fn set_symbol(self: &mut NodeLinks, symbol: Symbol) -> void {
+    self.symbol = symbol;
+  }
+
+  pub fn set_resolved(self: &mut NodeLinks, t: Type) -> void {
+    self.resolved = t;
+  }
+}
+
+pub fn no_node_links() -> NodeLinks {
+  return NodeLinks {
+    flags: 0,
+    needs_scope_change: Known::Unknown,
+    has_ambient_error: false,
+    symbol: Symbol::none(),
+    resolved: Type::none(),
+    has_outer_parameters: false,
+    outer_parameters: TypeList::none()
+  };
+}
+
+pub struct SignatureLinks {
+  pub resolved: Signature,
+  pub effects: Signature,
+  pub decorator: Signature,
+}
+
+impl Copy for SignatureLinks {}
+
+/// The value of an enum member.
+pub struct EnumMemberLinks {
+  pub is_known: bool,
+  pub value: LiteralValue,
+  // Whether the value is made of other members or of texts, and not only a literal.
+  pub is_syntactically_string: bool,
+  pub resolves_to_other_files: bool,
+  pub has_external_references: bool,
+}
+
+impl Copy for EnumMemberLinks {}
+
+pub fn no_enum_member() -> EnumMemberLinks {
+  return EnumMemberLinks {
+    is_known: false,
+    value: LiteralValue::Computed,
+    is_syntactically_string: false,
+    resolves_to_other_files: false,
+    has_external_references: false
+  };
+}
