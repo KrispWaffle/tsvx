@@ -1,0 +1,542 @@
+// Finds the name that a file of a package has in an import, such as `a/b` for `node_modules/a/lib/b.d.ts`.
+// The `package.json` of the package says which names lead to which files, so this reads it backwards.
+import core::marker;
+import core::option;
+import std::vec;
+import tsvx::files::kinds;
+import tsvx::files::path;
+import tsvx::modules::package_file;
+import tsvx::modules::resolver;
+import tsvx::modules::version_range;
+import tsvx::options::compiler_options;
+import tsvx::options::option_table;
+import tsvx::options::settings;
+import tsvx::program::import_path;
+import tsvx::program::output_paths;
+import tsvx::program::program;
+import tsvx::syntax::json_file;
+import tsvx::syntax::tree;
+import tsvx::text::bytes;
+import tsvx::text::characters;
+import tsvx::text::names;
+
+/// Whether the names in `exports` of a `package.json` count.
+fn uses_package_exports(settings: &Settings, options: CompilerOptions) -> bool {
+  return resolution_kind(settings, options.module_kind()) != RESOLUTION_BUNDLER || !settings.is_off(OPTION_RESOLVE_PACKAGE_JSON_EXPORTS);
+}
+
+/// Whether the names in `imports` of a `package.json` count.
+pkg fn uses_package_imports(settings: &Settings, options: CompilerOptions) -> bool {
+  return resolution_kind(settings, options.module_kind()) != RESOLUTION_BUNDLER || !settings.is_off(OPTION_RESOLVE_PACKAGE_JSON_IMPORTS);
+}
+
+/// The parts of the path of a file in `node_modules`.
+struct PackageParts {
+  // The folder that has `node_modules`, and that folder itself. It is the first one in the path.
+  around: Vec<u8>,
+  packages: Vec<u8>,
+  // The folder of the package. It is empty when the file is not in one.
+  folder: Vec<u8>,
+}
+
+fn parts_of(path: &Vec<u8>) -> PackageParts {
+  let mark = bytes_of("/node_modules/");
+  let start = find_text(path, &mark, 0);
+  let mut last = start;
+  loop {
+    let next = find_text(path, &mark, last + 1);
+    if next < 0 {
+      break;
+    }
+    last = next;
+  }
+  let name = last + mark.len();
+  let mut end = find_code(path, name, SLASH);
+  if end >= 0 && code_at(path, name) == AT {
+    end = find_code(path, end + 1, SLASH);
+  }
+  return PackageParts {
+    around: part_of(path, 0, start),
+    packages: part_of(path, 0, start + mark.len() - 1),
+    folder: if end < 0 { Vec<u8>::new() } else { part_of(path, 0, end) }
+  };
+}
+
+/// What one folder of a package says about the name of a file.
+enum FolderAnswer {
+  // The folder has no name for it, but the file can still be found by its path. This is that path.
+  ByPath(Vec<u8>),
+  // The file is what the name of the folder leads to.
+  Main,
+  Name(Vec<u8>),
+  // The package does not let others import the file.
+  Hidden,
+}
+
+/// The name that a file in `node_modules` has in an import, or nothing when it has none.
+pkg fn package_path(program: &Program, request: ImportPathRequest, path: &Vec<u8>) -> Vec<u8> {
+  let parts = parts_of(path);
+  let from = &program.files.get_ref(request.from).path;
+  if !is_in_folder(from, &parts.around) {
+    return Vec<u8>::new();
+  }
+  let usual = ImportPathRequest {
+    from: request.from,
+    to: request.to,
+    mode: request.mode,
+    is_unusual_mode: false
+  };
+  let endings = path_endings(program, usual);
+  if parts.folder.is_empty() {
+    return name_from_path(&with_ending(program, copy_bytes(path), path, &endings), &parts.packages);
+  }
+  let mut folder = copy_bytes(&parts.folder);
+  let inner = split_at_code(&relative_path(path, &folder), SLASH);
+  let mut file = Vec<u8>::new();
+  let mut i = 0;
+  loop {
+    match look_in_folder(program, request, &folder, &parts, path, &endings) {
+      FolderAnswer::Hidden => {
+        return Vec<u8>::new();
+      },
+      FolderAnswer::Name(name) => {
+        return name;
+      },
+      FolderAnswer::Main => {
+        return name_from_path(&folder, &parts.packages);
+      },
+      FolderAnswer::ByPath(found) => {
+        if file.is_empty() {
+          file = found;
+        }
+      }
+    }
+    if i >= inner.len() - 1 {
+      return name_from_path(&with_ending(program, copy_bytes(&file), &file, &endings), &parts.packages);
+    }
+    folder = joined(&folder, inner.get_ref(i));
+    i += 1;
+  }
+}
+
+/// The name of what is at `path` in the folder `packages`. The types of a package can be in a package of
+/// their own: `@types/a__b` for `@a/b`.
+fn name_from_path(path: &Vec<u8>, packages: &Vec<u8>) -> Vec<u8> {
+  let name = relative_path(path, packages);
+  let mark = bytes_of("@types/");
+  if name.len() < mark.len() || part_of(&name, 0, mark.len()) != mark {
+    return name;
+  }
+  let own = part_of(&name, mark.len(), name.len());
+  let line = find_text(&own, &bytes_of("__"), 0);
+  if line < 0 {
+    return own;
+  }
+  let mut scoped = bytes_of("@");
+  push_all(&mut scoped, &replaced(&own, &bytes_of("__"), &bytes_of("/"), false));
+  return scoped;
+}
+
+/// Asks the `package.json` of one folder in the package, or its name when there is no such file.
+fn look_in_folder(
+  program: &Program,
+  request: ImportPathRequest,
+  folder: &Vec<u8>,
+  parts: &PackageParts,
+  path: &Vec<u8>,
+  endings: &Vec<PathEnding>
+) -> FolderAnswer {
+  let resolver = &program.places.resolver;
+  let number = resolver.known_package(folder);
+  if !number.exists() {
+    let is_index = is_one_of_names(&relative_path(path, &parts.folder), "index.d.ts index.js index.ts index.tsx");
+    return if is_index { FolderAnswer::Main } else { FolderAnswer::ByPath(copy_bytes(path)) };
+  }
+  let package = resolver.package(number);
+  let exports = package.value("exports");
+  if exports.exists() && uses_package_exports(&program.settings, program.options) {
+    let own_name = name_from_path(folder, &parts.packages);
+    let search = EntrySearch::new(program, package, path, mode_for(program, request, path), false, false);
+    let name = search.name_in_exports(package, &own_name, exports);
+    return if name.is_empty() { FolderAnswer::Hidden } else { FolderAnswer::Name(name) };
+  }
+  let mappings = mappings_of(program, folder);
+  let mut file = copy_bytes(path);
+  let mut is_blocked = false;
+  if mappings >= 0 {
+    let paths = &program.places.mappings.get_ref(mappings).paths;
+    let found = mapped_path(program, paths, folder, &relative_path(path, folder), path, endings);
+    is_blocked = found.is_empty();
+    if !is_blocked {
+      file = absolute(&found, folder);
+    }
+  }
+  let main = main_of(package);
+  if !main.is_empty() && !(is_blocked && has_mapping(&program.places.mappings.get_ref(mappings).paths, &main)) {
+    if is_main_file(&file, folder, &main, package.is_module()) {
+      return FolderAnswer::Main;
+    }
+  }
+  return FolderAnswer::ByPath(file);
+}
+
+fn is_one_of_names(text: &Vec<u8>, names: *const i8) -> bool {
+  return has_text(&split_at_code(&bytes_of(names), SPACE), text);
+}
+
+/// How the import works. The extension of the file counts more than what the import says.
+fn mode_for(program: &Program, request: ImportPathRequest, path: &Vec<u8>) -> ImportMode {
+  let extension = part_of(path, stem_length(path), path.len());
+  if is_one_of_names(&extension, ".cts .d.cts .cjs") {
+    return ImportMode::CommonJs;
+  }
+  if is_one_of_names(&extension, ".mts .d.mts .mjs") {
+    return ImportMode::EsModule;
+  }
+  return import_mode(program, request);
+}
+
+/// The number of the mappings of a package for this version of TypeScript, or -1.
+fn mappings_of(program: &Program, folder: &Vec<u8>) -> i32 {
+  let list = &program.places.mappings;
+  for i in 0..list.len() {
+    if &list.get_ref(i).folder == folder && !list.get_ref(i).paths.is_empty() {
+      return i;
+    }
+  }
+  return -1;
+}
+
+fn has_mapping(paths: &Vec<PathMapping>, name: &Vec<u8>) -> bool {
+  for i in 0..paths.len() {
+    let pattern = &paths.get_ref(i).pattern;
+    let star = find_code(pattern, 0, STAR);
+    if star < 0 && pattern == name || star >= 0 && part_for_star(name, pattern, star).is_some() {
+      return true;
+    }
+  }
+  return false;
+}
+
+fn main_of(package: &PackageFile) -> Vec<u8> {
+  if package.has_text("typings") {
+    return package.text("typings");
+  }
+  if package.has_text("types") {
+    return package.text("types");
+  }
+  return if package.has_text("main") { package.text("main") } else { bytes_of("index.js") };
+}
+
+/// Whether a file is what the main file of a package leads to: the same without the extensions, or the
+/// index of the folder that it names.
+fn is_main_file(file: &Vec<u8>, folder: &Vec<u8>, main: &Vec<u8>, is_module: bool) -> bool {
+  let path = absolute(main, folder);
+  let is_folder = code_at(main, main.len() - 1) == SLASH;
+  let stem = part_of(file, 0, stem_length(file));
+  if !is_folder && part_of(&path, 0, stem_length(&path)) == stem {
+    return true;
+  }
+  return !is_module && !needs_extension(file) && folder_of(file) == path && is_text(&base_name(&stem), "index");
+}
+
+// The names in `exports` and `imports`.
+
+/// How the name of an entry fits files.
+enum EntryKind {
+  Exact,
+  // `./a/`
+  Folder,
+  // `./a/*`
+  Pattern,
+}
+
+impl Copy for EntryKind {}
+
+fn kind_of_entry(key: &Vec<u8>) -> EntryKind {
+  if code_at(key, key.len() - 1) == SLASH {
+    return EntryKind::Folder;
+  }
+  return if find_code(key, 0, STAR) >= 0 { EntryKind::Pattern } else { EntryKind::Exact };
+}
+
+/// The search for the entry of a package that leads to a file.
+struct EntrySearch {
+  // The folder of the package.
+  folder: Vec<u8>,
+  conditions: Vec<Vec<u8>>,
+  // The file, and the file with the extension of its JavaScript. The second is empty for other files.
+  file: Vec<u8>,
+  script: Vec<u8>,
+  // Where the JavaScript and the declarations of the file go, for the own package.
+  output: Vec<u8>,
+  declaration: Vec<u8>,
+  // Whether the import can have the extension of the source.
+  takes_source: bool,
+}
+
+/// What a value in `package.json` is about.
+struct EntryName {
+  name: Vec<u8>,
+  kind: EntryKind,
+}
+
+impl EntrySearch {
+  fn new(
+    program: &Program,
+    package: &PackageFile,
+    file: &Vec<u8>,
+    mode: ImportMode,
+    is_own: bool,
+    takes_source: bool
+  ) -> EntrySearch {
+    let settings = &program.settings;
+    let extension = part_of(file, stem_length(file), file.len());
+    let is_source = is_one_of_names(&extension, ".ts .tsx .mts .cts .d.ts .d.mts .d.cts");
+    let mut output = Vec<u8>::new();
+    let mut declaration = Vec<u8>::new();
+    if is_own {
+      let sources = source_folder(program);
+      output = script_path(settings, file, &sources);
+      declaration = declaration_path(settings, file, &sources);
+    }
+    return EntrySearch {
+      folder: copy_bytes(&package.folder),
+      conditions: conditions_of(settings, program.options, mode),
+      file: copy_bytes(file),
+      script: if is_source { as_script(program, file) } else { Vec<u8>::new() },
+      output: output,
+      declaration: declaration,
+      takes_source: takes_source && is_one_of_names(&extension, ".ts .tsx .mts .cts")
+    };
+  }
+
+  /// The name of the file for others: `a`, or `a/b`.
+  fn name_in_exports(
+    self: &EntrySearch,
+    package: &PackageFile,
+    own_name: &Vec<u8>,
+    exports: Node
+  ) -> Vec<u8> {
+    if is_json_object(&package.json, exports) && package.has_parts(exports) {
+      let keys = package.keys(exports);
+      for i in 0..keys.len() {
+        let key = keys.get_ref(i);
+        let entry = EntryName {
+          name: plain_path(&joined(own_name, key)),
+          kind: kind_of_entry(key)
+        };
+        let name = self.name_in_value(package, &entry, json_property(&package.json, exports, key));
+        if !name.is_empty() {
+          return name;
+        }
+      }
+    }
+    let whole = EntryName {
+      name: copy_bytes(own_name),
+      kind: EntryKind::Exact
+    };
+    return self.name_in_value(package, &whole, exports);
+  }
+
+  /// The name of the file when an entry has this value.
+  fn name_in_value(
+    self: &EntrySearch,
+    package: &PackageFile,
+    entry: &EntryName,
+    value: Node
+  ) -> Vec<u8> {
+    let json = &package.json;
+    if is_json_text(json, value) {
+      let target = json_text(json, value);
+      return match entry.kind {
+        EntryKind::Exact => {
+          self.exact_name(entry, &target)
+        },
+        EntryKind::Folder => {
+          self.name_in_folder(entry, &target)
+        },
+        EntryKind::Pattern => {
+          self.name_in_pattern(entry, &target)
+        }
+      };
+    }
+    if is_json_array(json, value) {
+      let elements = json.tree.elements(value);
+      for i in 0..json.tree.count(elements) {
+        let name = self.name_in_value(package, entry, json.tree.item(elements, i));
+        if !name.is_empty() {
+          return name;
+        }
+      }
+    }
+    if is_json_object(json, value) {
+      let keys = package.keys(value);
+      for i in 0..keys.len() {
+        if self.holds(keys.get_ref(i)) {
+          let name = self.name_in_value(package, entry, json_property(json, value, keys.get_ref(i)));
+          if !name.is_empty() {
+            return name;
+          }
+        }
+      }
+    }
+    return Vec<u8>::new();
+  }
+
+  fn holds(self: &EntrySearch, condition: &Vec<u8>) -> bool {
+    return is_text(condition, "default") || has_text(&self.conditions, condition) || is_type_version(condition);
+  }
+
+  fn exact_name(self: &EntrySearch, entry: &EntryName, target: &Vec<u8>) -> Vec<u8> {
+    let path = absolute(target, &self.folder);
+    let is_folder = code_at(target, target.len() - 1) == SLASH;
+    let is_same = path == self.file || path == self.script || path == self.output || path == self.declaration;
+    return if is_same && !is_folder { copy_bytes(&entry.name) } else { Vec<u8>::new() };
+  }
+
+  fn name_in_folder(self: &EntrySearch, entry: &EntryName, target: &Vec<u8>) -> Vec<u8> {
+    let folder = absolute(target, &self.folder);
+    let mut found = Vec<u8>::new();
+    if !self.takes_source && is_part_of(&self.script, &folder) {
+      found = relative_path(&self.script, &folder);
+    } else if is_part_of(&self.file, &folder) {
+      found = relative_path(&self.file, &folder);
+    }
+    if !found.is_empty() {
+      return plain_path(&joined(&joined(&entry.name, target), &found));
+    }
+    if is_part_of(&self.output, &folder) {
+      return plain_path(&joined(&entry.name, &relative_path(&self.output, &folder)));
+    }
+    if is_part_of(&self.declaration, &folder) {
+      return plain_path(&joined(&entry.name, &script_of_declaration(&relative_path(&self.declaration, &folder))));
+    }
+    return Vec<u8>::new();
+  }
+
+  fn name_in_pattern(self: &EntrySearch, entry: &EntryName, target: &Vec<u8>) -> Vec<u8> {
+    let pattern = absolute(target, &self.folder);
+    let star = find_code(&pattern, 0, STAR);
+    if star < 0 {
+      return Vec<u8>::new();
+    }
+    let mut fitting = Option<Vec<u8>>::None;
+    if !self.takes_source {
+      fitting = part_for_star(&self.script, &pattern, star);
+    }
+    if fitting.is_none() {
+      fitting = part_for_star(&self.file, &pattern, star);
+    }
+    if fitting.is_none() {
+      fitting = part_for_star(&self.output, &pattern, star);
+    }
+    match fitting {
+      Option::Some(part) => {
+        return with_star(&entry.name, &part);
+      },
+      Option::None => {}
+    }
+    return match part_for_star(&self.declaration, &pattern, star) {
+      Option::Some(part) => {
+        let name = with_star(&entry.name, &part);
+        let mut script = part_of(&name, 0, stem_length(&name));
+        let ending = script_of_declaration(&base_name(&self.declaration));
+        push_all(&mut script, &part_of(&ending, stem_length(&ending), ending.len()));
+        script
+      },
+      Option::None => {
+        Vec<u8>::new()
+      }
+    };
+  }
+}
+
+fn is_part_of(path: &Vec<u8>, folder: &Vec<u8>) -> bool {
+  return !path.is_empty() && is_in_folder(path, folder);
+}
+
+/// The JavaScript that a declaration file is about: `a.mjs` for `a.d.mts`.
+fn script_of_declaration(path: &Vec<u8>) -> Vec<u8> {
+  let length = stem_length(path);
+  let extension = part_of(path, length, path.len());
+  let mut script = part_of(path, 0, length);
+  push_all(&mut script, &if is_text(&extension, ".d.mts") {
+    bytes_of(".mjs")
+  } else if is_text(&extension, ".d.cts") {
+    bytes_of(".cjs")
+  } else {
+    bytes_of(".js")
+  });
+  return script;
+}
+
+/// The conditions in `exports` and `imports` that hold for an import.
+fn conditions_of(settings: &Settings, options: CompilerOptions, mode: ImportMode) -> Vec<Vec<u8>> {
+  let is_bundler = resolution_kind(settings, options.module_kind()) == RESOLUTION_BUNDLER;
+  let is_import = mode.is_es_module() || mode.is_unset() && is_bundler;
+  let mut conditions = copy_texts(settings.texts(OPTION_CUSTOM_CONDITIONS));
+  conditions.push(if is_import { bytes_of("import") } else { bytes_of("require") });
+  conditions.push(bytes_of("types"));
+  if !is_bundler {
+    conditions.push(bytes_of("node"));
+  }
+  return conditions;
+}
+
+/// Whether a condition such as `types@>=5` holds for this version of TypeScript.
+fn is_type_version(condition: &Vec<u8>) -> bool {
+  let mark = bytes_of("types@");
+  if condition.len() < mark.len() || part_of(condition, 0, mark.len()) != mark {
+    return false;
+  }
+  return match is_in_range(&part_of(condition, mark.len(), condition.len())) {
+    RangeAnswer::Inside => {
+      true
+    },
+    _ => {
+      false
+    }
+  };
+}
+
+/// The name such as `#a` that a file has in the package of the file with the import, or nothing.
+pkg fn name_in_own_package(
+  program: &Program,
+  request: ImportPathRequest,
+  file: &Vec<u8>,
+  folder: &Vec<u8>,
+  endings: &Vec<PathEnding>
+) -> Vec<u8> {
+  let resolver = &program.places.resolver;
+  let around = folder_with_package(program, folder);
+  if around.is_empty() {
+    return around;
+  }
+  let package = resolver.package(resolver.known_package(&around));
+  let imports = package.value("imports");
+  if !is_json_object(&package.json, imports) {
+    return Vec<u8>::new();
+  }
+  let source_place = place_of_ending(endings, PathEnding::Source);
+  let takes_source = source_place >= 0 && source_place < place_of_ending(endings, PathEnding::Script);
+  let search = EntrySearch::new(program, package, file, import_mode(program, request), true, takes_source);
+  let kind = resolution_kind(&program.settings, program.options.module_kind());
+  let keys = package.keys(imports);
+  for i in 0..keys.len() {
+    let key = keys.get_ref(i);
+    let is_from_root = code_at(key, 1) == SLASH;
+    if code_at(key, 0) != HASH || key.len() == 1 || is_from_root && (key.len() == 2 || kind == RESOLUTION_NODE16) {
+      continue;
+    }
+    let entry = EntryName {
+      name: copy_bytes(key),
+      kind: kind_of_entry(key)
+    };
+    let name = search.name_in_value(package, &entry, json_property(&package.json, imports, key));
+    if !name.is_empty() {
+      return name;
+    }
+  }
+  return Vec<u8>::new();
+}

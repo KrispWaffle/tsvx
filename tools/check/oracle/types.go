@@ -173,6 +173,13 @@ func show(folder tspath.RootedDirectoryPath, arguments []string, library string)
 			}
 		}
 	}
+	if problems := c.GetGlobalDiagnostics(); mode == "errors" && len(problems) != 0 {
+		fmt.Fprintln(out, "file (none)")
+		for _, problem := range problems {
+			fmt.Fprint(out, "0 0 ")
+			showError(problem, 0)
+		}
+	}
 }
 
 func main() {

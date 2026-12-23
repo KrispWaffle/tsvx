@@ -1,0 +1,652 @@
+// Finds the text with which one file of a program can import another. Declaration files need it for types
+// from modules that the source file does not import itself.
+//
+// From best to worst, the text is the one of an import that the file has already, a path from the option
+// `paths`, the name of a package, or the way from one file to the other.
+import core::convert;
+import core::marker;
+import core::option;
+import std::string;
+import std::vec;
+import tsvx::files::kinds;
+import tsvx::files::path;
+import tsvx::modules::found;
+import tsvx::modules::resolver;
+import tsvx::options::compiler_options;
+import tsvx::options::option_table;
+import tsvx::options::settings;
+import tsvx::program::module_places;
+import tsvx::program::module_uses;
+import tsvx::program::output_paths;
+import tsvx::program::package_names;
+import tsvx::program::program;
+import tsvx::text::bytes;
+import tsvx::text::characters;
+
+/// How a path in an import can end.
+pub enum PathEnding {
+  // `./a` for `a.ts`, and also for `a/index.ts`.
+  Shortest,
+  // `./a/index`
+  WithIndex,
+  // `./a.js`
+  Script,
+  // `./a.ts`
+  Source,
+}
+
+impl Copy for PathEnding {}
+
+impl PathEnding {
+  fn rank(self: &PathEnding) -> i32 {
+    return match *self {
+      PathEnding::Shortest => {
+        0
+      },
+      PathEnding::WithIndex => {
+        1
+      },
+      PathEnding::Script => {
+        2
+      },
+      PathEnding::Source => {
+        3
+      }
+    };
+  }
+
+  pkg fn is_shortest(self: &PathEnding) -> bool {
+    return self.rank() == 0;
+  }
+
+  pkg fn is_source(self: &PathEnding) -> bool {
+    return self.rank() == 3;
+  }
+}
+
+/// Where an ending is in a list, or -1.
+pkg fn place_of_ending(endings: &Vec<PathEnding>, ending: PathEnding) -> i32 {
+  for i in 0..endings.len() {
+    if endings[i].rank() == ending.rank() {
+      return i;
+    }
+  }
+  return -1;
+}
+
+/// The question for the name of a module.
+pub struct ImportPathRequest {
+  // The numbers of the file with the import and of the file that it leads to.
+  pub from: i32,
+  pub to: i32,
+  // How the import works, and whether that is not the usual way for the file.
+  pub mode: ImportMode,
+  pub is_unusual_mode: bool,
+}
+
+impl Copy for ImportPathRequest {}
+
+/// A path under which a file can be found. A file has more than one when there are links to its folder.
+struct FilePath {
+  path: Vec<u8>,
+  is_in_packages: bool,
+}
+
+/// The text for the import. It is empty when a file of a package cannot be named, which does not happen
+/// for files that the program found by their names.
+pub fn import_path(program: &Program, request: ImportPathRequest) -> Vec<u8> {
+  let known = known_import(program, request);
+  if !known.is_empty() {
+    return known;
+  }
+  let paths = paths_of_file(program, request);
+  let endings = path_endings(program, request);
+  let mut is_in_packages = false;
+  for i in 0..paths.len() {
+    is_in_packages = is_in_packages || paths.get_ref(i).is_in_packages;
+  }
+  let mut from_packages = Vec<u8>::new();
+  let mut relative = Vec<u8>::new();
+  for i in 0..paths.len() {
+    let path = paths.get_ref(i);
+    let mut name = Vec<u8>::new();
+    if path.is_in_packages {
+      name = package_path(program, request, &path.path);
+      if from_packages.is_empty() {
+        from_packages = copy_bytes(&name);
+      }
+    }
+    let local = local_path(program, request, &path.path, &endings, !name.is_empty());
+    if local.is_empty() {
+      continue;
+    }
+    let is_bare = !is_relative_name(&local);
+    if is_bare && !is_in_node_modules(&local) {
+      return local;
+    }
+    // A way through the packages of another folder does not work for others. But when there is no other
+    // way, the compiler needs it to report just that.
+    let is_useful = is_bare || !is_in_packages || path.is_in_packages;
+    if is_useful && relative.is_empty() {
+      relative = local;
+    }
+  }
+  return if from_packages.is_empty() { relative } else { from_packages };
+}
+
+/// The text of the import that the file has already for the other file, or nothing.
+fn known_import(program: &Program, request: ImportPathRequest) -> Vec<u8> {
+  let source = program.files.get_ref(request.from);
+  let target = &program.files.get_ref(request.to).path;
+  for i in 0..source.modules.len() {
+    let module = source.modules.get_ref(i);
+    if &module.answer.found.path != target || !is_written_import(source, &module.name) {
+      continue;
+    }
+    let mode = import_mode(program, request);
+    if module.mode.is_same(mode) || module.mode.is_unset() || mode.is_unset() {
+      return copy_bytes(&module.name);
+    }
+    // Only the first import counts.
+    return Vec<u8>::new();
+  }
+  return Vec<u8>::new();
+}
+
+/// Whether a file has an import with this text. `declare module` can use other names.
+fn is_written_import(source: &ProgramFile, name: &Vec<u8>) -> bool {
+  let file = &source.bound.file;
+  for i in 0..source.uses.imports.len() {
+    if &file.names.bytes(file.tree.text(source.uses.imports[i])) == name {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// How the import works.
+pkg fn import_mode(program: &Program, request: ImportPathRequest) -> ImportMode {
+  return if request.is_unusual_mode {
+    request.mode
+  } else {
+    mode_of_statements(program.files.get_ref(request.from).format)
+  };
+}
+
+/// All paths of the file that the import leads to, first those that are closest to the file with the import.
+fn paths_of_file(program: &Program, request: ImportPathRequest) -> Vec<FilePath> {
+  let from = &program.files.get_ref(request.from).path;
+  let mut targets = Vec<Vec<u8>>::new();
+  targets.push(copy_bytes(&program.files.get_ref(request.to).path));
+  for i in 0..program.same.len() {
+    if program.same.get_ref(i).file == request.to {
+      targets.push(copy_bytes(&program.same.get_ref(i).path));
+    }
+  }
+  let mut found = Vec<Vec<u8>>::new();
+  add_linked_paths(program, from, &targets, &mut found);
+  let mut skips_hidden = !found.is_empty();
+  for i in 0..targets.len() {
+    skips_hidden = skips_hidden || !is_hidden_path(targets.get_ref(i));
+  }
+  for i in 0..targets.len() {
+    if !skips_hidden || !is_hidden_path(targets.get_ref(i)) {
+      add_path(&mut found, copy_bytes(targets.get_ref(i)));
+    }
+  }
+  return closest_first(found, from);
+}
+
+fn add_path(paths: &mut Vec<Vec<u8>>, path: Vec<u8>) -> void {
+  if !has_text(paths, &path) {
+    paths.push(path);
+  }
+}
+
+/// Adds the paths of the files through links to the folders around them.
+fn add_linked_paths(
+  program: &Program,
+  from: &Vec<u8>,
+  targets: &Vec<Vec<u8>>,
+  found: &mut Vec<Vec<u8>>
+) -> void {
+  let links = &program.places.links;
+  let mut folder = folder_of(targets.get_ref(0));
+  loop {
+    let mut is_linked = false;
+    for i in 0..links.len() {
+      is_linked = is_linked || links.get_ref(i).real == folder;
+    }
+    if is_linked {
+      // A package does not import its own files by its name here.
+      if is_in_folder(from, &folder) {
+        return;
+      }
+      for i in 0..targets.len() {
+        for j in 0..links.len() {
+          if links.get_ref(j).real == folder && is_in_folder(targets.get_ref(i), &folder) {
+            add_path(found, moved_path(targets.get_ref(i), &folder, &links.get_ref(j).link));
+          }
+        }
+      }
+    }
+    let above = folder_of(&folder);
+    if above == folder {
+      return;
+    }
+    folder = above;
+  }
+}
+
+/// Sorts the paths by how far one has to go up from the file with the import, and then by their depth.
+fn closest_first(paths: Vec<Vec<u8>>, from: &Vec<u8>) -> Vec<FilePath> {
+  let mut sorted = Vec<FilePath>::new();
+  let mut ranks = Vec<i32>::new();
+  for i in 0..paths.len() {
+    let path = paths.get_ref(i);
+    let rank = steps_up(path, from) * DEEPEST_PATH + count_slashes(path);
+    let mut at = sorted.len();
+    while at > 0 && (rank < ranks[at - 1] || rank == ranks[at - 1] && is_before(path, &sorted.get_ref(at - 1).path)) {
+      at -= 1;
+    }
+    sorted.push(FilePath {
+      path: copy_bytes(path),
+      is_in_packages: is_in_node_modules(path)
+    });
+    ranks.push(rank);
+    let mut last = sorted.len() - 1;
+    while last > at {
+      sorted.swap(last, last - 1);
+      ranks.swap(last, last - 1);
+      last -= 1;
+    }
+  }
+  return sorted;
+}
+
+/// More folders than a path has.
+const DEEPEST_PATH : i32 = 10000;
+
+/// How many folders the way to `path` goes up from the folder of `from`.
+fn steps_up(path: &Vec<u8>, from: &Vec<u8>) -> i32 {
+  let mut folder = folder_of(from);
+  let mut steps = 0;
+  while !is_in_folder(path, &folder) {
+    let above = folder_of(&folder);
+    if above == folder {
+      return steps + 1;
+    }
+    folder = above;
+    steps += 1;
+  }
+  return steps;
+}
+
+fn count_slashes(path: &Vec<u8>) -> i32 {
+  let mut count = 0;
+  for i in 0..path.len() {
+    count += if i32::from(path[i]) == SLASH { 1 } else { 0 };
+  }
+  return count;
+}
+
+// The end of the path.
+
+/// How the path in the import can end, the best first.
+pkg fn path_endings(program: &Program, request: ImportPathRequest) -> Vec<PathEnding> {
+  let settings = &program.settings;
+  let kind = resolution_kind(settings, program.options.module_kind());
+  let is_strict = kind != RESOLUTION_BUNDLER && import_mode(program, request).is_es_module();
+  let allows_sources = settings.is_on(OPTION_ALLOW_IMPORTING_TS_EXTENSIONS) || settings.is_on(OPTION_REWRITE_RELATIVE_IMPORT_EXTENSIONS);
+  let best = best_ending(program, request, is_strict, allows_sources);
+  let mut endings = Vec<PathEnding>::new();
+  if is_strict {
+    if allows_sources {
+      endings.push(PathEnding::Source);
+    }
+    endings.push(PathEnding::Script);
+    return endings;
+  }
+  endings.push(best);
+  if best.is_source() {
+    endings.push(PathEnding::Shortest);
+    endings.push(PathEnding::Script);
+    endings.push(PathEnding::WithIndex);
+    return endings;
+  }
+  if best.is_shortest() {
+    endings.push(PathEnding::WithIndex);
+  }
+  if allows_sources {
+    endings.push(PathEnding::Source);
+  }
+  if best.is_shortest() {
+    endings.push(PathEnding::Script);
+  } else {
+    endings.push(PathEnding::Shortest);
+    endings.push(PathEnding::WithIndex);
+  }
+  return endings;
+}
+
+fn best_ending(
+  program: &Program,
+  request: ImportPathRequest,
+  is_strict: bool,
+  allows_sources: bool
+) -> PathEnding {
+  let source = program.files.get_ref(request.from);
+  if request.mode.is_es_module() || is_strict {
+    let uses_scripts = allows_sources && usual_ending(source).rank() == PathEnding::Script.rank();
+    return if allows_sources && !uses_scripts { PathEnding::Source } else { PathEnding::Script };
+  }
+  if allows_sources {
+    return usual_ending(source);
+  }
+  return if first_import_has_extension(source) { PathEnding::Script } else { PathEnding::Shortest };
+}
+
+fn has_script_extension(path: &Vec<u8>) -> bool {
+  return has_ending(path, String::from_literal(".js")) || has_ending(path, String::from_literal(".jsx")) || has_ending(path, String::from_literal(".mjs")) || has_ending(path, String::from_literal(".cjs"));
+}
+
+fn has_source_extension(path: &Vec<u8>) -> bool {
+  return has_ending(path, String::from_literal(".ts")) || has_ending(path, String::from_literal(".tsx")) || has_ending(path, String::from_literal(".mts")) || has_ending(path, String::from_literal(".cts"));
+}
+
+/// Whether Node.js always needs the extension of the file.
+pkg fn needs_extension(path: &Vec<u8>) -> bool {
+  let stem = part_of(path, stem_length(path), path.len());
+  return is_one_of(&stem, ".mts .d.mts .mjs .cts .d.cts .cjs");
+}
+
+/// How the imports of a file end: like the first one with the extension of a source, or like others.
+fn usual_ending(source: &ProgramFile) -> PathEnding {
+  let file = &source.bound.file;
+  let mut has_scripts = false;
+  for i in 0..source.uses.imports.len() {
+    let name = file.names.bytes(file.tree.text(source.uses.imports[i]));
+    if !is_dotted(&name) || needs_extension(&name) {
+      continue;
+    }
+    if has_source_extension(&name) {
+      return PathEnding::Source;
+    }
+    has_scripts = has_scripts || has_script_extension(&name);
+  }
+  return if has_scripts { PathEnding::Script } else { PathEnding::Shortest };
+}
+
+fn first_import_has_extension(source: &ProgramFile) -> bool {
+  let file = &source.bound.file;
+  for i in 0..source.uses.imports.len() {
+    let name = file.names.bytes(file.tree.text(source.uses.imports[i]));
+    if is_dotted(&name) && !needs_extension(&name) {
+      return has_source_extension(&name) || has_script_extension(&name);
+    }
+  }
+  return false;
+}
+
+/// The extension that JavaScript has for a source file.
+fn script_extension(program: &Program, path: &Vec<u8>) -> Vec<u8> {
+  let extension = part_of(path, stem_length(path), path.len());
+  if is_one_of(&extension, ".ts .d.ts") {
+    return bytes_of(".js");
+  }
+  if is_text(&extension, ".tsx") {
+    return if program.settings.number(OPTION_JSX) == JSX_PRESERVE { bytes_of(".jsx") } else { bytes_of(".js") };
+  }
+  if is_one_of(&extension, ".mts .d.mts") {
+    return bytes_of(".mjs");
+  }
+  return if is_one_of(&extension, ".cts .d.cts") { bytes_of(".cjs") } else { extension };
+}
+
+/// The path with the extension of JavaScript.
+pkg fn as_script(program: &Program, path: &Vec<u8>) -> Vec<u8> {
+  let mut script = part_of(path, 0, stem_length(path));
+  push_all(&mut script, &script_extension(program, path));
+  return script;
+}
+
+/// Gives a path of `file` the best of the endings that it can have.
+pkg fn with_ending(
+  program: &Program,
+  path: Vec<u8>,
+  file: &Vec<u8>,
+  endings: &Vec<PathEnding>
+) -> Vec<u8> {
+  let length = stem_length(&path);
+  let extension = part_of(&path, length, path.len());
+  if extension.is_empty() || is_one_of(&extension, ".json .mjs .cjs") {
+    return path;
+  }
+  let script_place = place_of_ending(endings, PathEnding::Script);
+  let source_place = place_of_ending(endings, PathEnding::Source);
+  let is_node_source = is_one_of(&extension, ".mts .cts");
+  if is_node_source && source_place >= 0 && source_place < script_place {
+    return path;
+  }
+  if is_node_source || is_one_of(&extension, ".d.mts .d.cts") {
+    return as_script(program, &path);
+  }
+  if is_text(&extension, ".ts") && is_declaration_file(&path) {
+    // `a.d.css.ts` says what is in `a.css`.
+    let mark = find_text(&path, &bytes_of(".d."), 0);
+    let mut other = part_of(&path, 0, mark);
+    push_all(&mut other, &part_of(&path, find_last_code(&path, length, DOT), length));
+    return other;
+  }
+  let stem = part_of(&path, 0, length);
+  return match endings[0] {
+    PathEnding::Shortest => {
+      without_index(program, stem, file)
+    },
+    PathEnding::WithIndex => {
+      stem
+    },
+    PathEnding::Script => {
+      as_script(program, &path)
+    },
+    PathEnding::Source => {
+      if !is_text(&extension, ".d.ts") {
+        path
+      } else if is_shorter_first(endings, script_place) {
+        stem
+      } else {
+        as_script(program, &path)
+      }
+    }
+  };
+}
+
+/// Whether a path without extension is better than one with that of JavaScript.
+fn is_shorter_first(endings: &Vec<PathEnding>, script_place: i32) -> bool {
+  for i in 0..script_place {
+    if endings[i].rank() < PathEnding::Script.rank() {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// Takes `/index` away from the end, except when the rest leads to another file.
+fn without_index(program: &Program, stem: Vec<u8>, file: &Vec<u8>) -> Vec<u8> {
+  if !has_ending(&stem, String::from_literal("/index")) || has_text(&program.places.shadowed, &folder_of(file)) {
+    return stem;
+  }
+  return part_of(&stem, 0, stem.len() - 6);
+}
+
+// Paths that do not go through `node_modules`.
+
+/// The way from one folder to a file, as an import has it.
+pkg fn dotted_way(path: &Vec<u8>, folder: &Vec<u8>) -> Vec<u8> {
+  let way = relative_path(path, folder);
+  if is_dotted(&way) || is_rooted(&way) {
+    return way;
+  }
+  let mut dotted = bytes_of("./");
+  push_all(&mut dotted, &way);
+  return dotted;
+}
+
+/// The path from the option `paths` or from the `imports` of the package, or the way to the file. With
+/// `only_mapped`, only the first of these.
+fn local_path(
+  program: &Program,
+  request: ImportPathRequest,
+  file: &Vec<u8>,
+  endings: &Vec<PathEnding>,
+  only_mapped: bool
+) -> Vec<u8> {
+  let settings = &program.settings;
+  if only_mapped && settings.paths.is_empty() {
+    return Vec<u8>::new();
+  }
+  let folder = folder_of(&program.files.get_ref(request.from).path);
+  let mut relative = path_between_roots(program, file, &folder, endings);
+  if relative.is_empty() {
+    relative = with_ending(program, dotted_way(file, &folder), file, endings);
+  }
+  let has_imports = uses_package_imports(settings, program.options);
+  let base = if settings.paths_folder.is_empty() { &program.folder } else { &settings.paths_folder };
+  let from_base = relative_path(file, base);
+  if settings.paths.is_empty() && !has_imports || is_rooted(&from_base) {
+    return if only_mapped { Vec<u8>::new() } else { relative };
+  }
+  let mut mapped = if has_imports && !only_mapped {
+    name_in_own_package(program, request, file, &folder, endings)
+  } else {
+    Vec<u8>::new()
+  };
+  if mapped.is_empty() {
+    mapped = mapped_path(program, &settings.paths, base, &from_base, file, endings);
+  }
+  if only_mapped {
+    return mapped;
+  }
+  let is_better = !mapped.is_empty() && !is_dotted(&mapped) && leaves_project(program, &folder, file);
+  return if is_better { mapped } else { relative };
+}
+
+/// Whether an import from a folder to a file goes from one project or package to another.
+fn leaves_project(program: &Program, folder: &Vec<u8>, file: &Vec<u8>) -> bool {
+  let project = if program.settings.config_file.is_empty() {
+    copy_bytes(&program.folder)
+  } else {
+    folder_of(&program.settings.config_file)
+  };
+  if is_in_folder(folder, &project) != is_in_folder(file, &project) {
+    return true;
+  }
+  return folder_with_package(program, &folder_of(file)) != folder_with_package(program, folder);
+}
+
+/// The closest folder around with a `package.json`, or nothing.
+pkg fn folder_with_package(program: &Program, start: &Vec<u8>) -> Vec<u8> {
+  let mut folder = copy_bytes(start);
+  loop {
+    if program.places.resolver.known_package(&folder).exists() {
+      return folder;
+    }
+    let above = folder_of(&folder);
+    if above == folder {
+      return Vec<u8>::new();
+    }
+    folder = above;
+  }
+}
+
+/// The way between two files that are in different folders of the option `rootDirs`, or nothing. For the
+/// import, these folders are one.
+fn path_between_roots(
+  program: &Program,
+  file: &Vec<u8>,
+  folder: &Vec<u8>,
+  endings: &Vec<PathEnding>
+) -> Vec<u8> {
+  let roots = program.settings.texts(OPTION_ROOT_DIRS);
+  let mut best = Vec<u8>::new();
+  for i in 0..roots.len() {
+    if !is_in_folder(folder, roots.get_ref(i)) {
+      continue;
+    }
+    for j in 0..roots.len() {
+      if !is_in_folder(file, roots.get_ref(j)) {
+        continue;
+      }
+      let moved = moved_path(file, roots.get_ref(j), roots.get_ref(i));
+      let way = dotted_way(&moved, folder);
+      if best.is_empty() || count_slashes(&way) < count_slashes(&best) {
+        best = way;
+      }
+    }
+  }
+  return if best.is_empty() { best } else { with_ending(program, best, file, endings) };
+}
+
+/// Puts `part` in place of the first `*` of a pattern.
+pkg fn with_star(pattern: &Vec<u8>, part: &Vec<u8>) -> Vec<u8> {
+  return replaced(pattern, &bytes_of("*"), part, false);
+}
+
+/// The name that a mapping such as `"@app/*": ["./src/*"]` gives to a file, or nothing. `way` is the path of
+/// the file from the folder that the mapping is about.
+pkg fn mapped_path(
+  program: &Program,
+  mappings: &Vec<PathMapping>,
+  folder: &Vec<u8>,
+  way: &Vec<u8>,
+  file: &Vec<u8>,
+  endings: &Vec<PathEnding>
+) -> Vec<u8> {
+  for i in 0..mappings.len() {
+    let mapping = mappings.get_ref(i);
+    for j in 0..mapping.targets.len() {
+      let target = mapping.targets.get_ref(j);
+      let mut pattern = relative_path(&absolute(target, folder), folder);
+      if is_rooted(&pattern) {
+        pattern = plain_path(target);
+      }
+      let star = find_code(&pattern, 0, STAR);
+      let has_extension = stem_length(&pattern) < pattern.len();
+      for k in 0..endings.len() + 1 {
+        // When the mapping has an extension, it is about the file, and not about what an import can say.
+        let is_whole = k == endings.len();
+        if is_whole && !has_extension {
+          continue;
+        }
+        let mut one = Vec<PathEnding>::new();
+        if !is_whole {
+          one.push(endings[k]);
+        }
+        let candidate = if is_whole { copy_bytes(way) } else { with_ending(program, copy_bytes(way), file, &one) };
+        if star < 0 {
+          if candidate == pattern {
+            return copy_bytes(&mapping.pattern);
+          }
+          continue;
+        }
+        let part = part_for_star(&candidate, &pattern, star);
+        if part.is_some() {
+          let text = part.expect("the candidate fits the pattern");
+          if !is_dotted(&text) {
+            return with_star(&mapping.pattern, &text);
+          }
+        }
+      }
+    }
+  }
+  return Vec<u8>::new();
+}
+
+/// What the `*` at `star` stands for when a text fits a pattern.
+pkg fn part_for_star(text: &Vec<u8>, pattern: &Vec<u8>, star: i32) -> Option<Vec<u8>> {
+  let after = pattern.len() - star - 1;
+  if text.len() < star + after || part_of(text, 0, star) != part_of(pattern, 0, star) || part_of(text, text.len() - after, text.len()) != part_of(pattern, star + 1, pattern.len()) {
+    return Option<Vec<u8>>::None;
+  }
+  return Option<Vec<u8>>::Some(part_of(text, star, text.len() - after));
+}
