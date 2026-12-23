@@ -17,6 +17,7 @@ import tsvx::binding::bound_file;
 import tsvx::checking::one_file;
 import tsvx::files::kinds;
 import tsvx::files::read;
+import tsvx::options::compiler_options;
 import tsvx::output::answers;
 import tsvx::output::async_functions;
 import tsvx::output::class_fields;
@@ -25,8 +26,8 @@ import tsvx::output::draft;
 import tsvx::output::erase_types;
 import tsvx::output::es_module;
 import tsvx::output::file_format;
-import tsvx::options::compiler_options;
 import tsvx::output::for_await;
+import tsvx::output::jsx_code;
 import tsvx::output::new_decorators;
 import tsvx::output::object_rests;
 import tsvx::output::old_decorators;
@@ -44,15 +45,18 @@ import tsvx::output::using_code;
 import tsvx::syntax::source_file;
 import tsvx::syntax::tree;
 import tsvx::text::characters;
+import tsvx::text::lines;
 import tsvx::text::number;
 
 struct Steps {
   options: CompilerOptions,
+  jsx_names: JsxNames,
   adds_metadata: bool,
   erases_types: bool,
   removes_imports: bool,
   replaces_enums: bool,
   replaces_old_decorators: bool,
+  replaces_jsx: bool,
   replaces_using: bool,
   replaces_decorators: bool,
   replaces_class_fields: bool,
@@ -99,6 +103,29 @@ fn read_steps(text: &String) -> Steps {
   options.import_helpers = has_step(text, String::from_literal("import-helpers"));
   options.rewrite_relative_import_extensions = has_step(text, String::from_literal("rewrite-extensions"));
   options.target = TARGET_NEXT;
+  if has_step(text, String::from_literal("jsx-react")) {
+    options.jsx = JsxOutput::React;
+  }
+  if has_step(text, String::from_literal("jsx-automatic")) {
+    options.jsx = JsxOutput::ReactJsx;
+  }
+  if has_step(text, String::from_literal("jsx-development")) {
+    options.jsx = JsxOutput::ReactJsxDev;
+  }
+  let mut jsx_names = JsxNames::new();
+  if has_step(text, String::from_literal("own-jsx")) {
+    push_text(&mut jsx_names.factory, &String::from_literal("Own.h.element"));
+    push_text(&mut jsx_names.fragment_factory, &String::from_literal("Own.fragment"));
+  }
+  if has_step(text, String::from_literal("own-react")) {
+    push_text(&mut jsx_names.namespace, &String::from_literal("Own"));
+  }
+  if has_step(text, String::from_literal("own-source")) {
+    push_text(&mut jsx_names.import_source, &String::from_literal("own/package"));
+  }
+  if has_step(text, String::from_literal("target-2017")) {
+    options.target = TARGET_ES2017;
+  }
   if has_step(text, String::from_literal("target-2021")) {
     options.target = TARGET_ES2021;
   }
@@ -131,11 +158,13 @@ fn read_steps(text: &String) -> Steps {
   }
   return Steps {
     options: options,
+    jsx_names: jsx_names,
     adds_metadata: options.emit_decorator_metadata,
     erases_types: has_step(text, String::from_literal("types")),
     removes_imports: has_step(text, String::from_literal("imports")),
     replaces_enums: has_step(text, String::from_literal("enums")),
     replaces_old_decorators: has_step(text, String::from_literal("legacy-decorators")),
+    replaces_jsx: has_step(text, String::from_literal("jsx")),
     replaces_using: has_step(text, String::from_literal("using")),
     replaces_decorators: has_step(text, String::from_literal("decorators")),
     replaces_class_fields: has_step(text, String::from_literal("class-fields")),
@@ -155,6 +184,7 @@ fn read_steps(text: &String) -> Steps {
 
 fn transform(
   text: &Vec<u8>,
+  path: &Vec<u8>,
   file: &SourceFile,
   first_answers: Answers,
   format: FileFormat,
@@ -187,6 +217,19 @@ fn transform(
   if steps.replaces_old_decorators {
     let (work, root) = state;
     let (new_work, same_answers, new_root) = replace_old_decorators(work, steps.options, answers, root);
+    answers = same_answers;
+    state = (new_work, new_root);
+  }
+  if steps.replaces_jsx {
+    let (work, root) = state;
+    let mut source = JsxSource {
+      text: Vec<u8>::new(),
+      path: Vec<u8>::new(),
+      lines: Lines::new(text)
+    };
+    push_range(&mut source.text, text, 0, text.len());
+    push_range(&mut source.path, path, 0, path.len());
+    let (new_work, same_answers, new_root) = replace_jsx(work, steps.options, answers, format, source, root);
     answers = same_answers;
     state = (new_work, new_root);
   }
@@ -269,9 +312,9 @@ fn print_transformed(
   push_range(&mut source, text, 0, text.len());
   let mut options = PrintOptions::new();
   options.makes_map = true;
-  let (bound, answers) = answer_one_file(&source, bind_source_file(text, path, parsed), steps.options);
+  let (bound, answers) = answer_one_file(&source, bind_source_file(text, path, parsed), steps.options, &steps.jsx_names);
   let format = FileFormat::of(&bound.file, path, steps.options, PackageType::Unknown);
-  let (work, root) = transform(&source, &bound.file, answers, format, steps);
+  let (work, root) = transform(&source, path, &bound.file, answers, format, steps);
   let mut printer = Printer::for_file(source, &bound.file, work.draft, options);
   print_file(&mut printer, root);
   let printed = printer.text();
@@ -315,7 +358,7 @@ fn main(root: Root, args: Vec<String>) -> i32 {
         script: script_kind_of(&path),
         is_declaration: is_declaration_file(&path),
         is_always_module: is_always_module(&path, steps.options, PackageType::Unknown),
-        is_module_with_jsx: false
+        is_module_with_jsx: steps.options.imports_jsx_functions()
       }
     );
     let mut printed = Vec<u8>::new();

@@ -1,0 +1,701 @@
+// The code for JSX. `<a b="c">{d}</a>` becomes `React.createElement("a", { b: "c" }, d)`, or
+// `_jsx("a", { b: "c", children: d })` with an import of `_jsx` from the package that the options name.
+import core::convert;
+import core::marker;
+import std::string;
+import std::vec;
+import tsvx::options::compiler_options;
+import tsvx::output::answers;
+import tsvx::output::draft;
+import tsvx::output::facts;
+import tsvx::output::file_format;
+import tsvx::output::helper_imports;
+import tsvx::output::jsx_text;
+import tsvx::output::make;
+import tsvx::output::object_rests;
+import tsvx::output::print_flags;
+import tsvx::output::rewrite;
+import tsvx::output::visit;
+import tsvx::output::writer;
+import tsvx::syntax::fields;
+import tsvx::syntax::jsx_settings;
+import tsvx::syntax::kind;
+import tsvx::syntax::known_names;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::tree;
+import tsvx::syntax::trivia;
+import tsvx::text::characters;
+import tsvx::text::lines;
+import tsvx::text::names;
+
+/// The text of a file and where it is, which the output can tell a program that shows errors.
+pub struct JsxSource {
+  pub text: Vec<u8>,
+  pub path: Vec<u8>,
+  pub lines: Lines,
+}
+
+// What the new code imports from one module.
+struct ImportedFunctions {
+  module: Name,
+  // `jsx as _jsx`
+  specifiers: Vec<Node>,
+}
+
+struct JsxCode {
+  work: Rewrite,
+  answers: Answers,
+  options: CompilerOptions,
+  format: FileFormat,
+  source: JsxSource,
+  // Whether the node is directly between the tags of an element. Such an element starts a line.
+  is_child: bool,
+  imports: Vec<ImportedFunctions>,
+  // The name of the variable with the path of the file, or none.
+  file_name: Node,
+}
+
+/// Replaces the JSX in `file`, and gives the new file.
+pub fn replace_jsx(
+  work: Rewrite,
+  options: CompilerOptions,
+  answers: Answers,
+  format: FileFormat,
+  source: JsxSource,
+  file: Node
+) -> (Rewrite, Answers, Node) {
+  let mut work = work;
+  if format.is_declaration || !options.replaces_jsx() || !work.has(file, HAS_JSX) {
+    return (work, answers, file);
+  }
+  let mut code = JsxCode {
+    work: work,
+    answers: answers,
+    options: options,
+    format: format,
+    source: source,
+    is_child: false,
+    imports: Vec<ImportedFunctions>::new(),
+    file_name: Node::none()
+  };
+  let mut changed = visit_children(&mut code, file);
+  let added = code.new_first_statements();
+  if !added.is_empty() {
+    let d = &mut code.work.draft;
+    let statements = after_start(d, changed, &added);
+    // The new list is nowhere, so the comments at the start of the file come after the imports.
+    let list = d.add_list(&statements);
+    let mut change = Change::of(changed);
+    change.set_list(d, Field::Statements, list);
+    changed = change.result();
+  }
+  return (code.work, code.answers, changed);
+}
+
+impl Transform for JsxCode {
+  fn visit(self: &mut JsxCode, node: Node) -> Node {
+    if !self.work.has(node, HAS_JSX) {
+      return node;
+    }
+    match self.work.draft.tree.kind(node) {
+      SyntaxKind::JsxElement => {
+        let opening = self.work.draft.tree.opening_element(node);
+        let children = nodes_of(self.work.tree(), self.work.draft.tree.jsx_children(node));
+        return self.replace_element(node, opening, &children);
+      },
+      SyntaxKind::JsxSelfClosingElement => {
+        return self.replace_element(node, node, &Vec<Node>::new());
+      },
+      SyntaxKind::JsxFragment => {
+        return self.replace_fragment(node);
+      },
+      _ => {}
+    }
+    self.is_child = false;
+    return match self.work.draft.tree.kind(node) {
+      SyntaxKind::JsxText => {
+        self.new_text(node)
+      },
+      SyntaxKind::JsxExpression => {
+        let value = visit_node(self, self.work.draft.tree.expression(node));
+        if self.work.draft.tree.dot_dot_dot_token(node).exists() {
+          new_around(&mut self.work.draft, SyntaxKind::SpreadElement, value)
+        } else {
+          value
+        }
+      },
+      _ => {
+        visit_children(self, node)
+      }
+    };
+  }
+}
+
+/// The attribute `key`.
+fn is_key(tree: &Tree, attribute: Node) -> bool {
+  if !tree.is(attribute, SyntaxKind::JsxAttribute) {
+    return false;
+  }
+  let name = tree.name(attribute);
+  return tree.is(name, SyntaxKind::Identifier) && tree.text(name).is(NAME_KEY);
+}
+
+/// Whether the attributes are as in `<a {...b} key="c" />`. Only `createElement` knows which of the two
+/// keys counts.
+fn has_key_after_spread(tree: &Tree, attributes: NodeList) -> bool {
+  let mut has_spread = false;
+  for attribute in tree.items(attributes) {
+    if tree.is(attribute, SyntaxKind::JsxSpreadAttribute) {
+      has_spread = has_spread || !has_known_names(tree, tree.expression(attribute));
+    } else if has_spread && is_key(tree, attribute) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// Whether the value is an object in braces without `...a` in it.
+fn has_known_names(tree: &Tree, value: Node) -> bool {
+  if !tree.is(value, SyntaxKind::ObjectLiteralExpression) {
+    return false;
+  }
+  for property in tree.items(tree.properties(value)) {
+    if tree.is(property, SyntaxKind::SpreadAssignment) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/// Whether the properties of the value can be written as if they were attributes. `__proto__` sets no
+/// property of its own.
+fn can_be_taken_apart(tree: &Tree, value: Node) -> bool {
+  if !tree.is(value, SyntaxKind::ObjectLiteralExpression) {
+    return false;
+  }
+  for property in tree.items(tree.properties(value)) {
+    let name = tree.name(property);
+    let has_plain_name = tree.is(name, SyntaxKind::Identifier) || tree.is(name, SyntaxKind::StringLiteral);
+    if tree.is(property, SyntaxKind::PropertyAssignment) && has_plain_name && tree.text(name).is(NAME_PROTO) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/// Whether the child is there when the program runs, and is not `{}` or the space between two lines.
+fn is_real_child(tree: &Tree, child: Node) -> bool {
+  return match tree.kind(child) {
+    SyntaxKind::JsxText => {
+      !tree.has_detail(child, ONLY_WHITE_SPACE)
+    },
+    SyntaxKind::JsxExpression => {
+      tree.expression(child).exists()
+    },
+    _ => {
+      true
+    }
+  };
+}
+
+/// Whether the child is `{...a}`.
+fn is_spread(tree: &Tree, child: Node) -> bool {
+  return tree.is(child, SyntaxKind::JsxExpression) && tree.dot_dot_dot_token(child).exists();
+}
+
+/// The text of `a:b`.
+fn joined_name(d: &mut Draft, name: Node) -> Name {
+  let mut text = d.names.bytes(d.tree.text(d.tree.namespace(name)));
+  let local = d.names.bytes(d.tree.text(d.tree.name(name)));
+  text.push(COLON as u8);
+  push_range(&mut text, &local, 0, local.len());
+  return d.names.intern_all(&text);
+}
+
+/// The first argument of the call: `"div"` or `Component`.
+fn new_tag(d: &mut Draft, name: Node) -> Node {
+  if d.tree.is(name, SyntaxKind::JsxNamespacedName) {
+    let text = joined_name(d, name);
+    return new_string(d, text);
+  }
+  if d.tree.is(name, SyntaxKind::Identifier) && is_intrinsic_name(&d.names.bytes(d.tree.text(name))) {
+    return new_string(d, d.tree.text(name));
+  }
+  return name;
+}
+
+/// The name of a property for an attribute, between quotes when it is not an identifier.
+fn new_attribute_name(d: &mut Draft, name: Node) -> Node {
+  if d.tree.is(name, SyntaxKind::JsxNamespacedName) {
+    let text = joined_name(d, name);
+    return new_string(d, text);
+  }
+  let text = d.names.bytes(d.tree.text(name));
+  let mut is_identifier = !text.is_empty();
+  for i in 0..text.len() {
+    is_identifier = is_identifier && i32::from(text[i]) != MINUS;
+  }
+  return if is_identifier { name } else { new_string(d, d.tree.text(name)) };
+}
+
+/// `React.createElement` for the parts of such a name. `place` is the node for which `answers` knows
+/// what `React` is.
+fn new_function_name(d: &mut Draft, answers: &Answers, path: &Vec<Name>, place: Node) -> Node {
+  let first = new_identifier(d, path[0]);
+  d.set_original(first, d.first_original(place));
+  let mut function = first;
+  let container = answers.export_place(d.first_original(place)).container;
+  if d.tree.is(container, SyntaxKind::ModuleDeclaration) {
+    let owner = new_name_of(d, container);
+    function = new_access(d, owner, first);
+  }
+  for i in 1..path.len() {
+    let member = new_identifier(d, path[i]);
+    function = new_access(d, function, member);
+  }
+  return function;
+}
+
+/// `name: value` for a name that is written in the compiler.
+fn new_named(d: &mut Draft, name: String, value: Node) -> Node {
+  let key = new_identifier_of(d, name);
+  return new_property(d, key, value);
+}
+
+// The parts of the object with the attributes: objects and values that are finished, and the
+// properties of the object after them.
+struct Properties {
+  done: Vec<Node>,
+  open: Vec<Node>,
+}
+
+impl Properties {
+  fn finish_object(self: &mut Properties, d: &mut Draft) -> void {
+    if !self.open.is_empty() {
+      self.done.push(new_object(d, &self.open));
+      self.open.clear();
+    }
+  }
+}
+
+impl JsxCode {
+  fn has_import(self: &JsxCode) -> bool {
+    return !self.answers.jsx.import_source.is_empty();
+  }
+
+  fn replace_element(self: &mut JsxCode, node: Node, opening: Node, children: &Vec<Node>) -> Node {
+    let attributes = self.work.draft.tree.properties(self.work.draft.tree.attributes(opening));
+    let tag = new_tag(&mut self.work.draft, self.work.draft.tree.tag_name(opening));
+    if self.has_import() && !has_key_after_spread(self.work.tree(), attributes) {
+      return self.replace_with_import(node, tag, attributes, children);
+    }
+    let list = nodes_of(self.work.tree(), attributes);
+    let properties = if list.is_empty() {
+      self.work.draft.add(SyntaxKind::NullKeyword)
+    } else {
+      self.new_properties(&list, Node::none())
+    };
+    let function = if self.has_import() {
+      self.imported_function(String::from_literal("createElement"))
+    } else {
+      new_function_name(&mut self.work.draft, &self.answers, &self.answers.jsx.factory, opening)
+    };
+    return self.new_create_call(node, function, tag, properties, children);
+  }
+
+  /// `<>a</>` becomes `React.createElement(React.Fragment, null, "a")`.
+  fn replace_fragment(self: &mut JsxCode, node: Node) -> Node {
+    let children = nodes_of(self.work.tree(), self.work.draft.tree.jsx_children(node));
+    if self.has_import() {
+      let child = self.new_children(&children);
+      let mut properties = Vec<Node>::new();
+      if child.exists() {
+        properties.push(child);
+      }
+      let tag = self.imported_function(String::from_literal("Fragment"));
+      let object = new_object(&mut self.work.draft, &properties);
+      return self.new_import_call(node, tag, object, Node::none(), &children);
+    }
+    let opening = self.work.draft.tree.opening_fragment(node);
+    let tag = new_function_name(&mut self.work.draft, &self.answers, &self.answers.jsx.fragment_factory, node);
+    let function = new_function_name(&mut self.work.draft, &self.answers, &self.answers.jsx.factory, opening);
+    let null = self.work.draft.add(SyntaxKind::NullKeyword);
+    return self.new_create_call(node, function, tag, null, &children);
+  }
+
+  /// `createElement(tag, properties, ..children)`
+  fn new_create_call(
+    self: &mut JsxCode,
+    node: Node,
+    function: Node,
+    tag: Node,
+    properties: Node,
+    children: &Vec<Node>
+  ) -> Node {
+    let mut arguments = two(tag, properties);
+    for i in 0..children.len() {
+      let child = self.visit_child(children[i]);
+      if child.exists() {
+        arguments.push(child);
+      }
+    }
+    if arguments.len() > 3 {
+      for i in 2..arguments.len() {
+        self.work.draft.add_print_flags(arguments[i], PRINT_ON_NEW_LINE);
+      }
+    }
+    return self.finish_call(node, function, &arguments);
+  }
+
+  /// The call in the place of an element or fragment.
+  fn finish_call(self: &mut JsxCode, node: Node, function: Node, arguments: &Vec<Node>) -> Node {
+    let call = new_call(&mut self.work.draft, function, arguments);
+    let start = skip_trivia(&self.source.text, self.work.draft.tree.start(node));
+    self.work.draft.tree.set_range(call, start, self.work.draft.tree.end(node));
+    if self.is_child {
+      self.work.draft.add_print_flags(call, PRINT_ON_NEW_LINE);
+    }
+    return call;
+  }
+
+  /// Visits what is between the tags of an element.
+  fn visit_child(self: &mut JsxCode, child: Node) -> Node {
+    let before = self.is_child;
+    self.is_child = true;
+    let visited = visit_node(self, child);
+    self.is_child = before;
+    return visited;
+  }
+
+  fn new_text(self: &mut JsxCode, node: Node) -> Node {
+    let d = &mut self.work.draft;
+    let text = d.names.bytes(d.tree.text(node));
+    let value = value_of_jsx_text(&text);
+    if value.is_empty() {
+      return Node::none();
+    }
+    let name = d.names.intern_all(&value);
+    return new_string(d, name);
+  }
+
+  // Attributes.
+
+  /// `{ a: b, children: c }`, where `children` can be none. Before ES2018 an object with `...a` is a
+  /// call of `Object.assign`.
+  fn new_properties(self: &mut JsxCode, attributes: &Vec<Node>, children: Node) -> Node {
+    let has_spread = self.options.target >= TARGET_ES2018;
+    let mut parts = Properties {
+      done: Vec<Node>::new(),
+      open: Vec<Node>::new()
+    };
+    for i in 0..attributes.len() {
+      if !self.work.draft.tree.is(attributes[i], SyntaxKind::JsxSpreadAttribute) {
+        parts.open.push(self.new_attribute(attributes[i]));
+        continue;
+      }
+      let value = self.work.draft.tree.expression(attributes[i]);
+      if can_be_taken_apart(self.work.tree(), value) {
+        let properties = nodes_of(self.work.tree(), self.work.draft.tree.properties(value));
+        for j in 0..properties.len() {
+          if has_spread || !self.work.draft.tree.is(properties[j], SyntaxKind::SpreadAssignment) {
+            parts.open.push(visit_node(self, properties[j]));
+          } else {
+            parts.finish_object(&mut self.work.draft);
+            parts.done.push(visit_node(self, self.work.draft.tree.expression(properties[j])));
+          }
+        }
+        continue;
+      }
+      let visited = visit_node(self, value);
+      if has_spread {
+        parts.open.push(new_around(&mut self.work.draft, SyntaxKind::SpreadAssignment, visited));
+      } else {
+        parts.finish_object(&mut self.work.draft);
+        parts.done.push(visited);
+      }
+    }
+    if children.exists() {
+      parts.open.push(children);
+    }
+    if has_spread {
+      return new_object(&mut self.work.draft, &parts.open);
+    }
+    parts.finish_object(&mut self.work.draft);
+    if parts.done.len() == 1 && self.work.draft.tree.is(parts.done[0], SyntaxKind::ObjectLiteralExpression) {
+      return parts.done[0];
+    }
+    let mut arguments = Vec<Node>::new();
+    if parts.done.is_empty() || !self.work.draft.tree.is(parts.done[0], SyntaxKind::ObjectLiteralExpression) {
+      // The call changes its first argument, so that has to be a new object.
+      arguments.push(new_object(&mut self.work.draft, &Vec<Node>::new()));
+    }
+    for i in 0..parts.done.len() {
+      arguments.push(parts.done[i]);
+    }
+    if arguments.len() == 1 {
+      return arguments[0];
+    }
+    return new_assign_call(&mut self.work.draft, &arguments);
+  }
+
+  fn new_attribute(self: &mut JsxCode, attribute: Node) -> Node {
+    let name = new_attribute_name(&mut self.work.draft, self.work.draft.tree.name(attribute));
+    let value = self.new_value(self.work.draft.tree.initializer(attribute));
+    return new_property(&mut self.work.draft, name, value);
+  }
+
+  /// The value of an attribute, which is `true` when the source does not say it.
+  fn new_value(self: &mut JsxCode, value: Node) -> Node {
+    let mut expression = value;
+    if self.work.draft.tree.is(value, SyntaxKind::JsxExpression) {
+      expression = self.work.draft.tree.expression(value);
+    } else if self.work.draft.tree.is(value, SyntaxKind::StringLiteral) {
+      return new_decoded_string(&mut self.work.draft, value);
+    } else if value.exists() {
+      self.is_child = false;
+    }
+    if !expression.exists() {
+      return self.work.draft.add(SyntaxKind::TrueKeyword);
+    }
+    return visit_node(self, expression);
+  }
+
+  // Code with an import.
+
+  fn replace_with_import(
+    self: &mut JsxCode,
+    node: Node,
+    tag: Node,
+    attributes: NodeList,
+    children: &Vec<Node>
+  ) -> Node {
+    let child = self.new_children(children);
+    let mut key = Node::none();
+    let mut others = Vec<Node>::new();
+    for i in 0..self.work.draft.tree.count(attributes) {
+      let attribute = self.work.draft.tree.item(attributes, i);
+      if !key.exists() && is_key(self.work.tree(), attribute) {
+        key = attribute;
+      } else {
+        others.push(attribute);
+      }
+    }
+    let properties = if others.is_empty() {
+      new_object(&mut self.work.draft, &if child.exists() {
+        one(child)
+      } else {
+        Vec<Node>::new()
+      })
+    } else {
+      self.new_properties(&others, child)
+    };
+    return self.new_import_call(node, tag, properties, key, children);
+  }
+
+  /// `children: a` or `children: [a, b]`, or none when there are no children.
+  fn new_children(self: &mut JsxCode, children: &Vec<Node>) -> Node {
+    let mut real = Vec<Node>::new();
+    for i in 0..children.len() {
+      if is_real_child(self.work.tree(), children[i]) {
+        real.push(children[i]);
+      }
+    }
+    let mut value = Node::none();
+    if real.len() == 1 && !is_spread(self.work.tree(), real[0]) {
+      value = self.visit_child(real[0]);
+    } else {
+      let mut values = Vec<Node>::new();
+      for i in 0..real.len() {
+        let child = self.visit_child(real[i]);
+        if child.exists() {
+          let flags = self.work.draft.print_flags(child);
+          self.work.draft.set_print_flags(child, flags & (-1 - PRINT_ON_NEW_LINE));
+          values.push(child);
+        }
+      }
+      if !values.is_empty() {
+        value = new_array(&mut self.work.draft, &values);
+      }
+    }
+    if !value.exists() {
+      return value;
+    }
+    return new_named(&mut self.work.draft, String::from_literal("children"), value);
+  }
+
+  /// `_jsx(tag, properties, key)`. While a program is developed the call also says where it is.
+  fn new_import_call(
+    self: &mut JsxCode,
+    node: Node,
+    tag: Node,
+    properties: Node,
+    key: Node,
+    children: &Vec<Node>
+  ) -> Node {
+    let mut count = 0;
+    let mut has_spread = false;
+    for i in 0..children.len() {
+      if is_real_child(self.work.tree(), children[i]) {
+        count += 1;
+        has_spread = has_spread || is_spread(self.work.tree(), children[i]);
+      }
+    }
+    let has_many = count > 1 || has_spread;
+    let mut arguments = two(tag, properties);
+    if key.exists() {
+      arguments.push(self.new_value(self.work.draft.tree.initializer(key)));
+    }
+    let mut name = if has_many {
+      String::from_literal("jsxs")
+    } else {
+      String::from_literal("jsx")
+    };
+    if self.options.is_jsx_development() {
+      name = String::from_literal("jsxDEV");
+      if !key.exists() {
+        arguments.push(new_void_zero(&mut self.work.draft));
+      }
+      let many = if has_many { SyntaxKind::TrueKeyword } else { SyntaxKind::FalseKeyword };
+      arguments.push(self.work.draft.add(many));
+      arguments.push(self.new_place(node));
+      arguments.push(self.work.draft.add(SyntaxKind::ThisKeyword));
+    }
+    let function = self.imported_function(name);
+    return self.finish_call(node, function, &arguments);
+  }
+
+  /// `{ fileName: _jsxFileName, lineNumber: 1, columnNumber: 2 }`
+  fn new_place(self: &mut JsxCode, node: Node) -> Node {
+    let start = skip_trivia(&self.source.text, self.work.draft.tree.start(node));
+    let line = self.source.lines.line_of(start);
+    let column = utf16_length(&self.source.text, self.source.lines.start(line), start);
+    let d = &mut self.work.draft;
+    if !self.file_name.exists() {
+      self.file_name = new_name_for_file(d, String::from_literal("_jsxFileName"));
+    }
+    let file = new_copy(d, self.file_name);
+    let line_number = new_number(d, line + 1);
+    let column_number = new_number(d, column + 1);
+    let mut properties = Vec<Node>::new();
+    properties.push(new_named(d, String::from_literal("fileName"), file));
+    properties.push(new_named(d, String::from_literal("lineNumber"), line_number));
+    properties.push(new_named(d, String::from_literal("columnNumber"), column_number));
+    return new_object(d, &properties);
+  }
+
+  // Imports.
+
+  /// The name `_jsx` for `jsx`, which is imported when it was not yet.
+  fn imported_function(self: &mut JsxCode, name: String) -> Node {
+    let mut module = Vec<u8>::new();
+    push_range(&mut module, &self.answers.jsx.import_source, 0, self.answers.jsx.import_source.len());
+    let imported = self.work.draft.names.intern_all(&name.to_bytes());
+    if name != String::from_literal("createElement") {
+      push_text(
+        &mut module,
+        &if self.options.is_jsx_development() {
+          String::from_literal("/jsx-dev-runtime")
+        } else {
+          String::from_literal("/jsx-runtime")
+        }
+      );
+    }
+    let module_name = self.work.draft.names.intern_all(&module);
+    let mut number = 0;
+    while number < self.imports.len() && self.imports[number].module != module_name {
+      number += 1;
+    }
+    if number == self.imports.len() {
+      self.imports.push(ImportedFunctions {
+        module: module_name,
+        specifiers: Vec<Node>::new()
+      });
+    }
+    let d = &mut self.work.draft;
+    let count = self.imports[number].specifiers.len();
+    for i in 0..count {
+      let specifier = self.imports[number].specifiers[i];
+      if d.tree.text(d.tree.property_name(specifier)) == imported {
+        return new_copy(d, d.tree.name(specifier));
+      }
+    }
+    // A JavaScript file with `require` takes the functions out of an object.
+    let kind = if self.format.is_module {
+      SyntaxKind::ImportSpecifier
+    } else {
+      SyntaxKind::BindingElement
+    };
+    let specifier = d.add(kind);
+    let property = new_identifier(d, imported);
+    let own = new_name_for_import(d, imported, if self.format.is_module {
+      specifier
+    } else {
+      Node::none()
+    });
+    d.tree.attach(specifier, Field::PropertyName, property);
+    d.tree.attach(specifier, Field::Name, own);
+    self.imports[number].specifiers.push(specifier);
+    return new_copy(d, own);
+  }
+
+  /// The imports, and the variable with the path of the file.
+  fn new_first_statements(self: &mut JsxCode) -> Vec<Node> {
+    let mut statements = Vec<Node>::new();
+    let has_imports = self.format.is_module || self.format.is_commonjs;
+    let d = &mut self.work.draft;
+    let mut number = self.imports.len();
+    while has_imports && number > 0 {
+      number -= 1;
+      let specifiers = in_order(d, &self.imports[number].specifiers);
+      let module = new_string(d, self.imports[number].module);
+      if self.format.is_module {
+        let imported = new_import_of(d, &specifiers, module);
+        for i in 0..specifiers.len() {
+          // From its name the code for `exports` finds the whole import.
+          d.tree.set_parent(specifiers[i], imported);
+        }
+        statements.push(imported);
+      } else {
+        statements.push(new_require_of(d, &specifiers, module));
+      }
+    }
+    if self.file_name.exists() {
+      let path = d.names.intern_all(&self.source.path);
+      let value = new_string(d, path);
+      let variable = new_variable(d, self.file_name, value);
+      statements.push(new_variable_statement(d, &one(variable), NODE_CONST));
+    }
+    return statements;
+  }
+}
+
+/// `const { a: b } = require("module");`
+fn new_require_of(d: &mut Draft, elements: &Vec<Node>, module: Node) -> Node {
+  let pattern = d.add(SyntaxKind::ObjectBindingPattern);
+  let list = d.add_list(elements);
+  d.tree.attach_list(pattern, Field::Elements, list);
+  let function = new_identifier_of(d, String::from_literal("require"));
+  let call = new_call(d, function, &one(module));
+  let variable = new_variable(d, pattern, call);
+  return new_variable_statement(d, &one(variable), NODE_CONST);
+}
+
+/// The specifiers in the order of the names that they import. There are at most three.
+fn in_order(d: &Draft, specifiers: &Vec<Node>) -> Vec<Node> {
+  let mut sorted = Vec<Node>::new();
+  for i in 0..specifiers.len() {
+    sorted.push(specifiers[i]);
+    let mut at = i;
+    while at > 0 && comes_before(&imported_text(d, sorted[at]), &imported_text(d, sorted[at - 1])) {
+      let later = sorted[at - 1];
+      sorted[at - 1] = sorted[at];
+      sorted[at] = later;
+      at -= 1;
+    }
+  }
+  return sorted;
+}
+
+fn imported_text(d: &Draft, specifier: Node) -> Vec<u8> {
+  return d.names.bytes(d.tree.text(d.tree.property_name(specifier)));
+}

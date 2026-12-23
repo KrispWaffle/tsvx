@@ -9,39 +9,29 @@ import tsvx::text::characters;
 import tsvx::text::names;
 
 pub struct JsxSettings {
-  // The object that has the functions when the file does not say where they are.
-  pub namespace: Name,
   // The function that makes an element, as names with dots between them, such as
   // `React.createElement`.
   pub factory: Vec<Name>,
-  // The function that makes a fragment, or empty when the file does not say one.
+  // The function that makes a fragment, such as `React.Fragment`.
   pub fragment_factory: Vec<Name>,
   // The package from which the functions are imported, or empty when the code uses `factory`.
   pub import_source: Vec<u8>,
 }
 
 impl JsxSettings {
-  /// The settings of a file with this text and these comments.
+  /// The settings of a file with this text and these comments. The options are `options` and `own`.
   pub fn of(
     text: &Vec<u8>,
     comments: &FileComments,
     options: CompilerOptions,
+    own: &JsxNames,
     names: &mut Names
   ) -> JsxSettings {
     let mut factory = Vec<Name>::new();
-    let mut fragment_factory = Vec<Name>::new();
+    let mut fragment_factory = dotted_name(&own.fragment_factory, 0, own.fragment_factory.len(), names);
     let mut source = Vec<u8>::new();
-    let mut is_imported = match options.jsx {
-      JsxOutput::ReactJsx => {
-        true
-      },
-      JsxOutput::ReactJsxDev => {
-        true
-      },
-      _ => {
-        false
-      }
-    };
+    push_range(&mut source, &own.import_source, 0, own.import_source.len());
+    let mut is_imported = options.imports_jsx_functions() || !source.is_empty();
     let mut is_classic = false;
     // The last comment for a setting counts.
     for i in 0..comments.jsx.len() {
@@ -54,8 +44,9 @@ impl JsxSettings {
           fragment_factory = dotted_name(text, comment.start, comment.end, names);
         },
         JsxSetting::ImportSource => {
-          source = Vec<u8>::new();
+          source.clear();
           push_range(&mut source, text, comment.start, comment.end);
+          is_imported = true;
         },
         JsxSetting::Runtime => {
           let size = comment.end - comment.start;
@@ -64,10 +55,15 @@ impl JsxSettings {
         }
       }
     }
-    let namespace = intern(names, String::from_literal("React"));
     if factory.is_empty() {
-      factory.push(namespace);
-      factory.push(intern(names, String::from_literal("createElement")));
+      factory = dotted_name(&own.factory, 0, own.factory.len(), names);
+    }
+    if factory.is_empty() {
+      let has_other = own.factory.is_empty();
+      factory = member_of_react(own, has_other, String::from_literal("createElement"), names);
+    }
+    if fragment_factory.is_empty() {
+      fragment_factory = member_of_react(own, true, String::from_literal("Fragment"), names);
     }
     if is_classic {
       source.clear();
@@ -75,12 +71,39 @@ impl JsxSettings {
       push_text(&mut source, &String::from_literal("react"));
     }
     return JsxSettings {
-      namespace: namespace,
       factory: factory,
       fragment_factory: fragment_factory,
       import_source: source
     };
   }
+}
+
+/// `React.member`, or the same with the name that the options have for `React`, when that counts.
+fn member_of_react(
+  own: &JsxNames,
+  has_other: bool,
+  member: String,
+  names: &mut Names
+) -> Vec<Name> {
+  let mut path = Vec<Name>::new();
+  if has_other && !own.namespace.is_empty() {
+    path.push(names.intern_all(&own.namespace));
+  } else {
+    path.push(intern(names, String::from_literal("React")));
+  }
+  path.push(intern(names, member));
+  return path;
+}
+
+/// Whether a tag with this name is an element of the page, such as `<div />` or `<my-element />`, and
+/// not the name of a value.
+pub fn is_intrinsic_name(name: &Vec<u8>) -> bool {
+  for i in 0..name.len() {
+    if i32::from(name[i]) == MINUS {
+      return true;
+    }
+  }
+  return !name.is_empty() && i32::from(name[0]) >= LOWER_A && i32::from(name[0]) <= LOWER_Z;
 }
 
 fn intern(names: &mut Names, text: String) -> Name {

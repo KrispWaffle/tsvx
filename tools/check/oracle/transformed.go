@@ -22,6 +22,7 @@ import (
 	"github.com/microsoft/TypeScript/tsc/internal/sourcemap"
 	"github.com/microsoft/TypeScript/tsc/internal/transformers"
 	"github.com/microsoft/TypeScript/tsc/internal/transformers/estransforms"
+	"github.com/microsoft/TypeScript/tsc/internal/transformers/jsxtransforms"
 	"github.com/microsoft/TypeScript/tsc/internal/transformers/moduletransforms"
 	"github.com/microsoft/TypeScript/tsc/internal/transformers/tstransforms"
 	"github.com/microsoft/TypeScript/tsc/internal/tsoptions"
@@ -83,6 +84,8 @@ func readSteps(text string) (*core.CompilerOptions, []transformers.TransformerFa
 			steps = append(steps, tstransforms.NewRuntimeSyntaxTransformer)
 		case "legacy-decorators":
 			steps = append(steps, tstransforms.NewLegacyDecoratorsTransformer)
+		case "jsx":
+			steps = append(steps, jsxtransforms.NewJSXTransformer)
 		case "using":
 			steps = append(steps, estransforms.OnlyUsing)
 		case "decorators":
@@ -116,6 +119,21 @@ func readSteps(text string) (*core.CompilerOptions, []transformers.TransformerFa
 				}
 				return moduletransforms.NewImpliedModuleTransformer(o)
 			})
+		case "jsx-react":
+			options.Jsx = core.JsxEmitReact
+		case "jsx-automatic":
+			options.Jsx = core.JsxEmitReactJSX
+		case "jsx-development":
+			options.Jsx = core.JsxEmitReactJSXDev
+		case "own-jsx":
+			options.JsxFactory = "Own.h.element"
+			options.JsxFragmentFactory = "Own.fragment"
+		case "own-react":
+			options.ReactNamespace = "Own"
+		case "own-source":
+			options.JsxImportSource = "own/package"
+		case "target-2017":
+			options.Target = core.ScriptTargetES2017
 		case "target-2021":
 			options.Target = core.ScriptTargetES2021
 		case "target-2022":

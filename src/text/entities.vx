@@ -1,0 +1,131 @@
+// The characters that a text in HTML and JSX can name, such as `&amp;` and `&#38;`.
+import core::convert;
+import core::option;
+import std::string;
+import std::vec;
+import tsvx::text::characters;
+
+// The names of the characters. A number is the code of the name after it, and each other name is that
+// of the character after the last one.
+fn character_names() -> String {
+  return String::from_literal("34 quot 38 amp apos 60 lt 62 gt 160 nbsp iexcl cent pound curren yen brvbar sect uml copy ordf
+laquo not shy reg macr deg plusmn sup2 sup3 acute micro para middot cedil sup1 ordm raquo frac14
+frac12 frac34 iquest Agrave Aacute Acirc Atilde Auml Aring AElig Ccedil Egrave Eacute Ecirc Euml
+Igrave Iacute Icirc Iuml ETH Ntilde Ograve Oacute Ocirc Otilde Ouml times Oslash Ugrave Uacute
+Ucirc Uuml Yacute THORN szlig agrave aacute acirc atilde auml aring aelig ccedil egrave eacute
+ecirc euml igrave iacute icirc iuml eth ntilde ograve oacute ocirc otilde ouml divide oslash
+ugrave uacute ucirc uuml yacute thorn yuml 338 OElig oelig 352 Scaron scaron 376 Yuml 402 fnof
+710 circ 732 tilde 913 Alpha Beta Gamma Delta Epsilon Zeta Eta Theta Iota Kappa Lambda Mu Nu Xi
+Omicron Pi Rho 931 Sigma Tau Upsilon Phi Chi Psi Omega 945 alpha beta gamma delta epsilon zeta
+eta theta iota kappa lambda mu nu xi omicron pi rho sigmaf sigma tau upsilon phi chi psi omega
+977 thetasym upsih 982 piv 8194 ensp emsp 8201 thinsp 8204 zwnj zwj lrm rlm 8211 ndash mdash
+8216 lsquo rsquo sbquo 8220 ldquo rdquo bdquo 8224 dagger Dagger bull 8230 hellip 8240 permil
+8242 prime Prime 8249 lsaquo rsaquo 8254 oline 8260 frasl 8364 euro 8465 image 8472 weierp 8476
+real 8482 trade 8501 alefsym 8592 larr uarr rarr darr harr 8629 crarr 8656 lArr uArr rArr dArr
+hArr 8704 forall 8706 part exist 8709 empty 8711 nabla isin notin 8715 ni 8719 prod 8721 sum
+minus 8727 lowast 8730 radic 8733 prop infin 8736 ang 8743 and or cap cup int 8756 there4 8764
+sim 8773 cong 8776 asymp 8800 ne equiv 8804 le ge 8834 sub sup nsub 8838 sube supe 8853 oplus
+8855 otimes 8869 perp 8901 sdot 8968 lceil rceil lfloor rfloor 9001 lang rang 9674 loz 9824
+spades 9827 clubs 9829 hearts diams");
+}
+
+/// Adds bytes `from` to `to` of `text` to `out`, with characters in the place of their names. What
+/// names no character stays as it is.
+pub fn push_decoded(out: &mut Vec<u8>, text: &Vec<u8>, from: i32, to: i32) -> void {
+  let mut at = from;
+  while at < to {
+    if i32::from(text[at]) == AMPERSAND {
+      let end = end_of_entity(text, at + 1, to);
+      match character_named(text, at + 1, end) {
+        Option::Some(code) => {
+          push_character(out, code);
+          at = end + 1;
+          continue;
+        },
+        Option::None => {}
+      }
+    }
+    out.push(text[at]);
+    at += 1;
+  }
+}
+
+/// Where the `;` is after the name that starts at `from`, or `from` when there is none.
+fn end_of_entity(text: &Vec<u8>, from: i32, to: i32) -> i32 {
+  let mut at = from;
+  while at < to && i32::from(text[at]) != AMPERSAND {
+    if i32::from(text[at]) == SEMICOLON {
+      return at;
+    }
+    at += 1;
+  }
+  return from;
+}
+
+fn character_named(text: &Vec<u8>, from: i32, to: i32) -> Option<i32> {
+  if from >= to {
+    return Option<i32>::None;
+  }
+  if i32::from(text[from]) != HASH {
+    return character_in_table(text, from, to);
+  }
+  if from + 1 < to && i32::from(text[from + 1]) == LOWER_X {
+    return parse_code(text, from + 2, to, 16);
+  }
+  return parse_code(text, from + 1, to, 10);
+}
+
+/// The number that bytes `from` to `to` are in this base, when it is not too big for a character.
+fn parse_code(text: &Vec<u8>, from: i32, to: i32, base: i32) -> Option<i32> {
+  if from >= to {
+    return Option<i32>::None;
+  }
+  let mut code : i64 = 0;
+  for i in from..to {
+    let digit = hex_value(i32::from(text[i]));
+    if digit < 0 || digit >= base {
+      return Option<i32>::None;
+    }
+    code = code * i64::from(base) + i64::from(digit);
+    if code > 2147483647 {
+      return Option<i32>::None;
+    }
+  }
+  return Option<i32>::Some(if code > 1114111 { REPLACEMENT } else { code as i32 });
+}
+
+fn character_in_table(text: &Vec<u8>, from: i32, to: i32) -> Option<i32> {
+  let names = character_names();
+  let mut code = 0;
+  let mut start = 0;
+  for i in 0..names.len() + 1 {
+    if i < names.len() && names.byte(i) > SPACE as u8 {
+      continue;
+    }
+    if is_digit(i32::from(names.byte(start))) {
+      code = 0;
+      for j in start..i {
+        code = code * 10 + i32::from(names.byte(j)) - DIGIT_0;
+      }
+    } else {
+      if is_name_at(&names, start, i, text, from, to) {
+        return Option<i32>::Some(code);
+      }
+      code += 1;
+    }
+    start = i + 1;
+  }
+  return Option<i32>::None;
+}
+
+fn is_name_at(names: &String, start: i32, end: i32, text: &Vec<u8>, from: i32, to: i32) -> bool {
+  if end - start != to - from {
+    return false;
+  }
+  for i in 0..end - start {
+    if names.byte(start + i) != text[from + i] {
+      return false;
+    }
+  }
+  return true;
+}

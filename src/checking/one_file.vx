@@ -191,7 +191,10 @@ impl OneFile {
 
   /// What the name of a value stands for at `start`, which is mostly the name itself.
   fn value_of_name(self: &mut OneFile, name: Node, start: Node) -> Symbol {
-    let text = self.bound.file.tree.text(name);
+    return self.value_at(self.bound.file.tree.text(name), start);
+  }
+
+  fn value_at(self: &mut OneFile, text: Name, start: Node) -> Symbol {
     return resolve_name(self, start, text, SYMBOL_EXPORT_VALUE | SYMBOL_VALUE | SYMBOL_ALIAS).symbol;
   }
 
@@ -211,7 +214,12 @@ impl OneFile {
     let is_own_name = (tree.is(parent, SyntaxKind::ModuleDeclaration) || tree.is(parent, SyntaxKind::EnumDeclaration)) && tree.name(parent) == name;
     // What a namespace has in it does not count for its own name.
     let place = if is_own_name { tree.parent(parent) } else { start };
-    let mut symbol = resolve_name(self, place, text, SYMBOL_EXPORT_VALUE | SYMBOL_VALUE | SYMBOL_ALIAS).symbol;
+    return self.export_place_at(text, place, parent);
+  }
+
+  /// The same for a name that is not in the source, in the code of `around`.
+  fn export_place_at(self: &mut OneFile, text: Name, start: Node, around: Node) -> ExportPlace {
+    let mut symbol = self.value_at(text, start);
     let symbols = &self.bound.symbols;
     let mut has_local = false;
     if symbols.has_flag(symbol, SYMBOL_EXPORT_VALUE) {
@@ -220,13 +228,16 @@ impl OneFile {
     }
     let owner = symbols.parent(symbol);
     if !owner.exists() {
-      return nowhere;
+      return ExportPlace {
+        container: Node::none(),
+        has_local: false
+      };
     }
     let root = self.bound.file.root;
     if symbols.has_flag(owner, SYMBOL_VALUE_MODULE) && symbols.value_declaration(owner) == root {
       return ExportPlace { container: root, has_local: has_local };
     }
-    let mut container = parent;
+    let mut container = around;
     while container.exists() && !self.is_container(container, owner) {
       container = self.bound.file.tree.parent(container);
     }
@@ -302,11 +313,12 @@ fn block_around(tree: &Tree, class: Node) -> Node {
   return node;
 }
 
-/// Answers what the output of a file with this text has to know.
+/// Answers what the output of a file with this text has to know. `jsx_names` are options too.
 pub fn answer_one_file(
   text: &Vec<u8>,
   bound: BoundFile,
-  options: CompilerOptions
+  options: CompilerOptions,
+  jsx_names: &JsxNames
 ) -> (BoundFile, Answers) {
   let count = bound.file.tree.len();
   let nodes = bound.file.tree.nodes_in(bound.file.root);
@@ -369,14 +381,33 @@ pub fn answer_one_file(
       _ => {},
     }
   }
-  let mut answers = Answers::new(count);
-  note_unused(&mut one, &mut answers, &nodes, text);
+  let jsx = JsxSettings::of(text, &one.bound.file.comments, options, jsx_names, &mut one.bound.file.names);
+  let mut answers = Answers::new(count, jsx);
+  note_unused(&mut one, &mut answers, &nodes);
   let mut found = Vec<Symbol>::new();
   let mut places = Vec<ExportPlace>::new();
   if needs_names {
     for i in 0..names.len() {
       found.push(one.value_of_name(names[i], starts[i]));
       places.push(one.export_place(names[i], starts[i]));
+    }
+  }
+  if needs_names && options.replaces_jsx() && answers.jsx.import_source.is_empty() {
+    for i in 0..nodes.len() {
+      let node = nodes[i];
+      let kind = one.bound.file.tree.kind(node);
+      let is_fragment = kind == SyntaxKind::JsxFragment;
+      let is_opening = kind == SyntaxKind::JsxOpeningElement || kind == SyntaxKind::JsxSelfClosingElement || kind == SyntaxKind::JsxOpeningFragment;
+      if is_fragment || is_opening {
+        let text = if is_fragment {
+          answers.jsx.fragment_factory[0]
+        } else {
+          answers.jsx.factory[0]
+        };
+        names.push(node);
+        found.push(one.value_at(text, node));
+        places.push(one.export_place_at(text, node, node));
+      }
     }
   }
   let mut sources = HashMap<i32, i32>::new();
@@ -413,12 +444,7 @@ pub fn answer_one_file(
 }
 
 /// Finds the imports and exports that the output does not need.
-fn note_unused(
-  one: &mut OneFile,
-  answers: &mut Answers,
-  nodes: &Vec<Node>,
-  text: &Vec<u8>
-) -> void {
+fn note_unused(one: &mut OneFile, answers: &mut Answers, nodes: &Vec<Node>) -> void {
   let mut aliases = Vec<Node>::new();
   for i in 0..nodes.len() {
     let node = nodes[i];
@@ -430,9 +456,8 @@ fn note_unused(
   if aliases.is_empty() || one.options.verbatim_module_syntax {
     return;
   }
-  let jsx = JsxSettings::of(text, &one.bound.file.comments, one.options, &mut one.bound.file.names);
   for i in 0..nodes.len() {
-    note_used_aliases(one, nodes[i], &jsx);
+    note_used_aliases(one, nodes[i], &answers.jsx);
   }
   let is_module = one.is_module(one.bound.file.root);
   for i in 0..aliases.len() {
