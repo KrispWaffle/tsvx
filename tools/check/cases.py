@@ -101,6 +101,10 @@ def execute(tsc, base, args, limit):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def clean(text):
+    return re.sub(r'/dev/shm/c\w{8}\b', '/TMP', text)
+
+
 def part_of(index, spec, every=1):
     i, n = map(int, spec.split('/'))
     return [c for k, c in enumerate(index[::every]) if k % n == i - 1]
@@ -134,9 +138,9 @@ def main():
             return c[0], 'timeout'
         if r['code'] not in (0, 1, 2, 3, 4, 5, 6) or (r['code'] == 2 and w['code'] != 2):
             return c[0], 'crash'
-        if (r['code'], r['text']) != (w['code'], w['text']):
+        if r['code'] != w['code'] or clean(r['text']) != clean(w['text']):
             return c[0], 'messages'
-        if r['files'] != w['files']:
+        if {k: clean(v) for k, v in r['files'].items()} != {k: clean(v) for k, v in w['files'].items()}:
             return c[0], 'output'
         return c[0], 'same'
 

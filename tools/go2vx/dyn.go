@@ -414,21 +414,22 @@ func (t *Tr) writeReflect(add func(name, params, ret, body string)) {
 				break
 			}
 			off := int64(0)
-			k := 0
+			offsets := map[string]int64{}
+			for _, f := range t.structs[name].fields {
+				s, a := t.sizeOf(f.typ)
+				off = (off + a - 1) / a * a
+				offsets[f.name] = off
+				off += s
+			}
 			for i := range u.NumFields() {
 				f := u.Field(i)
-				if f.Name() == "_" {
+				if !f.Exported() && !f.Embedded() {
 					continue
 				}
-				ft := t.structs[name].fields[k].typ
-				k++
-				s, a := t.sizeOf(ft)
-				off = (off + a - 1) / a * a
-				if (f.Exported() || f.Embedded()) && t.idOf(ft) != 0 {
-					fmt.Fprintf(&fields, "    %di64 => { return (%s, %s, %di64, %di64, %t); },\n", int64(id)*1000+n, strLit(f.Name()), strLit(u.Tag(i)), off, t.idOf(ft), f.Embedded())
+				if id2 := t.idOf(t.subst(f.Type(), nil)); id2 != 0 {
+					fmt.Fprintf(&fields, "    %di64 => { return (%s, %s, %di64, %di64, %t); },\n", int64(id)*1000+n, strLit(f.Name()), strLit(u.Tag(i)), offsets[ident(f.Name())], id2, f.Embedded())
 					n++
 				}
-				off += s
 			}
 		}
 		ptr := t.idOf(types.NewPointer(ji.typ))

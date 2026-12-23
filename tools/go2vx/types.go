@@ -527,13 +527,17 @@ func (t *Tr) structOf(ty types.Type, st *types.Struct) string {
 	t.structs[si.name] = si
 	t.structKeys.set(ty, si)
 	t.structOrder = append(t.structOrder, si)
-	for i := range st.NumFields() {
-		f := st.Field(i)
-		if f.Name() == "_" {
-			continue
+	// An empty struct takes one byte in Vx and none in Go. At the end it leaves the offsets of the
+	// other fields alone, which the casts between a node and its header need.
+	for _, empty := range []bool{false, true} {
+		for i := range st.NumFields() {
+			f := st.Field(i)
+			ft := t.subst(f.Type(), nil)
+			if f.Name() == "_" || zeroSize(ft) != empty {
+				continue
+			}
+			si.fields = append(si.fields, fieldInfo{ident(f.Name()), ft, t.vt(ft)})
 		}
-		ft := t.subst(f.Type(), nil)
-		si.fields = append(si.fields, fieldInfo{ident(f.Name()), ft, t.vt(ft)})
 	}
 	return si.name
 }

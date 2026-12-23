@@ -52,14 +52,8 @@ func (t *Tr) write(out string) {
 			b.WriteString(docs[n.Origin().Obj()])
 		}
 		fmt.Fprintf(b, "pub struct %s {\n", si.name)
-		// An empty struct takes one byte in Vx and none in Go. At the end it leaves the offsets of
-		// the other fields alone, which the casts between a node and its header need.
-		for _, empty := range []bool{false, true} {
-			for _, f := range si.fields {
-				if zeroSize(f.typ) == empty {
-					fmt.Fprintf(b, "  pub %s : %s,\n", f.name, f.vt)
-				}
-			}
+		for _, f := range si.fields {
+			fmt.Fprintf(b, "  pub %s : %s,\n", f.name, f.vt)
 		}
 		if len(si.fields) == 0 {
 			b.WriteString("  pub empty_ : i8,\n")
@@ -136,6 +130,7 @@ extern impl MapKey for Iface {
 		return a.Offset < b.Offset
 	})
 	decl := map[string]string{}
+	bridges := map[string]*bridge{}
 	sizes := map[string]int{}
 	for _, in := range fns {
 		if in.text == "" {
@@ -172,7 +167,14 @@ extern impl MapKey for Iface {
 		if in.aux != "" {
 			m.text.WriteString(in.aux + "\n")
 		}
-		m.text.WriteString(in.text)
+		text := in.text
+		if t.extern {
+			if br := t.bridgeOf(in.declStr); br != nil {
+				bridges[in.name] = br
+				text = strings.Replace(text, "FN "+in.name+"(", "fn "+in.name+"(", 1) + br.export
+			}
+		}
+		m.text.WriteString(text)
 		def(in.name, m)
 		decl[in.name] = in.declStr
 	}
@@ -211,9 +213,18 @@ fn main(argc : i32, argv : *mut *mut i8) -> i32 { unsafe {
 		if len(ext) > 0 {
 			b.WriteString("extern \"C\" {\n")
 			for _, id := range sorted(ext) {
-				b.WriteString("  fn " + decl[id] + ";\n")
+				d := decl[id]
+				if br := bridges[id]; br != nil {
+					d = br.decl
+				}
+				b.WriteString("  fn " + d + ";\n")
 			}
 			b.WriteString("}\n")
+			for _, id := range sorted(ext) {
+				if br := bridges[id]; br != nil {
+					b.WriteString(br.local)
+				}
+			}
 		}
 		fn := "pub fn "
 		if t.extern {
@@ -363,4 +374,123 @@ func zeroSize(t types.Type) bool {
 		return u.Len() == 0 || zeroSize(u.Elem())
 	}
 	return false
+}
+
+// A bridge carries a call from one piece to a function in another when a struct in it is too big for
+// registers. vxc 0.0.7 marks such a struct as passed by value on the function but not on the call,
+// and LLVM's optimizer then takes the call for one that cannot happen. So these structs go by address.
+type bridge struct {
+	decl   string // what the calling piece declares
+	local  string // the function that the calling piece calls
+	export string // the function that the other piece gives it
+}
+
+func (t *Tr) bridgeOf(decl string) *bridge {
+	open := strings.IndexByte(decl, '(')
+	arrow := strings.LastIndex(decl, ") -> ")
+	name, ret := decl[:open], decl[arrow+5:]
+	needed := t.big(ret)
+	var types []string
+	var memory []bool
+	// Six registers hold numbers and addresses. A struct of two words that finds fewer than two free
+	// goes in memory as well.
+	free := 6
+	for _, p := range splitTop(decl[open+1 : arrow]) {
+		ty := p[strings.Index(p, " : ")+3:]
+		words := 1
+		if t.isStruct(ty) {
+			words = 2
+		}
+		big := t.big(ty) || words == 2 && free < 2
+		if big {
+			words = 1
+		}
+		free -= words
+		types = append(types, ty)
+		memory = append(memory, big)
+		needed = needed || big
+	}
+	if !needed {
+		return nil
+	}
+	var params, foreign, spill, there, here []string
+	for i, ty := range types {
+		p := fmt.Sprintf("p%d", i)
+		params = append(params, p+" : "+ty)
+		if memory[i] {
+			foreign = append(foreign, p+" : *mut "+ty)
+			spill = append(spill, fmt.Sprintf("  let mut a%d = p%d;\n", i, i))
+			there = append(there, fmt.Sprintf("(&mut a%d as *mut %s)", i, ty))
+			here = append(here, "*"+p)
+		} else {
+			foreign = append(foreign, p+" : "+ty)
+			there = append(there, p)
+			here = append(here, p)
+		}
+	}
+	call := func(name string, args []string) string { return name + "(" + strings.Join(args, ", ") + ")" }
+	br := &bridge{}
+	if t.big(ret) {
+		br.decl = call(name+"__x", append(foreign, "out : *mut "+ret)) + " -> void"
+		br.export = "extern fn " + br.decl + " { unsafe {\n  let r = " + call(name, here) + ";\n  *out = r;\n} }\n"
+		br.local = "fn " + call(name, params) + " -> " + ret + " { unsafe {\n" + strings.Join(spill, "") +
+			"  let mut r = zero<" + ret + ">();\n  " + call(name+"__x", append(there, "(&mut r as *mut "+ret+")")) + ";\n  return r;\n} }\n"
+		return br
+	}
+	back := "return "
+	if ret == "void" || ret == "!" {
+		back = ""
+	}
+	br.decl = call(name+"__x", foreign) + " -> " + ret
+	br.export = "extern fn " + br.decl + " { unsafe {\n  " + back + call(name, here) + ";\n} }\n"
+	br.local = "fn " + call(name, params) + " -> " + ret + " { unsafe {\n" + strings.Join(spill, "") + "  " + back + call(name+"__x", there) + ";\n} }\n"
+	return br
+}
+
+func (t *Tr) isStruct(ty string) bool {
+	return ty == "Str" || ty == "Iface" || strings.HasPrefix(ty, "Fn") || strings.HasPrefix(ty, "Do") || t.structs[ty] != nil || t.big(ty)
+}
+
+// big reports whether a Vx type is a struct that a C function takes in memory.
+func (t *Tr) big(ty string) bool {
+	switch {
+	case ty == "void", ty == "!", ty == "Str", ty == "Iface", ty == "Unit", strings.HasPrefix(ty, "*"):
+		return false
+	case strings.HasPrefix(ty, "Fn"), strings.HasPrefix(ty, "Do"):
+		return !(ty[2] >= '0' && ty[2] <= '9')
+	case ty[0] == '(', strings.ContainsRune(ty, '<'):
+		return true
+	}
+	if si := t.structs[ty]; si != nil {
+		size, _ := t.sizeOf(si.typ)
+		return size > 16
+	}
+	return false
+}
+
+// splitTop splits a list at the commas that are not inside brackets.
+func splitTop(s string) []string {
+	var r []string
+	depth, from := 0, 0
+	for i := range len(s) {
+		switch s[i] {
+		case '(', '<', '[':
+			depth++
+		case ')', ']':
+			depth--
+		case '>':
+			if i == 0 || s[i-1] != '-' {
+				depth--
+			}
+		case ',':
+			if depth == 0 {
+				r = append(r, strings.TrimSpace(s[from:i]))
+				from = i + 1
+			}
+		}
+	}
+	if last := strings.TrimSpace(s[from:]); last != "" {
+		r = append(r, last)
+	}
+	return r
 }

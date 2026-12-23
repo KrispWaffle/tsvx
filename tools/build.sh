@@ -11,6 +11,7 @@ if [ -z "$SKIPGEN" ]; then
   "$out/go2vx" -dir "$gomod" -entry "$pkg" -std github.com/microsoft/TypeScript/tsc/internal/vxstd -shards -o "$out/src" ${ESCAPES:+-escapes "$ESCAPES"} >"$out/translate.log" 2>&1
   tail -1 "$out/translate.log"
 fi
+OPT=${OPT--O2}
 types=$(cat $(find "$out/src" -name types.vx | sort) "$here"/runtime/*.vx | sha256sum | cut -c1-16)
 export here out types OPT ERRLINES STOP=$((SECONDS + ${LIMIT:-100000}))
 export START=$(date +%s)
