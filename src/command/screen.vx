@@ -11,6 +11,7 @@ import tsvx::diagnostics::diagnostic;
 import tsvx::diagnostics::messages;
 import tsvx::diagnostics::print;
 import tsvx::diagnostics::sources;
+import tsvx::diagnostics::words;
 import tsvx::options::option_table;
 import tsvx::options::settings;
 import tsvx::text::bytes;
@@ -34,13 +35,14 @@ fn width_of_terminal() -> i32 {
 }
 
 /// What long texts such as the help look like.
-pub fn look_of(env: &Environment) -> Look {
+fn look_of(env: &Environment) -> Look {
   let color_term = variable(env, "COLORTERM").unwrap_or(Vec<u8>::new());
   let term = variable(env, "TERM").unwrap_or(Vec<u8>::new());
   return Look {
     width: width_of_terminal(),
     has_colors: shows_colors(env),
-    has_many_colors: is_text(&color_term, "truecolor") || is_text(&term, "xterm-256color")
+    has_many_colors: is_text(&color_term, "truecolor") || is_text(&term, "xterm-256color"),
+    words: Words::english()
   };
 }
 
@@ -49,8 +51,8 @@ pub struct Screen {
   output: Stdout,
   // The folder from which the paths are seen.
   pub get folder: Vec<u8>,
-  // Whether there are colors unless an option says something else.
-  has_colors: bool,
+  // What long texts look like, and the language of all.
+  pub get look: Look,
   is_pretty: bool,
   is_quiet: bool,
   // Whether the messages of an earlier run stay in the terminal.
@@ -87,11 +89,12 @@ fn shows_colors(env: &Environment) -> bool {
 
 impl Screen {
   pub fn new(output: Stdout, env: &Environment, folder: Vec<u8>) -> Screen {
-    let has_colors = shows_colors(env);
+    let look = look_of(env);
+    let has_colors = look.has_colors;
     return Screen {
       output: output,
       folder: folder,
-      has_colors: has_colors,
+      look: look,
       is_pretty: has_colors,
       is_quiet: false,
       keeps_output: false
@@ -103,11 +106,16 @@ impl Screen {
     self.is_pretty = if settings.has(OPTION_PRETTY) {
       settings.is_on(OPTION_PRETTY)
     } else {
-      self.has_colors
+      self.look.has_colors
     };
     self.is_quiet = settings.is_on(OPTION_QUIET);
     let shows_numbers = settings.is_on(OPTION_DIAGNOSTICS) || settings.is_on(OPTION_EXTENDED_DIAGNOSTICS);
     self.keeps_output = shows_numbers || settings.is_on(OPTION_PRESERVE_WATCH_OUTPUT);
+  }
+
+  /// Shows the texts in the language of these words from now on.
+  pub fn speak(self: &mut Screen, words: Words) -> void {
+    self.look.words = words;
   }
 
   /// Writes text as it is.
@@ -127,9 +135,9 @@ impl Screen {
     let mut out = Vec<u8>::new();
     for i in 0..errors.len() {
       if self.is_pretty {
-        push_pretty(&mut out, errors.get_ref(i), sources, &self.folder);
+        push_pretty(&mut out, &self.look.words, errors.get_ref(i), sources, &self.folder);
       } else {
-        push_plain(&mut out, errors.get_ref(i), sources, &self.folder);
+        push_plain(&mut out, &self.look.words, errors.get_ref(i), sources, &self.folder);
       }
     }
     self.write(&out);
@@ -148,7 +156,7 @@ impl Screen {
       return;
     }
     let mut out = Vec<u8>::new();
-    push_status(&mut out, &clock_text(files), message, self.is_pretty);
+    push_status(&mut out, &self.look.words, &clock_text(files), message, self.is_pretty);
     self.write(&out);
   }
 
@@ -160,7 +168,7 @@ impl Screen {
     if is_start && !self.keeps_output {
       push_clear(&mut out);
     }
-    push_status(&mut out, &clock_text(files), message, self.is_pretty);
+    push_status(&mut out, &self.look.words, &clock_text(files), message, self.is_pretty);
     self.write(&out);
   }
 
@@ -170,14 +178,14 @@ impl Screen {
       return;
     }
     let mut out = Vec<u8>::new();
-    push_summary(&mut out, errors, sources, &self.folder);
+    push_summary(&mut out, &self.look.words, errors, sources, &self.folder);
     self.write(&out);
   }
 
   /// Shows a message as a line of its own, without its kind and number.
   pub fn show_line(self: &mut Screen, indent: *const i8, message: &Diagnostic) -> void {
     let mut out = bytes_of(indent);
-    push_words(&mut out, message);
+    push_words(&mut out, &self.look.words, message);
     out.push(LINE_FEED as u8);
     self.write(&out);
   }
