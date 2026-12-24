@@ -1,0 +1,252 @@
+// Which checker looks at which file, when several of them work at the same time.
+//
+// Files that import each other should have the same checker, because it finds out about their types only once.
+// But each checker should have about as much to do as the others. This is the method of TypeScript, with the same
+// numbers: FENNEL, by Tsourakakis and others (WSDM 2014, https://doi.org/10.1145/2556195.2556213).
+import core::convert;
+import core::num;
+import std::vec;
+import tsvx::options::option_table;
+import tsvx::program::program;
+
+/// How many checkers there are when the user does not say it.
+const USUAL_CHECKERS : i32 = 4;
+const MOST_CHECKERS : i32 = 256;
+
+/// As many bytes of text are as much work as one node of the syntax tree.
+const BYTES_PER_NODE : i32 = 100;
+
+/// With so many checkers, a program with many declaration files needs more care to share the work.
+const MANY_CHECKERS : i32 = 4;
+
+/// How much more work a source file is than a declaration file of the same size.
+const WEIGHT_OF_SOURCE : i32 = 4;
+
+/// How much it costs to give more to a checker that has much already.
+const COST_WITH_DECLARATIONS : i32 = 16;
+const COST_WITH_FEW_DECLARATIONS : i32 = 12;
+
+/// How many checkers the program gets.
+pub fn count_checkers(program: &Program) -> i32 {
+  let settings = &program.settings;
+  let wanted = if settings.is_on(OPTION_SINGLE_THREADED) {
+    1
+  } else if settings.has(OPTION_CHECKERS) {
+    settings.number(OPTION_CHECKERS)
+  } else {
+    USUAL_CHECKERS
+  };
+  let most = if program.files.len() < MOST_CHECKERS { program.files.len() } else { MOST_CHECKERS };
+  let count = if wanted < most { wanted } else { most };
+  return if count > 1 { count } else { 1 };
+}
+
+/// The number of the checker for each file of the program.
+pub fn share_files(program: &Program, count: i32) -> Vec<i32> {
+  let size = program.files.len();
+  if count == 1 {
+    return same_numbers(size, 0);
+  }
+  let mut weights = Vec<i64>::with_capacity(size);
+  let mut all : i64 = 0;
+  let mut declared : i64 = 0;
+  for i in 0..size {
+    let file = program.files.get_ref(i);
+    let weight = i64::from(file.bound.file.tree.len() + file.text.len() / BYTES_PER_NODE);
+    all += weight;
+    if file.bound.file.options.is_declaration {
+      declared += weight;
+    }
+    weights.push(weight);
+  }
+  let has_few_declarations = declared * i64::from(count) * 2 <= all;
+  let has_many = !has_few_declarations && count >= MANY_CHECKERS;
+  if has_many {
+    for i in 0..size {
+      if !program.files.get_ref(i).bound.file.options.is_declaration {
+        weights[i] = weights[i] * i64::from(WEIGHT_OF_SOURCE);
+      }
+    }
+  }
+  add_weight_of_imports(program, &mut weights);
+  let order = if has_few_declarations {
+    heaviest_first(program, &weights)
+  } else {
+    numbers_to(size)
+  };
+  let cost = if has_few_declarations {
+    COST_WITH_FEW_DECLARATIONS
+  } else if has_many {
+    COST_WITH_DECLARATIONS
+  } else {
+    1
+  };
+  return share_in_order(&weights, &neighbors(program), &order, count, cost);
+}
+
+fn same_numbers(count: i32, number: i32) -> Vec<i32> {
+  let mut list = Vec<i32>::with_capacity(count);
+  for _i in 0..count {
+    list.push(number);
+  }
+  return list;
+}
+
+fn numbers_to(end: i32) -> Vec<i32> {
+  let mut list = Vec<i32>::with_capacity(end);
+  for i in 0..end {
+    list.push(i);
+  }
+  return list;
+}
+
+// All imports together are as much work as all nodes and texts.
+fn add_weight_of_imports(program: &Program, weights: &mut Vec<i64>) -> void {
+  let mut all : i64 = 0;
+  let mut imports : i64 = 0;
+  for i in 0..weights.len() {
+    all += weights[i];
+    imports += i64::from(program.files.get_ref(i).uses.imports.len());
+  }
+  if imports == 0 {
+    return;
+  }
+  let each = if all / imports > 1 { all / imports } else { 1 };
+  for i in 0..weights.len() {
+    weights[i] = weights[i] + each * i64::from(program.files.get_ref(i).uses.imports.len());
+  }
+}
+
+/// For each file, the files that it imports and those that import it.
+fn neighbors(program: &Program) -> Vec<Vec<i32>> {
+  let mut near = Vec<Vec<i32>>::with_capacity(program.files.len());
+  for _i in 0..program.files.len() {
+    near.push(Vec<i32>::new());
+  }
+  for i in 0..program.files.len() {
+    let modules = &program.files.get_ref(i).modules;
+    for j in 0..modules.len() {
+      let other = program.number_of(&modules.get_ref(j).answer.found.path);
+      if other >= 0 && other != i {
+        near[i].push(other);
+        near[other].push(i);
+      }
+    }
+  }
+  return near;
+}
+
+/// The source files before the declaration files, and in both the ones with the most work first.
+fn heaviest_first(program: &Program, weights: &Vec<i64>) -> Vec<i32> {
+  let mut order = numbers_to(weights.len());
+  let mut size = 1;
+  while size < order.len() {
+    let mut next = Vec<i32>::with_capacity(order.len());
+    let mut start = 0;
+    while start < order.len() {
+      join_parts(program, weights, &order, start, size, &mut next);
+      start += 2 * size;
+    }
+    order = next;
+    size *= 2;
+  }
+  return order;
+}
+
+/// Adds two sorted parts of `order` to `joined`: the one of this size from `start` on, and the one after it.
+fn join_parts(
+  program: &Program,
+  weights: &Vec<i64>,
+  order: &Vec<i32>,
+  start: i32,
+  size: i32,
+  joined: &mut Vec<i32>
+) -> void {
+  let middle = if start + size < order.len() { start + size } else { order.len() };
+  let end = if middle + size < order.len() { middle + size } else { order.len() };
+  let mut first = start;
+  let mut second = middle;
+  while first < middle || second < end {
+    let takes_second = first == middle || second < end && comes_before(program, weights, order[second], order[first]);
+    if takes_second {
+      joined.push(order[second]);
+      second += 1;
+    } else {
+      joined.push(order[first]);
+      first += 1;
+    }
+  }
+}
+
+fn comes_before(program: &Program, weights: &Vec<i64>, a: i32, b: i32) -> bool {
+  let is_declaration = program.files.get_ref(a).bound.file.options.is_declaration;
+  if is_declaration != program.files.get_ref(b).bound.file.options.is_declaration {
+    return !is_declaration;
+  }
+  return weights[a] > weights[b];
+}
+
+/// Gives each file to the checker that has the most of its neighbors, but not to one that has much to do already.
+fn share_in_order(
+  weights: &Vec<i64>,
+  near: &Vec<Vec<i32>>,
+  order: &Vec<i32>,
+  count: i32,
+  cost: i32
+) -> Vec<i32> {
+  let mut all : i64 = 0;
+  let mut heaviest : i64 = 0;
+  let mut edges = 0;
+  for i in 0..weights.len() {
+    all += weights[i];
+    heaviest = if weights[i] > heaviest { weights[i] } else { heaviest };
+    edges += near.get_ref(i).len();
+  }
+  let average = (all + i64::from(count) - 1) / i64::from(count);
+  let limit = if heaviest > average + average / 100 { heaviest } else { average + average / 100 };
+  let factor = f64::from(cost) * f64::from(edges / 2) * f64::from(count).sqrt() / power(all);
+  let mut shares = same_numbers(weights.len(), -1);
+  let mut loads = Vec<i64>::with_capacity(count);
+  for _i in 0..count {
+    loads.push(0);
+  }
+  for file in order.iter() {
+    let mut friends = same_numbers(count, 0);
+    for other in near.get_ref(*file).iter() {
+      if shares[*other] >= 0 {
+        friends[shares[*other]] = friends[shares[*other]] + 1;
+      }
+    }
+    let best = best_checker(&loads, &friends, weights[*file], limit, factor);
+    shares[*file] = best;
+    loads[best] = loads[best] + weights[*file];
+  }
+  return shares;
+}
+
+/// `friends` says how many neighbors of the file each checker has.
+fn best_checker(loads: &Vec<i64>, friends: &Vec<i32>, weight: i64, limit: i64, factor: f64) -> i32 {
+  let mut best = -1;
+  let mut best_score : f64 = 0.0;
+  let mut lightest = 0;
+  for i in 0..loads.len() {
+    if loads[i] < loads[lightest] {
+      lightest = i;
+    }
+    if loads[i] + weight > limit {
+      continue;
+    }
+    let score = f64::from(friends[i]) - factor * (power(loads[i] + weight) - power(loads[i]));
+    if best < 0 || score > best_score || score == best_score && loads[i] < loads[best] {
+      best = i;
+      best_score = score;
+    }
+  }
+  return if best < 0 { lightest } else { best };
+}
+
+/// The number to the power of 1.5.
+fn power(number: i64) -> f64 {
+  let value = number as f64;
+  return value * value.sqrt();
+}

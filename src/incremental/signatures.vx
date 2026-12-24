@@ -1,6 +1,7 @@
 // The signature of a file: what the files that depend on it can see of it. It is the hash of its declarations.
 import std::vec;
 import tsvx::checking::checker;
+import tsvx::checking::team;
 import tsvx::declaring::file;
 import tsvx::diagnostics::diagnostic;
 import tsvx::diagnostics::message_keys;
@@ -42,13 +43,29 @@ impl MadeDeclarations {
 
   /// Makes the declarations of a file, unless they are there.
   pub fn make(self: &mut MadeDeclarations, c: &mut Checker, file: i32) -> void {
-    if self.is_made[file] {
-      return;
+    if !self.is_made[file] {
+      self.list.set(file, declare_file_in(c, file, &self.sources));
+      self.is_made[file] = true;
     }
-    let path = declaration_path(&c.program.settings, &c.program.files.get_ref(file).path, &self.sources);
-    let options = declaration_options_of(&c.program.settings);
-    self.list.set(file, declare_file(c, file, &path, &self.sources, options));
-    self.is_made[file] = true;
+  }
+
+  /// Makes the declarations of all these files that are not there.
+  pub fn make_all(self: &mut MadeDeclarations, team: &mut Team, files: &Vec<i32>) -> void {
+    let mut missing = Vec<i32>::with_capacity(files.len());
+    for file in files.iter() {
+      if !self.is_made[*file] {
+        missing.push(*file);
+      }
+    }
+    let sources = &self.sources;
+    let mut made: Vec<DeclarationText> = team.for_files(&missing, |c: &mut Checker, file: i32| -> DeclarationText {
+      return declare_file_in(c, file, sources);
+    });
+    while !missing.is_empty() {
+      let file = missing.pop().expect("there is another file");
+      self.list.set(file, made.pop().expect("each file has its declarations"));
+      self.is_made[file] = true;
+    }
   }
 
   pub fn get(self: &MadeDeclarations, file: i32) -> &DeclarationText {
@@ -59,6 +76,13 @@ impl MadeDeclarations {
   pub fn all(self: MadeDeclarations) -> Vec<DeclarationText> {
     return self.list;
   }
+}
+
+/// The declarations of a file. `sources` is the common folder of the source files.
+fn declare_file_in(c: &mut Checker, file: i32, sources: &Vec<u8>) -> DeclarationText {
+  let path = declaration_path(&c.program.get().settings, &c.program.get().files.get_ref(file).path, sources);
+  let options = declaration_options_of(&c.program.get().settings);
+  return declare_file(c, file, &path, sources, options);
 }
 
 /// The hash by which other files see a change in this one: of its declarations, and of what they cannot say.

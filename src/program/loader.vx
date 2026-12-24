@@ -7,7 +7,9 @@ import core::option;
 import core::result;
 import std::fs;
 import std::hash_map;
+import std::hash_set;
 import std::string;
+import std::sync::jobs;
 import std::vec;
 import tsvx::diagnostics::diagnostic;
 import tsvx::diagnostics::messages;
@@ -69,6 +71,18 @@ pkg struct FilePlace {
   pkg links: Vec<Link>,
   pkg problems: Vec<FileProblem>,
   pkg traces: Vec<Diagnostic>,
+  // The file, when it was read before its turn.
+  ready: Option<ProgramFile>,
+}
+
+/// A file to read before its turn, with what that takes.
+struct ReadJob {
+  place: i32,
+  path: Vec<u8>,
+  package: PackageAround,
+  options: CompilerOptions,
+  // The number of the context.
+  context: i32,
 }
 
 /// A link that is not followed yet. `from` is the place with it.
@@ -93,7 +107,6 @@ pkg struct Library {
 pkg struct FileContext {
   settings: Settings,
   pkg options: CompilerOptions,
-  pkg jsx_names: JsxNames,
   pkg resolver: Resolver,
 }
 
@@ -137,9 +150,27 @@ impl FilePlace {
       file: NO_FILE,
       links: Vec<Link>::new(),
       problems: Vec<FileProblem>::new(),
-      traces: Vec<Diagnostic>::new()
+      traces: Vec<Diagnostic>::new(),
+      ready: Option<ProgramFile>::None
     };
   }
+}
+
+/// Reads and parses a file, if it is there.
+fn read_job(files: &Files, names: &Vec<JsxNames>, job: &ReadJob) -> Option<ProgramFile> {
+  return match read_source(files, &job.path) {
+    Result::Ok(text) => {
+      let package = PackageAround {
+        folder: copy_bytes(&job.package.folder),
+        format: copy_bytes(&job.package.format)
+      };
+      let file = read_program_file(copy_bytes(&job.path), text, package, job.options, names.get_ref(job.context));
+      Option<ProgramFile>::Some(file)
+    },
+    Result::Err(_) => {
+      Option<ProgramFile>::None
+    }
+  };
 }
 
 fn reason(kind: ReasonKind, file: i32, index: i32) -> Reason {
@@ -363,7 +394,6 @@ impl Loader {
       self.contexts.push(FileContext {
         settings: settings.copy(),
         options: CompilerOptions::of(settings),
-        jsx_names: JsxNames::of(settings),
         resolver: resolver
       });
     }
@@ -571,7 +601,30 @@ impl Loader {
         Option::None => {}
       }
     }
-    let package = if is_library {
+    let ready = self.places[number].ready.take();
+    let read = if ready.is_some() {
+      ready
+    } else {
+      let job = self.job_for(files, number);
+      read_job(files, &self.jsx_names(), &job)
+    };
+    let mut file = match read {
+      Option::Some(file) => {
+        file
+      },
+      Option::None => {
+        return;
+      }
+    };
+    file.is_library = is_library;
+    self.places[number].file = self.files.len();
+    self.files.push(file);
+  }
+
+  /// What it takes to read the file of a place.
+  fn job_for(self: &mut Loader, files: &Files, number: i32) -> ReadJob {
+    let path = copy_bytes(&self.places.get_ref(number).path);
+    let package = if self.places.get_ref(number).is_library {
       PackageAround {
         folder: Vec<u8>::new(),
         format: Vec<u8>::new()
@@ -579,20 +632,63 @@ impl Loader {
     } else {
       self.package_of_file(files, &path)
     };
-    let text = match read_source(files, &path) {
-      Result::Ok(text) => {
-        text
-      },
-      Result::Err(_) => {
-        return;
-      }
-    };
     let context = self.context_of(&path);
-    let options = self.contexts.get_ref(context).options;
-    let mut file = read_program_file(path, text, package, options, &self.contexts.get_ref(context).jsx_names);
-    file.is_library = is_library;
-    self.places[number].file = self.files.len();
-    self.files.push(file);
+    return ReadJob {
+      place: number,
+      path: path,
+      package: package,
+      options: self.contexts.get_ref(context).options,
+      context: context
+    };
+  }
+
+  /// Reads the new files of a wave at the same time. Nothing else happens before their turn, so the result is
+  /// the same as without this.
+  fn read_ahead(self: &mut Loader, files: &Files, wave: &Vec<Step>) -> void {
+    // A trace says in which order the compiler looked at the packages.
+    if self.settings.is_on(OPTION_SINGLE_THREADED) || self.settings.is_on(OPTION_TRACE_RESOLUTION) {
+      return;
+    }
+    let mut known = HashSet<i32>::new();
+    let mut jobs = Vec<ReadJob>::new();
+    for step in wave.iter() {
+      let link = self.places.get_ref(step.from).links.get_ref(step.link);
+      let target = link.target;
+      let place = self.places.get_ref(target);
+      if link.is_optional || place.is_loaded || place.is_missing || !known.insert(target) {
+        continue;
+      }
+      if self.wrong_extension(&place.path, &place.path).is_none() {
+        jobs.push(self.job_for(files, target));
+      }
+    }
+    if jobs.len() < 2 {
+      return;
+    }
+    let names = self.jsx_names();
+    let read: Result<Vec<Option<ProgramFile>>, RunJobsError> = run_jobs(&jobs, available_parallelism(), |job: &ReadJob| -> Option<ProgramFile> {
+      return read_job(files, &names, job);
+    });
+    match read {
+      Result::Ok(list) => {
+        let mut results = list;
+        while !jobs.is_empty() {
+          let job = jobs.pop().expect("there is another job");
+          self.places[job.place].ready = results.pop().expect("each job has a result");
+        }
+      },
+      // Then each file is read when it has its turn.
+      Result::Err(_) => {}
+    }
+  }
+
+  /// The names for JSX of all contexts.
+  fn jsx_names(self: &Loader) -> Vec<JsxNames> {
+    let mut names = Vec<JsxNames>::new();
+    for i in 0..self.contexts.len() {
+      names.push(JsxNames::of(&self.contexts.get_ref(i).settings));
+    }
+    return names;
   }
 
   /// The reason of the first link to a place.
@@ -793,6 +889,7 @@ impl Loader {
     self.add_steps(0, 0, &mut wave);
     while wave.len() > 0 {
       let mut next = Vec<Step>::new();
+      self.read_ahead(files, &wave);
       for i in 0..wave.len() {
         self.take_step(files, wave[i], &mut next);
       }
@@ -1018,7 +1115,6 @@ pub fn load_program(files: &Files, wish: Wish, library_folder: Vec<u8>) -> Progr
   contexts.push(FileContext {
     settings: settings.copy(),
     options: options,
-    jsx_names: JsxNames::of(&settings),
     resolver: Resolver::new(&settings, &wish.folder)
   });
   let mut contexts_of_projects = Vec<i32>::new();

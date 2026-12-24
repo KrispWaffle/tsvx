@@ -7,12 +7,13 @@ that depend on each other, and waits for changes. It is used like `tsc`.
 | Part | State |
 | --- | --- |
 | Scanner, parser and binder | Done, with the same tokens, trees, symbols and errors as TypeScript. In JavaScript files they also read the types in JSDoc comments |
-| Checker | Done, with the same errors and types as TypeScript in all but 9 of its 13,215 test cases. 40 more are about content mappers, which are not supported |
+| Checker | Done, with the same errors and types as TypeScript in all but 8 of its 13,215 test cases. 40 more are about content mappers, which are not supported |
 | JavaScript output | Done, with the same text and source maps as TypeScript: all module formats, newer syntax for older versions of JavaScript down to ES2015, both kinds of decorators, JSX and `const enum` |
 | Declaration files | Done, with the same text as TypeScript, also for the 50 packages from npm that were compared, such as zod, effect and viem |
 | Options | Done: the command line, `tsconfig.json`, `--init`, `--help` and `--showConfig` |
 | Finding modules | Done, with the same files and `--traceResolution` steps as TypeScript |
 | Incremental builds | Done: `.tsbuildinfo` files are the same as those of TypeScript, and `--build` builds projects in order |
+| Several cores | Done: files are read, parsed, checked and written at the same time |
 | Watching | Done for Linux: `--watch`, alone and with `--build` |
 | Messages in other languages | Done: `--locale` |
 
@@ -49,6 +50,20 @@ itself. TypeScript points to one that comes before it.
 File systems that do not tell `a.ts` and `A.ts` apart, and the content mappers of TypeScript 7, are not
 supported.
 
+## Several cores
+
+The work is split between Vx tasks:
+
+- Reading: `src/program/loader.vx` reads and parses the files that the last ones import, all at once
+- Checking: `src/checking/shares.vx` splits the files between four checkers, in the same way as
+  TypeScript, and `src/checking/team.vx` runs each checker in a task of its own. They share the program,
+  which does not change any more. Errors and declaration files come from them in the order of the files
+- Writing: `src/program/emit.vx` has a queue of files, and one task for each core takes from it
+
+`--checkers 8` changes the number of checkers. More of them are faster on large programs and need more
+memory. `--singleThreaded` does everything in one task. All of these gave the same output for the programs
+that were compared.
+
 ## Folders
 
 - `src/text/`: characters, names and numbers
@@ -80,6 +95,9 @@ Go source to Vx, and the runtime for it. This branch uses it only to compare res
 You need `vxc` from the Vx repository.
 
     vxc -O2 --action emit-exe --package tsvx=src -o tsvx src/main.vx
+
+This takes about 20 minutes and 3 GB of memory. The program needs the libraries of `vxc` where they were
+when it was built.
 
 The files with the types of the language (`lib.*.d.ts`) must be in the same folder as `tsvx`. They
 are in TypeScript's repository, in `tsc/internal/bundled/libs`. For messages in other languages, copy the

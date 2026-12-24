@@ -1,6 +1,8 @@
 // Chooses the output that has to be written, from what is still to do in the state of a program.
+import core::clone;
+import std::sync::arc;
 import std::vec;
-import tsvx::checking::checker;
+import tsvx::checking::team;
 import tsvx::diagnostics::diagnostic;
 import tsvx::incremental::affected_files;
 import tsvx::incremental::build_state;
@@ -24,24 +26,29 @@ pub struct OutputPlan {
 /// Makes the declarations of all files that need them only to find out what they cannot say. The state then has
 /// the errors.
 pub fn check_declarations(
-  c: &mut Checker,
+  team: &mut Team,
   state: &mut BuildState,
   known: MadeDeclarations
 ) -> MadeDeclarations {
-  let mut made = follow_changes(c, state, known);
+  let mut made = follow_changes(&mut team.first, state, known);
+  let mut files = Vec<i32>::new();
   for i in 0..state.files.len() {
     let work = state.files.get_ref(i).work;
     if work == WORK_NONE {
       continue;
     }
-    if !is_written_out(&c.program, i) {
+    if !is_written_out(team.first.program.get(), i) {
       drop_work(state, i);
     } else if (work & WORK_DECLARATION_ERRORS) != 0 {
-      made.make(c, i);
-      take_errors(&c.program, state, i, &made);
-      state.files[i].work = rest_of_work(work, WORK_DECLARATION_ERRORS);
-      state.needs_writing = true;
+      files.push(i);
     }
+  }
+  made.make_all(team, &files);
+  for file in files.iter() {
+    take_errors(team.first.program.get(), state, *file, &made);
+    let work = state.files.get_ref(*file).work;
+    state.files[*file].work = rest_of_work(work, WORK_DECLARATION_ERRORS);
+    state.needs_writing = true;
   }
   return made;
 }
@@ -63,15 +70,25 @@ fn drop_work(state: &mut BuildState, file: i32) -> void {
   state.needs_writing = true;
 }
 
+/// Whether the declaration file of a source file has to be written.
+fn needs_declarations(program: &Program, state: &BuildState, file: i32, sources: &Vec<u8>) -> bool {
+  let work = state.files.get_ref(file).work;
+  if (work & WORK_ALL_DECLARATION) == 0 || !is_written_out(program, file) {
+    return false;
+  }
+  return !output_paths(program, file, sources).declaration.is_empty();
+}
+
 /// Chooses the output, and says in the state that it is done. No path in `blocked` is written.
 pub fn plan_output(
-  c: &mut Checker,
+  team: &mut Team,
   state: &mut BuildState,
   known: MadeDeclarations,
   blocked: &Vec<Vec<u8>>
 ) -> OutputPlan {
-  let mut made = follow_changes(c, state, known);
-  let sources = source_folder(&c.program);
+  let mut made = follow_changes(&mut team.first, state, known);
+  let program = team.first.program.clone();
+  let sources = source_folder(program.get());
   let count = state.files.len();
   let mut errors = Vec<Diagnostic>::new();
   let mut parts = Vec<FileOutput>::with_capacity(count);
@@ -86,6 +103,14 @@ pub fn plan_output(
     }
   }
   // TypeScript writes the last file first. The order can change the names of types.
+  let mut files = Vec<i32>::new();
+  for i in 0..count {
+    let file = count - 1 - i;
+    if needs_declarations(program.get(), state, file, &sources) {
+      files.push(file);
+    }
+  }
+  made.make_all(team, &files);
   for i in 0..count {
     let file = count - 1 - i;
     let work = state.files.get_ref(file).work;
@@ -93,20 +118,19 @@ pub fn plan_output(
       continue;
     }
     drop_work(state, file);
-    if !is_written_out(&c.program, file) {
+    if !is_written_out(program.get(), file) {
       continue;
     }
     let mut part = FileOutput::none();
     part.has_script = (work & WORK_ALL_SCRIPT) != 0;
-    let paths = output_paths(&c.program, file, &sources);
+    let paths = output_paths(program.get(), file, &sources);
     if (work & WORK_ALL_DECLARATION) != 0 && !paths.declaration.is_empty() {
-      made.make(c, file);
-      take_errors(&c.program, state, file, &made);
+      take_errors(program.get(), state, file, &made);
       let is_wrong = !made.get(file).errors.is_empty() || has_text(blocked, &paths.declaration);
       let change = if is_wrong {
         DeclarationChange::Text
       } else {
-        note_declaration(c, state, file, &made, &paths.declaration)
+        note_declaration(program.get(), state, file, &made, &paths.declaration)
       };
       match change {
         DeclarationChange::Nothing => {
@@ -140,7 +164,7 @@ enum DeclarationChange {
 
 /// Notes the declarations that will be written to `path`, and says what is new about them.
 fn note_declaration(
-  c: &Checker,
+  program: &Program,
   state: &mut BuildState,
   file: i32,
   made: &MadeDeclarations,
@@ -149,7 +173,7 @@ fn note_declaration(
   if !follows_changes(&state.settings) {
     return DeclarationChange::Text;
   }
-  let hash = signature_of(&c.program, file, made.get(file));
+  let hash = signature_of(program, file, made.get(file));
   if hash != state.files.get_ref(file).signature {
     state.files[file].signature = copy_bytes(&hash);
   }
