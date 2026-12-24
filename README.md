@@ -7,9 +7,9 @@ that depend on each other, and waits for changes. It is used like `tsc`.
 | Part | State |
 | --- | --- |
 | Scanner, parser and binder | Done, with the same tokens, trees, symbols and errors as TypeScript. In JavaScript files they also read the types in JSDoc comments |
-| Checker | Done, with the same errors and types as TypeScript in all but a few of its test cases |
+| Checker | Done, with the same errors and types as TypeScript in all but 9 of its 13,215 test cases. 40 more are about content mappers, which are not supported |
 | JavaScript output | Done, with the same text and source maps as TypeScript: all module formats, newer syntax for older versions of JavaScript down to ES2015, both kinds of decorators, JSX and `const enum` |
-| Declaration files | Done, with the same text as TypeScript in all but a few of its test cases |
+| Declaration files | Done, with the same text as TypeScript, also for the 50 packages from npm that were compared, such as zod, effect and viem |
 | Options | Done: the command line, `tsconfig.json`, `--init`, `--help` and `--showConfig` |
 | Finding modules | Done, with the same files and `--traceResolution` steps as TypeScript |
 | Incremental builds | Done: `.tsbuildinfo` files are the same as those of TypeScript, and `--build` builds projects in order |
@@ -31,6 +31,8 @@ TypeScript 7.1.2 has a few bugs in its JavaScript output. For these the output h
   with decorators. TypeScript has one variable for all the classes that the method makes
 - With `experimentalDecorators`, a method with a computed name whose parameters have decorators, but not
   the method itself. TypeScript uses a variable that it does not declare
+- A static field with the same name as its class, as in `class A { static A = this }`, when the output needs
+  a variable for the class. TypeScript gives the field the name of the variable
 - `<a {...{}} />`, for targets before ES2018. TypeScript writes `Object.assign()`, which throws an error
 - `E.A` where `E` is a variable or parameter of the type `any`, in a file that also has a `const enum E`.
   TypeScript writes the value of the member of the enum
@@ -39,8 +41,7 @@ TypeScript 7.1.2 has a few bugs in its JavaScript output. For these the output h
   finishes
 
 Some of what TypeScript writes depends on which of its parallel checkers comes first, or on which errors it
-found before. A few errors are different in such programs. In declaration files, a comment such as
-`/*elided*/` or the number in a name such as `T_2` can be another one.
+found before. A few errors are different in such programs.
 
 In `tsconfig.json`, an error about an element of a list that also has a `null` points to the element
 itself. TypeScript points to one that comes before it.

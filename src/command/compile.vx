@@ -1,12 +1,14 @@
 // Compiles a program: finds its files, shows what is wrong, and writes the output.
+import core::clone;
 import core::option;
 import core::result;
 import std::fs;
+import std::sync::arc;
 import std::vec;
 import tsvx::checking::check_element;
 import tsvx::checking::checker;
 import tsvx::checking::file_answers;
-import tsvx::checking::start_checker;
+import tsvx::checking::team;
 import tsvx::command::screen;
 import tsvx::declaring::file;
 import tsvx::diagnostics::diagnostic;
@@ -28,6 +30,7 @@ import tsvx::options::settings;
 import tsvx::output::answers;
 import tsvx::program::check_options;
 import tsvx::program::emit;
+import tsvx::program::error_sources;
 import tsvx::program::explain;
 import tsvx::program::file_errors;
 import tsvx::program::loader;
@@ -108,31 +111,31 @@ fn check_program(
       state: Option<BuildState>::None
     };
   }
-  let mut c = start_checker(program);
-  let mut state = start_state(&mut c, old);
-  let mut made = MadeDeclarations::new(&c.program);
-  let has_files = !c.program.files.is_empty();
+  let mut team = Team::new(program);
+  let mut state = start_state(&mut team.first, old);
+  let mut made = MadeDeclarations::new(team.first.program.get());
+  let has_files = !team.first.program.get().files.is_empty();
   if !has_syntax_errors && has_files {
-    push_general_errors(&mut list, &c.errors);
-    if list.is_empty() && !c.program.settings.is_on(OPTION_NO_CHECK) {
-      made = follow_changes(&mut c, &mut state, made);
-      check_files(&mut c, &mut state);
-      list = errors_of_files(&c.program, &state, option_errors);
+    push_general_errors(&mut list, &team.first.errors);
+    if list.is_empty() && !team.first.program.get().settings.is_on(OPTION_NO_CHECK) {
+      made = follow_changes(&mut team.first, &mut state, made);
+      check_files(&mut team, &mut state);
+      list = errors_of_files(team.first.program.get(), &state, option_errors);
     }
   }
-  let output = choose_output(&mut c, &mut state, made, list, &option_errors.blocked, has_config_errors);
+  let output = choose_output(&mut team, &mut state, made, list, &option_errors.blocked, has_config_errors);
   let mut kept = Option<BuildState>::None;
   if has_state {
     let mut has_others = has_config_errors || has_syntax_errors || has_general_error(&option_errors.list);
-    has_others = has_others || has_files && has_general_error(&c.errors);
-    for i in 0..c.program.files.len() {
-      has_others = has_others || !list_errors(&c.program, i, &option_errors.list).is_empty();
+    has_others = has_others || has_files && has_general_error(&team.first.errors);
+    for i in 0..team.first.program.get().files.len() {
+      has_others = has_others || !list_errors(team.first.program.get(), i, &option_errors.list).is_empty();
     }
     finish_errors(&mut state, has_others);
     kept = Option<BuildState>::Some(state);
   }
   return CheckedProgram {
-    program: c.program,
+    program: team.into_program(),
     output: output,
     state: kept
   };
@@ -154,28 +157,41 @@ fn has_general_error(errors: &Vec<Diagnostic>) -> bool {
 }
 
 /// Finds the errors in the names and types of the files for which they are not known.
-fn check_files(c: &mut Checker, state: &mut BuildState) -> void {
+fn check_files(team: &mut Team, state: &mut BuildState) -> void {
+  let mut files = Vec<i32>::new();
   for i in 0..state.files.len() {
-    if state.files.get_ref(i).is_checked {
-      continue;
+    if !state.files.get_ref(i).is_checked {
+      files.push(i);
     }
-    let mut errors = Vec<Diagnostic>::new();
-    if !never_checks(&c.program, i) {
-      let known = c.errors.len();
-      check_file(c, i);
-      // Errors in this file that only show in a later one do not count, as in TypeScript.
-      errors = checked_errors(&c.program, i, &errors_of_file(&c.errors, i));
-      for j in known..c.errors.len() {
-        if c.errors.get_ref(j).file < 0 {
-          errors.push(c.errors.get_ref(j).copy());
-        }
-      }
-    }
-    let sorted = sorted_messages(&errors, &Sources::new());
-    state.files[i].errors = sorted;
-    state.files[i].is_checked = true;
+  }
+  let mut errors: Vec<Vec<Diagnostic>> = team.for_files(&files, |c: &mut Checker, file: i32| -> Vec<Diagnostic> {
+    return errors_in_file(c, file);
+  });
+  while !files.is_empty() {
+    let file = files.pop().expect("there is another file");
+    state.files[file].errors = errors.pop().expect("each file has its errors");
+    state.files[file].is_checked = true;
     state.needs_writing = true;
   }
+}
+
+/// The errors in the names and types of a file, in their order.
+fn errors_in_file(c: &mut Checker, file: i32) -> Vec<Diagnostic> {
+  if never_checks(c.program.get(), file) {
+    return Vec<Diagnostic>::new();
+  }
+  let known = c.errors.len();
+  check_file(c, file);
+  // Errors in this file that only show in a later one do not count, as in TypeScript.
+  let mut errors = checked_errors(c.program.get(), file, &errors_of_file(&c.errors, file));
+  for i in known..c.errors.len() {
+    if c.errors.get_ref(i).file < 0 {
+      errors.push(c.errors.get_ref(i).copy());
+    }
+  }
+  let mut sources = Sources::new();
+  add_sources(&mut sources, c.program.get(), &errors);
+  return sorted_messages(&errors, &sources);
 }
 
 /// The errors in all files, as the user gets to see them.
@@ -194,7 +210,7 @@ fn errors_of_files(
 
 /// Chooses the output of a program that has these errors, and finds what it has to know.
 fn choose_output(
-  c: &mut Checker,
+  team: &mut Team,
   state: &mut BuildState,
   known: MadeDeclarations,
   errors: Vec<Diagnostic>,
@@ -203,12 +219,13 @@ fn choose_output(
 ) -> ChosenOutput {
   let mut made = known;
   let mut list = errors;
-  let settings = &c.program.settings;
+  let program = team.first.program.clone();
+  let settings = &program.get().settings;
   let is_never_written = settings.is_on(OPTION_NO_EMIT);
   // With these options, what the declarations cannot say is an error like all others.
   let is_checked = is_never_written || settings.is_on(OPTION_NO_EMIT_ON_ERROR);
   if is_checked && has_declarations(settings) && list.is_empty() {
-    made = check_declarations(c, state, made);
+    made = check_declarations(team, state, made);
     for i in 0..state.files.len() {
       push_errors(&mut list, &state.files.get_ref(i).declaration_errors);
     }
@@ -216,13 +233,23 @@ fn choose_output(
   if is_never_written || is_checked && (has_config_errors || !list.is_empty()) {
     return no_output(list);
   }
-  let plan = plan_output(c, state, made, blocked);
+  let plan = plan_output(team, state, made, blocked);
   let is_skipped = !plan.errors.is_empty();
   push_errors(&mut list, &plan.errors);
+  let mut scripts = Vec<i32>::new();
   let mut answers = Vec<Answers>::new();
-  for i in 0..c.program.files.len() {
-    let is_script = plan.parts[i].has_script && !c.program.files.get_ref(i).format.is_json;
-    answers.push(if is_script { answers_about(c, i) } else { Answers::new(0) });
+  for i in 0..program.get().files.len() {
+    if plan.parts[i].has_script && !program.get().files.get_ref(i).format.is_json {
+      scripts.push(i);
+    }
+    answers.push(Answers::new(0));
+  }
+  let mut found: Vec<Answers> = team.for_files(&scripts, |c: &mut Checker, file: i32| -> Answers {
+    return answers_about(c, file);
+  });
+  while !scripts.is_empty() {
+    let file = scripts.pop().expect("there is another file");
+    answers.set(file, found.pop().expect("each file has its answers"));
   }
   return ChosenOutput {
     errors: list,
@@ -490,23 +517,5 @@ fn push_reasons(
     push_all(out, &bytes_of("   "));
     push_words(out, words, reasons.get_ref(i));
     out.push(LINE_FEED as u8);
-  }
-}
-
-/// Adds the files with errors to the texts that the messages show parts of.
-fn add_sources(sources: &mut Sources, program: &Program, errors: &Vec<Diagnostic>) -> void {
-  for i in 0..errors.len() {
-    let error = errors.get_ref(i);
-    add_source(sources, program, error.file);
-    for j in 0..error.related.len() {
-      add_source(sources, program, error.related.get_ref(j).file);
-    }
-  }
-}
-
-fn add_source(sources: &mut Sources, program: &Program, number: i32) -> void {
-  if number >= 0 && !sources.has(number) {
-    let file = program.files.get_ref(number);
-    sources.add_as(number, copy_bytes(&file.path), copy_bytes(&file.text));
   }
 }

@@ -1,0 +1,165 @@
+// Several checkers for one program, which work at the same time.
+//
+// Each of them has tables of its own, so none has to wait for another one. They share only the program, which
+// does not change. A file always has the same checker, and each checker goes through its files in the same
+// order. So the result does not depend on which one is faster.
+import core::clone;
+import core::marker;
+import core::option;
+import core::result;
+import std::sync::arc;
+import std::sync::channel;
+import std::vec;
+import tsvx::checking::checker;
+import tsvx::checking::shares;
+import tsvx::checking::start_checker;
+import tsvx::program::program;
+
+/// A checker that works together with the first one.
+struct Helper {
+  number: i32,
+  checker: Checker,
+}
+
+pub struct Team {
+  // This one also answers all questions that are not about one file. Its number is 0.
+  pub first: Checker,
+  // Those that had something to do already.
+  helpers: Vec<Helper>,
+  // How many there can be, and the number of the checker for each file.
+  count: i32,
+  shares: Vec<i32>,
+}
+
+/// What a checker found, and the place of the file in the list.
+struct Finding<R> {
+  place: i32,
+  value: R,
+}
+
+impl Team {
+  pub fn new(program: Program) -> Team {
+    let count = count_checkers(&program);
+    let shares = share_files(&program, count);
+    return Team {
+      first: start_checker(Arc<Program>::new(program)),
+      helpers: Vec<Helper>::new(),
+      count: count,
+      shares: shares
+    };
+  }
+
+  /// The program, when the checkers are not needed any more.
+  pub fn into_program(self: Team) -> Program {
+    let program = self.first.program.clone();
+    drop(self.helpers);
+    drop(self.first);
+    return program.into_inner().expect("no checker is left that has the program");
+  }
+
+  fn has_work(self: &Team, files: &Vec<i32>, number: i32) -> bool {
+    for file in files.iter() {
+      if self.shares[*file] == number {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// Takes the helper with this number out of the team, if there is one.
+  fn take_helper(self: &mut Team, number: i32) -> Option<Helper> {
+    for i in 0..self.helpers.len() {
+      if self.helpers.get_ref(i).number == number {
+        let last = self.helpers.len() - 1;
+        self.helpers.swap(i, last);
+        return self.helpers.pop();
+      }
+    }
+    return Option<Helper>::None;
+  }
+
+  /// Calls `work` for each file with the checker for it, and gives the results in the order of the files.
+  pub fn for_files<R: Send + Owned, F: Sync>(self: &mut Team, files: &Vec<i32>, work: F) -> Vec<R> {
+    let mut slots = Vec<Option<R>>::with_capacity(files.len());
+    for _i in 0..files.len() {
+      slots.push(Option<R>::None);
+    }
+    let mut helpers = Vec<Option<Helper>>::new();
+    let mut numbers = Vec<i32>::new();
+    for number in 1..self.count {
+      if self.has_work(files, number) {
+        numbers.push(number);
+        helpers.push(self.take_helper(number));
+      }
+    }
+    // With room for all results, nobody waits until the first checker is done and takes them.
+    let (sender, results) = channel<Finding<R>>(i64::from(files.len() + 1));
+    let (way_back, returned) = channel<Helper>(i64::from(self.count));
+    let program = self.first.program.clone();
+    let shares = &self.shares;
+    tasks {
+      while !numbers.is_empty() {
+        let number = numbers.pop().expect("there is another number");
+        let known = helpers.pop().expect("each number has its place");
+        let own_sender = sender.clone();
+        let own_way_back = way_back.clone();
+        let own_program = program.clone();
+        spawn {
+          let mut helper = match known {
+            Option::Some(helper) => {
+              helper
+            },
+            Option::None => {
+              Helper {
+                number: number,
+                checker: start_checker(own_program)
+              }
+            }
+          };
+          for i in 0..files.len() {
+            if shares[files[i]] == number {
+              let value: R = work(&mut helper.checker, files[i]);
+              if own_sender.send(Finding<R> { place: i, value: value }).is_err() {
+                return;
+              }
+            }
+          }
+          let _sent = own_way_back.send(helper);
+        };
+      }
+      drop(sender);
+      drop(way_back);
+      for i in 0..files.len() {
+        if shares[files[i]] == 0 {
+          let value: R = work(&mut self.first, files[i]);
+          slots.set(i, Option<R>::Some(value));
+        }
+      }
+      loop {
+        match results.recv() {
+          Result::Ok(finding) => {
+            slots.set(finding.place, Option<R>::Some(finding.value));
+          },
+          Result::Err(_) => {
+            break;
+          }
+        }
+      }
+      loop {
+        match returned.recv() {
+          Result::Ok(helper) => {
+            self.helpers.push(helper);
+          },
+          Result::Err(_) => {
+            break;
+          }
+        }
+      }
+    };
+    let mut list = Vec<R>::with_capacity(slots.len());
+    for slot in slots.into_iter() {
+      list.push(slot.expect("each file has a checker"));
+    }
+    return list;
+  }
+}

@@ -12,6 +12,7 @@ import std::vec;
 import tsvx::checking::constants;
 import tsvx::syntax::jsx_settings;
 import tsvx::syntax::tree;
+import tsvx::text::names;
 
 /// Where the value of a name is when a module, namespace or enum exports it.
 pub struct ExportPlace {
@@ -79,6 +80,10 @@ pub struct Answers {
   type_values: HashMap<i32, TypeValue>,
   // The values of `const enum` members, by the number of the node that uses one.
   constants: HashMap<i32, ConstantValue>,
+  // The texts among these values. A value has the number of its text here, because the text can be from another
+  // file. `names` are the same texts in the names of the file, once the output is made.
+  texts: Vec<Vec<u8>>,
+  names: Vec<Name>,
 }
 
 impl Answers {
@@ -113,7 +118,9 @@ impl Answers {
       hidden_names: HashSet<i32>::new(),
       unused: HashSet<i32>::new(),
       type_values: HashMap<i32, TypeValue>::new(),
-      constants: HashMap<i32, ConstantValue>::new()
+      constants: HashMap<i32, ConstantValue>::new(),
+      texts: Vec<Vec<u8>>::new(),
+      names: Vec<Name>::new()
     };
   }
 
@@ -207,6 +214,32 @@ impl Answers {
     };
   }
 
+  /// A text as the value of a constant.
+  pub fn add_text(self: &mut Answers, text: Vec<u8>) -> ConstantValue {
+    self.texts.push(text);
+    return ConstantValue::Text(Name::at(self.texts.len() - 1));
+  }
+
+  /// Adds the texts to the names of the file. Only then the values of constants are known.
+  pub fn put_texts_in(self: &mut Answers, names: &mut Names) -> void {
+    self.names.clear();
+    for text in self.texts.iter() {
+      self.names.push(names.intern_all(text));
+    }
+  }
+
+  // The value with the name that its text has in the file.
+  fn own_value(self: &Answers, value: ConstantValue) -> ConstantValue {
+    return match value {
+      ConstantValue::Text(text) => {
+        ConstantValue::Text(self.names[text.index()])
+      },
+      _ => {
+        value
+      }
+    };
+  }
+
   pub fn set_constant(self: &mut Answers, access: Node, value: ConstantValue) -> void {
     self.constants.insert(access.index(), value);
   }
@@ -220,7 +253,7 @@ impl Answers {
   pub fn constant(self: &Answers, access: Node) -> ConstantValue {
     return match self.constants.get(&access.index()) {
       Option::Some(value) => {
-        *value
+        self.own_value(*value)
       },
       Option::None => {
         ConstantValue::Unknown
@@ -235,8 +268,10 @@ impl Answers {
   /// The value of a member of an enum of the source.
   pub fn enum_value(self: &Answers, member: Node) -> Constant {
     return match self.enum_values.get(&member.index()) {
-      Option::Some(value) => {
-        *value
+      Option::Some(known) => {
+        let mut constant = *known;
+        constant.value = self.own_value(constant.value);
+        constant
       },
       Option::None => {
         Constant::unknown()

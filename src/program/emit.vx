@@ -1,9 +1,13 @@
 // Writes the output files of a program.
+import core::clone;
 import core::convert;
 import core::marker;
 import core::option;
 import core::result;
 import std::fs;
+import std::sync::channel;
+import std::sync::jobs;
+import std::sync::work_queue;
 import std::vec;
 import tsvx::binding::bound_file;
 import tsvx::declaring::file;
@@ -73,6 +77,8 @@ struct Plan {
   // The folder of the program, and the common one of the sources.
   folder: Vec<u8>,
   sources: Vec<u8>,
+  // Where the output of each file goes.
+  paths: Vec<OutputPaths>,
 }
 
 fn print_options_of(settings: &Settings) -> PrintOptions {
@@ -115,6 +121,7 @@ fn print_script(
 ) -> Printer {
   let mut answers = first_answers;
   let mut bound = before;
+  answers.put_texts_in(&mut bound.file.names);
   let script = bound.file.options.script;
   let steps = Steps::of(plan.options, script.is_javascript(), script.is_javascript() || script.has_jsx());
   let jsx = JsxSettings::of(&text, &bound.file.comments, plan.options, &plan.jsx_names, &mut bound.file.names);
@@ -201,6 +208,19 @@ impl Emitted {
       errors: Vec<Diagnostic>::new(),
       is_skipped: false
     };
+  }
+
+  /// Adds what became of other files.
+  fn add(self: &mut Emitted, other: Emitted) -> void {
+    self.is_skipped = self.is_skipped || other.is_skipped;
+    let errors = other.errors;
+    for error in errors {
+      self.errors.push(error);
+    }
+    let written = other.written;
+    for path in written {
+      self.written.push(path);
+    }
   }
 
   /// Writes one file, or notes why that is not possible. `script` is the output that it belongs to.
@@ -319,6 +339,61 @@ fn byte_order_mark() -> Vec<u8> {
   return mark;
 }
 
+/// One file whose output has to be written.
+struct EmitJob {
+  place: i32,
+  file: ProgramFile,
+  answers: Answers,
+}
+
+/// What came of a job. `place` says which file it was about.
+struct EmitReport {
+  place: i32,
+  emitted: Emitted,
+}
+
+/// How many tasks write files at the same time.
+fn count_writers(settings: &Settings, jobs: i32) -> i32 {
+  let most = available_parallelism();
+  if settings.is_on(OPTION_SINGLE_THREADED) || jobs < 2 {
+    return 1;
+  }
+  return if i64::from(jobs) < most { jobs } else { most as i32 };
+}
+
+/// Writes the output of one file, except to the paths that are blocked.
+fn emit_file(
+  files: &Files,
+  plan: &Plan,
+  job: EmitJob,
+  made: &DeclarationText,
+  part: FileOutput,
+  blocked: &Vec<Vec<u8>>
+) -> Emitted {
+  let mut result = Emitted::nothing();
+  let place = plan.paths.get_ref(job.place);
+  let path = copy_bytes(&job.file.path);
+  if part.has_script && !place.script.is_empty() {
+    if has_text(blocked, &place.script) {
+      result.is_skipped = true;
+    } else {
+      result.write_script(files, plan, job.file, job.answers, place);
+    }
+  }
+  if !part.has_declaration || place.declaration.is_empty() {
+    return result;
+  }
+  for i in 0..made.errors.len() {
+    result.errors.push(made.errors.get_ref(i).copy());
+  }
+  if has_text(blocked, &place.declaration) || !made.errors.is_empty() {
+    result.is_skipped = true;
+  } else {
+    result.write_declarations(files, plan, &path, made, place, part);
+  }
+  return result;
+}
+
 /// Writes the output of a program, except to the paths that are blocked. The lists have one entry for each file.
 /// `parts` says what to write of it, and only for that the others have to be right.
 pub fn emit_program(
@@ -329,7 +404,6 @@ pub fn emit_program(
   parts: &Vec<FileOutput>,
   blocked: &Vec<Vec<u8>>
 ) -> Emitted {
-  let mut result = Emitted::nothing();
   let sources = source_folder(&program);
   let mut paths = Vec<OutputPaths>::new();
   for i in 0..program.files.len() {
@@ -345,40 +419,72 @@ pub fn emit_program(
     print: print_options_of(&program.settings),
     settings: program.settings,
     folder: program.folder,
-    sources: sources
+    sources: sources,
+    paths: paths
   };
-  // Files leave a list from its end on, so turn it around.
-  let mut waiting = Vec<ProgramFile>::new();
-  let mut waiting_answers = Vec<Answers>::new();
   let mut rest = program.files;
   let mut rest_of_answers = answers;
-  while !rest.is_empty() {
-    waiting.push(rest.pop().expect("the list is not empty"));
-    waiting_answers.push(rest_of_answers.pop().expect("each file has its answers"));
+  let count = rest.len();
+  let mut reports = Vec<Option<Emitted>>::with_capacity(count);
+  let mut jobs = Vec<EmitJob>::new();
+  for i in 0..count {
+    reports.push(Option<Emitted>::None);
+    let place = count - 1 - i;
+    let file = rest.pop().expect("the list is not empty");
+    let known = rest_of_answers.pop().expect("each file has its answers");
+    if parts[place].has_script || parts[place].has_declaration {
+      jobs.push(EmitJob { place: place, file: file, answers: known });
+    }
   }
-  for i in 0..paths.len() {
-    let file = waiting.pop().expect("each file has its paths");
-    let known = waiting_answers.pop().expect("each file has its answers");
-    let place = paths.get_ref(i);
-    let path = copy_bytes(&file.path);
-    if parts[i].has_script && !place.script.is_empty() {
-      if has_text(blocked, &place.script) {
-        result.is_skipped = true;
-      } else {
-        result.write_script(files, &plan, file, known, place);
+  let room = i64::from(jobs.len() + 1);
+  let writers = count_writers(&plan.settings, jobs.len());
+  let (queue, waiting) = work_queue<EmitJob>(room);
+  let (sender, results) = channel<EmitReport>(room);
+  tasks {
+    for _i in 0..writers {
+      let own_waiting = waiting.clone();
+      let own_sender = sender.clone();
+      spawn {
+        loop {
+          match own_waiting.recv() {
+            Result::Ok(job) => {
+              let place = job.place;
+              let emitted = emit_file(files, &plan, job, declarations.get_ref(place), parts[place], blocked);
+              if own_sender.send(EmitReport { place: place, emitted: emitted }).is_err() {
+                return;
+              }
+            },
+            Result::Err(_) => {
+              return;
+            }
+          }
+        }
+      };
+    }
+    drop(sender);
+    while !jobs.is_empty() {
+      // There is room for all of them.
+      let _sent = queue.send(jobs.pop().expect("there is another job"));
+    }
+    drop(queue);
+    loop {
+      match results.recv() {
+        Result::Ok(report) => {
+          reports.set(report.place, Option<Emitted>::Some(report.emitted));
+        },
+        Result::Err(_) => {
+          break;
+        }
       }
     }
-    if !parts[i].has_declaration || place.declaration.is_empty() {
-      continue;
-    }
-    let made = declarations.get_ref(i);
-    for j in 0..made.errors.len() {
-      result.errors.push(made.errors.get_ref(j).copy());
-    }
-    if has_text(blocked, &place.declaration) || !made.errors.is_empty() {
-      result.is_skipped = true;
-    } else {
-      result.write_declarations(files, &plan, &path, made, place, parts[i]);
+  };
+  let mut result = Emitted::nothing();
+  for report in reports.into_iter() {
+    match report {
+      Option::Some(emitted) => {
+        result.add(emitted);
+      },
+      Option::None => {}
     }
   }
   return result;
