@@ -1,0 +1,454 @@
+// What the files of a program are read with. It is known before the first file, and then it does not change. So
+// several tasks can read files at the same time.
+import core::option;
+import std::sync::arc;
+import std::vec;
+import tsvx::diagnostics::messages;
+import tsvx::files::disk;
+import tsvx::files::known_places;
+import tsvx::files::path;
+import tsvx::files::read;
+import tsvx::modules::found;
+import tsvx::modules::resolver;
+import tsvx::options::compiler_options;
+import tsvx::options::library_names;
+import tsvx::options::option_table;
+import tsvx::options::settings;
+import tsvx::program::known_files;
+import tsvx::program::prepared_library;
+import tsvx::program::program;
+import tsvx::program::read_program_file;
+import tsvx::program::referenced_projects;
+import tsvx::syntax::jsx_settings;
+import tsvx::text::bytes;
+import tsvx::text::characters;
+
+/// The options for some files of the program: its own, or those of a project that it needs.
+pkg struct FileContext {
+  settings: Settings,
+  pkg options: CompilerOptions,
+  jsx_names: JsxNames,
+  // The `tsconfig.json` of a referenced project, or empty.
+  project: Vec<u8>,
+}
+
+impl FileContext {
+  fn own_settings(self: &FileContext) -> &Settings {
+    return &self.settings;
+  }
+}
+
+pkg struct Guide {
+  // The first one is for the program, and the others are for the referenced projects in their order.
+  pkg contexts: Vec<FileContext>,
+  pkg referenced: ReferencedProjects,
+  // The folder of the program.
+  pkg folder: Vec<u8>,
+  pkg library_folder: Vec<u8>,
+  // The library in that folder as tables, when somebody has prepared it.
+  pkg library: Option<PreparedLibrary>,
+  pkg library_names: Vec<LibraryName>,
+  // The files of the project that were just seen in their folders.
+  pkg known: Arc<KnownPlaces>,
+  // The files that the last run has parsed, if they fit the options.
+  parsed: KnownFiles,
+}
+
+/// What `find_named_file` gives: a path, or what is wrong.
+pkg struct NamedFile {
+  pkg path: Vec<u8>,
+  pkg problem: Option<Message>,
+  pkg arguments: Vec<Vec<u8>>,
+}
+
+fn no_file(message: Message, arguments: Vec<Vec<u8>>) -> NamedFile {
+  return NamedFile {
+    path: Vec<u8>::new(),
+    problem: Option<Message>::Some(message),
+    arguments: arguments
+  };
+}
+
+pkg fn one_text(text: &Vec<u8>) -> Vec<Vec<u8>> {
+  let mut texts = Vec<Vec<u8>>::with_capacity(1);
+  texts.push(copy_bytes(text));
+  return texts;
+}
+
+fn is_javascript_path(path: &Vec<u8>) -> bool {
+  return ends_with_one(path, ".js .jsx .mjs .cjs");
+}
+
+impl Guide {
+  pkg fn new(
+    settings: &Settings,
+    folder: Vec<u8>,
+    library_folder: Vec<u8>,
+    library: Option<PreparedLibrary>,
+    referenced: ReferencedProjects,
+    known: KnownPlaces,
+    parsed: KnownFiles
+  ) -> Guide {
+    let mut contexts = Vec<FileContext>::with_capacity(referenced.projects.len() + 1);
+    contexts.push(FileContext {
+      settings: settings.copy(),
+      options: CompilerOptions::of(settings),
+      jsx_names: JsxNames::of(settings),
+      project: Vec<u8>::new()
+    });
+    for i in 0..referenced.projects.len() {
+      let project = referenced.projects.get_ref(i);
+      contexts.push(FileContext {
+        settings: project.settings.copy(),
+        options: CompilerOptions::of(&project.settings),
+        jsx_names: JsxNames::of(&project.settings),
+        project: copy_bytes(&project.settings.config_file)
+      });
+    }
+    let is_usable = referenced.projects.is_empty() && parsed.fits(settings);
+    return Guide {
+      contexts: contexts,
+      referenced: referenced,
+      folder: folder,
+      library_folder: library_folder,
+      library: library,
+      library_names: library_names(),
+      known: Arc<KnownPlaces>::new(known),
+      parsed: if is_usable { parsed } else { KnownFiles::none() }
+    };
+  }
+
+  /// The options of the program itself.
+  pkg fn settings(self: &Guide) -> &Settings {
+    return self.contexts.get_ref(0).own_settings();
+  }
+
+  pkg fn options(self: &Guide) -> CompilerOptions {
+    return self.contexts.get_ref(0).options;
+  }
+
+  /// The number of the context for the file at `path`.
+  pkg fn context_of(self: &Guide, path: &Vec<u8>) -> i32 {
+    return if self.referenced.projects.is_empty() {
+      0
+    } else {
+      self.referenced.project_of(path) + 1
+    };
+  }
+
+  /// The extensions of source files, with spaces between them.
+  fn extensions(self: &Guide) -> *const i8 {
+    return if self.options().allow_js {
+      ".ts .tsx .d.ts .js .jsx .cts .d.cts .cjs .mts .d.mts .mjs"
+    } else {
+      ".ts .tsx .d.ts .cts .d.cts .mts .d.mts"
+    };
+  }
+
+  /// The same as messages write them.
+  fn extensions_text(self: &Guide) -> Vec<u8> {
+    let list = split_at_code(&bytes_of(self.extensions()), SPACE);
+    let mut out = Vec<u8>::new();
+    for i in 0..list.len() {
+      push_all(&mut out, &if i > 0 {
+        bytes_of("', '")
+      } else {
+        bytes_of("'")
+      });
+      push_all(&mut out, list.get_ref(i));
+    }
+    push_all(&mut out, &bytes_of("'"));
+    return out;
+  }
+
+  pkg fn has_source_extension(self: &Guide, path: &Vec<u8>) -> bool {
+    return ends_with_one(path, self.extensions()) || self.options().resolve_json && ends_with_one(path, ".json");
+  }
+
+  /// What is wrong with a file that has another extension, if something is.
+  pkg fn wrong_extension(self: &Guide, path: &Vec<u8>, written: &Vec<u8>) -> Option<NamedFile> {
+    if self.has_source_extension(path) {
+      return Option<NamedFile>::None;
+    }
+    if is_javascript_path(path) {
+      return Option<NamedFile>::Some(no_file(Message::File_0_is_a_JavaScript_file_Did_you_mean_to_enable_the_allowJs_option, one_text(written)));
+    }
+    let mut arguments = one_text(written);
+    arguments.push(self.extensions_text());
+    return Option<NamedFile>::Some(no_file(Message::File_0_has_an_unsupported_extension_The_only_supported_extensions_are_1, arguments));
+  }
+
+  /// Finds the file at `path`, which the user or a source file writes as `text`. The extension can
+  /// be missing.
+  pkg fn find_named_file(self: &Guide, files: &Disk, path: &Vec<u8>, text: &Vec<u8>) -> NamedFile {
+    // Messages show the path with `/`, even when the user writes `\`.
+    let shown = joined(&Vec<u8>::new(), text);
+    let written = &shown;
+    if is_network_path(path) {
+      return no_file(Message::Network_path_0_is_not_supported, one_text(written));
+    }
+    if find_code(&base_name(path), 0, DOT) >= 0 {
+      match self.wrong_extension(path, written) {
+        Option::Some(problem) => {
+          return problem;
+        },
+        Option::None => {}
+      }
+      if !self.known.get().has_file(path) && !has_file(files, path) {
+        return no_file(Message::File_0_not_found, one_text(written));
+      }
+      return NamedFile {
+        path: copy_bytes(path),
+        problem: Option<Message>::None,
+        arguments: Vec<Vec<u8>>::new()
+      };
+    }
+    let endings = split_at_code(&if self.options().allow_js {
+      bytes_of(".ts .tsx .d.ts .js .jsx")
+    } else {
+      bytes_of(".ts .tsx .d.ts")
+    }, SPACE);
+    for i in 0..endings.len() {
+      let mut candidate = copy_bytes(path);
+      push_all(&mut candidate, endings.get_ref(i));
+      if has_file(files, &candidate) {
+        return NamedFile {
+          path: candidate,
+          problem: Option<Message>::None,
+          arguments: Vec<Vec<u8>>::new()
+        };
+      }
+    }
+    let mut arguments = one_text(written);
+    arguments.push(self.extensions_text());
+    return no_file(Message::Could_not_resolve_the_path_0_with_the_extensions_Colon_1, arguments);
+  }
+
+  /// The name of the file for a name in `lib`, or nothing.
+  pkg fn library_file(self: &Guide, name: &Vec<u8>) -> Vec<u8> {
+    let wanted = lower_case(name);
+    for i in 0..self.library_names.len() {
+      let library = self.library_names.get_ref(i);
+      if library.name == wanted || library.file == wanted {
+        return copy_bytes(&library.file);
+      }
+    }
+    return Vec<u8>::new();
+  }
+
+  /// Whether the program has to read JavaScript for this file. A referenced project has a declaration file
+  /// for its JavaScript.
+  pkg fn reads_javascript(self: &Guide, path: &Vec<u8>) -> bool {
+    return !ends_with_one(path, ".ts .tsx .mts .cts .json") && self.context_of(path) == 0;
+  }
+
+  /// Whether a file that an import leads to becomes a part of the program. The import is in a file with
+  /// the number `context` for its options.
+  pkg fn takes_import(self: &Guide, found: &Found, context: i32, is_declaration: bool) -> bool {
+    let settings = &self.contexts.get_ref(context).settings;
+    let options = self.contexts.get_ref(context).options;
+    let can_read = options.allow_js || !self.reads_javascript(&found.path);
+    return !settings.is_on(OPTION_NO_RESOLVE) && can_read && import_problem(settings, options, found, is_declaration).is_none();
+  }
+
+  /// The package around a file, with its format only where the format counts.
+  fn package_of_file(
+    self: &Guide,
+    files: &Disk,
+    resolvers: &mut Resolvers,
+    path: &Vec<u8>
+  ) -> PackageAround {
+    let mut package = resolvers.of(self, 0).package_of(files, &folder_of(path));
+    let kind = resolution_kind(self.settings(), self.options().module_kind());
+    let is_node = kind >= RESOLUTION_NODE16 && kind <= RESOLUTION_NODE_NEXT;
+    let has_own_format = ends_with_one(path, ".mts .cts .mjs .cjs");
+    if (!is_node || has_own_format) && !is_in_node_modules(path) {
+      package.format = Vec<u8>::new();
+    }
+    return package;
+  }
+
+  /// The file at `path` out of the prepared library, if it is there.
+  pkg fn prepared_file_at(self: &Guide, files: &Disk, path: &Vec<u8>) -> Option<ProgramFile> {
+    let library = match &self.library {
+      Option::Some(library) => {
+        library
+      },
+      Option::None => {
+        return Option<ProgramFile>::None;
+      }
+    };
+    let number = library.number_of(files, path);
+    if number < 0 {
+      return Option<ProgramFile>::None;
+    }
+    let options = self.contexts.get_ref(self.context_of(path)).options;
+    return Option<ProgramFile>::Some(prepared_program_file(library, number, copy_bytes(path), options));
+  }
+
+  /// Reads and parses the file at `path`, if it is there.
+  pkg fn read_file_at(
+    self: &Guide,
+    files: &Disk,
+    resolvers: &mut Resolvers,
+    path: &Vec<u8>,
+    is_library: bool
+  ) -> Option<ProgramFile> {
+    if is_library {
+      match self.prepared_file_at(files, path) {
+        Option::Some(file) => {
+          return Option<ProgramFile>::Some(file);
+        },
+        Option::None => {}
+      }
+    }
+    let package = if is_library {
+      PackageAround {
+        folder: Vec<u8>::new(),
+        format: Vec<u8>::new()
+      }
+    } else {
+      self.package_of_file(files, resolvers, path)
+    };
+    let text = match read_source(files, path) {
+      Result::Ok(text) => {
+        text
+      },
+      Result::Err(_) => {
+        return Option<ProgramFile>::None;
+      }
+    };
+    let mut file = match self.parsed.take(path, &text, &package) {
+      Option::Some(file) => {
+        file
+      },
+      Option::None => {
+        let context = self.contexts.get_ref(self.context_of(path));
+        read_program_file(copy_bytes(path), text, package, context.options, &context.jsx_names)
+      }
+    };
+    file.is_library = is_library;
+    return Option<ProgramFile>::Some(file);
+  }
+}
+
+/// The resolvers of one task. Each context has its own, and it is made when it is needed.
+pkg struct Resolvers {
+  // The place of the resolver of each context in the list, or -1.
+  places: Vec<i32>,
+  pkg list: Vec<Resolver>,
+  notes_packages: bool,
+}
+
+impl Resolvers {
+  pkg fn new(guide: &Guide) -> Resolvers {
+    let mut places = Vec<i32>::with_capacity(guide.contexts.len());
+    for _ in 0..guide.contexts.len() {
+      places.push(-1);
+    }
+    return Resolvers {
+      places: places,
+      list: Vec<Resolver>::new(),
+      notes_packages: false
+    };
+  }
+
+  /// Has all resolvers note which packages they use.
+  pkg fn note_packages(self: &mut Resolvers) -> void {
+    self.notes_packages = true;
+  }
+
+  /// The resolver of the context with this number.
+  pkg fn of(self: &mut Resolvers, guide: &Guide, context: i32) -> &mut Resolver
+  ensures !reaches(return, *guide) {
+    if self.places[context] < 0 {
+      let settings = &guide.contexts.get_ref(context).settings;
+      let project = &guide.contexts.get_ref(context).project;
+      let mut resolver = if context == 0 {
+        Resolver::new(settings, &guide.folder)
+      } else {
+        Resolver::new(settings, &folder_of(project))
+      };
+      if context != 0 {
+        resolver.name_project(project, guide.settings().is_on(OPTION_TRACE_RESOLUTION));
+      }
+      resolver.use_known_places(guide.known.clone());
+      if self.notes_packages {
+        resolver.note_packages();
+      }
+      self.places[context] = self.list.len();
+      self.list.push(resolver);
+    }
+    let place = self.places[context];
+    return &mut self.list[place];
+  }
+
+  /// Makes one resolver out of all, which knows the packages and the places that any of them knows. `packages` and
+  /// `places` are those that other tasks found.
+  pkg fn joined_with(
+    self: Resolvers,
+    guide: &Guide,
+    packages: Vec<PackageFile>,
+    places: &Vec<Vec<u8>>
+  ) -> Resolver {
+    let mut all = self;
+    // This makes the resolver of the program when nobody has used it yet.
+    let _own = all.of(guide, 0);
+    let own = all.places[0];
+    let mut rest = all.list;
+    let last = rest.len() - 1;
+    rest.swap(own, last);
+    let mut resolver = rest.pop().expect("a program has a resolver of its own");
+    for other in rest.into_iter() {
+      resolver.add_seen_places(other.seen_places());
+      resolver.add_packages(other.into_packages());
+    }
+    resolver.add_packages(packages);
+    resolver.add_seen_places(places);
+    return resolver;
+  }
+}
+
+/// What the program still lacks to use a file that an import leads to, or none.
+pub fn import_problem(
+  settings: &Settings,
+  options: CompilerOptions,
+  found: &Found,
+  is_declaration: bool
+) -> Option<Message> {
+  let extension = &found.extension;
+  if is_one_of(extension, ".ts .d.ts .mts .d.mts .cts .d.cts") {
+    return Option<Message>::None;
+  }
+  if is_text(extension, ".json") {
+    return if options.resolve_json {
+      Option<Message>::None
+    } else {
+      Option<Message>::Some(Message::Module_0_was_resolved_to_1_but_resolveJsonModule_is_not_used)
+    };
+  }
+  if is_one_of(extension, ".tsx .jsx") && settings.number(OPTION_JSX) == JSX_OFF {
+    return Option<Message>::Some(Message::Module_0_was_resolved_to_1_but_jsx_is_not_set);
+  }
+  if is_text(extension, ".tsx") {
+    return Option<Message>::None;
+  }
+  if is_one_of(extension, ".js .jsx .mjs .cjs") {
+    let is_checked = if settings.has(OPTION_NO_IMPLICIT_ANY) {
+      settings.is_on(OPTION_NO_IMPLICIT_ANY)
+    } else {
+      settings.is_on(OPTION_STRICT)
+    };
+    return if options.allow_js || !is_checked {
+      Option<Message>::None
+    } else {
+      Option<Message>::Some(Message::Could_not_find_a_declaration_file_for_module_0_1_implicitly_has_an_any_type)
+    };
+  }
+  let is_allowed = is_declaration || settings.is_on(OPTION_ALLOW_ARBITRARY_EXTENSIONS);
+  return if is_allowed {
+    Option<Message>::None
+  } else {
+    Option<Message>::Some(Message::Module_0_was_resolved_to_1_but_allowArbitraryExtensions_is_not_set)
+  };
+}

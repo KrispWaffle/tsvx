@@ -3,13 +3,13 @@
 // The list has a line `case <folder> <arguments>` for each program. The lines after it are
 // `module <file> <mode> <name>` or `types <file> <mode> <name>`. There are tabs between the parts.
 import core::convert;
-import std::fs;
 import std::root;
 import std::string;
 import std::vec;
 import tsvx::diagnostics::diagnostic;
 import tsvx::diagnostics::messages;
 import tsvx::diagnostics::sources;
+import tsvx::files::disk;
 import tsvx::files::path;
 import tsvx::files::read;
 import tsvx::modules::found;
@@ -57,18 +57,18 @@ fn mode_of(text: &Vec<u8>) -> ImportMode {
   return if is_text(text, "esm") { ImportMode::EsModule } else { ImportMode::Unset };
 }
 
-fn settings_for(files: &Files, parts: &Vec<Vec<u8>>) -> Settings {
+fn settings_for(disk: &Disk, parts: &Vec<Vec<u8>>) -> Settings {
   let mut arguments = Vec<Vec<u8>>::new();
   for i in 2..parts.len() {
     arguments.push(copy_bytes(parts.get_ref(i)));
   }
-  let line = read_command_line(files, &arguments, copy_bytes(parts.get_ref(1)));
+  let line = read_command_line(disk, &arguments, copy_bytes(parts.get_ref(1)));
   if !line.settings.has_text(OPTION_PROJECT) {
     return line.settings;
   }
   let mut sources = Sources::new();
   let mut errors = Vec<Diagnostic>::new();
-  return match read_config_file(files, &line.settings.text(OPTION_PROJECT), &line.settings, &mut sources, &mut errors) {
+  return match read_config_file(disk, &line.settings.text(OPTION_PROJECT), &line.settings, &mut sources, &mut errors) {
     Option::Some(config) => {
       config.settings
     },
@@ -83,7 +83,8 @@ fn main(root: Root, args: Vec<String>) -> i32 {
     eprintln!("Use: modules <list>");
     return 2;
   }
-  let list = read_file(&root.files, args.get_ref(1)).expect("cannot read the list");
+  let disk = Disk::new(root.files);
+  let list = read_file(&disk, args.get_ref(1)).expect("cannot read the list");
   let lines = split_at_code(&list, LINE_FEED);
   let mut output = root.stdout;
   let mut resolver = Resolver::new(&Settings::new(), &bytes_of("/"));
@@ -96,7 +97,7 @@ fn main(root: Root, args: Vec<String>) -> i32 {
     push_all(&mut out, lines.get_ref(i));
     out.push(LINE_FEED as u8);
     if is_text(parts.get_ref(0), "case") {
-      let mut settings = settings_for(&root.files, &parts);
+      let mut settings = settings_for(&disk, &parts);
       settings.set_flag(OPTION_TRACE_RESOLUTION, true);
       resolver = Resolver::new(&settings, parts.get_ref(1));
     } else {
@@ -106,9 +107,9 @@ fn main(root: Root, args: Vec<String>) -> i32 {
       let name = parts.get_ref(3);
       let is_automatic = is_text(&base_name(from), "__inferred type names__.ts");
       let answer = if is_text(parts.get_ref(0), "types") {
-        resolver.resolve_types(&root.files, name, from, &folder, mode, is_automatic)
+        resolver.resolve_types(&disk, name, from, &folder, mode, is_automatic)
       } else {
-        resolver.resolve_module(&root.files, name, from, &folder, mode)
+        resolver.resolve_module(&disk, name, from, &folder, mode)
       };
       push_messages(&mut out, "  ", &resolver.take_traces());
       push_all(&mut out, &bytes_of("="));

@@ -5,8 +5,8 @@
 // ways meet, a label, knows all of them. Steps that tell the type checker nothing are left out.
 import core::cmp;
 import core::marker;
-import std::vec;
 import tsvx::binding::offsets;
+import tsvx::memory::table;
 import tsvx::syntax::numbered;
 import tsvx::syntax::tree;
 
@@ -124,10 +124,50 @@ impl Copy for Way {}
 
 /// The steps of a source file.
 pub struct FlowGraph {
-  records: Vec<FlowRecord>,
-  ways: Vec<Way>,
+  records: Table<FlowRecord>,
+  ways: Table<Way>,
   // The one step that stands for all places that the program never gets to.
   pub get unreachable: Flow,
+}
+
+/// How many steps there are.
+pub struct FlowSize {
+  records: i32,
+  ways: i32,
+}
+
+impl Copy for FlowSize {}
+
+impl FlowSize {
+  /// The size of tables that have the records of both. They share the first two steps.
+  pub fn with(self: FlowSize, other: FlowSize) -> FlowSize {
+    return FlowSize {
+      records: self.records + other.records - 2,
+      ways: self.ways + other.ways - 1
+    };
+  }
+
+  pub fn steps(self: FlowSize) -> i32 {
+    return self.records;
+  }
+}
+
+/// Where the steps of a whole program are in the shared memory.
+pub struct FlowPlaces {
+  records: TablePlace,
+  ways: TablePlace,
+}
+
+impl Copy for FlowPlaces {}
+
+impl FlowPlaces {
+  /// Places for tables of this size.
+  pub fn new(layout: &mut Layout, size: FlowSize) -> FlowPlaces {
+    return FlowPlaces {
+      records: Table<FlowRecord>::place_in(layout, size.records),
+      ways: Table<Way>::place_in(layout, size.ways)
+    };
+  }
 }
 
 fn list_after(list: FlowList, first: i32) -> FlowList {
@@ -139,10 +179,19 @@ fn list_after(list: FlowList, first: i32) -> FlowList {
 }
 
 impl FlowGraph {
+  /// A graph for a file whose steps are somewhere else. It has not even the first ones.
+  pub fn nothing() -> FlowGraph {
+    return FlowGraph {
+      records: Table<FlowRecord>::large(),
+      ways: Table<Way>::large(),
+      unreachable: Flow { number: 1 }
+    };
+  }
+
   pub fn new() -> FlowGraph {
     let mut graph = FlowGraph {
-      records: Vec<FlowRecord>::new(),
-      ways: Vec<Way>::new(),
+      records: Table<FlowRecord>::new(),
+      ways: Table<Way>::new(),
       unreachable: Flow { number: 1 }
     };
     graph.add(0, Node::none(), Flow::none());
@@ -154,12 +203,50 @@ impl FlowGraph {
     return graph;
   }
 
-  /// Adds all steps of a file. The step that nothing gets to is the same one for all files.
-  pub fn append(self: &mut FlowGraph, other: &FlowGraph, start: &Offsets) -> void {
-    let first_way = self.ways.len() - 1;
-    for i in 2..other.records.len() {
-      let record = other.records[i];
-      self.records.push(FlowRecord {
+  pub fn size(self: &FlowGraph) -> FlowSize {
+    return FlowSize {
+      records: self.records.len(),
+      ways: self.ways.len()
+    };
+  }
+
+  /// The steps in the shared memory. What is changed in them does not change the shared memory.
+  pub fn copy_of(memory: &SharedMemory, places: &FlowPlaces) -> FlowGraph {
+    return FlowGraph {
+      records: Table<FlowRecord>::copy_of(memory, places.records),
+      ways: Table<Way>::copy_of(memory, places.ways),
+      unreachable: Flow { number: 1 }
+    };
+  }
+
+  /// Writes the first steps, with which the tables in the shared memory start.
+  pub unsafe fn start_shared(memory: &SharedMemory, places: &FlowPlaces) -> void {
+    let empty = FlowGraph::new();
+    let mut records = unsafe {
+      Table<FlowRecord>::part_of(memory, places.records, 0, 2)
+    };
+    records.push(empty.records[0]);
+    records.push(empty.records[1]);
+    let mut ways = unsafe { Table<Way>::part_of(memory, places.ways, 0, 1) };
+    ways.push(empty.ways[0]);
+  }
+
+  /// Writes the steps of a file into the shared memory, after tables of the size `before`. Several tasks can
+  /// do this for different files.
+  pub unsafe fn write_shared(
+    self: &FlowGraph,
+    memory: &SharedMemory,
+    places: &FlowPlaces,
+    before: FlowSize,
+    start: &Offsets
+  ) -> void {
+    let first_way = before.ways - 1;
+    let mut records = unsafe {
+      Table<FlowRecord>::part_of(memory, places.records, before.records, self.records.len() - 2)
+    };
+    for i in 2..self.records.len() {
+      let record = self.records.get(i);
+      records.push(FlowRecord {
         flags: record.flags,
         node: start.node(record.node),
         before: start.flow(record.before),
@@ -169,9 +256,12 @@ impl FlowGraph {
         end_clause: record.end_clause
       });
     }
-    for i in 1..other.ways.len() {
-      let way = other.ways[i];
-      self.ways.push(Way {
+    let mut ways = unsafe {
+      Table<Way>::part_of(memory, places.ways, before.ways, self.ways.len() - 1)
+    };
+    for i in 1..self.ways.len() {
+      let way = self.ways.get(i);
+      ways.push(Way {
         flow: start.flow(way.flow),
         next: list_after(way.next, first_way)
       });

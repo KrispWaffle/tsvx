@@ -5,44 +5,44 @@
 // need only a number as the key.
 import core::marker;
 import std::vec;
+import tsvx::memory::hash_slots;
+import tsvx::memory::table;
 import tsvx::syntax::numbered;
 
 struct ListPlace {
   first: i32,
   count: i32,
-  hash: u32,
 }
 
 impl Copy for ListPlace {}
 
 /// Lists of `T`, each with a number `L`. List 0 is none, and list 1 is empty.
 pub struct Lists<T, L> {
-  elements: Vec<T>,
-  places: Vec<ListPlace>,
-  // The hash table: numbers of lists, or 0. The length is a power of two.
-  slots: Vec<i32>,
+  elements: Table<T>,
+  places: Table<ListPlace>,
+  // The hash table. A slot has the number of a list in its lower half and the hash of its elements in the
+  // upper half, or it is 0. The length is a power of two.
+  slots: Table<u64>,
 }
 
 const FIRST_LIST_SLOTS : i32 = 1024;
 
-fn free_slots(count: i32) -> Vec<i32> {
-  let mut slots = Vec<i32>::with_capacity(count);
-  for _i in 0..count {
-    slots.push(0);
-  }
-  return slots;
+const FIRST_HASH : u32 = 2166136261;
+
+fn hash_with(hash: u32, number: i32) -> u32 {
+  let next = (hash ^ number as u32) * 16777619u32;
+  return next ^ next >> 13;
 }
 
 impl<T: Copy + Numbered, L: Copy + Numbered> Lists<T, L> {
   pub fn new() -> Lists<T, L> {
     let mut lists = Lists<T, L> {
-      elements: Vec<T>::new(),
-      places: Vec<ListPlace>::new(),
-      slots: free_slots(FIRST_LIST_SLOTS)
+      elements: Table<T>::large(),
+      places: Table<ListPlace>::large(),
+      slots: zeros(FIRST_LIST_SLOTS)
     };
-    lists.places.push(ListPlace { first: 0, count: 0, hash: 0 });
-    let nothing = Vec<T>::new();
-    lists.list(&nothing);
+    lists.places.push(ListPlace { first: 0, count: 0 });
+    let _empty = lists.last_elements(0);
     return lists;
   }
 
@@ -52,27 +52,27 @@ impl<T: Copy + Numbered, L: Copy + Numbered> Lists<T, L> {
   }
 
   pub fn count(self: &Lists<T, L>, list: L) -> i32 {
-    return self.places[list.number()].count;
+    return self.places.get(list.number()).count;
   }
 
   pub fn is_empty(self: &Lists<T, L>, list: L) -> bool {
-    return self.places[list.number()].count == 0;
+    return self.places.get(list.number()).count == 0;
   }
 
   pub fn at(self: &Lists<T, L>, list: L, index: i32) -> T {
-    return self.elements[self.places[list.number()].first + index];
+    return self.elements.get(self.places.get(list.number()).first + index);
   }
 
   pub fn last(self: &Lists<T, L>, list: L) -> T {
-    let place = self.places[list.number()];
-    return self.elements[place.first + place.count - 1];
+    let place = self.places.get(list.number());
+    return self.elements.get(place.first + place.count - 1);
   }
 
   /// Where the element is in the list, or -1.
   pub fn find(self: &Lists<T, L>, list: L, element: T) -> i32 {
-    let place = self.places[list.number()];
+    let place = self.places.get(list.number());
     for i in 0..place.count {
-      if self.elements[place.first + i].number() == element.number() {
+      if self.elements.get(place.first + i).number() == element.number() {
         return i;
       }
     }
@@ -85,12 +85,8 @@ impl<T: Copy + Numbered, L: Copy + Numbered> Lists<T, L> {
 
   /// A copy of the elements, which can change.
   pub fn elements(self: &Lists<T, L>, list: L) -> Vec<T> {
-    let place = self.places[list.number()];
-    let mut elements = Vec<T>::with_capacity(place.count);
-    for i in 0..place.count {
-      elements.push(self.elements[place.first + i]);
-    }
-    return elements;
+    let place = self.places.get(list.number());
+    return self.elements.part(place.first, place.first + place.count);
   }
 
   /// The list of these elements. Equal elements give the same list again.
@@ -99,73 +95,66 @@ impl<T: Copy + Numbered, L: Copy + Numbered> Lists<T, L> {
   }
 
   pub fn one(self: &mut Lists<T, L>, element: T) -> L {
-    let mut elements = Vec<T>::with_capacity(1);
-    elements.push(element);
-    return self.list(&elements);
+    self.elements.push(element);
+    return self.last_elements(1);
   }
 
   pub fn two(self: &mut Lists<T, L>, first: T, second: T) -> L {
-    let mut elements = Vec<T>::with_capacity(2);
-    elements.push(first);
-    elements.push(second);
-    return self.list(&elements);
+    self.elements.push(first);
+    self.elements.push(second);
+    return self.last_elements(2);
   }
 
   /// The list of the elements from `from` up to `to`.
   pub fn part(self: &mut Lists<T, L>, elements: &Vec<T>, from: i32, to: i32) -> L {
-    let mut hash : u32 = 2166136261;
-    for i in from..to {
-      hash = (hash ^ elements[i].number() as u32) * 16777619u32;
-      hash = hash ^ hash >> 13;
+    if from >= to {
+      return self.last_elements(0);
+    }
+    self.elements.push_part(elements, from, to);
+    return self.last_elements(to - from);
+  }
+
+  /// The list of the last `count` elements, which were just added. They go away again when there is such a list.
+  fn last_elements(self: &mut Lists<T, L>, count: i32) -> L {
+    let first = self.elements.len() - count;
+    let mut hash = FIRST_HASH;
+    for i in first..self.elements.len() {
+      hash = hash_with(hash, self.elements.get(i).number());
     }
     let mask = self.slots.len() - 1;
-    let mut slot = hash as i32 & mask;
-    while self.slots[slot] != 0 {
-      let found = self.slots[slot];
-      if self.places[found].hash == hash && self.is_same(found, elements, from, to) {
-        return L::of_number(found);
+    let mut slot = first_slot(hash, self.slots.len());
+    loop {
+      let entry = self.slots.get(slot);
+      if entry == 0u64 {
+        break;
+      }
+      if hash_in(entry) == hash && self.is_same(place_in_slot(entry), first, count) {
+        self.elements.truncate(first);
+        return L::of_number(place_in_slot(entry));
       }
       slot = slot + 1 & mask;
     }
     let number = self.places.len();
-    self.places.push(ListPlace {
-      first: self.elements.len(),
-      count: to - from,
-      hash: hash
-    });
-    for i in from..to {
-      self.elements.push(elements[i]);
-    }
-    self.slots[slot] = number;
+    self.places.push(ListPlace { first: first, count: count });
+    self.slots[slot] = slot_with(hash, number);
     // At most half of the slots are in use, so a search ends soon.
     if number * 2 > self.slots.len() {
-      self.grow();
+      self.slots = with_twice_the_slots(&self.slots);
     }
     return L::of_number(number);
   }
 
-  fn is_same(self: &Lists<T, L>, found: i32, elements: &Vec<T>, from: i32, to: i32) -> bool {
-    let place = self.places[found];
-    if place.count != to - from {
+  /// Whether the list with this number has the `count` elements from `first` on.
+  fn is_same(self: &Lists<T, L>, number: i32, first: i32, count: i32) -> bool {
+    let place = self.places.get(number);
+    if place.count != count {
       return false;
     }
-    for i in 0..place.count {
-      if self.elements[place.first + i].number() != elements[from + i].number() {
+    for i in 0..count {
+      if self.elements.get(place.first + i).number() != self.elements.get(first + i).number() {
         return false;
       }
     }
     return true;
-  }
-
-  fn grow(self: &mut Lists<T, L>) -> void {
-    let count = self.slots.len() * 2;
-    self.slots = free_slots(count);
-    for number in 1..self.places.len() {
-      let mut slot = self.places[number].hash as i32 & count - 1;
-      while self.slots[slot] != 0 {
-        slot = slot + 1 & count - 1;
-      }
-      self.slots[slot] = number;
-    }
   }
 }

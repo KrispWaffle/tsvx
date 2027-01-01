@@ -1,0 +1,482 @@
+// Says again what the last run with the same arguments said, when nothing has changed since then.
+//
+// With `incremental` and `--build` the compiler keeps what it knows for later runs. Often such a run finds that all is
+// as it was, but to find this it reads the whole program. So a run leaves notes about all places of the disk that it
+// looked at, and about its messages. When these places are still the same, another run would find the same again. Then
+// it is enough to show the messages.
+//
+// The notes are in the folder that the user has for such files, not in the project, and the compiler works without
+// them. The variable `TSVX_CACHE` can name another folder. Then runs that only look for errors, with `noEmit`, leave
+// notes too. When it is empty, there are no notes.
+import core::convert;
+import core::option;
+import core::result;
+import core::sync::atomic;
+import std::fs;
+import std::vec;
+import tsvx::command::look;
+import tsvx::command::screen;
+import tsvx::files::disk;
+import tsvx::files::path;
+import tsvx::files::write;
+import tsvx::incremental::start_state;
+import tsvx::memory::parallel;
+import tsvx::memory::shared;
+import tsvx::memory::table;
+import tsvx::options::option_table;
+import tsvx::options::settings;
+import tsvx::text::bytes;
+import tsvx::text::characters;
+import tsvx::text::hash;
+import tsvx::text::text_numbers;
+
+/// With what the file starts: the bytes `tsvxnote`, and the number of its format.
+const NOTES_MARK : i64 = 7310590615387272052i64;
+const NOTES_FORMAT : i64 = 1i64;
+
+/// The file starts with these numbers: the mark, the format, the length of the key, how many places there are, how many
+/// bytes their paths have, how many bytes the messages have, and the number for the system. Then come the places, the
+/// key, the paths and the messages.
+const NUMBERS_OF_NOTES_HEAD : i32 = 8;
+const SIZE_OF_NOTES_HEAD : i64 = 64i64;
+
+// What the notes say about a place.
+/// There is nothing.
+const NOTED_NOTHING : i64 = 0i64;
+/// It is this folder, whatever is in it.
+const NOTED_FOLDER : i64 = 1i64;
+/// It is this file or this folder, and nothing about it has changed.
+const NOTED_FACTS : i64 = 2i64;
+
+/// What a place has to be like. Its path ends with a zero.
+struct NotedPlace {
+  kind: i64,
+  // Where its path starts among the paths.
+  path: i64,
+  size: i64,
+  time: i64,
+  change: i64,
+  device: i64,
+  number: i64,
+}
+
+impl Copy for NotedPlace {}
+
+/// A change that is not older than the start of the run by so many nanoseconds can have come after a look at the
+/// place. Some disks only know the second of a change.
+const SURE_TIME : i64 = 20000000i64;
+const SURE_TIME_WITH_SECONDS : i64 = 2500000000i64;
+const SECOND : i64 = 1000000000i64;
+
+/// So many places are one part of the work for a task. With more than one part, there are several tasks.
+const PLACES_OF_PART : i32 = 256;
+const MOST_TASKS : i32 = 8;
+
+/// When there are more files with notes than this, the oldest ones go away.
+const MOST_NOTES : i32 = 100;
+
+/// What tells the notes for one kind of run from all others.
+pub struct RunKey {
+  // The file with the notes, or empty.
+  path: Vec<u8>,
+  // All that a run depends on besides the disk.
+  text: Vec<u8>,
+  // When this run started.
+  start: i64,
+  // Whether the user has named the folder for the notes.
+  is_folder_named: bool,
+}
+
+/// The folder with all notes, or an empty path.
+struct NotesFolder {
+  path: Vec<u8>,
+  is_named: bool,
+}
+
+fn push_number(out: &mut Vec<u8>, number: i64) -> void {
+  let mut rest = number as u64;
+  for _ in 0..8 {
+    out.push((rest & 255u64) as u8);
+    rest = rest >> 8u64;
+  }
+}
+
+/// Adds a text in a way that no two lists of texts look the same.
+fn push_part(out: &mut Vec<u8>, text: &Vec<u8>) -> void {
+  push_number(out, i64::from(text.len()));
+  push_all(out, text);
+}
+
+fn folder_of_notes(env: &Environment) -> NotesFolder {
+  match variable(env, "TSVX_CACHE") {
+    Option::Some(folder) => {
+      return NotesFolder { path: folder, is_named: true };
+    },
+    Option::None => {}
+  }
+  let own = bytes_of("tsvx");
+  let caches = variable(env, "XDG_CACHE_HOME").unwrap_or(Vec<u8>::new());
+  if !caches.is_empty() {
+    return NotesFolder {
+      path: joined(&caches, &own),
+      is_named: false
+    };
+  }
+  let home = variable(env, "HOME").unwrap_or(Vec<u8>::new());
+  let path = if home.is_empty() { home } else { joined(&joined(&home, &bytes_of(".cache")), &own) };
+  return NotesFolder { path: path, is_named: false };
+}
+
+impl RunKey {
+  pub fn new(
+    disk: &Disk,
+    env: &Environment,
+    arguments: &Vec<Vec<u8>>,
+    folder: &Vec<u8>,
+    look: &Look
+  ) -> RunKey {
+    let start = time_now(disk);
+    let notes = folder_of_notes(env);
+    let is_named = notes.is_named;
+    let mut text = Vec<u8>::new();
+    if notes.path.is_empty() {
+      return RunKey {
+        path: notes.path,
+        text: text,
+        start: start,
+        is_folder_named: is_named
+      };
+    }
+    push_part(&mut text, folder);
+    push_number(&mut text, i64::from(look.width));
+    push_number(&mut text, if look.has_colors { 1i64 } else { 0i64 });
+    push_number(&mut text, if look.has_many_colors { 1i64 } else { 0i64 });
+    for i in 0..arguments.len() {
+      push_part(&mut text, arguments.get_ref(i));
+    }
+    let mut name = hash_text(&text);
+    push_all(&mut name, &bytes_of(".notes"));
+    return RunKey {
+      path: joined(&notes.path, &name),
+      text: text,
+      start: start,
+      is_folder_named: is_named
+    };
+  }
+
+  /// Whether a run with these options can leave notes about a program.
+  pub fn is_for(self: &RunKey, settings: &Settings) -> bool {
+    return self.has_place() && (keeps_state(settings) || self.is_folder_named && settings.is_on(OPTION_NO_EMIT));
+  }
+
+  /// Whether this run can leave notes.
+  pub fn has_place(self: &RunKey) -> bool {
+    return !self.path.is_empty();
+  }
+}
+
+/// The notes of a run, in the file that has them.
+struct Notes {
+  memory: PreparedMemory,
+  places: i32,
+  // Where the paths start in the file, and how many bytes they have.
+  paths: i64,
+  paths_size: i64,
+  code: i32,
+}
+
+/// Bytes of the file, if it has so many there.
+fn bytes_in(memory: &PreparedMemory, start: i64, size: i64) -> Option<Table<u8>> {
+  let is_there = size >= 0i64 && size <= 2147483647i64 && memory.has(&TablePlace::at(start, 0), size);
+  return if is_there {
+    // Any bytes are bytes, and the caller has the memory.
+    Option<Table<u8>>::Some(unsafe {
+      Table<u8>::prepared(memory, TablePlace::at(start, size as i32))
+    })
+  } else {
+    Option<Table<u8>>::None
+  };
+}
+
+fn is_text_in(memory: &PreparedMemory, start: i64, text: &Vec<u8>) -> bool {
+  return match bytes_in(memory, start, i64::from(text.len())) {
+    Option::Some(bytes) => {
+      bytes.part(0, bytes.len()) == *text
+    },
+    Option::None => {
+      false
+    }
+  };
+}
+
+/// Whether the place at a path, which ends with a zero, is as the notes say.
+unsafe fn is_as_noted(place: &NotedPlace, path: *const i8) -> bool {
+  let facts = unsafe { facts_of_c_path(path) };
+  if place.kind == NOTED_NOTHING {
+    return facts.size < 0i64;
+  }
+  let is_same = facts.size >= 0i64 && facts.device == place.device && facts.number == place.number;
+  if place.kind == NOTED_FOLDER {
+    return is_same && facts.is_folder;
+  }
+  return is_same && facts.size == place.size && facts.time == place.time && facts.change == place.change;
+}
+
+/// Whether all places are as they were.
+fn are_as_noted(memory: &PreparedMemory, count: i32, paths: &Table<u8>) -> bool {
+  let size = i64::from(count) * sizeof<NotedPlace>();
+  if count < 0 || !memory.has(&TablePlace::at(SIZE_OF_NOTES_HEAD, 0), size) || paths.is_empty() || paths[paths.len() - 1] != 0u8 {
+    return false;
+  }
+  // The file has as many places, and any numbers are one. Nobody changes a file with notes: a new one takes its place.
+  let places = unsafe {
+    Table<NotedPlace>::prepared(memory, TablePlace::at(SIZE_OF_NOTES_HEAD, count))
+  };
+  let parts = (count + PLACES_OF_PART - 1) / PLACES_OF_PART;
+  let differences = AtomicI32::new(0);
+  for_each_number(parts, if parts > 1 { MOST_TASKS } else { 1 }, |part: i32| -> void {
+    let end = (part + 1) * PLACES_OF_PART;
+    for i in part * PLACES_OF_PART..(if end < count { end } else { count }) {
+      if differences.load(AtomicOrdering::Relaxed) != 0 {
+        return;
+      }
+      let place = places.get(i);
+      let is_inside = place.path >= 0i64 && place.path < i64::from(paths.len());
+      // The path is one of those in the table, and the last byte of that is a zero.
+      if !is_inside || !unsafe {
+        is_as_noted(&place, paths.address(place.path as i32, 1) as *const i8)
+      } {
+        differences.store(1, AtomicOrdering::Relaxed);
+      }
+    }
+  });
+  return differences.load(AtomicOrdering::Relaxed) == 0;
+}
+
+/// Shows what the last run like this one has shown, when nothing has changed since then. Gives its number for the
+/// system, or nothing when this run has to do its work.
+pub fn repeat_last_run(screen: &mut Screen, key: &RunKey) -> Option<i32> {
+  if !key.has_place() {
+    return Option<i32>::None;
+  }
+  let mut path = copy_bytes(&key.path);
+  path.push(0);
+  let memory = match PreparedMemory::open_file(&path) {
+    Option::Some(memory) => {
+      memory
+    },
+    Option::None => {
+      return Option<i32>::None;
+    }
+  };
+  // The file has a page at least, and any bytes are numbers.
+  let head = unsafe {
+    Table<i64>::prepared(&memory, TablePlace::at(0i64, NUMBERS_OF_NOTES_HEAD))
+  };
+  if head[0] != NOTES_MARK || head[1] != NOTES_FORMAT || head[2] != i64::from(key.text.len()) || head[3] < 0i64 || head[3] > 2147483647i64 {
+    return Option<i32>::None;
+  }
+  let key_start = SIZE_OF_NOTES_HEAD + head[3] * sizeof<NotedPlace>();
+  let paths_start = key_start + head[2];
+  let paths = match bytes_in(&memory, paths_start, head[4]) {
+    Option::Some(paths) => {
+      paths
+    },
+    Option::None => {
+      return Option<i32>::None;
+    }
+  };
+  let shown = match bytes_in(&memory, paths_start + head[4], head[5]) {
+    Option::Some(shown) => {
+      shown
+    },
+    Option::None => {
+      return Option<i32>::None;
+    }
+  };
+  if !is_text_in(&memory, key_start, &key.text) || !are_as_noted(&memory, head[3] as i32, &paths) {
+    return Option<i32>::None;
+  }
+  screen.write(&shown.part(0, shown.len()));
+  return Option<i32>::Some(head[6] as i32);
+}
+
+/// The notes while they are made.
+struct NoteWriter {
+  places: Vec<NotedPlace>,
+  paths: Vec<u8>,
+  // The folders that were looked at for the notes: whether they are there.
+  folders: TextNumbers,
+  // The places that are missing, each once.
+  missing: TextNumbers,
+}
+
+const FOLDER_IS_MISSING : i32 = 0;
+const FOLDER_IS_THERE : i32 = 1;
+/// The notes say that no name in this folder has changed.
+const FOLDER_IS_NOTED : i32 = 2;
+
+impl NoteWriter {
+  fn add(self: &mut NoteWriter, path: &Vec<u8>, kind: i64, facts: FileFacts) -> void {
+    self.places.push(NotedPlace {
+      kind: kind,
+      path: i64::from(self.paths.len()),
+      size: facts.size,
+      time: facts.time,
+      change: facts.change,
+      device: facts.device,
+      number: facts.number
+    });
+    push_all(&mut self.paths, path);
+    self.paths.push(0);
+  }
+
+  fn state_of_folder(self: &mut NoteWriter, disk: &Disk, path: &Vec<u8>) -> i32 {
+    match self.folders.get(path) {
+      Option::Some(state) => {
+        return state;
+      },
+      Option::None => {}
+    }
+    let state = if facts_of(disk, path).is_folder { FOLDER_IS_THERE } else { FOLDER_IS_MISSING };
+    self.folders.put(path, state);
+    return state;
+  }
+
+  /// Notes that nothing is at the path. When the folder around it is missing too, this is about that folder, because
+  /// many paths are in it.
+  fn add_missing(self: &mut NoteWriter, disk: &Disk, path: &Vec<u8>) -> void {
+    let mut missing = copy_bytes(path);
+    if !path.is_empty() && i32::from(path[0]) == SLASH {
+      loop {
+        let around = folder_of(&missing);
+        if around == missing {
+          break;
+        }
+        let state = self.state_of_folder(disk, &around);
+        if state == FOLDER_IS_NOTED {
+          return;
+        }
+        if state == FOLDER_IS_THERE {
+          break;
+        }
+        missing = around;
+      }
+    }
+    if !self.missing.has(&missing) {
+      self.missing.put(&missing, 1);
+      self.add(&missing, NOTED_NOTHING, facts_of(disk, &missing));
+    }
+  }
+}
+
+/// Whether the last change came so long before the start of the run that the run saw what is there now.
+pub fn is_older(change: i64, start: i64) -> bool {
+  let sure = if change % SECOND == 0i64 { SURE_TIME_WITH_SECONDS } else { SURE_TIME };
+  return change < start - sure;
+}
+
+/// Leaves notes for the next run like this one. The run has ended with the number `code`. `written` is the file with the
+/// state of the program when the run wrote that, or empty. All other changes on the disk must have no meaning for
+/// another run.
+pub fn note_run(disk: &Disk, screen: &Screen, key: &RunKey, code: i32, written: &Vec<u8>) -> void {
+  if !key.has_place() || !disk.has_notes() {
+    return;
+  }
+  disk.stop_notes();
+  let seen = disk.seen_places();
+  let mut notes = NoteWriter {
+    places: Vec<NotedPlace>::with_capacity(seen.len()),
+    paths: Vec<u8>::new(),
+    folders: TextNumbers::new(),
+    missing: TextNumbers::new()
+  };
+  for place in seen.iter() {
+    if place.marks & SAW_NOTHING != 0u8 {
+      continue;
+    }
+    let facts = facts_of(disk, &place.path);
+    let is_own = place.path == *written;
+    if facts.size < 0i64 || !is_own && !is_older(facts.change, key.start) {
+      // Somebody works on the program now. The next run will see it as it is then.
+      return;
+    }
+    let has_list = place.marks & SAW_LIST != 0u8;
+    notes.add(&place.path, if facts.is_folder && !has_list {
+      NOTED_FOLDER
+    } else {
+      NOTED_FACTS
+    }, facts);
+    if facts.is_folder {
+      notes.folders.put(&place.path, if has_list { FOLDER_IS_NOTED } else { FOLDER_IS_THERE });
+    }
+  }
+  for place in seen.iter() {
+    if place.marks & SAW_NOTHING == 0u8 {
+      continue;
+    }
+    if place.path == *written {
+      // The run did not find the file with the state, and then it wrote it.
+      notes.add(&place.path, NOTED_FACTS, facts_of(disk, &place.path));
+      continue;
+    }
+    if place.marks & SAW_SOMETHING != 0u8 || facts_of(disk, &place.path).size >= 0i64 {
+      return;
+    }
+    notes.add_missing(disk, &place.path);
+  }
+  let shown = screen.shown();
+  let mut bytes = Vec<u8>::new();
+  push_number(&mut bytes, NOTES_MARK);
+  push_number(&mut bytes, NOTES_FORMAT);
+  push_number(&mut bytes, i64::from(key.text.len()));
+  push_number(&mut bytes, i64::from(notes.places.len()));
+  push_number(&mut bytes, i64::from(notes.paths.len()));
+  push_number(&mut bytes, i64::from(shown.len()));
+  push_number(&mut bytes, i64::from(code));
+  push_number(&mut bytes, 0i64);
+  for i in 0..notes.places.len() {
+    let place = notes.places[i];
+    push_number(&mut bytes, place.kind);
+    push_number(&mut bytes, place.path);
+    push_number(&mut bytes, place.size);
+    push_number(&mut bytes, place.time);
+    push_number(&mut bytes, place.change);
+    push_number(&mut bytes, place.device);
+    push_number(&mut bytes, place.number);
+  }
+  push_all(&mut bytes, &key.text);
+  push_all(&mut bytes, &notes.paths);
+  push_all(&mut bytes, shown);
+  // The reader looks at a whole page first.
+  while bytes.len() < 4096 {
+    bytes.push(0);
+  }
+  if write_whole_file(disk, &key.path, &bytes) {
+    leave_newest(disk, &folder_of(&key.path));
+  }
+}
+
+/// Deletes the oldest files with notes when there are many.
+fn leave_newest(disk: &Disk, folder: &Vec<u8>) -> void {
+  let listing = list_folder(disk, folder);
+  let names = &listing.files;
+  if names.len() <= MOST_NOTES {
+    return;
+  }
+  let mut times = Vec<i64>::with_capacity(names.len());
+  for name in names.iter() {
+    times.push(time_of(disk, &joined(folder, name)));
+  }
+  for i in 0..names.len() {
+    let mut newer = 0;
+    for j in 0..names.len() {
+      if times[j] > times[i] {
+        newer += 1;
+      }
+    }
+    if newer >= MOST_NOTES / 2 {
+      let _gone = delete_file(disk, &joined(folder, names.get_ref(i)));
+    }
+  }
+}

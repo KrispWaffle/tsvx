@@ -1,0 +1,124 @@
+// The text of a file of the program.
+//
+// The text of a prepared library is in the file with that library. Few programs need it, because only messages about
+// the library and a few rare questions do. So it is copied when somebody asks for it the first time.
+import core::marker;
+import core::mem;
+import core::option;
+import core::ptr;
+import core::result;
+import core::sync::atomic;
+import std::box;
+import std::sync::arc;
+import std::vec;
+import tsvx::memory::shared;
+import tsvx::memory::table;
+import tsvx::text::bytes;
+
+/// A text in a prepared memory.
+struct PreparedText {
+  // It has the bytes.
+  memory: Arc<PreparedMemory>,
+  bytes: Table<u8>,
+}
+
+pub struct FileText {
+  own: Vec<u8>,
+  prepared: Option<PreparedText>,
+  // The copy of a prepared text, or null. It is in a `Box` that belongs to this one.
+  copy: AtomicPtr<Vec<u8>>,
+}
+
+impl FileText {
+  pub fn of(text: Vec<u8>) -> FileText {
+    return FileText {
+      own: text,
+      prepared: Option<PreparedText>::None,
+      copy: AtomicPtr<Vec<u8>>::new(null_mut<Vec<u8>>())
+    };
+  }
+
+  /// The text in this part of a prepared memory.
+  pub fn prepared(memory: Arc<PreparedMemory>, place: TablePlace) -> FileText {
+    // The memory is there as long as this text is, and any bytes are bytes.
+    let bytes = unsafe { Table<u8>::prepared(memory.get(), place) };
+    return FileText {
+      own: Vec<u8>::with_capacity(0),
+      prepared: Option<PreparedText>::Some(PreparedText { memory: memory, bytes: bytes }),
+      copy: AtomicPtr<Vec<u8>>::new(null_mut<Vec<u8>>())
+    };
+  }
+
+  /// How many bytes it has.
+  pub fn len(self: &FileText) -> i32 {
+    return match &self.prepared {
+      Option::Some(text) => {
+        text.bytes.len()
+      },
+      Option::None => {
+        self.own.len()
+      }
+    };
+  }
+
+  /// The text. Several tasks can ask for it at the same time.
+  pub fn get(self: &FileText) -> &Vec<u8> {
+    match &self.prepared {
+      Option::Some(text) => {
+        let known = self.copy.load(AtomicOrdering::Acquire);
+        if !is_null_mut(known) {
+          // The copy is there as long as this one is, and nobody changes it.
+          return unsafe { &*known };
+        }
+        let made = Box<Vec<u8>>::new(text.bytes.part(0, text.bytes.len())).into_raw();
+        let nothing = null_mut<Vec<u8>>();
+        let result = self.copy.compare_exchange(nothing, made, AtomicOrdering::AcqRel, AtomicOrdering::Acquire);
+        return match result {
+          Result::Ok(_) => {
+            unsafe { &*made }
+          },
+          Result::Err(other) => {
+            // Another task was faster, and nobody has seen this copy.
+            drop(unsafe { Box<Vec<u8>>::from_raw(made) });
+            unsafe { &*other }
+          }
+        };
+      },
+      Option::None => {}
+    }
+    return &self.own;
+  }
+
+  /// A copy of the bytes from `start` up to `end`.
+  pub fn part(self: &FileText, start: i32, end: i32) -> Vec<u8> {
+    return match &self.prepared {
+      Option::Some(text) => {
+        text.bytes.part(start, end)
+      },
+      Option::None => {
+        part_of(&self.own, start, end)
+      }
+    };
+  }
+
+  /// The text, for one who does not need the rest of the file any more.
+  pub fn take(self: &mut FileText) -> Vec<u8> {
+    let mut text = Vec<u8>::with_capacity(0);
+    if self.prepared.is_some() {
+      push_all(&mut text, self.get());
+    } else {
+      swap(&mut text, &mut self.own);
+    }
+    return text;
+  }
+}
+
+impl Drop for FileText {
+  fn drop(self: &mut FileText) -> void {
+    let copy = self.copy.load(AtomicOrdering::Acquire);
+    if !is_null_mut(copy) {
+      // It belongs to this text, which is not there any more after this.
+      drop(unsafe { Box<Vec<u8>>::from_raw(copy) });
+    }
+  }
+}

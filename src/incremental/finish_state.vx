@@ -1,10 +1,12 @@
 // Completes the state of a program after a run, for the file from which the next run starts.
-import std::fs;
 import std::vec;
 import tsvx::files::disk;
 import tsvx::files::path;
 import tsvx::incremental::build_state;
 import tsvx::incremental::start_state;
+import tsvx::memory::parallel;
+import tsvx::options::option_table;
+import tsvx::options::settings;
 import tsvx::program::program;
 import tsvx::text::bytes;
 
@@ -22,23 +24,36 @@ pub fn finish_errors(state: &mut BuildState, has_other_errors: bool) -> void {
   state.has_type_errors = !keeps && !state.has_errors && has_errors;
 }
 
+/// With so many packages, several tasks look for them at the same time.
+const MANY_PACKAGES : i32 = 50;
+
 /// Notes the `package.json` files that were read, and those that were looked for in vain in `node_modules`. A
 /// change of them can lead imports to other files.
-pub fn finish_packages(files: &Files, program: &Program, state: &mut BuildState) -> void {
+pub fn finish_packages(files: &Disk, program: &Program, state: &mut BuildState) -> void {
   if program.settings.config_file.is_empty() {
     return;
   }
   let mut found = Vec<Vec<u8>>::new();
   let mut missing = Vec<Vec<u8>>::new();
   let packages = program.places.resolver.seen_packages();
-  for i in 0..packages.len() {
+  let workers = if packages.len() < MANY_PACKAGES {
+    1
+  } else {
+    most_workers(program.settings.is_on(OPTION_SINGLE_THREADED))
+  };
+  let all: Vec<Vec<u8>> = values_for_each(packages.len(), workers, |i: i32| -> Vec<u8> {
     let package = packages.get_ref(i);
     let folder = if package.has_folder {
       real_path(files, &package.folder)
     } else {
       copy_bytes(&package.folder)
     };
-    let path = joined(&folder, &bytes_of("package.json"));
+    return joined(&folder, &bytes_of("package.json"));
+  });
+  let mut paths = all.into_iter();
+  for i in 0..packages.len() {
+    let package = packages.get_ref(i);
+    let path = paths.next().expect("each package has a path");
     if package.has_file {
       found.push(path);
     } else if find_text(&path, &bytes_of("/node_modules/"), 0) >= 0 {

@@ -3,14 +3,24 @@
 // Each file is read on its own, so its nodes, symbols and names have numbers that only count there. The
 // type checker goes from a name in one file to its declaration in another one all the time. So it puts
 // the tables of all files after each other first, and then a node is a node, whatever file it is in.
+import core::clone;
 import core::convert;
 import core::marker;
+import core::option;
+import std::sync::arc;
+import std::sync::jobs;
 import std::vec;
 import tsvx::binding::bound_file;
 import tsvx::binding::flow;
 import tsvx::binding::node_tables;
 import tsvx::binding::offsets;
+import tsvx::binding::program_size;
 import tsvx::binding::symbols;
+import tsvx::memory::parallel;
+import tsvx::memory::shared;
+import tsvx::memory::table;
+import tsvx::options::option_table;
+import tsvx::program::prepared_library;
 import tsvx::program::program;
 import tsvx::syntax::known_names;
 import tsvx::syntax::script;
@@ -20,14 +30,6 @@ import tsvx::text::bytes;
 import tsvx::text::characters;
 import tsvx::text::names;
 import tsvx::text::number;
-
-/// A JSDoc comment, and the node that it is about.
-pub struct CommentAbout {
-  pub get node: Node,
-  pub get comment: Node,
-}
-
-impl Copy for CommentAbout {}
 
 /// What the type checker asks about a file.
 pub struct WholeFile {
@@ -60,40 +62,262 @@ impl WholeFile {
   }
 }
 
+/// What the files of a program are for the type checker. All checkers share this.
+pub struct WholeFiles {
+  list: Arc<Vec<WholeFile>>,
+}
+
+impl WholeFiles {
+  pub fn len(self: &WholeFiles) -> i32 {
+    return self.list.get().len();
+  }
+
+  pub fn get_ref(self: &WholeFiles, file: i32) -> &WholeFile {
+    return self.list.get().get_ref(file);
+  }
+
+  /// The number of the file that the node is in.
+  pub fn number_of(self: &WholeFiles, node: Node) -> i32 {
+    let files = self.list.get();
+    let mut low = 0;
+    let mut high = files.len() - 1;
+    while low < high {
+      let middle = (low + high + 1) / 2;
+      if files.get_ref(middle).start.nodes < node.index() {
+        low = middle;
+      } else {
+        high = middle - 1;
+      }
+    }
+    return low;
+  }
+}
+
+/// The tables of all files after each other, in shared memory.
 pub struct WholeProgram {
+  pub get memory: SharedMemory,
+  // The places of all tables, in the order of a prepared library, and what they have.
+  pub get places: Vec<TablePlace>,
+  pub get size: ProgramSize,
+  tree: TreePlaces,
+  names: NamesPlaces,
+  symbols: SymbolsPlaces,
+  nodes: NodeTablesPlaces,
+  flows: FlowPlaces,
+  files: Arc<Vec<WholeFile>>,
+}
+
+/// The tables of the program for one checker, which can change them.
+pub struct OwnTables {
   pub tree: Tree,
   pub names: Names,
   pub symbols: Symbols,
   pub nodes: NodeTables,
   pub flows: FlowGraph,
-  pub files: Vec<WholeFile>,
+  pub files: WholeFiles,
 }
 
-/// The name in the program for each name of a file.
-///
+
+/// How many files of the program are from the prepared library. They come first.
+fn count_prepared(program: &Program) -> i32 {
+  let mut count = 0;
+  while count < program.files.len() && program.files.get_ref(count).is_prepared() {
+    count += 1;
+  }
+  return count;
+}
+
+/// The library that the tables start with, if the program uses a part of it.
+fn library_of(program: &Program) -> Option<&PreparedLibrary> {
+  return if count_prepared(program) > 0 {
+    program.library.as_ref()
+  } else {
+    Option<&PreparedLibrary>::None
+  };
+}
+
+/// Puts the tables of all files of the program together. The files of the program stay as they are. `ahead` is memory
+/// that is there for the tables already, if there is some.
+pub fn put_together(program: &Program, ahead: Option<MemoryAhead>) -> WholeProgram {
+  let library = library_of(program);
+  let first = count_prepared(program);
+  let count = program.files.len() - first;
+  let early = match library {
+    Option::Some(library) => {
+      Option<ProgramSize>::Some(library.size)
+    },
+    Option::None => {
+      Option<ProgramSize>::None
+    }
+  };
+  let mut starts = Vec<ProgramSize>::with_capacity(count + 1);
+  let mut size = early.unwrap_or(ProgramSize::start());
+  let mut added = 0;
+  let mut tables = Vec<&Names>::with_capacity(count);
+  for i in 0..count {
+    let file = program.files.get_ref(first + i);
+    starts.push(size);
+    size = size.with(&file.bound);
+    added += file.bound.file.tree.len();
+    tables.push(file.names());
+  }
+  let is_alone = program.settings.is_on(OPTION_SINGLE_THREADED) || added < MANY_NODES;
+  let workers = if is_alone { 1 } else { available_parallelism() as i32 };
+  let early_names = match library {
+    Option::Some(library) => {
+      // The program has the library as long as this runs.
+      Option<Names>::Some(unsafe {
+        Names::prepared(library.memory().get(), library.places())
+      })
+    },
+    Option::None => {
+      Option<Names>::None
+    }
+  };
+  let mut together = NamesTogether::new(names_of_file(), early_names, &tables, MADE_UP_NAME_MARK as u8, workers);
+  let own_names = names_with_numbers(&mut together, &tables, &starts);
+  let mut layout = match library {
+    Option::Some(library) => {
+      Layout::after(library.memory(), library.places())
+    },
+    Option::None => {
+      Layout::new()
+    }
+  };
+  let names = together.places(&mut layout);
+  let tree = TreePlaces::new(&mut layout, size.tree);
+  let symbols = SymbolsPlaces::new(&mut layout, size.symbols, early.map(| early: ProgramSize | -> SymbolsSize {
+    early.symbols
+  }));
+  let nodes = NodeTablesPlaces::new(&mut layout, size.nodes);
+  let flows = FlowPlaces::new(&mut layout, size.flows);
+  let places = layout.copy_of_places();
+  let memory = SharedMemory::new(layout, workers, ahead);
+  // Each file has its own part of each table, and so has each group of names.
+  unsafe {
+    if library.is_none() {
+      Tree::start_shared(&memory, &tree);
+      Symbols::start_shared(&memory, &symbols);
+      NodeTables::start_shared(&memory, &nodes);
+      FlowGraph::start_shared(&memory, &flows);
+    }
+    together.write_shared(&tables, &memory, &names, workers);
+  }
+  for_each_number(count, workers, |i: i32| -> void {
+    let bound = &program.files.get_ref(first + i).bound;
+    let before = starts[i];
+    let start = before.offsets();
+    let mut list = Vec<Name>::with_capacity(tables[i].len());
+    let mut own = own_names.starts[i];
+    for number in 0..tables[i].len() {
+      match together.name(i, &tables, number) {
+        Option::Some(name) => {
+          list.push(name);
+        },
+        Option::None => {
+          list.push(own_names.names[own]);
+          own += 1;
+        }
+      }
+    }
+    unsafe {
+      bound.file.tree.write_shared(&memory, &tree, before.tree, &list);
+      bound.symbols.write_shared(&memory, &symbols, before.symbols, &start, &list);
+      bound.nodes.write_shared(&memory, &nodes, before.nodes, &start);
+      bound.flows.write_shared(&memory, &flows, before.flows, &start);
+    }
+  });
+  let mut files = Vec<WholeFile>::with_capacity(first + count);
+  match library {
+    Option::Some(library) => {
+      for i in 0..first {
+        let file = program.files.get_ref(i);
+        files.push(file_of_library(file, library.file(file.prepared), library.comments(file.prepared)));
+      }
+    },
+    Option::None => {}
+  }
+  for i in 0..count {
+    files.push(whole_file(program.files.get_ref(first + i), starts[i].offsets()));
+  }
+  return WholeProgram {
+    memory: memory,
+    places: places,
+    size: size,
+    tree: tree,
+    names: names,
+    symbols: symbols,
+    nodes: nodes,
+    flows: flows,
+    files: Arc<Vec<WholeFile>>::new(files)
+  };
+}
+
+impl WholeProgram {
+  pub fn file(self: &WholeProgram, number: i32) -> &WholeFile {
+    return self.files.get().get_ref(number);
+  }
+
+  /// Tables for one more checker. They cost nothing before the checker changes them.
+  pub fn own_tables(self: &WholeProgram) -> OwnTables {
+    return OwnTables {
+      tree: Tree::copy_of(&self.memory, &self.tree),
+      names: Names::copy_of(&self.memory, &self.names),
+      symbols: Symbols::copy_of(&self.memory, &self.symbols),
+      nodes: NodeTables::copy_of(&self.memory, &self.nodes),
+      flows: FlowGraph::copy_of(&self.memory, &self.flows),
+      files: WholeFiles { list: self.files.clone() }
+    };
+  }
+}
+
+/// The names with a number in them, for all files.
+struct NumberedNames {
+  // The place of the first name of each file.
+  starts: Vec<i32>,
+  names: Vec<Name>,
+}
+
 /// The name of a `#member` has the number of the symbol of its class in it, and the name of some modules
 /// has the number of a node. These become the numbers in the tables of the program.
-fn names_in_program(names: &mut Names, file: &Names, start: &Offsets) -> Vec<Name> {
-  let mut list = Vec<Name>::with_capacity(file.len());
-  for i in 0..file.len() {
-    let text = file.bytes(Name::at(i));
-    let second = if code_at(&text, 0) == MADE_UP_NAME_MARK { code_at(&text, 1) } else { -1 };
-    if second == HASH {
-      let end = find_code(&text, 2, AT);
-      let mut own = part_of(&text, 0, 2);
-      push_decimal(&mut own, (number_at(&text, 2, end) + start.symbols) as u64, 1);
-      push_range(&mut own, &text, end, text.len());
-      list.push(names.intern_all(&own));
-    } else if second == DOUBLE_QUOTE {
-      let end = find_last_code(&text, text.len(), AT) + 1;
-      let mut own = part_of(&text, 0, end);
-      push_decimal(&mut own, (number_at(&text, end, text.len()) + start.nodes) as u64, 1);
-      list.push(names.intern_all(&own));
-    } else {
-      list.push(names.intern_all(&text));
+fn names_with_numbers(
+  together: &mut NamesTogether,
+  tables: &Vec<&Names>,
+  starts: &Vec<ProgramSize>
+) -> NumberedNames {
+  let mut found = NumberedNames {
+    starts: Vec<i32>::with_capacity(tables.len()),
+    names: Vec<Name>::new()
+  };
+  for i in 0..tables.len() {
+    found.starts.push(found.names.len());
+    let start = starts[i].offsets();
+    for number in 0..tables[i].len() {
+      if together.name(i, tables, number).is_none() {
+        let text = tables[i].bytes(Name::at(number));
+        found.names.push(together.add(&with_program_numbers(&text, &start)));
+      }
     }
   }
-  return list;
+  return found;
+}
+
+fn with_program_numbers(text: &Vec<u8>, start: &Offsets) -> Vec<u8> {
+  let second = code_at(text, 1);
+  if second == HASH {
+    let end = find_code(text, 2, AT);
+    let mut own = part_of(text, 0, 2);
+    push_decimal(&mut own, (number_at(text, 2, end) + start.symbols) as u64, 1);
+    push_range(&mut own, text, end, text.len());
+    return own;
+  }
+  if second == DOUBLE_QUOTE {
+    let end = find_last_code(text, text.len(), AT) + 1;
+    let mut own = part_of(text, 0, end);
+    push_decimal(&mut own, (number_at(text, end, text.len()) + start.nodes) as u64, 1);
+    return own;
+  }
+  return copy_bytes(text);
 }
 
 fn number_at(text: &Vec<u8>, from: i32, to: i32) -> i32 {
@@ -104,37 +328,9 @@ fn number_at(text: &Vec<u8>, from: i32, to: i32) -> i32 {
   return number;
 }
 
-/// Puts the tables of all files of the program together. The files of the program stay as they are.
-pub fn put_together(program: &Program) -> WholeProgram {
-  let mut whole = WholeProgram {
-    tree: Tree::new(),
-    names: names_of_file(),
-    symbols: Symbols::new(),
-    nodes: NodeTables::new(1),
-    flows: FlowGraph::new(),
-    files: Vec<WholeFile>::new()
-  };
-  for i in 0..program.files.len() {
-    add_file(&mut whole, program.files.get_ref(i));
-  }
-  return whole;
-}
-
-fn add_file(whole: &mut WholeProgram, file: &ProgramFile) -> void {
+fn whole_file(file: &ProgramFile, start: Offsets) -> WholeFile {
   let bound = &file.bound;
-  let start = Offsets {
-    nodes: whole.tree.len() - 1,
-    symbols: whole.symbols.len() - 1,
-    scopes: whole.symbols.scope_count() - 1,
-    // Step 1 of each file is step 1 of the program.
-    flows: whole.flows.len() - 2
-  };
-  let names = names_in_program(&mut whole.names, &bound.file.names, &start);
-  whole.tree.append(&bound.file.tree, &names);
-  whole.symbols.append(&bound.symbols, &start, &names);
-  whole.nodes.append(&bound.nodes, &start);
-  whole.flows.append(&bound.flows, &start);
-  let mut patterns = Vec<PatternModule>::new();
+  let mut patterns = Vec<PatternModule>::with_capacity(bound.pattern_modules.len());
   for i in 0..bound.pattern_modules.len() {
     let pattern = bound.pattern_modules[i];
     patterns.push(PatternModule {
@@ -142,7 +338,7 @@ fn add_file(whole: &mut WholeProgram, file: &ProgramFile) -> void {
       symbol: start.symbol(pattern.symbol)
     });
   }
-  whole.files.push(WholeFile {
+  return WholeFile {
     root: start.node(bound.file.root),
     start: start,
     script: bound.file.options.script,
@@ -155,7 +351,33 @@ fn add_file(whole: &mut WholeProgram, file: &ProgramFile) -> void {
     imports: moved_nodes(&file.uses.imports, &start),
     additions: moved_nodes(&file.uses.additions, &start),
     comments: moved_comments(&bound.file, &start)
-  });
+  };
+}
+
+/// A file of the prepared library. It has no imports.
+fn file_of_library(
+  file: &ProgramFile,
+  prepared: PreparedFile,
+  comments: Vec<CommentAbout>
+) -> WholeFile {
+  let mut additions = Vec<Node>::with_capacity(1);
+  if prepared.addition.exists() {
+    additions.push(prepared.addition);
+  }
+  return WholeFile {
+    root: prepared.root,
+    start: prepared.start,
+    script: file.bound.file.options.script,
+    is_declaration: true,
+    is_library: true,
+    module_mark: prepared.module_mark,
+    commonjs_mark: Node::none(),
+    global_exports: prepared.global_exports,
+    pattern_modules: Vec<PatternModule>::with_capacity(0),
+    imports: Vec<Node>::with_capacity(0),
+    additions: additions,
+    comments: comments
+  };
 }
 
 fn moved_nodes(nodes: &Vec<Node>, start: &Offsets) -> Vec<Node> {
@@ -178,19 +400,4 @@ fn moved_comments(file: &SourceFile, start: &Offsets) -> Vec<CommentAbout> {
     }
   }
   return moved;
-}
-
-/// The number of the file that the node is in.
-pub fn file_of_node(files: &Vec<WholeFile>, node: Node) -> i32 {
-  let mut low = 0;
-  let mut high = files.len() - 1;
-  while low < high {
-    let middle = (low + high + 1) / 2;
-    if files.get_ref(middle).start.nodes < node.index() {
-      low = middle;
-    } else {
-      high = middle - 1;
-    }
-  }
-  return low;
 }

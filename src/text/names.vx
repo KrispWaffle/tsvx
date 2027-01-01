@@ -7,10 +7,17 @@ import core::cmp;
 import core::convert;
 import core::hash;
 import core::marker;
+import core::option;
+import core::ptr;
+import core::result;
 import core::slice;
+import std::sync::jobs;
 import std::vec;
+import tsvx::memory::hash_slots;
+import tsvx::memory::parallel;
+import tsvx::memory::shared;
+import tsvx::memory::table;
 import tsvx::syntax::numbered;
-import tsvx::text::characters;
 
 /// A text in a `Names` table. Only the table that made it can read it.
 pub struct Name {
@@ -67,40 +74,101 @@ impl Name {
 
 /// The texts, one after the other, and a hash table of their numbers.
 pub struct Names {
-  bytes : Vec<u8>,
+  bytes : Table<u8>,
   // Where each text ends. It starts where the one before it ends.
-  ends : Vec<i32>,
-  hashes : Vec<u32>,
-  // The number of a name plus 1, or 0 for a free slot. The length is a power of two.
-  slots : Vec<i32>,
+  ends : Table<i32>,
+  hashes : Table<u32>,
+  // The hash of a name in the upper half, and its number plus 1 in the lower one. 0 is a free slot. The
+  // length is a power of two.
+  slots : Table<u64>,
+  // The same for the first `early` names, when they come from a prepared memory. Those are not in `slots`.
+  early_slots : Table<u64>,
+  early : i32,
 }
 
-const FIRST_SLOTS : i32 = 256;
+const FIRST_SLOTS : i32 = 512;
 
-fn hash_of(text: &Vec<u8>, from: i32, to: i32) -> u32 {
-  let mut hash : u32 = 2166136261;
-  for i in from..to {
-    hash = (hash ^ u32::from(text[i])) * 16777619u32;
-  }
-  return hash ^ hash >> 15;
+const HASH_FACTOR : u64 = 11400714785074694791u64;
+
+/// The eight bytes at a place.
+unsafe fn eight_bytes(at: *const u8) -> u64 {
+  let bytes: *const i8 = at;
+  let number: *const u64 = bytes;
+  return unsafe { *number };
 }
 
-fn empty_slots(count: i32) -> Vec<i32> {
-  let mut slots = Vec<i32>::with_capacity(count);
-  for _i in 0..count {
-    slots.push(0);
+/// The bytes at a place, of which there are less than eight.
+unsafe fn few_bytes(at: *const u8, count: i32) -> u64 {
+  let mut value : u64 = 0;
+  for i in 0..count {
+    value = value << 8u64 | unsafe { *add(at, i as usize) } as u64;
   }
-  return slots;
+  return value;
+}
+
+fn mixed(hash: u64, value: u64) -> u64 {
+  let next = (hash ^ value) * HASH_FACTOR;
+  return next ^ next >> 29u64;
+}
+
+/// The hash of the `count` bytes at a place.
+unsafe fn hash_of(at: *const u8, count: i32) -> u32 {
+  let mut hash = count as u64;
+  let mut done = 0;
+  while count - done >= 8 {
+    hash = mixed(hash, unsafe { eight_bytes(add(at, done as usize)) });
+    done += 8;
+  }
+  if done < count {
+    hash = mixed(hash, unsafe {
+      few_bytes(add(at, done as usize), count - done)
+    });
+  }
+  return (hash * HASH_FACTOR >> 32u64) as u32;
+}
+
+/// Whether the `count` bytes at two places are the same.
+unsafe fn is_same_text(a: *const u8, b: *const u8, count: i32) -> bool {
+  let mut done = 0;
+  while count - done >= 8 {
+    if unsafe {
+      eight_bytes(add(a, done as usize)) != eight_bytes(add(b, done as usize))
+    } {
+      return false;
+    }
+    done += 8;
+  }
+  while done < count {
+    if unsafe { *add(a, done as usize) != *add(b, done as usize) } {
+      return false;
+    }
+    done += 1;
+  }
+  return true;
 }
 
 impl Names {
+  /// A table for a file whose names are somewhere else. It has not even the empty text.
+  pub fn nothing() -> Names {
+    return Names {
+      bytes : Table<u8>::large(),
+      ends : Table<i32>::large(),
+      hashes : Table<u32>::large(),
+      slots : Table<u64>::large(),
+      early_slots : Table<u64>::large(),
+      early : 0
+    };
+  }
+
   /// A table that holds only the empty text.
   pub fn new() -> Names {
     let mut names = Names {
-      bytes : Vec<u8>::new(),
-      ends : Vec<i32>::new(),
-      hashes : Vec<u32>::new(),
-      slots : empty_slots(FIRST_SLOTS)
+      bytes : Table<u8>::new(),
+      ends : Table<i32>::new(),
+      hashes : Table<u32>::new(),
+      slots : zeros(FIRST_SLOTS),
+      early_slots : Table<u64>::new(),
+      early : 0
     };
     let nothing = Vec<u8>::new();
     names.intern(&nothing, 0, 0);
@@ -109,21 +177,14 @@ impl Names {
 
   /// A copy of the whole table.
   pub fn copy(self: &Names) -> Names {
-    let mut copy = Names {
-      bytes : Vec<u8>::with_capacity(self.bytes.len()),
-      ends : Vec<i32>::with_capacity(self.ends.len()),
-      hashes : Vec<u32>::with_capacity(self.hashes.len()),
-      slots : Vec<i32>::with_capacity(self.slots.len())
+    return Names {
+      bytes : self.bytes.copy(),
+      ends : self.ends.copy(),
+      hashes : self.hashes.copy(),
+      slots : self.slots.copy(),
+      early_slots : self.early_slots.copy(),
+      early : self.early
     };
-    push_range(&mut copy.bytes, &self.bytes, 0, self.bytes.len());
-    for i in 0..self.ends.len() {
-      copy.ends.push(self.ends[i]);
-      copy.hashes.push(self.hashes[i]);
-    }
-    for i in 0..self.slots.len() {
-      copy.slots.push(self.slots[i]);
-    }
-    return copy;
   }
 
   /// How many different texts the table holds.
@@ -143,10 +204,7 @@ impl Names {
   /// A copy of the bytes of a name.
   pub fn bytes(self: &Names, name: Name) -> Vec<u8> {
     let start = self.start_of(name.index);
-    let end = self.ends[name.index];
-    let mut copy = Vec<u8>::with_capacity(end - start);
-    push_range(&mut copy, &self.bytes, start, end);
-    return copy;
+    return self.bytes.part(start, self.ends[name.index]);
   }
 
   /// The order of two texts by their bytes: below 0 when `a` comes first, and 0 when they are equal.
@@ -173,51 +231,459 @@ impl Names {
 
   /// The name of bytes `from` to `to` of `text`. An equal text gives the same name again.
   pub fn intern(self: &mut Names, text: &Vec<u8>, from: i32, to: i32) -> Name {
-    let hash = hash_of(text, from, to);
-    let mask = self.slots.len() - 1;
-    let mut slot = hash as i32 & mask;
-    while self.slots[slot] != 0 {
-      let index = self.slots[slot] - 1;
-      if self.hashes[index] == hash && self.holds(index, text, from, to) {
-        return Name { index : index };
+    if from < 0 || to < from || to > text.len() {
+      panic("a name is outside of its text");
+    }
+    let count = to - from;
+    // The bytes are in the text, as was just checked.
+    let start = add(text.as_mut_ptr() as *const u8, from as usize);
+    let hash = unsafe { hash_of(start, count) };
+    if self.early > 0 {
+      let early = self.early_slots.get(unsafe {
+        self.slot_of(&self.early_slots, hash, start, count)
+      });
+      if early != 0u64 {
+        return Name { index : place_in_slot(early) - 1 };
       }
-      slot = slot + 1 & mask;
+    }
+    let slot = unsafe { self.slot_of(&self.slots, hash, start, count) };
+    let found = self.slots.get(slot);
+    if found != 0u64 {
+      return Name { index : place_in_slot(found) - 1 };
     }
     let index = self.ends.len();
-    push_range(&mut self.bytes, text, from, to);
+    self.bytes.push_part(text, from, to);
     self.ends.push(self.bytes.len());
     self.hashes.push(hash);
-    self.slots[slot] = index + 1;
+    self.slots[slot] = slot_with(hash, index + 1);
     // At most half of the slots are in use, so a search ends soon.
-    if (index + 1) * 2 > self.slots.len() {
+    if (index + 1 - self.early) * 2 > self.slots.len() {
       self.grow();
     }
     return Name { index : index };
   }
 
-  fn holds(self: &Names, index: i32, text: &Vec<u8>, from: i32, to: i32) -> bool {
-    let start = self.start_of(index);
-    if self.ends[index] - start != to - from {
-      return false;
-    }
-    for i in 0..to - from {
-      if self.bytes[start + i] != text[from + i] {
-        return false;
+  /// The name of a text that is in the table already.
+  pub fn find(self: &Names, text: &Vec<u8>) -> Option<Name> {
+    // The text has as many bytes.
+    let start = text.as_mut_ptr() as *const u8;
+    let hash = unsafe { hash_of(start, text.len()) };
+    if self.early > 0 {
+      let early = self.early_slots.get(unsafe {
+        self.slot_of(&self.early_slots, hash, start, text.len())
+      });
+      if early != 0u64 {
+        return Option<Name>::Some(Name { index : place_in_slot(early) - 1 });
       }
     }
-    return true;
+    let found = self.slots.get(unsafe {
+      self.slot_of(&self.slots, hash, start, text.len())
+    });
+    return if found == 0u64 {
+      Option<Name>::None
+    } else {
+      Option<Name>::Some(Name { index : place_in_slot(found) - 1 })
+    };
+  }
+
+  /// The slot of the name with these bytes, or the free slot where it would go. `slots` is one of the two hash
+  /// tables.
+  unsafe fn slot_of(
+    self: &Names,
+    slots: &Table<u64>,
+    hash: u32,
+    start: *const u8,
+    count: i32
+  ) -> i32 {
+    let mut slot = first_slot(hash, slots.len());
+    loop {
+      let found = slots.get(slot);
+      if found == 0u64 || hash_in(found) == hash && unsafe {
+        self.holds(place_in_slot(found) - 1, start, count)
+      } {
+        return slot;
+      }
+      slot = slot + 1 & slots.len() - 1;
+    }
+    return slot;
+  }
+
+  /// Whether the name with this number has these bytes.
+  unsafe fn holds(self: &Names, index: i32, start: *const u8, count: i32) -> bool {
+    let own_start = self.start_of(index);
+    return self.ends[index] - own_start == count && unsafe {
+      is_same_text(self.bytes.address(own_start, count), start, count)
+    };
   }
 
   fn grow(self: &mut Names) -> void {
-    let mut slots = empty_slots(self.slots.len() * 2);
-    let mask = slots.len() - 1;
-    for index in 0..self.hashes.len() {
-      let mut slot = self.hashes[index] as i32 & mask;
-      while slots[slot] != 0 {
-        slot = slot + 1 & mask;
+    self.slots = with_twice_the_slots(&self.slots);
+  }
+}
+
+/// How the names of many tables are split, so that several tasks can put them together.
+const SHARDS : i32 = 16;
+
+/// Which task has the names with this hash. The place in the hash table comes from other bits of it.
+fn shard_of(hash: u32) -> i32 {
+  return (hash >> 28u32) as i32;
+}
+
+/// The names of one shard: for each of them the first table that has it, and its number there.
+struct Shard {
+  tables : Table<i32>,
+  numbers : Table<i32>,
+  size : i32,
+}
+
+/// Where the names of a whole program are in the shared memory.
+pub struct NamesPlaces {
+  bytes : TablePlace,
+  ends : TablePlace,
+  hashes : TablePlace,
+  // Those of the prepared names, and those of all others.
+  early_slots : TablePlace,
+  slots : TablePlace,
+  // How many names are prepared.
+  early : i32,
+}
+
+impl Copy for NamesPlaces {}
+
+/// The names of many tables as one table, before it is in the shared memory.
+///
+/// All tables start with the same names. The program starts with the names in `first`: these, or all names of a
+/// prepared memory. Each other text gets a number after those, the same one for all tables that have it. Texts that
+/// only one table has, because they start with a mark, are not here.
+pub struct NamesTogether {
+  first : Names,
+  // Whether `first` is prepared, and how many names all tables start with.
+  is_prepared : bool,
+  known : i32,
+  // The number of the first name of each table in `numbers`.
+  starts : Vec<i32>,
+  // For each name of each table, its number in its shard, or -1 for one that starts with the mark. A name of `first`
+  // has its number there, plus 2, as a negative number.
+  numbers : Table<i32>,
+  shards : Vec<Shard>,
+  // The number of the first name of each shard, and where its bytes start.
+  first_names : Vec<i32>,
+  first_bytes : Vec<i32>,
+  // Names that come after all others.
+  others : Names,
+}
+
+/// Puts the names of one shard together, except for those in `early`.
+fn collect_shard(
+  early: Option<&Names>,
+  tables: &Vec<&Names>,
+  starts: &Vec<i32>,
+  numbers: &Table<i32>,
+  known: i32,
+  shard: i32,
+  mark: u8
+) -> Shard {
+  let mut found = Shard {
+    tables : Table<i32>::new(),
+    numbers : Table<i32>::new(),
+    size : 0
+  };
+  // A hash table of numbers in the shard.
+  let mut slots = zeros(1024);
+  for i in 0..tables.len() {
+    let names = tables[i];
+    for number in known..names.len() {
+      let hash = names.hashes[number];
+      if shard_of(hash) != shard {
+        continue;
       }
-      slots[slot] = index + 1;
+      let start = names.start_of(number);
+      let count = names.ends[number] - start;
+      // Name 0 is the empty text, so this one has a byte.
+      let text = names.bytes.address(start, count);
+      if names.bytes[start] == mark {
+        put_number(numbers, starts[i] + number, -1);
+        continue;
+      }
+      match early {
+        Option::Some(early) => {
+          let prepared = early.slots.get(unsafe {
+            early.slot_of(&early.slots, hash, text, count)
+          });
+          if prepared != 0u64 {
+            // The slot has the number plus 1.
+            put_number(numbers, starts[i] + number, -1 - place_in_slot(prepared));
+            continue;
+          }
+        },
+        Option::None => {}
+      }
+      let mut slot = first_slot(hash, slots.len());
+      loop {
+        let value = slots[slot];
+        if value == 0u64 {
+          let new = found.tables.len();
+          found.tables.push(i);
+          found.numbers.push(number);
+          found.size += count;
+          slots[slot] = slot_with(hash, new + 1);
+          put_number(numbers, starts[i] + number, new);
+          if (new + 1) * 2 > slots.len() {
+            slots = with_twice_the_slots(&slots);
+          }
+          break;
+        }
+        let other = place_in_slot(value) - 1;
+        if hash_in(value) == hash {
+          let table = tables[found.tables[other]];
+          if unsafe { table.holds(found.numbers[other], text, count) } {
+            put_number(numbers, starts[i] + number, other);
+            break;
+          }
+        }
+        slot = slot + 1 & slots.len() - 1;
+      }
     }
-    self.slots = slots;
+  }
+  return found;
+}
+
+impl NamesTogether {
+  /// `known` has the names with which all tables start, and `prepared` those of a prepared memory, if there is one.
+  /// The names that start with the byte `mark` are left out.
+  pub fn new(
+    known: Names,
+    prepared: Option<Names>,
+    tables: &Vec<&Names>,
+    mark: u8,
+    workers: i32
+  ) -> NamesTogether {
+    let known_count = known.len();
+    let is_prepared = prepared.is_some();
+    let first = match prepared {
+      Option::Some(names) => {
+        names
+      },
+      Option::None => {
+        known
+      }
+    };
+    let early = if is_prepared { Option<&Names>::Some(&first) } else { Option<&Names>::None };
+    let mut starts = Vec<i32>::with_capacity(tables.len());
+    let mut count = 0;
+    for i in 0..tables.len() {
+      starts.push(count);
+      count += tables[i].len();
+    }
+    let mut numbers = Table<i32>::with_capacity(count);
+    unsafe { numbers.fill_with_zeros(count); }
+    let mut places = Vec<i32>::new();
+    for i in 0..SHARDS {
+      places.push(i);
+    }
+    let mut shards = Vec<Shard>::with_capacity(SHARDS);
+    if workers <= 1 {
+      for i in 0..SHARDS {
+        shards.push(collect_shard(early, tables, &starts, &numbers, known_count, i, mark));
+      }
+    } else {
+      let found: Result<Vec<Shard>, RunJobsError> = run_jobs(&places, i64::from(workers), |shard: &i32| -> Shard {
+        return collect_shard(early, tables, &starts, &numbers, known_count, *shard, mark);
+      });
+      match found {
+        Result::Ok(list) => {
+          shards = list;
+        },
+        Result::Err(_) => {
+          panic("the names were not put together");
+        }
+      }
+    }
+    let mut first_names = Vec<i32>::new();
+    let mut first_bytes = Vec<i32>::new();
+    let mut names = first.len();
+    let mut bytes = first.bytes.len();
+    for i in 0..SHARDS {
+      first_names.push(names);
+      first_bytes.push(bytes);
+      names += shards.get_ref(i).tables.len();
+      bytes += shards.get_ref(i).size;
+    }
+    first_names.push(names);
+    first_bytes.push(bytes);
+    return NamesTogether {
+      first : first,
+      is_prepared : is_prepared,
+      known : known_count,
+      starts : starts,
+      numbers : numbers,
+      shards : shards,
+      first_names : first_names,
+      first_bytes : first_bytes,
+      others : Names::new()
+    };
+  }
+
+  /// The name for name `number` of a table, unless that one starts with the mark.
+  pub fn name(self: &NamesTogether, table: i32, tables: &Vec<&Names>, number: i32) -> Option<Name> {
+    if number < self.known {
+      return Option<Name>::Some(Name { index : number });
+    }
+    let place = self.numbers.get(self.starts[table] + number);
+    if place == -1 {
+      return Option<Name>::None;
+    }
+    if place < 0 {
+      return Option<Name>::Some(Name { index : -2 - place });
+    }
+    let shard = shard_of(tables[table].hashes[number]);
+    return Option<Name>::Some(Name { index : self.first_names[shard] + place });
+  }
+
+  /// Adds a text that no table has.
+  pub fn add(self: &mut NamesTogether, text: &Vec<u8>) -> Name {
+    let name = self.others.intern_all(text);
+    return Name {
+      index : self.first_names[SHARDS] + name.index - 1
+    };
+  }
+
+  fn count(self: &NamesTogether) -> i32 {
+    return self.first_names[SHARDS] + self.others.len() - 1;
+  }
+
+  /// Places for all names.
+  pub fn places(self: &NamesTogether, layout: &mut Layout) -> NamesPlaces {
+    let mut slots = FIRST_SLOTS;
+    let count = if self.is_prepared { self.count() - self.first.len() } else { self.count() };
+    while slots < count * 3 {
+      slots *= 2;
+    }
+    return NamesPlaces {
+      bytes : Table<u8>::place_in(layout, self.first_bytes[SHARDS] + self.others.bytes.len()),
+      ends : Table<i32>::place_in(layout, self.count()),
+      hashes : Table<u32>::place_in(layout, self.count()),
+      early_slots : Table<u64>::earlier_in(layout),
+      slots : Table<u64>::place_alone(layout, slots),
+      early : if self.is_prepared { self.first.len() } else { 0 }
+    };
+  }
+
+  /// Writes all names into the shared memory.
+  pub unsafe fn write_shared(
+    self: &NamesTogether,
+    tables: &Vec<&Names>,
+    memory: &SharedMemory,
+    places: &NamesPlaces,
+    workers: i32
+  ) -> void {
+    if !self.is_prepared {
+      unsafe { self.write_table(&self.first, 0, 0, 0, memory, places); }
+    }
+    let last_names = self.first_names.get(SHARDS);
+    unsafe {
+      self.write_table(&self.others, 1, last_names, self.first_bytes[SHARDS], memory, places);
+    }
+    for_each_number(SHARDS, workers, |i: i32| -> void {
+      let shard = self.shards.get_ref(i);
+      let count = shard.tables.len();
+      let first = self.first_names.get(i);
+      let mut end = self.first_bytes.get(i);
+      let mut bytes = unsafe {
+        Table<u8>::part_of(memory, places.bytes, end, shard.size)
+      };
+      let mut ends = unsafe {
+        Table<i32>::part_of(memory, places.ends, first, count)
+      };
+      let mut hashes = unsafe {
+        Table<u32>::part_of(memory, places.hashes, first, count)
+      };
+      let slots = unsafe { Table<u64>::whole_part_of(memory, places.slots) };
+      for j in 0..count {
+        let names = tables[shard.tables[j]];
+        let number = shard.numbers[j];
+        let start = names.start_of(number);
+        bytes.push_records(&names.bytes, start, names.ends[number]);
+        end += names.ends[number] - start;
+        ends.push(end);
+        let hash = names.hashes[number];
+        hashes.push(hash);
+        put_name(&slots, hash, first + j);
+      }
+    });
+  }
+
+  /// Writes the names from `from` on of one table, as the names from `first` on.
+  unsafe fn write_table(
+    self: &NamesTogether,
+    names: &Names,
+    from: i32,
+    first: i32,
+    first_byte: i32,
+    memory: &SharedMemory,
+    places: &NamesPlaces
+  ) -> void {
+    let count = names.len() - from;
+    let mut bytes = unsafe {
+      Table<u8>::part_of(memory, places.bytes, first_byte, names.bytes.len())
+    };
+    bytes.push_records(&names.bytes, 0, names.bytes.len());
+    let mut ends = unsafe {
+      Table<i32>::part_of(memory, places.ends, first, count)
+    };
+    let mut hashes = unsafe {
+      Table<u32>::part_of(memory, places.hashes, first, count)
+    };
+    let slots = unsafe { Table<u64>::whole_part_of(memory, places.slots) };
+    for i in 0..count {
+      ends.push(names.ends[from + i] + first_byte);
+      let hash = names.hashes[from + i];
+      hashes.push(hash);
+      put_name(&slots, hash, first + i);
+    }
+  }
+}
+
+/// Writes a number that no other task writes.
+fn put_number(numbers: &Table<i32>, at: i32, value: i32) -> void {
+  let place = numbers.address(at, 1) as *mut i32;
+  // Each name has one shard, so only one task writes here, and nobody reads it before all tasks are done.
+  unsafe { *place = value; }
+}
+
+/// Puts a name that is not there yet in the hash table.
+fn put_name(slots: &Table<u64>, hash: u32, number: i32) -> void {
+  let mut slot = first_slot(hash, slots.len());
+  while !put_at_free_place(slots, slot, slot_with(hash, number + 1)) {
+    slot = slot + 1 & slots.len() - 1;
+  }
+}
+
+impl Names {
+  /// The names in the shared memory. What is added to them does not change the shared memory.
+  pub fn copy_of(memory: &SharedMemory, places: &NamesPlaces) -> Names {
+    return Names {
+      bytes : Table<u8>::copy_of(memory, places.bytes),
+      ends : Table<i32>::copy_of(memory, places.ends),
+      hashes : Table<u32>::copy_of(memory, places.hashes),
+      slots : Table<u64>::copy_of(memory, places.slots),
+      early_slots : Table<u64>::copy_of(memory, places.early_slots),
+      early : places.early
+    };
+  }
+
+  /// The names in a prepared memory, whose tables have the first of these places. Nobody can add a name to them, and
+  /// they are only there as long as the memory is.
+  pub unsafe fn prepared(memory: &PreparedMemory, places: &Vec<TablePlace>) -> Names {
+    return unsafe {
+      Names {
+        bytes : Table<u8>::prepared(memory, places[0]),
+        ends : Table<i32>::prepared(memory, places[1]),
+        hashes : Table<u32>::prepared(memory, places[2]),
+        slots : Table<u64>::prepared(memory, places[3]),
+        early_slots : Table<u64>::new(),
+        early : 0
+      }
+    };
   }
 }

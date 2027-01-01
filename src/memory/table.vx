@@ -1,0 +1,470 @@
+// Records with numbers from 0 on, for tables that can become large.
+//
+// A small table has its memory from the heap, as a `Vec` does. A large one has a part of the address space
+// for itself that is much larger than what it needs, and the system gives it memory only where it is used.
+// So it grows without being copied. A table that can become large starts on the heap, because most programs are
+// small, and a part of the address space costs as much as some hundred records.
+//
+// Several large tables can start with the same records: `Table::copy_of` makes a copy that costs nothing.
+// The system copies a page of it, which has 4096 bytes, only when somebody writes there. So each type
+// checker has the tables of the whole program for itself, and still they are in memory only once.
+import core::marker;
+import core::ops;
+import core::ptr;
+import core::slice;
+import core::sync::atomic;
+import std::alloc;
+import std::mmap;
+import std::vec;
+import tsvx::memory::heap;
+import tsvx::memory::limits;
+import tsvx::memory::shared;
+
+extern "C" {
+  fn madvise(start: *mut i8, size: i64, advice: i32) -> i32;
+}
+
+/// How much of the address space a table gets for what is added to it, and how many tables have room there when it is
+/// limited.
+const ROOM_TO_GROW : i64 = 1073741824i64;
+const TABLES_IN_SPACE : i64 = 2048i64;
+
+fn room_to_grow() -> i64 {
+  let share = share_of_space(ROOM_TO_GROW, TABLES_IN_SPACE) / LARGE_PAGE * LARGE_PAGE;
+  return if share < LARGE_PAGE { LARGE_PAGE } else { share };
+}
+
+/// Instead of the size of a part of the address space: the table belongs to the memory of somebody else, or it is on
+/// the heap until it is not small any more.
+const IS_PART : i64 = -1i64;
+const IS_STILL_SMALL : i64 = -2i64;
+
+/// The size of the largest table that stays on the heap when it can become large, and that of the smallest one.
+const LARGEST_ON_HEAP : i64 = 65536i64;
+const FIRST_ON_HEAP : i64 = 512i64;
+
+pub struct Table<T> {
+  data: *mut T,
+  len: i32,
+  capacity: i32,
+  // The size of its part of the address space, 0 when its memory is always from the heap, or one of the constants
+  // above.
+  room: i64,
+}
+
+unsafe impl<T: Send> Send for Table<T> {}
+unsafe impl<T: Sync> Sync for Table<T> {}
+
+fn stop_at_wrong_index(index: i32, len: i32) -> ! {
+  eprintln!("Table: index {} is out of bounds for length {}", index, len);
+  panic("Table: index out of bounds");
+}
+
+fn stop_without_memory() -> ! {
+  panic("there is no memory for a table");
+}
+
+impl<T: Copy> Table<T> {
+  /// An empty table, which has no memory yet.
+  pub fn new() -> Table<T> {
+    return Table<T>::with_capacity(0);
+  }
+
+  pub fn with_capacity(capacity: i32) -> Table<T> {
+    return Table<T> {
+      data: vec_alloc(sizeof<T>(), capacity as i64, heap_align<T>()),
+      len: 0,
+      capacity: capacity,
+      room: 0i64
+    };
+  }
+
+  /// An empty table that can become large.
+  pub fn large() -> Table<T> {
+    return Table<T> {
+      data: vec_alloc(sizeof<T>(), 0i64, heap_align<T>()),
+      len: 0,
+      capacity: 0,
+      room: IS_STILL_SMALL
+    };
+  }
+
+  /// `len` records whose bytes are all zero. That must be a value of the type.
+  pub unsafe fn zeroed(len: i32) -> Table<T> {
+    let size = len as i64 * sizeof<T>();
+    if size >= LARGE_PAGE {
+      let room = whole_pages(size);
+      let data = address_space(room);
+      if !is_null_mut(data) {
+        let _advised = unsafe { madvise(data, room, LARGE_PAGES) };
+        return Table<T> {
+          data: data,
+          len: len,
+          capacity: len,
+          room: room
+        };
+      }
+    }
+    let mut table = Table<T>::with_capacity(len);
+    unsafe { table.fill_with_zeros(len); }
+    return table;
+  }
+
+  /// A place in the shared memory for a table with `len` records, of which the first ones can be prepared.
+  pub fn place_in(layout: &mut Layout, len: i32) -> TablePlace {
+    return layout.place(len, sizeof<T>());
+  }
+
+  /// The place of the prepared table that `place_alone` leaves out. Nobody writes there.
+  pub fn earlier_in(layout: &Layout) -> TablePlace {
+    return layout.whole_earlier(sizeof<T>());
+  }
+
+  /// The same as `place_in` for a table without the prepared records.
+  pub fn place_alone(layout: &mut Layout, len: i32) -> TablePlace {
+    return layout.place_without(len, sizeof<T>());
+  }
+
+  /// The records from `from` on, as a table that starts empty and gets at most `count` of them. Several
+  /// tasks can fill different parts of the shared memory. The memory must be there as long as the part is
+  /// in use, and no two parts can have the same records.
+  pub unsafe fn part_of(
+    memory: &SharedMemory,
+    place: TablePlace,
+    from: i32,
+    count: i32
+  ) -> Table<T> {
+    return Table<T> {
+      data: memory.at(&place, from as i64 * sizeof<T>()),
+      len: 0,
+      capacity: count,
+      room: IS_PART
+    };
+  }
+
+  /// All records of a table in the shared memory, with the same conditions.
+  pub unsafe fn whole_part_of(memory: &SharedMemory, place: TablePlace) -> Table<T> {
+    let mut part = unsafe { Table<T>::part_of(memory, place, 0, place.len) };
+    part.len = place.len;
+    return part;
+  }
+
+  /// A table that starts with the records of a table in the shared memory. What is changed in it does not
+  /// change the shared memory.
+  pub fn copy_of(memory: &SharedMemory, place: TablePlace) -> Table<T> {
+    let size = place.len as i64 * sizeof<T>();
+    let whole = whole_large_pages(size) + room_to_grow();
+    let space = address_space(whole);
+    if is_null_mut(space) {
+      stop_without_memory();
+    }
+    let before = if size >= LARGE_PAGE { place.bytes_before_copy(space) } else { 0i64 };
+    if before > 0i64 {
+      // Nothing is there yet.
+      let _unmapped = unsafe { munmap(space, before) };
+    }
+    let data = unsafe { offset_mut(space, before) };
+    let room = whole - before;
+    // The part of the address space has room for all records.
+    if !unsafe { memory.map_copy(&place, size, data) } {
+      stop_without_memory();
+    }
+    // The table has all of its room, but it only uses a part of that before a look at it in `grow_to`.
+    let first = whole_large_pages(size + 1i64);
+    let count = (if first < room { first } else { room }) / sizeof<T>();
+    let records: *mut T = data;
+    return Table<T> {
+      data: records,
+      len: place.len,
+      capacity: if count > 2147483647i64 { 2147483647 } else { count as i32 },
+      room: room
+    };
+  }
+
+  /// The records of a prepared table, which nobody can change. The memory must be there as long as the table is, and
+  /// what is there must be records of this type.
+  pub unsafe fn prepared(memory: &PreparedMemory, place: TablePlace) -> Table<T> {
+    if !memory.has(&place, place.len as i64 * sizeof<T>()) {
+      panic("a prepared table is outside of its file");
+    }
+    return Table<T> {
+      data: memory.at(place.start),
+      len: place.len,
+      capacity: place.len,
+      room: IS_PART
+    };
+  }
+
+  pub fn len(self: &Table<T>) -> i32 ensures !frees(self) {
+    return self.len;
+  }
+
+  pub fn is_empty(self: &Table<T>) -> bool ensures !frees(self) {
+    return self.len == 0;
+  }
+
+  pub fn get_ref(self: &Table<T>, index: i32) -> &T ensures !frees(self) {
+    if index as u32 >= self.len as u32 {
+      stop_at_wrong_index(index, self.len);
+    }
+    return unsafe { &self.data[index] };
+  }
+
+  pub fn get(self: &Table<T>, index: i32) -> T ensures !frees(self) {
+    if index as u32 >= self.len as u32 {
+      stop_at_wrong_index(index, self.len);
+    }
+    return unsafe { self.data[index] };
+  }
+
+  pub fn push(self: &mut Table<T>, value: T) -> void {
+    if self.len >= self.capacity {
+      self.grow_to(vec_push_capacity(self.capacity));
+    }
+    unsafe { self.data[self.len] = value; }
+    self.len = self.len + 1;
+  }
+
+  /// Makes room for `extra` more records.
+  pub fn reserve(self: &mut Table<T>, extra: i32) -> void {
+    let needed = self.len as i64 + extra as i64;
+    if needed > 2147483647i64 {
+      stop_without_memory();
+    }
+    if needed > self.capacity as i64 {
+      let double = vec_push_capacity(self.capacity);
+      self.grow_to(if needed > double as i64 { needed as i32 } else { double });
+    }
+  }
+
+  /// Gives back the memory that the table does not need, when it is on the heap for good.
+  pub fn fit(self: &mut Table<T>) -> void {
+    if self.room != 0i64 || self.len == 0 || self.len == self.capacity {
+      return;
+    }
+    let old: *mut i8 = self.data;
+    let fitting = unsafe {
+      grow(old, self.capacity as i64 * sizeof<T>(), self.len as i64 * sizeof<T>(), heap_align<T>())
+    };
+    // Without memory for this, the table stays as it is.
+    if !is_null_mut(fitting) {
+      self.data = fitting;
+      self.capacity = self.len;
+    }
+  }
+
+  pub fn truncate(self: &mut Table<T>, len: i32) -> void {
+    if len >= 0 && len < self.len {
+      self.len = len;
+    }
+  }
+
+  /// Adds the records from `from` up to `to` of a vector.
+  pub fn push_part(self: &mut Table<T>, from: &Vec<T>, start: i32, end: i32) -> void {
+    let _part = from.slice(start, end);
+    self.reserve(end - start);
+    unsafe {
+      copy_nonoverlapping(add(from.as_mut_ptr() as *const T, start as usize), add_mut(self.data, self.len as usize), (end - start) as usize);
+    }
+    self.len = self.len + (end - start);
+  }
+
+  /// Adds the records from `from` up to `to` of another table.
+  pub fn push_records(self: &mut Table<T>, from: &Table<T>, start: i32, end: i32) -> void {
+    if start < 0 || end < start || end > from.len {
+      stop_at_wrong_index(end, from.len);
+    }
+    self.reserve(end - start);
+    unsafe {
+      copy_nonoverlapping(add(from.data as *const T, start as usize), add_mut(self.data, self.len as usize), (end - start) as usize);
+    }
+    self.len = self.len + (end - start);
+  }
+
+  /// A copy with its own memory.
+  pub fn copy(self: &Table<T>) -> Table<T> {
+    let mut copy = Table<T>::with_capacity(self.len);
+    copy.push_records(self, 0, self.len);
+    return copy;
+  }
+
+  /// The records from `from` up to `to`.
+  pub fn slice(self: &Table<T>, from: i32, to: i32) -> Slice<T> {
+    if from < 0 || to < from || to > self.len {
+      stop_at_wrong_index(to, self.len);
+    }
+    let first: *const T = self.data;
+    return unsafe {
+      Slice<T>::from_raw_parts(add(first, from as usize), to - from)
+    };
+  }
+
+  /// A copy of the records from `from` up to `to`.
+  pub fn part(self: &Table<T>, from: i32, to: i32) -> Vec<T> {
+    let start = self.address(from, to - from);
+    let mut copy = Vec<T>::with_capacity(to - from);
+    unsafe { copy.extend_from_raw(start, to - from); }
+    return copy;
+  }
+
+  /// Where the record `from` is. The program stops unless there are `count` of them from there on.
+  pub fn address(self: &Table<T>, from: i32, count: i32) -> *const T ensures !frees(self) {
+    if from < 0 || count < 0 || from > self.len - count {
+      stop_at_wrong_index(from, self.len);
+    }
+    let first: *const T = self.data;
+    return add(first, from as usize);
+  }
+
+  /// Adds records whose bytes are all zero until there are `len`. That must be a value of the type.
+  pub unsafe fn fill_with_zeros(self: &mut Table<T>, len: i32) -> void {
+    if len <= self.len {
+      return;
+    }
+    self.reserve(len - self.len);
+    // New address space is zero already. A table that was shorter for a while is not.
+    unsafe {
+      write_bytes(add_mut(self.data, self.len as usize), 0u8, (len - self.len) as usize);
+    }
+    self.len = len;
+  }
+
+  /// Gets a part of the address space with room for `size` bytes or more, and moves there. Without one, the table is
+  /// on the heap for good.
+  fn leave_heap(self: &mut Table<T>, size: i64) -> void {
+    let usual = room_to_grow();
+    let room = if size > usual { whole_pages(size) } else { usual };
+    let data = address_space(room);
+    if is_null_mut(data) {
+      self.room = 0i64;
+      return;
+    }
+    let old: *mut i8 = self.data;
+    if self.capacity > 0 {
+      unsafe {
+        copy_nonoverlapping(old as *const i8, data, (self.len as i64 * sizeof<T>()) as usize);
+        dealloc(old, heap_align<T>());
+      }
+    }
+    self.data = data;
+    self.room = room;
+    // More than this is only used after a look at the whole table: see `grow_to`.
+    self.capacity = (LARGE_PAGE / sizeof<T>()) as i32;
+  }
+
+  fn grow_to(self: &mut Table<T>, wanted: i32) -> void {
+    if self.room == IS_PART {
+      panic("a part of a shared table is full");
+    }
+    let mut capacity = wanted;
+    if self.room < 0i64 {
+      let least = (FIRST_ON_HEAP / sizeof<T>()) as i32;
+      capacity = if wanted < least { least } else { wanted };
+      let size = capacity as i64 * sizeof<T>();
+      if size > LARGEST_ON_HEAP {
+        self.leave_heap(size);
+        if capacity <= self.capacity {
+          return;
+        }
+      }
+    }
+    let old: *mut i8 = self.data;
+    let old_size = self.capacity as i64 * sizeof<T>();
+    let size = capacity as i64 * sizeof<T>();
+    if self.room > 0i64 && size <= self.room {
+      // The table grows for the first time in its part of the address space, so many other records will follow.
+      let used = old_size / LARGE_PAGE * LARGE_PAGE;
+      let _advised = unsafe {
+        madvise(offset_mut(old, used), self.room - used, LARGE_PAGES)
+      };
+      let count = self.room / sizeof<T>();
+      self.capacity = if count > 2147483647i64 { 2147483647 } else { count as i32 };
+      return;
+    }
+    if self.room <= 0i64 {
+      self.data = if old_size == 0i64 {
+        vec_alloc(sizeof<T>(), capacity as i64, heap_align<T>())
+      } else {
+        unsafe { grow(old, old_size, size, heap_align<T>()) }
+      };
+    } else {
+      let data = address_space(size);
+      if is_null_mut(data) {
+        stop_without_memory();
+      }
+      unsafe {
+        copy_nonoverlapping(old as *const i8, data, old_size as usize);
+      }
+      let _unmapped = unsafe { munmap(old, self.room) };
+      self.data = data;
+      self.room = size;
+    }
+    if is_null_mut(self.data) {
+      stop_without_memory();
+    }
+    self.capacity = capacity;
+  }
+}
+
+/// Puts `value` at a place of the table that is 0, and says whether it was. Several tasks can do this at the
+/// same time for the same part of the shared memory, as long as they all use this function.
+pub fn put_at_free_place(table: &Table<u64>, index: i32, value: u64) -> bool {
+  // This stops at a place that is not in the table.
+  let _place = table.get_ref(index);
+  // The number is where an atomic number of the same size can be, and nobody reads it in another way.
+  let cell: *mut u64 = unsafe { add_mut(table.data, index as usize) };
+  let bytes: *mut i8 = cell;
+  let number: *mut AtomicU64 = bytes;
+  return unsafe {
+    (*number).compare_exchange(0u64, value, AtomicOrdering::Relaxed, AtomicOrdering::Relaxed).is_ok()
+  };
+}
+
+impl Table<i32> {
+  /// Adds zeros until there are `len` numbers.
+  pub fn add_zeros(self: &mut Table<i32>, len: i32) -> void {
+    // A number whose bytes are all zero is 0.
+    unsafe { self.fill_with_zeros(len); }
+  }
+}
+
+/// A table of `len` zeros.
+pub fn zeros(len: i32) -> Table<u64> {
+  return unsafe { Table<u64>::zeroed(len) };
+}
+
+impl<T: Copy> Index for Table<T> {
+  type Output = T;
+
+  fn index(self: &Table<T>, index: i32) -> &T {
+    return self.get_ref(index);
+  }
+}
+
+impl<T: Copy> IndexMut for Table<T> {
+  type Output = T;
+
+  fn index_mut(self: &mut Table<T>, index: i32) -> &mut T {
+    if index as u32 >= self.len as u32 {
+      stop_at_wrong_index(index, self.len);
+    }
+    return unsafe { &mut self.data[index] };
+  }
+}
+
+impl<T> Drop for Table<T> {
+  fn drop(self: &mut Table<T>) -> void {
+    let data: *mut i8 = self.data;
+    if self.room > 0i64 {
+      let used = i64::from(self.len) * sizeof<T>();
+      if used >= LARGE_PAGE {
+        // Several tasks can give memory back at the same time in this way. For the next step they wait for each other,
+        // but then nothing is left to do.
+        let _given_back = unsafe { madvise(data, used, NOT_NEEDED) };
+      }
+      let _unmapped = unsafe { munmap(data, self.room) };
+    } else if self.room != IS_PART && self.capacity > 0 {
+      unsafe { dealloc(data, heap_align<T>()) };
+    }
+  }
+}

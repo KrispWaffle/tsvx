@@ -14,6 +14,7 @@ import tsvx::checking::checker;
 import tsvx::checking::checker_errors;
 import tsvx::checking::entity_names;
 import tsvx::checking::expressions;
+import tsvx::checking::file_parts;
 import tsvx::checking::function_grammar;
 import tsvx::checking::functions;
 import tsvx::checking::iterations;
@@ -40,6 +41,28 @@ fn file_root(c: &Checker, file: i32) -> Node {
 
 /// Checks everything in the file and adds what is wrong to the errors of `c`.
 pub fn check_file(c: &mut Checker, file: i32) -> void {
+  check_statements_of_file(c, file);
+  if !c.files.get_ref(file).is_declaration {
+    check_unused_names(c, file);
+  }
+}
+
+/// The same for a file with functions that other checkers look at. Before the names that nothing uses can be found,
+/// `c` has to know what is in these functions.
+pub fn check_rest_of_file(c: &mut Checker, file: i32, parts: &Vec<FilePart>) -> void {
+  c.gives_functions = true;
+  for part in parts.iter() {
+    if part.file == file {
+      for function in part.functions.iter() {
+        let _first = c.cache.is_first(key1(GIVEN_FUNCTION, function.index()));
+      }
+    }
+  }
+  check_statements_of_file(c, file);
+  c.gives_functions = false;
+}
+
+fn check_statements_of_file(c: &mut Checker, file: i32) -> void {
   let root = file_root(c, file);
   check_file_grammar(c, root);
   look_up_names_in_comments(c, file);
@@ -49,16 +72,17 @@ pub fn check_file(c: &mut Checker, file: i32) -> void {
     check_module_exports(c, root);
     note_names_to_check(c, root);
   }
-  let is_declaration = c.files.get_ref(file).is_declaration;
-  if !is_declaration {
+  check_noted(c, file);
+}
+
+/// Looks at what had to wait until everything else in the file is checked.
+pub fn check_noted(c: &mut Checker, file: i32) -> void {
+  if !c.files.get_ref(file).is_declaration {
     check_unused_renames(c);
   }
   check_names_of_helpers(c);
   report_noted_properties(c);
   report_not_iterables(c);
-  if !is_declaration {
-    check_unused_names(c, file);
-  }
 }
 
 /// Checks each of the statements, members or types.
@@ -86,6 +110,24 @@ pub fn check_element(c: &mut Checker, node: Node) -> void {
   }
   c.current_node = around;
   c.is_in_unreachable = was_unreachable;
+}
+
+/// Checks a function or method for the checker that looks at the code around it.
+pub fn check_function_of_part(c: &mut Checker, node: Node) -> void {
+  let was_unreachable = c.is_in_unreachable;
+  // The other checker reports the whole code that never runs. Nothing is reported in it.
+  let mut around = c.tree.parent(node);
+  while around.exists() && !c.is_in_unreachable {
+    c.is_in_unreachable = is_unreachable(c, around);
+    around = c.tree.parent(around);
+  }
+  check_element(c, node);
+  c.is_in_unreachable = was_unreachable;
+}
+
+// Whether another checker looks at the function.
+fn is_given(c: &Checker, function: Node) -> bool {
+  return c.gives_functions && c.cache.has(key1(GIVEN_FUNCTION, function.index()));
 }
 
 fn check_statement(c: &mut Checker, node: Node) -> bool {
@@ -152,7 +194,9 @@ fn check_statement(c: &mut Checker, node: Node) -> bool {
       check_ambient_statement(c, node);
     },
     SyntaxKind::FunctionDeclaration => {
-      check_function_declaration(c, node);
+      if !is_given(c, node) {
+        check_function_declaration(c, node);
+      }
     },
     SyntaxKind::ClassDeclaration => {
       check_class_declaration(c, node);
@@ -235,7 +279,9 @@ fn check_member(c: &mut Checker, node: Node) -> bool {
       check_signature(c, node);
     },
     SyntaxKind::MethodDeclaration => {
-      check_method(c, node);
+      if !is_given(c, node) {
+        check_method(c, node);
+      }
     },
     SyntaxKind::MethodSignature => {
       check_method(c, node);
@@ -244,7 +290,9 @@ fn check_member(c: &mut Checker, node: Node) -> bool {
       check_static_block(c, node);
     },
     SyntaxKind::Constructor => {
-      check_constructor(c, node);
+      if !is_given(c, node) {
+        check_constructor(c, node);
+      }
     },
     SyntaxKind::GetAccessor => {
       check_accessor(c, node);
@@ -289,7 +337,8 @@ pub fn node_in(lists: &Vec<Vec<Node>>, list: i32, index: i32) -> Node {
   return lists.get_ref(list)[index];
 }
 
-fn check_waiting(c: &mut Checker, file: i32) -> void {
+/// Checks what waits until the statements of the file are checked.
+pub fn check_waiting(c: &mut Checker, file: i32) -> void {
   let mut i = 0;
   // The nodes that are checked here can add more of them.
   while i < c.waiting.get_ref(file).len() {
@@ -386,7 +435,7 @@ fn report_unreachable(c: &mut Checker, node: Node) -> void {
     }
   }
   if c.program.get().settings.is_off(OPTION_ALLOW_UNREACHABLE_CODE) {
-    let text = &c.program.get().files.get_ref(file_of(c, node)).text;
+    let text = c.program.get().files.get_ref(file_of(c, node)).text.get();
     let start = skip_trivia(text, c.tree.start(node));
     let end = c.tree.end(last);
     let none = Vec<Vec<u8>>::new();

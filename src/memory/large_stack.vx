@@ -1,0 +1,139 @@
+// A stack that is much larger than the one that the system gives to a program and the runtime to a task.
+//
+// The compiler follows the text of a program with functions that call themselves: for an expression in 5,000
+// parentheses, 5,000 calls and more are open at the same time. So code that a program made can need a stack of many
+// megabytes. The system gives memory only for what is used of it, so the size costs nothing.
+//
+// The first thread can have more of its own stack: see `has_large_first_stack`. The stack of a task has a fixed size, so
+// each task that looks at code has another one for that: a `LargeStack`.
+import core::ops;
+import core::option;
+import core::ptr;
+import std::mmap;
+import tsvx::memory::heap;
+import tsvx::memory::limits;
+
+extern "C" {
+  fn mprotect(start: *mut i8, size: i64, protection: i32) -> i32;
+  fn getcontext(place: *mut i8) -> i32;
+  fn makecontext(place: *mut i8, start: fn(*mut i8) -> void, count: i32, argument: *mut i8) -> void;
+  fn swapcontext(own: *mut i8, next: *mut i8) -> i32;
+}
+
+/// The size of the stack, and the smallest one that is worth it.
+const LARGE_STACK : i64 = 1073741824i64;
+const SMALL_STACK : i64 = 33554432i64;
+
+/// With less than this, the first thread also gets another stack.
+const ENOUGH_FOR_FIRST : i64 = 268435456i64;
+
+/// So many stacks have room in the address space together.
+const STACKS_IN_SPACE : i64 = 256i64;
+
+// For `mmap` and `mprotect`, on Linux.
+const NO_ACCESS : i32 = 0;
+const READ_AND_WRITE_STACK : i32 = 3;
+/// Private, without a file, only where it is used, and a stack.
+const AS_STACK : i32 = 147490;
+
+/// The room for what the processor has in its registers, for the old stack and for the new one. It is above the stack.
+const ROOM_FOR_STATE : i64 = 8192i64;
+
+// Where the system keeps these in the state, on Linux with 64 bits.
+const STATE_AFTER : i64 = 8i64;
+const STATE_STACK : i64 = 16i64;
+const STATE_SIZE : i64 = 32i64;
+
+/// Lets the stack of the first thread become large. Says whether the system allows that.
+pub fn has_large_first_stack() -> bool {
+  return extend_first_stack(LARGE_STACK) >= ENOUGH_FOR_FIRST;
+}
+
+/// A large stack for work that is done on it later. The work should not wait for other tasks: for the runtime, a function
+/// that the system starts belongs to foreign code, and it does not let another task run on this thread meanwhile.
+pub struct LargeStack {
+  start: *mut i8,
+  // 0 when the system gave no memory. Then the work runs on the stack that the task has.
+  size: i64,
+}
+
+unsafe impl Send for LargeStack {}
+
+/// Sets a number in the state of the processor.
+unsafe fn set_number(state: *mut i8, place: i64, value: i64) -> void {
+  let number: *mut i64 = offset_mut(state, place);
+  // The caller says that the place is in the state.
+  unsafe { *number = value; }
+}
+
+/// What the new stack starts with. `place` is where the work is.
+fn start_work(place: *mut i8) -> void {
+  // `LargeStack::run` keeps the work until this function is done.
+  let kept: *mut Closure0<void> = place;
+  let work = unsafe { *kept };
+  let body = work.func;
+  body(work.env);
+}
+
+impl LargeStack {
+  pub fn new() -> LargeStack {
+    let share = whole_pages(share_of_space(LARGE_STACK, STACKS_IN_SPACE));
+    let size = if share < SMALL_STACK { SMALL_STACK } else { share };
+    let start = unsafe {
+      mmap(null_mut<i8>(), size, READ_AND_WRITE_STACK, AS_STACK, -1, 0i64)
+    };
+    if mapping_failed(start) {
+      return LargeStack { start: null_mut<i8>(), size: 0i64 };
+    }
+    // A program that needs still more stops at this page, and does not write over other memory.
+    let _protected = unsafe { mprotect(start, PAGE, NO_ACCESS) };
+    return LargeStack { start: start, size: size };
+  }
+
+  /// What the work gives when it runs on this stack. The caller waits for it, so it can use all that the caller has.
+  pub fn result_of<R>(self: &mut LargeStack, work: || -> R) -> R {
+    let mut result = Option<R>::None;
+    let make = &work;
+    self.run(|| -> void {
+      let _none = result.replace(make());
+    });
+    return result.expect("the work is done");
+  }
+
+  fn run(self: &mut LargeStack, work: || -> void) -> void {
+    if self.size == 0i64 {
+      work();
+      return;
+    }
+    let mut kept = work;
+    // The two states are in memory that belongs to this stack and that the work does not use. The new one gets the
+    // stack below them, and the old one continues when the work is done.
+    unsafe {
+      let own = offset_mut(self.start, self.size - ROOM_FOR_STATE);
+      let next = offset_mut(self.start, self.size - ROOM_FOR_STATE * 2i64);
+      if getcontext(next) != 0 {
+        work();
+        return;
+      }
+      set_number(next, STATE_AFTER, address_of(own));
+      set_number(next, STATE_STACK, address_of(self.start));
+      set_number(next, STATE_SIZE, self.size - ROOM_FOR_STATE * 2i64);
+      makecontext(next, start_work, 1, (&mut kept) as *mut Closure0<void>);
+      let _switched = swapcontext(own, next);
+    }
+  }
+}
+
+impl Drop for LargeStack {
+  fn drop(self: &mut LargeStack) -> void {
+    if self.size > 0i64 {
+      let _unmapped = unsafe { munmap(self.start, self.size) };
+    }
+  }
+}
+
+/// What the work gives when it runs on a large stack that is only there for it.
+pub fn on_large_stack<R>(work: || -> R) -> R {
+  let mut stack = LargeStack::new();
+  return stack.result_of(work);
+}

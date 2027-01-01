@@ -1,0 +1,368 @@
+// Writes the file with the prepared library: see `src/program/prepared_library.vx`.
+//
+// The one who builds the compiler does this once, with `tsvx --prepareLibrary`, when the files of the library are
+// beside it. The file only fits the program that has written it. `tsvx --prepareLibrary --noCheck` leaves out the
+// long part, for a compiler that is only used to count what it does (see `tools/release.py`).
+import core::marker;
+import core::option;
+import core::result;
+import std::string;
+import std::sync::jobs;
+import std::vec;
+import tsvx::binding::bound_file;
+import tsvx::binding::program_size;
+import tsvx::checking::checker;
+import tsvx::checking::known_library;
+import tsvx::checking::team;
+import tsvx::checking::whole_program;
+import tsvx::command::compile;
+import tsvx::files::disk;
+import tsvx::files::path;
+import tsvx::files::write;
+import tsvx::memory::shared;
+import tsvx::memory::table;
+import tsvx::options::compiler_options;
+import tsvx::options::option_table;
+import tsvx::options::settings;
+import tsvx::program::loader;
+import tsvx::program::prepared_library;
+import tsvx::program::program;
+import tsvx::syntax::file_comments;
+import tsvx::syntax::kind;
+import tsvx::syntax::tree;
+import tsvx::text::bytes;
+import tsvx::text::characters;
+import tsvx::text::names;
+
+/// Whether the file only has what the prepared library can say about a file.
+fn is_plain(file: &ProgramFile) -> bool {
+  let bound = &file.bound;
+  let source = &bound.file;
+  let has_errors = source.errors.len() > 0 || bound.errors.len() > 0 || source.comments.errors.len() > 0;
+  let has_comments = source.comments.jsx.len() > 0 || source.comments.check.is_some() || source.directives.len() > 0;
+  let has_modules = source.commonjs_mark.exists() || file.uses.imports.len() > 0 || file.uses.additions.len() > 1 || file.uses.declared.len() > 0 || bound.pattern_modules.len() > 0;
+  return !has_errors && !has_comments && !has_modules;
+}
+
+/// All files of the library in the folder.
+fn names_of_library(files: &Disk, folder: &Vec<u8>) -> Vec<Vec<u8>> {
+  let mut names = Vec<Vec<u8>>::new();
+  let listing = list_folder(files, folder);
+  for name in listing.files.into_iter() {
+    if starts_with(&name, 0, &String::from_literal("lib.")) && ends_with_one(&name, ".d.ts") {
+      names.push(name);
+    }
+  }
+  return names;
+}
+
+/// Whether the parent of an identifier only uses it to name a part of a type, which has nothing to do with other
+/// declarations of the same name.
+fn is_name_of_part(tree: &Tree, node: Node) -> bool {
+  let parent = tree.parent(node);
+  let is_part = match tree.kind(parent) {
+    SyntaxKind::PropertySignature => {
+      true
+    },
+    SyntaxKind::MethodSignature => {
+      true
+    },
+    SyntaxKind::PropertyDeclaration => {
+      true
+    },
+    SyntaxKind::MethodDeclaration => {
+      true
+    },
+    SyntaxKind::GetAccessor => {
+      true
+    },
+    SyntaxKind::SetAccessor => {
+      true
+    },
+    SyntaxKind::Parameter => {
+      true
+    },
+    SyntaxKind::TypeParameter => {
+      true
+    },
+    SyntaxKind::NamedTupleMember => {
+      true
+    },
+    _ => {
+      false
+    }
+  };
+  return is_part && tree.name(parent) == node || tree.is(parent, SyntaxKind::TypePredicate) && tree.parameter_name(parent) == node;
+}
+
+/// Marks each name that the library declares for all files or that it looks up.
+fn mark_names(program: &Program, whole: &WholeProgram) -> Vec<u8> {
+  let own = whole.own_tables();
+  let names = &own.names;
+  let mut marks = Vec<u8>::with_capacity(names.len());
+  for _ in 0..names.len() {
+    marks.push(0u8);
+  }
+  for file in program.files.iter() {
+    let tree = &file.bound.file.tree;
+    for node in tree.nodes_in(file.bound.file.root).iter() {
+      if tree.is(*node, SyntaxKind::Identifier) && !is_name_of_part(tree, *node) {
+        let name = names.find(&file.names().bytes(tree.text(*node))).expect("the program has all names of its files");
+        marks[name.index()] = 1u8;
+      }
+    }
+  }
+  return marks;
+}
+
+/// What the prepared library has beside the tables of a program, or what is wrong.
+fn describe(program: &Program, whole: &WholeProgram) -> Result<LibraryTables, Vec<u8>> {
+  let mut tables = LibraryTables::new();
+  for i in 0..program.files.len() {
+    let file = program.files.get_ref(i);
+    if !is_plain(file) {
+      let mut problem = bytes_of("a part of the library is not as others are: ");
+      push_all(&mut problem, &file.path);
+      return Result<LibraryTables, Vec<u8>>::Err(problem);
+    }
+    let place = whole.file(i);
+    let first_reference = tables.references.len();
+    let references = &file.bound.file.comments.references;
+    for j in 0..references.len() {
+      tables.references.push(references[j]);
+    }
+    let first_comment = tables.comments.len();
+    for comment in place.comments.iter() {
+      tables.comments.push(*comment);
+    }
+    let name = tables.add_text(&base_name(&file.path));
+    let text = tables.add_text(file.text.get());
+    tables.files.push(PreparedFile {
+      name: name,
+      text: text,
+      root: place.root,
+      start: place.start,
+      global_exports: place.global_exports,
+      module_mark: place.module_mark,
+      addition: if place.additions.is_empty() { Node::none() } else { place.additions[0] },
+      nodes: file.bound.file.tree.len(),
+      first_reference: first_reference,
+      reference_count: references.len(),
+      first_comment: first_comment,
+      comment_count: place.comments.len(),
+      has_names: place.additions.len() > 0 || file.bound.symbols.count(file.bound.nodes.locals(file.bound.file.root)) > 0
+    });
+  }
+  tables.name_marks = mark_names(program, whole);
+  return Result<LibraryTables, Vec<u8>>::Ok(tables);
+}
+
+/// Adds a table with the records of a list to a file.
+fn write_records<T: Copy>(memory: &SharedMemory, place: TablePlace, list: &Vec<T>) -> void {
+  // Only one table is at this place, and it has room for the list.
+  let mut part = unsafe { Table<T>::part_of(memory, place, 0, list.len()) };
+  part.push_part(list, 0, list.len());
+}
+
+/// All bytes of the file for these tables.
+fn bytes_of_library(files: &Disk, whole: &WholeProgram, tables: &LibraryTables) -> Vec<u8> {
+  let mut sizes = Vec<ProgramSize>::new();
+  sizes.push(whole.size);
+  let mut layout = Layout::new();
+  let size_place = Table<ProgramSize>::place_in(&mut layout, 1);
+  let files_place = Table<PreparedFile>::place_in(&mut layout, tables.files.len());
+  let references_place = Table<Reference>::place_in(&mut layout, tables.references.len());
+  let texts_place = Table<u8>::place_in(&mut layout, tables.texts.len());
+  let marks_place = Table<u8>::place_in(&mut layout, tables.name_marks.len());
+  let sets_place = Table<LibrarySet>::place_in(&mut layout, tables.sets.len());
+  let comments_place = Table<CommentAbout>::place_in(&mut layout, tables.comments.len());
+  let more_places = layout.copy_of_places();
+  let more = SharedMemory::new(layout, 1, Option<MemoryAhead>::None);
+  write_records(&more, size_place, &sizes);
+  write_records(&more, files_place, &tables.files);
+  write_records(&more, references_place, &tables.references);
+  write_records(&more, texts_place, &tables.texts);
+  write_records(&more, marks_place, &tables.name_marks);
+  write_records(&more, sets_place, &tables.sets);
+  write_records(&more, comments_place, &tables.comments);
+  let first = whole.memory.bytes();
+  let second = more.bytes();
+  let first_start = i64::from(DIRECTORY_SIZE);
+  let second_start = first_start + i64::from(first.len());
+  let mut places = Vec<TablePlace>::new();
+  for place in whole.places.iter() {
+    places.push(TablePlace::at(first_start + place.start(), place.len));
+  }
+  for place in more_places.iter() {
+    places.push(TablePlace::at(second_start + place.start(), place.len));
+  }
+  let mut bytes = directory_of(files, &places, second_start + i64::from(second.len()));
+  push_all(&mut bytes, &first);
+  push_all(&mut bytes, &second);
+  return bytes;
+}
+
+// The library without errors.
+
+/// The parts of the library that programs have together most often: what the compiler takes when the user does not
+/// say it, and each version of JavaScript alone, with the DOM, or with what a worker has.
+fn usual_libraries() -> Vec<Vec<Vec<u8>>> {
+  let mut all = Vec<Vec<Vec<u8>>>::new();
+  for target in TARGET_ES2015 - 1..TARGET_ES2026 + 2 {
+    // The numbers before and after the years stand for the oldest and the newest library.
+    let mut one = Vec<Vec<u8>>::new();
+    one.push(default_library(target));
+    all.push(one);
+  }
+  let versions = split_at_code(&bytes_of("es5 es2015 es2016 es2017 es2018 es2019 es2020 es2021 es2022 es2023 es2024 es2025 es2026 esnext"), SPACE);
+  let hosts = split_at_code(&bytes_of("- dom webworker dom+scripthost dom+webworker.importscripts"), SPACE);
+  for version in versions.iter() {
+    for host in hosts.iter() {
+      let mut names = Vec<Vec<u8>>::new();
+      names.push(copy_bytes(version));
+      if !is_text(host, "-") {
+        for part in split_at_code(host, PLUS).into_iter() {
+          names.push(part);
+        }
+      }
+      let mut together = Vec<Vec<u8>>::new();
+      for name in names.iter() {
+        let mut file = bytes_of("lib.");
+        push_all(&mut file, name);
+        push_all(&mut file, &bytes_of(".d.ts"));
+        together.push(file);
+      }
+      all.push(together);
+    }
+  }
+  return all;
+}
+
+/// A check of some files of the library.
+struct Trial {
+  libraries: Vec<Vec<u8>>,
+  options: i32,
+}
+
+/// What came out of a trial.
+struct TrialResult {
+  files: FileBits,
+  is_fine: bool,
+}
+
+fn settings_for(options: i32) -> Settings {
+  let mut settings = Settings::new();
+  settings.set_flag(OPTION_SINGLE_THREADED, true);
+  for i in 0..LIBRARY_OPTIONS {
+    settings.set_flag(library_option(i), options >> i & 1 != 0);
+  }
+  return settings;
+}
+
+/// Checks these files of the library, with the prepared library that is in the folder already.
+fn try_library(files: &Disk, folder: &Vec<u8>, trial: &Trial) -> TrialResult {
+  let settings = settings_for(trial.options);
+  let library = PreparedLibrary::open_in(files, folder);
+  let program = load_library(files, &settings, copy_texts(&trial.libraries), copy_bytes(folder), library);
+  let together = match &program.library {
+    Option::Some(library) => {
+      library_files(library, &program)
+    },
+    Option::None => {
+      Option<FileBits>::None
+    }
+  };
+  let count = program.files.len();
+  let mut team = Team::new(program, true);
+  let mut has_errors = library_options(&settings) != trial.options || together.is_none();
+  for i in 0..count {
+    has_errors = has_errors || !errors_in_file(&mut team.first, i).is_empty();
+  }
+  return TrialResult {
+    files: together.unwrap_or(FileBits::none()),
+    is_fine: !has_errors && team.first.errors.is_empty()
+  };
+}
+
+/// Finds out which files of the library have no errors together, for all options that matter.
+fn find_fine_libraries(files: &Disk, folder: &Vec<u8>) -> Vec<LibrarySet> {
+  let mut trials = Vec<Trial>::new();
+  for libraries in usual_libraries().iter() {
+    for options in 0..(1 << LIBRARY_OPTIONS) {
+      trials.push(Trial {
+        libraries: copy_texts(libraries),
+        options: options
+      });
+    }
+  }
+  let mut sets = Vec<LibrarySet>::new();
+  let outcome: Result<Vec<TrialResult>, RunJobsError> = run_jobs(&trials, available_parallelism(), |trial: &Trial| -> TrialResult {
+    return try_library(files, folder, trial);
+  });
+  let results = match outcome {
+    Result::Ok(results) => {
+      results
+    },
+    Result::Err(_) => {
+      return sets;
+    }
+  };
+  for i in 0..results.len() {
+    if !results.get_ref(i).is_fine {
+      continue;
+    }
+    let together = results.get_ref(i).files;
+    let bit = 1u64 << trials.get_ref(i).options as u64;
+    let mut place = 0;
+    while place < sets.len() && sets[place].files != together {
+      place += 1;
+    }
+    if place == sets.len() {
+      sets.push(LibrarySet { files: together, is_fine: 0u64 });
+    }
+    let known = sets[place].is_fine;
+    sets.set(place, LibrarySet { files: together, is_fine: known | bit });
+  }
+  return sets;
+}
+
+/// Writes the prepared library into the folder with the library. Gives what is wrong, or nothing. Without checks it
+/// is ready soon, but does not say which files have no errors, so that each program has to check them again.
+pub fn prepare_library(files: &Disk, folder: &Vec<u8>, has_checks: bool) -> Option<Vec<u8>> {
+  let names = names_of_library(files, folder);
+  let program = load_library(files, &Settings::new(), names, copy_bytes(folder), Option<PreparedLibrary>::None);
+  if program.files.is_empty() || program.files.len() > MOST_FILES {
+    return Option<Vec<u8>>::Some(bytes_of("there is no library in this folder, or it has too many files"));
+  }
+  let whole = put_together(&program, Option<MemoryAhead>::None);
+  if whole.places.len() != PROGRAM_TABLES {
+    return Option<Vec<u8>>::Some(bytes_of("a program does not have as many tables as a prepared library"));
+  }
+  let mut tables = match describe(&program, &whole) {
+    Result::Ok(tables) => {
+      tables
+    },
+    Result::Err(problem) => {
+      return Option<Vec<u8>>::Some(problem);
+    }
+  };
+  let path = joined(folder, &name_of_prepared_library());
+  // The first file does not say yet which files have no errors. The checks that find it out start with it.
+  let mut has_file = replace_file(files, &path, &bytes_of_library(files, &whole, &tables));
+  if has_file && has_checks {
+    tables.sets = find_fine_libraries(files, folder);
+    has_file = replace_file(files, &path, &bytes_of_library(files, &whole, &tables));
+  }
+  if has_file {
+    return Option<Vec<u8>>::None;
+  }
+  let mut problem = bytes_of("cannot write ");
+  push_all(&mut problem, &path);
+  return Option<Vec<u8>>::Some(problem);
+}
+
+/// Writes a new file at the path. A program that has the old one open keeps it. Says whether it worked.
+fn replace_file(files: &Disk, path: &Vec<u8>, bytes: &Vec<u8>) -> bool {
+  let _deleted = delete_file(files, path);
+  return write_file(files, path, bytes).is_ok();
+}

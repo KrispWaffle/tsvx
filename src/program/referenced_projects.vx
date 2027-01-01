@@ -3,12 +3,10 @@
 // A program does not read the source files of such a project. It reads the declaration files that the
 // project has as its output.
 import core::option;
-import std::fs;
-import std::hash_map;
-import std::string;
 import std::vec;
 import tsvx::diagnostics::diagnostic;
 import tsvx::diagnostics::sources;
+import tsvx::files::disk;
 import tsvx::files::kinds;
 import tsvx::files::path;
 import tsvx::options::compiler_options;
@@ -16,6 +14,7 @@ import tsvx::options::config_file;
 import tsvx::options::settings;
 import tsvx::program::output_paths;
 import tsvx::text::bytes;
+import tsvx::text::text_numbers;
 
 /// What a program has to know about a project that it needs.
 pub struct ReferencedProject {
@@ -41,16 +40,16 @@ pub struct ReferencedSource {
 pub struct ReferencedProjects {
   // The projects in the order in which `references` leads to them.
   pub projects: Vec<ReferencedProject>,
-  numbers: HashMap<Vec<u8>, i32>,
+  numbers: TextNumbers,
   sources: Vec<ReferencedSource>,
   // Which of `sources` a path means, as the source or as its declaration file.
-  by_source: HashMap<Vec<u8>, i32>,
-  by_declaration: HashMap<Vec<u8>, i32>,
+  by_source: TextNumbers,
+  by_declaration: TextNumbers,
 }
 
 /// The `tsconfig.json` that the path of a project means, which can be its folder.
 pub fn config_path_of(path: &Vec<u8>) -> Vec<u8> {
-  return if has_ending(path, String::from_literal(".json")) {
+  return if ends_with_one(path, ".json") {
     copy_bytes(path)
   } else {
     joined(path, &bytes_of("tsconfig.json"))
@@ -62,10 +61,10 @@ pub fn path_of_reference(reference: &ProjectReference) -> Vec<u8> {
   return config_path_of(&reference.path);
 }
 
-fn number_in(numbers: &HashMap<Vec<u8>, i32>, path: &Vec<u8>) -> i32 {
+fn number_in(numbers: &TextNumbers, path: &Vec<u8>) -> i32 {
   return match numbers.get(path) {
     Option::Some(number) => {
-      *number
+      number
     },
     Option::None => {
       -1
@@ -77,10 +76,10 @@ impl ReferencedProjects {
   pub fn new() -> ReferencedProjects {
     return ReferencedProjects {
       projects: Vec<ReferencedProject>::new(),
-      numbers: HashMap<Vec<u8>, i32>::new(),
+      numbers: TextNumbers::new(),
       sources: Vec<ReferencedSource>::new(),
-      by_source: HashMap<Vec<u8>, i32>::new(),
-      by_declaration: HashMap<Vec<u8>, i32>::new()
+      by_source: TextNumbers::new(),
+      by_declaration: TextNumbers::new()
     };
   }
 
@@ -91,7 +90,7 @@ impl ReferencedProjects {
 
   /// Adds a project whose `tsconfig.json` cannot be read.
   pub fn add_missing(self: &mut ReferencedProjects, path: &Vec<u8>) -> void {
-    let _old = self.numbers.insert(copy_bytes(path), self.projects.len());
+    self.numbers.put(path, self.projects.len());
     self.projects.push(ReferencedProject {
       path: copy_bytes(path),
       is_there: false,
@@ -111,11 +110,11 @@ impl ReferencedProjects {
     references: &Vec<ProjectReference>
   ) -> void {
     let number = self.projects.len();
-    let _old = self.numbers.insert(copy_bytes(path), number);
+    self.numbers.put(path, number);
     let folder = chosen_source_folder(&settings);
     for i in 0..files.len() {
       let source = files.get_ref(i);
-      let has_output = !is_declaration_file(source) && !has_ending(source, String::from_literal(".json"));
+      let has_output = !is_declaration_file(source) && !ends_with_one(source, ".json");
       let declaration = if has_output {
         declaration_path(&settings, source, &folder)
       } else {
@@ -123,9 +122,9 @@ impl ReferencedProjects {
       };
       let place = self.sources.len();
       if has_output {
-        let _other = self.by_declaration.insert(copy_bytes(&declaration), place);
+        self.by_declaration.put(&declaration, place);
       }
-      let _same = self.by_source.insert(copy_bytes(source), place);
+      self.by_source.put(source, place);
       self.sources.push(ReferencedSource {
         path: copy_bytes(source),
         declaration: declaration,
@@ -223,7 +222,7 @@ impl ReferencedProjects {
   /// Reads the projects that `references` names, and those that they need.
   fn read_all(
     self: &mut ReferencedProjects,
-    files: &Files,
+    files: &Disk,
     references: &Vec<ProjectReference>,
     own_path: &Vec<u8>,
     command_line: &Settings,
@@ -251,7 +250,7 @@ impl ReferencedProjects {
 
 /// Reads all projects that `project` needs. The options in `command_line` count more than their own.
 pub fn read_referenced_projects(
-  files: &Files,
+  files: &Disk,
   project: &Project,
   command_line: &Settings,
   sources: &mut Sources

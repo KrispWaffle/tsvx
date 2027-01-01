@@ -1,22 +1,18 @@
 // Finds all files of a program: those that the user names, and those that they lead to.
 //
-// It goes through them in waves. A wave has the files that those of the wave before lead to.
+// It goes through them in waves. A wave has the files that those of the wave before lead to. Several tasks have read
+// most of them before: see `crawl.vx`.
 import core::convert;
 import core::marker;
+import core::mem;
 import core::option;
-import core::result;
-import std::fs;
-import std::hash_map;
-import std::hash_set;
-import std::string;
 import std::sync::jobs;
 import std::vec;
 import tsvx::diagnostics::diagnostic;
 import tsvx::diagnostics::messages;
 import tsvx::files::disk;
-import tsvx::files::kinds;
+import tsvx::files::known_places;
 import tsvx::files::path;
-import tsvx::files::read;
 import tsvx::modules::found;
 import tsvx::modules::package_file;
 import tsvx::modules::resolver;
@@ -26,23 +22,23 @@ import tsvx::options::library_names;
 import tsvx::options::option_table;
 import tsvx::options::option_values;
 import tsvx::options::settings;
-import tsvx::output::file_format;
 import tsvx::program::collect_program;
-import tsvx::program::module_uses;
+import tsvx::program::crawl;
+import tsvx::program::guide;
+import tsvx::program::known_files;
+import tsvx::program::leads;
+import tsvx::program::prepared_library;
 import tsvx::program::program;
 import tsvx::program::read_program_file;
 import tsvx::program::reason;
 import tsvx::program::referenced_projects;
-import tsvx::syntax::file_comments;
-import tsvx::syntax::kind;
-import tsvx::syntax::source_file;
+import tsvx::syntax::jsx_settings;
 import tsvx::text::bytes;
 import tsvx::text::characters;
+import tsvx::text::text_numbers;
 
 /// More than any path from file to file has.
 const FARTHEST: i32 = 2147483647;
-
-/// The name of the file that asks for the libraries of the option `types`. There is no such file.
 
 /// One way from a file to another.
 pkg struct Link {
@@ -71,18 +67,6 @@ pkg struct FilePlace {
   pkg links: Vec<Link>,
   pkg problems: Vec<FileProblem>,
   pkg traces: Vec<Diagnostic>,
-  // The file, when it was read before its turn.
-  ready: Option<ProgramFile>,
-}
-
-/// A file to read before its turn, with what that takes.
-struct ReadJob {
-  place: i32,
-  path: Vec<u8>,
-  package: PackageAround,
-  options: CompilerOptions,
-  // The number of the context.
-  context: i32,
 }
 
 /// A link that is not followed yet. `from` is the place with it.
@@ -102,14 +86,6 @@ pkg struct Library {
   pkg traces: Vec<Diagnostic>,
 }
 
-/// What a file of the program is read with. It is about the program itself, or about a project that the
-/// program needs.
-pkg struct FileContext {
-  settings: Settings,
-  pkg options: CompilerOptions,
-  pkg resolver: Resolver,
-}
-
 /// A source file of a referenced project, whose declaration file is at another place.
 pkg struct ReplacedSource {
   pkg path: Vec<u8>,
@@ -117,24 +93,19 @@ pkg struct ReplacedSource {
 }
 
 pkg struct Loader {
-  pkg settings: Settings,
-  pkg options: CompilerOptions,
-  // The first one is for the program, and the others are for referenced projects.
-  pkg contexts: Vec<FileContext>,
-  // The number of the context of each referenced project, or 0 as long as there is none.
-  contexts_of_projects: Vec<i32>,
-  pkg referenced: ReferencedProjects,
+  pkg guide: Guide,
+  pkg resolvers: Resolvers,
+  pkg crawl: Crawl,
   pkg replaced: Vec<ReplacedSource>,
-  pkg folder: Vec<u8>,
-  pkg library_folder: Vec<u8>,
-  pkg library_names: Vec<LibraryName>,
   pkg libraries: Vec<Library>,
   // The first place has the links to what the user named.
   pkg places: Vec<FilePlace>,
-  pkg numbers: HashMap<Vec<u8>, i32>,
+  pkg numbers: TextNumbers,
+  // The numbers of the places by those that the crawl gave their paths, or -1.
+  ahead: Vec<i32>,
   pkg files: Vec<ProgramFile>,
   // The option `maxNodeModuleJsDepth`.
-  pkg max_depth: i32,
+  max_depth: i32,
 }
 
 impl FilePlace {
@@ -148,172 +119,59 @@ impl FilePlace {
       has_started: false,
       is_missing: false,
       file: NO_FILE,
-      links: Vec<Link>::new(),
-      problems: Vec<FileProblem>::new(),
-      traces: Vec<Diagnostic>::new(),
-      ready: Option<ProgramFile>::None
+      links: Vec<Link>::with_capacity(0),
+      problems: Vec<FileProblem>::with_capacity(0),
+      traces: Vec<Diagnostic>::with_capacity(0)
     };
   }
-}
 
-/// Reads and parses a file, if it is there.
-fn read_job(files: &Files, names: &Vec<JsxNames>, job: &ReadJob) -> Option<ProgramFile> {
-  return match read_source(files, &job.path) {
-    Result::Ok(text) => {
-      let package = PackageAround {
-        folder: copy_bytes(&job.package.folder),
-        format: copy_bytes(&job.package.format)
-      };
-      let file = read_program_file(copy_bytes(&job.path), text, package, job.options, names.get_ref(job.context));
-      Option<ProgramFile>::Some(file)
-    },
-    Result::Err(_) => {
-      Option<ProgramFile>::None
-    }
-  };
-}
-
-fn reason(kind: ReasonKind, file: i32, index: i32) -> Reason {
-  return Reason {
-    kind: kind,
-    file: file,
-    index: index,
-    name: Vec<u8>::new(),
-    version: Vec<u8>::new()
-  };
-}
-
-fn one(text: &Vec<u8>) -> Vec<Vec<u8>> {
-  let mut texts = Vec<Vec<u8>>::new();
-  texts.push(copy_bytes(text));
-  return texts;
-}
-
-/// What `find_named_file` gives: a path, or what is wrong.
-struct NamedFile {
-  path: Vec<u8>,
-  problem: Option<Message>,
-  arguments: Vec<Vec<u8>>,
-}
-
-fn no_file(message: Message, arguments: Vec<Vec<u8>>) -> NamedFile {
-  return NamedFile {
-    path: Vec<u8>::new(),
-    problem: Option<Message>::Some(message),
-    arguments: arguments
-  };
+  /// Notes the number of its file, and what the search for the names in it said.
+  fn has_file(self: &mut FilePlace, number: i32, traces: Vec<Diagnostic>) -> void {
+    self.file = number;
+    self.traces = traces;
+  }
 }
 
 impl Loader {
-  /// The extensions of source files, as messages write them.
-  fn extensions(self: &Loader) -> Vec<Vec<u8>> {
-    let all = if self.options.allow_js {
-      bytes_of(".ts .tsx .d.ts .js .jsx .cts .d.cts .cjs .mts .d.mts .mjs")
-    } else {
-      bytes_of(".ts .tsx .d.ts .cts .d.cts .mts .d.mts")
+  /// A loader without files. Its first place is for what the user names.
+  fn new(guide: Guide) -> Loader {
+    let resolvers = Resolvers::new(&guide);
+    let max_depth = guide.settings().number(OPTION_MAX_NODE_MODULE_JS_DEPTH);
+    let mut places = Vec<FilePlace>::new();
+    places.push(FilePlace::new(Vec<u8>::new()));
+    return Loader {
+      guide: guide,
+      resolvers: resolvers,
+      crawl: Crawl::empty(),
+      replaced: Vec<ReplacedSource>::new(),
+      libraries: Vec<Library>::new(),
+      places: places,
+      numbers: TextNumbers::new(),
+      ahead: Vec<i32>::new(),
+      files: Vec<ProgramFile>::new(),
+      max_depth: max_depth
     };
-    return split_at_code(&all, SPACE);
-  }
-
-  fn extensions_text(self: &Loader) -> Vec<u8> {
-    let list = self.extensions();
-    let mut out = Vec<u8>::new();
-    for i in 0..list.len() {
-      push_all(&mut out, &if i > 0 {
-        bytes_of("', '")
-      } else {
-        bytes_of("'")
-      });
-      push_all(&mut out, list.get_ref(i));
-    }
-    push_all(&mut out, &bytes_of("'"));
-    return out;
-  }
-
-  fn has_source_extension(self: &Loader, path: &Vec<u8>) -> bool {
-    let list = self.extensions();
-    for i in 0..list.len() {
-      if ends_with_text(path, list.get_ref(i)) {
-        return true;
-      }
-    }
-    return self.options.resolve_json && ends_with_text(path, &bytes_of(".json"));
-  }
-
-  /// What is wrong with a file that has another extension, if something is.
-  fn wrong_extension(self: &Loader, path: &Vec<u8>, written: &Vec<u8>) -> Option<NamedFile> {
-    if self.has_source_extension(path) {
-      return Option<NamedFile>::None;
-    }
-    if is_javascript_path(path) {
-      return Option<NamedFile>::Some(no_file(Message::File_0_is_a_JavaScript_file_Did_you_mean_to_enable_the_allowJs_option, one(written)));
-    }
-    let mut arguments = one(written);
-    arguments.push(self.extensions_text());
-    return Option<NamedFile>::Some(no_file(Message::File_0_has_an_unsupported_extension_The_only_supported_extensions_are_1, arguments));
-  }
-
-  /// Finds the file at `path`, which the user or a source file writes as `text`. The extension can
-  /// be missing.
-  fn find_named_file(self: &Loader, files: &Files, path: &Vec<u8>, text: &Vec<u8>) -> NamedFile {
-    // Messages show the path with `/`, even when the user writes `\`.
-    let shown = joined(&Vec<u8>::new(), text);
-    let written = &shown;
-    if is_network_path(path) {
-      return no_file(Message::Network_path_0_is_not_supported, one(written));
-    }
-    if find_code(&base_name(path), 0, DOT) >= 0 {
-      match self.wrong_extension(path, written) {
-        Option::Some(problem) => {
-          return problem;
-        },
-        Option::None => {}
-      }
-      if !has_file(files, path) {
-        return no_file(Message::File_0_not_found, one(written));
-      }
-      return NamedFile {
-        path: copy_bytes(path),
-        problem: Option<Message>::None,
-        arguments: Vec<Vec<u8>>::new()
-      };
-    }
-    let endings = split_at_code(&if self.options.allow_js {
-      bytes_of(".ts .tsx .d.ts .js .jsx")
-    } else {
-      bytes_of(".ts .tsx .d.ts")
-    }, SPACE);
-    for i in 0..endings.len() {
-      let mut candidate = copy_bytes(path);
-      push_all(&mut candidate, endings.get_ref(i));
-      if has_file(files, &candidate) {
-        return NamedFile {
-          path: candidate,
-          problem: Option<Message>::None,
-          arguments: Vec<Vec<u8>>::new()
-        };
-      }
-    }
-    let mut arguments = one(written);
-    arguments.push(self.extensions_text());
-    return no_file(Message::Could_not_resolve_the_path_0_with_the_extensions_Colon_1, arguments);
   }
 
   /// The number of the place for a path. It is a new one the first time. For a source file of a referenced
   /// project, it is the place of the declaration file.
-  fn place_of(self: &mut Loader, path: &Vec<u8>) -> i32 {
-    let read = self.referenced.read_instead_of(path);
-    let place = self.place_of_file(&read);
-    if &read != path {
-      self.replaced.push(ReplacedSource { path: copy_bytes(path), place: place });
+  fn place_of(self: &mut Loader, path: Vec<u8>) -> i32 {
+    if self.guide.referenced.projects.is_empty() {
+      return self.place_of_file(path);
+    }
+    let read = self.guide.referenced.read_instead_of(&path);
+    let is_same = read == path;
+    let place = self.place_of_file(read);
+    if !is_same {
+      self.replaced.push(ReplacedSource { path: path, place: place });
     }
     return place;
   }
 
-  fn place_of_file(self: &mut Loader, path: &Vec<u8>) -> i32 {
-    let known = match self.numbers.get(path) {
+  fn place_of_file(self: &mut Loader, path: Vec<u8>) -> i32 {
+    let known = match self.numbers.get(&path) {
       Option::Some(number) => {
-        *number
+        number
       },
       Option::None => {
         -1
@@ -323,116 +181,78 @@ impl Loader {
       return known;
     }
     let number = self.places.len();
-    let _old = self.numbers.insert(copy_bytes(path), number);
-    self.places.push(FilePlace::new(copy_bytes(path)));
+    self.numbers.put(&path, number);
+    self.places.push(FilePlace::new(path));
     return number;
   }
 
-  /// Notes that the place `from` leads to the file at `path`.
-  fn add_link(self: &mut Loader, from: i32, path: &Vec<u8>, reason: Reason) -> void {
-    let target = self.place_of(path);
-    self.places[from].links.push(Link {
-      target: target,
-      reason: reason,
-      is_deeper: false,
-      is_optional: false
-    });
-  }
-
-  /// The same for a file that the resolver found.
-  fn add_found_link(
-    self: &mut Loader,
-    from: i32,
-    found: &Found,
-    own_reason: Reason,
-    is_optional: bool
-  ) -> void {
-    let mut reason = own_reason;
-    let target = self.place_of(&found.path);
-    if found.version.name.len() > 0 {
-      reason.version = found.version.text();
-      if self.places.get_ref(target).version.name.len() == 0 {
-        self.places[target].version = found.version.copy();
+  /// The number of the place that a file leads to, which is not a part of the library.
+  fn place_of_lead(self: &mut Loader, lead: &mut Lead) -> i32 {
+    let ahead = lead.ahead;
+    if ahead != NOT_AHEAD && ahead < self.ahead.len() && self.ahead[ahead] >= 0 {
+      return self.ahead[ahead];
+    }
+    let mut path = Vec<u8>::with_capacity(0);
+    swap(&mut path, &mut lead.path);
+    let place = self.place_of(path);
+    if ahead != NOT_AHEAD {
+      while self.ahead.len() <= ahead {
+        self.ahead.push(-1);
       }
+      self.ahead[ahead] = place;
+    }
+    return place;
+  }
+
+  /// Notes that the place `from` leads to another file.
+  fn add_link(self: &mut Loader, files: &Disk, from: i32, lead: Lead) -> void {
+    let mut lead = lead;
+    let mut target = -1;
+    if lead.is_library {
+      let path = self.library_path(files, &lead.path);
+      target = self.place_of(path);
+      self.places[target].is_library = true;
+    } else {
+      target = self.place_of_lead(&mut lead);
+    }
+    if lead.version.name.len() > 0 && self.places.get_ref(target).version.name.len() == 0 {
+      let version = lead.version;
+      self.places[target].version = version;
     }
     self.places[from].links.push(Link {
       target: target,
-      reason: reason,
-      is_deeper: found.is_in_packages,
-      is_optional: is_optional
+      reason: lead.reason,
+      is_deeper: lead.is_deeper,
+      is_optional: lead.is_optional
     });
-  }
-
-  fn add_problem(
-    self: &mut Loader,
-    place: i32,
-    message: Message,
-    arguments: Vec<Vec<u8>>,
-    reason: Reason,
-    is_short: bool
-  ) -> void {
-    self.places[place].problems.push(FileProblem {
-      message: message,
-      arguments: arguments,
-      file: NO_FILE,
-      reason: Option<Reason>::Some(reason),
-      is_short: is_short
-    });
-  }
-
-  /// The number of what the file at `path` is read with.
-  fn context_of(self: &mut Loader, path: &Vec<u8>) -> i32 {
-    let project = self.referenced.project_of(path);
-    if project < 0 {
-      return 0;
-    }
-    if self.contexts_of_projects[project] == 0 {
-      let settings = &self.referenced.projects.get_ref(project).settings;
-      let mut resolver = Resolver::new(settings, &folder_of(&settings.config_file));
-      resolver.name_project(&settings.config_file, self.settings.is_on(OPTION_TRACE_RESOLUTION));
-      self.contexts_of_projects[project] = self.contexts.len();
-      self.contexts.push(FileContext {
-        settings: settings.copy(),
-        options: CompilerOptions::of(settings),
-        resolver: resolver
-      });
-    }
-    return self.contexts_of_projects[project];
-  }
-
-  fn add_traces(self: &mut Loader, context: i32, place: i32) -> void {
-    let traces = self.contexts[context].resolver.take_traces();
-    for i in 0..traces.len() {
-      self.places[place].traces.push(traces.get_ref(i).copy());
-    }
   }
 
   // What the user names.
 
   fn add_root(
     self: &mut Loader,
-    files: &Files,
+    files: &Disk,
     path: &Vec<u8>,
     written: &Vec<u8>,
     index: i32
   ) -> void {
-    let why = reason(ReasonKind::Root, NO_FILE, index);
-    let found = self.find_named_file(files, path, written);
+    let why = reason_for(ReasonKind::Root, NO_FILE, index);
+    let found = self.guide.find_named_file(files, path, written);
     match found.problem {
       Option::Some(message) => {
-        let place = self.place_of(path);
+        let place = self.place_of(copy_bytes(path));
         self.places[place].is_missing = true;
-        self.add_problem(place, message, copy_texts(&found.arguments), why.copy(), false);
-        self.add_link(0, path, why);
+        self.places[place].problems.push(problem_with(message, found.arguments, why.copy(), false));
+        self.add_link(files, 0, Lead::to_path(copy_bytes(path), why));
       },
       Option::None => {
-        self.add_link(0, &found.path, why);
+        self.add_link(files, 0, Lead::to_path(found.path, why));
       }
     }
   }
 
   /// The file with a part of the library. With the option `libReplacement` a package can have it.
-  fn library_path(self: &mut Loader, files: &Files, file_name: &Vec<u8>) -> Vec<u8> {
+  fn library_path(self: &mut Loader, files: &Disk, file_name: &Vec<u8>) -> Vec<u8> {
     for i in 0..self.libraries.len() {
       let library = self.libraries.get_ref(i);
       if &library.name == file_name {
@@ -441,18 +261,19 @@ impl Loader {
     }
     let mut library = Library {
       name: copy_bytes(file_name),
-      path: joined(&self.library_folder, file_name),
+      path: joined(&self.guide.library_folder, file_name),
       lookup_path: Vec<u8>::new(),
       traces: Vec<Diagnostic>::new()
     };
-    if self.settings.is_on(OPTION_LIB_REPLACEMENT) && !is_text(file_name, "lib.d.ts") {
+    if self.guide.settings().is_on(OPTION_LIB_REPLACEMENT) && !is_text(file_name, "lib.d.ts") {
       let mut lookup_name = bytes_of("__lib_node_modules_lookup_");
       push_all(&mut lookup_name, file_name);
       push_all(&mut lookup_name, &bytes_of("__.ts"));
-      library.lookup_path = joined(&self.folder, &lookup_name);
-      let folder = copy_bytes(&self.folder);
-      let answer = self.contexts[0].resolver.resolve_module(files, &library_package(file_name), &library.lookup_path, &folder, ImportMode::CommonJs);
-      library.traces = self.contexts[0].resolver.take_traces();
+      library.lookup_path = joined(&self.guide.folder, &lookup_name);
+      let folder = copy_bytes(&self.guide.folder);
+      let resolver = self.resolvers.of(&self.guide, 0);
+      let answer = resolver.resolve_module(files, &library_package(file_name), &library.lookup_path, &folder, ImportMode::CommonJs);
+      library.traces = resolver.take_traces();
       if answer.found.has_file() {
         library.path = copy_bytes(&answer.found.path);
       }
@@ -464,54 +285,41 @@ impl Loader {
 
   fn add_library(
     self: &mut Loader,
-    files: &Files,
-    from: i32,
-    file_name: &Vec<u8>,
-    reason: Reason
+    files: &Disk,
+    file_name: Vec<u8>,
+    kind: ReasonKind,
+    index: i32
   ) -> void {
-    let path = self.library_path(files, file_name);
-    self.add_link(from, &path, reason);
-    let place = self.place_of(&path);
-    self.places[place].is_library = true;
+    let mut lead = Lead::to_path(file_name, reason_for(kind, NO_FILE, index));
+    lead.is_library = true;
+    self.add_link(files, 0, lead);
   }
 
-  /// The name of the file for a name in `lib`, or nothing.
-  fn library_file(self: &Loader, name: &Vec<u8>) -> Vec<u8> {
-    let wanted = lower_case(name);
-    for i in 0..self.library_names.len() {
-      let library = self.library_names.get_ref(i);
-      if library.name == wanted || library.file == wanted {
-        return copy_bytes(&library.file);
-      }
-    }
-    return Vec<u8>::new();
-  }
-
-  fn add_libraries(self: &mut Loader, files: &Files) -> void {
-    if self.settings.is_on(OPTION_NO_LIB) {
+  fn add_libraries(self: &mut Loader, files: &Disk) -> void {
+    if self.guide.settings().is_on(OPTION_NO_LIB) {
       return;
     }
-    if !self.settings.has(OPTION_LIB) {
-      let name = default_library(self.options.target);
-      self.add_library(files, 0, &name, reason(ReasonKind::DefaultLibrary, NO_FILE, 0));
+    if !self.guide.settings().has(OPTION_LIB) {
+      let name = default_library(self.guide.options().target);
+      self.add_library(files, name, ReasonKind::DefaultLibrary, 0);
       return;
     }
-    let names = copy_texts(self.settings.texts(OPTION_LIB));
+    let names = copy_texts(self.guide.settings().texts(OPTION_LIB));
     for i in 0..names.len() {
-      let file = self.library_file(names.get_ref(i));
+      let file = self.guide.library_file(names.get_ref(i));
       if file.len() > 0 {
-        self.add_library(files, 0, &file, reason(ReasonKind::Library, NO_FILE, i));
+        self.add_library(files, file, ReasonKind::Library, i);
       }
     }
   }
 
   /// The libraries with types that belong to the program without an import.
-  fn automatic_types(self: &Loader, files: &Files) -> Vec<Vec<u8>> {
+  fn automatic_types(self: &Loader, files: &Disk) -> Vec<Vec<u8>> {
     let mut names = Vec<Vec<u8>>::new();
-    if !self.settings.has(OPTION_TYPES) {
+    if !self.guide.settings().has(OPTION_TYPES) {
       return names;
     }
-    let written = self.settings.texts(OPTION_TYPES);
+    let written = self.guide.settings().texts(OPTION_TYPES);
     let has_star = has_text(written, &bytes_of("*"));
     let found = if has_star { self.installed_types(files) } else { Vec<Vec<u8>>::new() };
     for i in 0..written.len() {
@@ -528,9 +336,9 @@ impl Loader {
   }
 
   /// All packages in the folders for types.
-  fn installed_types(self: &Loader, files: &Files) -> Vec<Vec<u8>> {
+  fn installed_types(self: &Loader, files: &Disk) -> Vec<Vec<u8>> {
     let mut names = Vec<Vec<u8>>::new();
-    let roots = type_roots(&self.settings, &self.folder);
+    let roots = type_roots(self.guide.settings(), &self.guide.folder);
     let mut packages = Packages::new();
     for i in 0..roots.len() {
       let root = roots.get_ref(i);
@@ -552,38 +360,59 @@ impl Loader {
     return names;
   }
 
-  fn add_automatic_types(self: &mut Loader, files: &Files) -> void {
-    let path = joined(&self.folder, &bytes_of("__inferred type names__.ts"));
+  fn add_automatic_types(self: &mut Loader, files: &Disk) -> void {
+    let path = joined(&self.guide.folder, &bytes_of("__inferred type names__.ts"));
     let names = self.automatic_types(files);
     let place = self.places.len();
     // It has no path, so that no import can lead to it.
     self.places.push(FilePlace::new(Vec<u8>::new()));
     self.places[0].links.push(Link {
       target: place,
-      reason: reason(ReasonKind::AutomaticTypes, NO_FILE, 0),
+      reason: reason_for(ReasonKind::AutomaticTypes, NO_FILE, 0),
       is_deeper: false,
       is_optional: false
     });
     self.places[place].is_missing = true;
-    let folder = copy_bytes(&self.folder);
+    let folder = copy_bytes(&self.guide.folder);
     for i in 0..names.len() {
       let name = names.get_ref(i);
-      let answer = self.contexts[0].resolver.resolve_types(files, name, &path, &folder, ImportMode::Unset, true);
-      self.add_traces(0, place);
-      let mut why = reason(ReasonKind::AutomaticTypes, NO_FILE, i);
+      let resolver = self.resolvers.of(&self.guide, 0);
+      let answer = resolver.resolve_types(files, name, &path, &folder, ImportMode::Unset, true);
+      for trace in resolver.take_traces().into_iter() {
+        self.places[place].traces.push(trace);
+      }
+      let mut why = reason_for(ReasonKind::AutomaticTypes, NO_FILE, i);
       why.name = copy_bytes(name);
       if answer.found.has_file() {
-        self.add_found_link(place, &answer.found, why, false);
+        self.add_link(files, place, Lead::to_found(&answer.found, why, false));
       } else {
-        self.add_problem(place, Message::Cannot_find_type_definition_file_for_0, one(name), why, false);
+        self.places[place].problems.push(problem_with(Message::Cannot_find_type_definition_file_for_0, one_text(name), why, false));
       }
     }
   }
 
-  // What a file leads to.
+  // The files.
 
-  /// Reads the file of a place, unless there is none.
-  fn read_place(self: &mut Loader, files: &Files, number: i32) -> void {
+  /// Reads all files with several tasks, before the first wave.
+  fn read_ahead(self: &mut Loader, files: &Disk) -> void {
+    // A trace says in which order the compiler looked at the packages.
+    if self.guide.settings().is_on(OPTION_SINGLE_THREADED) || self.guide.settings().is_on(OPTION_TRACE_RESOLUTION) {
+      return;
+    }
+    let mut paths = Vec<Vec<u8>>::new();
+    let mut are_libraries = Vec<bool>::new();
+    for i in 0..self.places.len() {
+      let place = self.places.get_ref(i);
+      if !place.path.is_empty() && !place.is_missing {
+        paths.push(copy_bytes(&place.path));
+        are_libraries.push(place.is_library);
+      }
+    }
+    self.crawl = Crawl::start(files, &self.guide, paths, are_libraries);
+  }
+
+  /// Reads the file of a place, unless there is none, and finds what it leads to.
+  fn read_place(self: &mut Loader, files: &Disk, number: i32) -> void {
     self.places[number].is_loaded = true;
     if self.places.get_ref(number).is_missing {
       return;
@@ -591,104 +420,63 @@ impl Loader {
     let path = copy_bytes(&self.places.get_ref(number).path);
     let is_library = self.places.get_ref(number).is_library;
     if find_code(&base_name(&path), 0, DOT) >= 0 {
-      match self.wrong_extension(&path, &path) {
+      match self.guide.wrong_extension(&path, &path) {
         Option::Some(problem) => {
           let message = problem.problem.expect("a wrong extension has a message");
           let why = self.first_reason(number);
-          self.add_problem(number, message, copy_texts(&problem.arguments), why, false);
+          self.places[number].problems.push(problem_with(message, problem.arguments, why, false));
           return;
         },
         Option::None => {}
       }
     }
-    let ready = self.places[number].ready.take();
-    let read = if ready.is_some() {
-      ready
-    } else {
-      let job = self.job_for(files, number);
-      read_job(files, &self.jsx_names(), &job)
-    };
-    let mut file = match read {
-      Option::Some(file) => {
-        file
-      },
-      Option::None => {
+    match self.crawl.take(&path, is_library) {
+      Option::Some(ready) => {
+        self.add_file(files, number, ready.file, ready.leads);
         return;
-      }
-    };
-    file.is_library = is_library;
-    self.places[number].file = self.files.len();
-    self.files.push(file);
-  }
-
-  /// What it takes to read the file of a place.
-  fn job_for(self: &mut Loader, files: &Files, number: i32) -> ReadJob {
-    let path = copy_bytes(&self.places.get_ref(number).path);
-    let package = if self.places.get_ref(number).is_library {
-      PackageAround {
-        folder: Vec<u8>::new(),
-        format: Vec<u8>::new()
-      }
-    } else {
-      self.package_of_file(files, &path)
-    };
-    let context = self.context_of(&path);
-    return ReadJob {
-      place: number,
-      path: path,
-      package: package,
-      options: self.contexts.get_ref(context).options,
-      context: context
-    };
-  }
-
-  /// Reads the new files of a wave at the same time. Nothing else happens before their turn, so the result is
-  /// the same as without this.
-  fn read_ahead(self: &mut Loader, files: &Files, wave: &Vec<Step>) -> void {
-    // A trace says in which order the compiler looked at the packages.
-    if self.settings.is_on(OPTION_SINGLE_THREADED) || self.settings.is_on(OPTION_TRACE_RESOLUTION) {
-      return;
-    }
-    let mut known = HashSet<i32>::new();
-    let mut jobs = Vec<ReadJob>::new();
-    for step in wave.iter() {
-      let link = self.places.get_ref(step.from).links.get_ref(step.link);
-      let target = link.target;
-      let place = self.places.get_ref(target);
-      if link.is_optional || place.is_loaded || place.is_missing || !known.insert(target) {
-        continue;
-      }
-      if self.wrong_extension(&place.path, &place.path).is_none() {
-        jobs.push(self.job_for(files, target));
-      }
-    }
-    if jobs.len() < 2 {
-      return;
-    }
-    let names = self.jsx_names();
-    let read: Result<Vec<Option<ProgramFile>>, RunJobsError> = run_jobs(&jobs, available_parallelism(), |job: &ReadJob| -> Option<ProgramFile> {
-      return read_job(files, &names, job);
-    });
-    match read {
-      Result::Ok(list) => {
-        let mut results = list;
-        while !jobs.is_empty() {
-          let job = jobs.pop().expect("there is another job");
-          self.places[job.place].ready = results.pop().expect("each job has a result");
-        }
       },
-      // Then each file is read when it has its turn.
-      Result::Err(_) => {}
+      Option::None => {}
+    }
+    match self.guide.read_file_at(files, &mut self.resolvers, &path, is_library) {
+      Option::Some(file) => {
+        let leads = find_leads(files, &self.guide, &mut self.resolvers, &file);
+        self.add_file(files, number, file, leads);
+      },
+      Option::None => {}
     }
   }
 
-  /// The names for JSX of all contexts.
-  fn jsx_names(self: &Loader) -> Vec<JsxNames> {
-    let mut names = Vec<JsxNames>::new();
-    for i in 0..self.contexts.len() {
-      names.push(JsxNames::of(&self.contexts.get_ref(i).settings));
+  /// Adds the file of a place, and the places that it leads to.
+  fn add_file(
+    self: &mut Loader,
+    files: &Disk,
+    number: i32,
+    read: ProgramFile,
+    leads: Leads
+  ) -> void {
+    let mut file = read;
+    let modules = leads.modules;
+    let types = leads.types;
+    file.modules = modules;
+    file.types = types;
+    let place = &mut self.places[number];
+    place.has_file(self.files.len(), leads.traces);
+    self.files.push(file);
+    for problem in leads.problems.into_iter() {
+      let mut own = problem;
+      match &mut own.reason {
+        Option::Some(reason) => {
+          reason.file = number;
+        },
+        Option::None => {}
+      }
+      self.places[number].problems.push(own);
     }
-    return names;
+    for lead in leads.links.into_iter() {
+      let mut own = lead;
+      own.reason.file = number;
+      self.add_link(files, number, own);
+    }
   }
 
   /// The reason of the first link to a place.
@@ -702,194 +490,18 @@ impl Loader {
         }
       }
     }
-    return reason(ReasonKind::Root, NO_FILE, 0);
-  }
-
-  /// The package around a file, with its format only where the format counts.
-  fn package_of_file(self: &mut Loader, files: &Files, path: &Vec<u8>) -> PackageAround {
-    let mut package = self.contexts[0].resolver.package_of(files, &folder_of(path));
-    let kind = resolution_kind(&self.settings, self.options.module_kind());
-    let is_node = kind >= RESOLUTION_NODE16 && kind <= RESOLUTION_NODE_NEXT;
-    let has_own_format = ends_with_one(path, ".mts .cts .mjs .cjs");
-    if (!is_node || has_own_format) && !is_in_node_modules(path) {
-      package.format = Vec<u8>::new();
-    }
-    return package;
-  }
-
-  /// Finds the files that the file of a place leads to.
-  fn follow_file(self: &mut Loader, files: &Files, number: i32) -> void {
-    let file = self.places.get_ref(number).file;
-    if file == NO_FILE {
-      return;
-    }
-    let path = copy_bytes(&self.places.get_ref(number).path);
-    let references = references_of(self.files.get_ref(file));
-    let context = self.context_of(&path);
-    // The modules of a referenced project are looked for from its source files.
-    let written = self.referenced.written_from(&path);
-    if !self.settings.is_on(OPTION_NO_RESOLVE) {
-      self.follow_paths(files, number, &path, &folder_of(&path), &references.paths);
-      self.follow_types(files, number, context, &written, &references.types);
-    }
-    if !self.settings.is_on(OPTION_NO_LIB) {
-      self.follow_libraries(files, number, &references.libraries);
-    }
-    self.follow_imports(files, number, context, &path, &written);
-  }
-
-  fn follow_paths(
-    self: &mut Loader,
-    files: &Files,
-    number: i32,
-    path: &Vec<u8>,
-    folder: &Vec<u8>,
-    references: &Vec<WrittenReference>
-  ) -> void {
-    for i in 0..references.len() {
-      let reference = references.get_ref(i);
-      let why = reason(ReasonKind::ReferencedFile, number, i);
-      let found = self.find_named_file(files, &absolute(&reference.name, folder), &reference.name);
-      match found.problem {
-        Option::Some(message) => {
-          self.add_problem(number, message, copy_texts(&found.arguments), why, false);
-        },
-        Option::None => {
-          if &found.path == path {
-            self.add_problem(number, Message::A_file_cannot_have_a_reference_to_itself, Vec<Vec<u8>>::new(), why, false);
-          } else {
-            self.add_link(number, &found.path, why);
-          }
-        }
-      }
-    }
-  }
-
-  fn follow_types(
-    self: &mut Loader,
-    files: &Files,
-    number: i32,
-    context: i32,
-    path: &Vec<u8>,
-    references: &Vec<WrittenReference>
-  ) -> void {
-    let folder = folder_of(path);
-    let file = self.places.get_ref(number).file;
-    let own_mode = mode_of_file(self.files.get_ref(file));
-    for i in 0..references.len() {
-      let reference = references.get_ref(i);
-      let mode = if reference.mode.is_unset() { own_mode } else { reference.mode };
-      let answer = self.contexts[context].resolver.resolve_types(files, &reference.name, path, &folder, mode, false);
-      self.add_traces(context, number);
-      let mut why = reason(ReasonKind::ReferencedTypes, number, i);
-      why.name = copy_bytes(&reference.name);
-      if answer.found.has_file() {
-        self.add_found_link(number, &answer.found, why, false);
-      } else {
-        self.add_problem(number, Message::Cannot_find_type_definition_file_for_0, one(&reference.name), why, true);
-      }
-      add_resolved(&mut self.files[file].types, &reference.name, mode, answer);
-    }
-  }
-
-  fn follow_libraries(
-    self: &mut Loader,
-    files: &Files,
-    number: i32,
-    references: &Vec<WrittenReference>
-  ) -> void {
-    for i in 0..references.len() {
-      let reference = references.get_ref(i);
-      let why = reason(ReasonKind::ReferencedLibrary, number, i);
-      let library = self.library_file(&reference.name);
-      if library.len() > 0 {
-        self.add_library(files, number, &library, why);
-      } else {
-        let name = lower_case(&reference.name);
-        let start = if starts_with(&name, 0, &String::from_literal("lib.")) { 4 } else { 0 };
-        let end = if has_ending(&name, String::from_literal(".d.ts")) {
-          name.len() - 5
-        } else {
-          name.len()
-        };
-        let guess = if start < end {
-          guess_library(&self.library_names, &part_of(&name, start, end))
-        } else {
-          Vec<u8>::new()
-        };
-        let mut arguments = one(&name);
-        if guess.is_empty() {
-          self.add_problem(number, Message::Cannot_find_lib_definition_for_0, arguments, why, true);
-        } else {
-          arguments.push(guess);
-          self.add_problem(number, Message::Cannot_find_lib_definition_for_0_Did_you_mean_1, arguments, why, true);
-        }
-      }
-    }
-  }
-
-  fn follow_imports(
-    self: &mut Loader,
-    files: &Files,
-    number: i32,
-    context: i32,
-    path: &Vec<u8>,
-    written: &Vec<u8>
-  ) -> void {
-    let folder = folder_of(written);
-    let file = self.places.get_ref(number).file;
-    let imports = imports_of(self.files.get_ref(file));
-    let declared = copy_texts(&self.files.get_ref(file).uses.declared);
-    let is_declaration = self.files.get_ref(file).format.is_declaration;
-    for i in 0..imports.len() {
-      let one_import = imports.get_ref(i);
-      let name = &one_import.name;
-      if has_text(&declared, name) {
-        if self.settings.is_on(OPTION_TRACE_RESOLUTION) {
-          let mut arguments = one(name);
-          arguments.push(copy_bytes(path));
-          self.places[number].traces.push(Diagnostic::general(Message::Module_0_was_resolved_as_locally_declared_ambient_module_in_file_1, arguments));
-        }
-        add_resolved(&mut self.files[file].modules, name, one_import.mode, Resolution::none());
-        continue;
-      }
-      let answer = self.contexts[context].resolver.resolve_module(files, name, written, &folder, one_import.mode);
-      self.add_traces(context, number);
-      if answer.found.has_file() && one_import.is_followed && self.takes_import(&answer.found, context, is_declaration) {
-        let mut why = reason(one_import.kind, number, one_import.index);
-        why.name = copy_bytes(name);
-        let is_optional = self.reads_javascript(&answer.found.path) && answer.found.is_in_packages && is_in_node_modules(&answer.found.path);
-        self.add_found_link(number, &answer.found, why, is_optional);
-      }
-      add_resolved(&mut self.files[file].modules, name, one_import.mode, answer);
-    }
-  }
-
-  /// Whether the program has to read JavaScript for this file. A referenced project has a declaration file
-  /// for its JavaScript.
-  fn reads_javascript(self: &Loader, path: &Vec<u8>) -> bool {
-    return !ends_with_one(path, ".ts .tsx .mts .cts .json") && self.referenced.project_of(path) < 0;
-  }
-
-  /// Whether a file that an import leads to becomes a part of the program. The import is in a file with
-  /// the number `context` for its options.
-  fn takes_import(self: &Loader, found: &Found, context: i32, is_declaration: bool) -> bool {
-    let settings = &self.contexts.get_ref(context).settings;
-    let options = self.contexts.get_ref(context).options;
-    let can_read = options.allow_js || !self.reads_javascript(&found.path);
-    return !settings.is_on(OPTION_NO_RESOLVE) && can_read && import_problem(settings, options, found, is_declaration).is_none();
+    return reason_for(ReasonKind::Root, NO_FILE, 0);
   }
 
   // The waves.
 
   /// Goes through the links until there is nothing new.
-  fn run(self: &mut Loader, files: &Files) -> void {
+  fn run(self: &mut Loader, files: &Disk) -> void {
     self.places[0].is_loaded = true;
     let mut wave = Vec<Step>::new();
     self.add_steps(0, 0, &mut wave);
     while wave.len() > 0 {
       let mut next = Vec<Step>::new();
-      self.read_ahead(files, &wave);
       for i in 0..wave.len() {
         self.take_step(files, wave[i], &mut next);
       }
@@ -903,7 +515,7 @@ impl Loader {
     }
   }
 
-  fn take_step(self: &mut Loader, files: &Files, step: Step, next: &mut Vec<Step>) -> void {
+  fn take_step(self: &mut Loader, files: &Disk, step: Step, next: &mut Vec<Step>) -> void {
     let target = self.places.get_ref(step.from).links.get_ref(step.link).target;
     let is_deeper = self.places.get_ref(step.from).links.get_ref(step.link).is_deeper;
     let is_optional = self.places.get_ref(step.from).links.get_ref(step.link).is_optional;
@@ -918,139 +530,12 @@ impl Loader {
     }
     if !self.places.get_ref(target).is_loaded {
       self.read_place(files, target);
-      self.follow_file(files, target);
     }
     if is_shorter || !self.places.get_ref(target).has_started {
       self.places[target].has_started = true;
       self.add_steps(target, self.places.get_ref(target).depth, next);
     }
   }
-}
-
-/// A name in a `/// <reference .. />`.
-struct WrittenReference {
-  name: Vec<u8>,
-  mode: ImportMode,
-}
-
-struct WrittenReferences {
-  paths: Vec<WrittenReference>,
-  types: Vec<WrittenReference>,
-  libraries: Vec<WrittenReference>,
-}
-
-fn references_of(file: &ProgramFile) -> WrittenReferences {
-  let mut all = WrittenReferences {
-    paths: Vec<WrittenReference>::new(),
-    types: Vec<WrittenReference>::new(),
-    libraries: Vec<WrittenReference>::new()
-  };
-  let references = &file.bound.file.comments.references;
-  for i in 0..references.len() {
-    let reference = references[i];
-    let written = WrittenReference {
-      name: part_of(&file.text, reference.start, reference.end),
-      mode: match reference.mode {
-        ResolutionMode::Import => {
-          ImportMode::EsModule
-        },
-        ResolutionMode::Require => {
-          ImportMode::CommonJs
-        },
-        ResolutionMode::Default => {
-          ImportMode::Unset
-        }
-      }
-    };
-    match reference.kind {
-      ReferenceKind::File => {
-        all.paths.push(written);
-      },
-      ReferenceKind::Types => {
-        all.types.push(written);
-      },
-      ReferenceKind::Library => {
-        all.libraries.push(written);
-      }
-    }
-  }
-  return all;
-}
-
-/// An import, also one that only the output has.
-struct OneImport {
-  kind: ReasonKind,
-  name: Vec<u8>,
-  mode: ImportMode,
-  index: i32,
-  // The file of an import in a comment does not become a part of the program.
-  is_followed: bool,
-}
-
-/// All imports of a file, those that the compiler adds first.
-fn imports_of(file: &ProgramFile) -> Vec<OneImport> {
-  let options = file.options;
-  let mut list = Vec<OneImport>::new();
-  let source = &file.bound.file;
-  let is_javascript = source.options.script.is_javascript();
-  let added_mode = mode_of_statements(file.format);
-  if options.import_helpers && (is_javascript || !file.format.is_declaration && (options.has_isolated_modules() || file.format.is_module)) {
-    list.push(OneImport {
-      kind: ReasonKind::HelperImport,
-      name: bytes_of("tslib"),
-      mode: added_mode,
-      index: 0,
-      is_followed: true
-    });
-  }
-  if file.jsx_module.len() > 0 {
-    list.push(OneImport {
-      kind: ReasonKind::JsxImport,
-      name: copy_bytes(&file.jsx_module),
-      mode: added_mode,
-      index: 0,
-      is_followed: true
-    });
-  }
-  let count = file.uses.imports.len();
-  for i in 0..count + file.uses.additions.len() {
-    let node = if i < count { file.uses.imports[i] } else { file.uses.additions[i - count] };
-    let name = source.names.bytes(source.tree.text(node));
-    let is_global = source.tree.is(node, SyntaxKind::Identifier);
-    if name.len() == 0 || is_global || is_source_import(&source.tree, node) {
-      continue;
-    }
-    list.push(OneImport {
-      kind: ReasonKind::Import,
-      name: name,
-      mode: mode_of_import(source, node, options, file.format),
-      index: i,
-      is_followed: i < count
-    });
-  }
-  return list;
-}
-
-fn add_resolved(
-  list: &mut Vec<ResolvedName>,
-  name: &Vec<u8>,
-  mode: ImportMode,
-  answer: Resolution
-) -> void {
-  for i in 0..list.len() {
-    if &list.get_ref(i).name == name && list.get_ref(i).mode.is_same(mode) {
-      return;
-    }
-  }
-  list.push(ResolvedName {
-    name: copy_bytes(name),
-    mode: mode,
-    answer: answer
-  });
-}
-
-fn is_javascript_path(path: &Vec<u8>) -> bool {
-  return ends_with_one(path, ".js .jsx .mjs .cjs");
 }
 
 fn add_new(list: &mut Vec<Vec<u8>>, text: &Vec<u8>, is_once: bool) -> void {
@@ -1060,7 +545,7 @@ fn add_new(list: &mut Vec<Vec<u8>>, text: &Vec<u8>, is_once: bool) -> void {
 }
 
 /// The library for a version of JavaScript.
-fn default_library(target: i32) -> Vec<u8> {
+pub fn default_library(target: i32) -> Vec<u8> {
   if target < TARGET_ES2015 {
     return bytes_of("lib.d.ts");
   }
@@ -1105,40 +590,30 @@ pub struct Wish {
   // `tsconfig.json`, when there is one, and the projects that it needs.
   pub project: Option<Project>,
   pub referenced: ReferencedProjects,
+  // The files that the last run has parsed, when the compiler did not end since then.
+  pub parsed: KnownFiles,
+}
+
+/// The files that were found by the patterns in `tsconfig.json`. The search for them has just seen each in its folder.
+/// Those that it names one by one come first, and they can be missing.
+fn places_of_project(wish: &Wish) -> KnownPlaces {
+  let mut known = KnownPlaces::new();
+  match &wish.project {
+    Option::Some(project) => {
+      for i in project.patterns.files.texts.len()..wish.files.len() {
+        known.add_file(wish.files.get_ref(i));
+      }
+    },
+    Option::None => {}
+  }
+  return known;
 }
 
 /// Finds all files of a program. The library that comes with the compiler is in `library_folder`.
-pub fn load_program(files: &Files, wish: Wish, library_folder: Vec<u8>) -> Program {
-  let settings = wish.settings;
-  let options = CompilerOptions::of(&settings);
-  let mut contexts = Vec<FileContext>::new();
-  contexts.push(FileContext {
-    settings: settings.copy(),
-    options: options,
-    resolver: Resolver::new(&settings, &wish.folder)
-  });
-  let mut contexts_of_projects = Vec<i32>::new();
-  for _ in 0..wish.referenced.projects.len() {
-    contexts_of_projects.push(0);
-  }
-  let max_depth = settings.number(OPTION_MAX_NODE_MODULE_JS_DEPTH);
-  let mut loader = Loader {
-    settings: settings,
-    options: options,
-    contexts: contexts,
-    contexts_of_projects: contexts_of_projects,
-    referenced: wish.referenced,
-    replaced: Vec<ReplacedSource>::new(),
-    folder: wish.folder,
-    library_folder: library_folder,
-    library_names: library_names(),
-    libraries: Vec<Library>::new(),
-    places: Vec<FilePlace>::new(),
-    numbers: HashMap<Vec<u8>, i32>::new(),
-    files: Vec<ProgramFile>::new(),
-    max_depth: max_depth
-  };
-  loader.places.push(FilePlace::new(Vec<u8>::new()));
+pub fn load_program(files: &Disk, wish: Wish, library_folder: Vec<u8>) -> Program {
+  let library = PreparedLibrary::open_in(files, &library_folder);
+  let known = places_of_project(&wish);
+  let mut loader = Loader::new(Guide::new(&wish.settings, wish.folder, library_folder, library, wish.referenced, known, wish.parsed));
   for i in 0..wish.files.len() {
     loader.add_root(files, wish.files.get_ref(i), wish.written.get_ref(i), i);
   }
@@ -1146,50 +621,83 @@ pub fn load_program(files: &Files, wish: Wish, library_folder: Vec<u8>) -> Progr
     loader.add_libraries(files);
     loader.add_automatic_types(files);
   }
-  loader.run(files);
-  return collect_program(files, loader, wish.files, wish.project);
+  loader.read_ahead(files);
+  let memory = loader.crawl.size().memory_ahead();
+  let mut loaded = Option<Program>::None;
+  tasks {
+    match &memory {
+      Option::Some(memory) => {
+        spawn {
+          memory.make_pages(available_parallelism() as i32 - 1);
+        };
+      },
+      Option::None => {}
+    }
+    loader.run(files);
+    loaded = Option<Program>::Some(collect_program(files, loader, wish.files, wish.project));
+  };
+  let mut program = loaded.expect("the program was just loaded");
+  program.memory = memory;
+  if !starts_like_library(&program) {
+    leave_library(files, &mut program);
+  }
+  return program;
 }
 
-/// What the program still lacks to use a file that an import leads to, or none.
-pub fn import_problem(
+/// A program that only has these files of the library, and those that they need. `library` is the prepared one that
+/// it can use.
+pub fn load_library(
+  files: &Disk,
   settings: &Settings,
-  options: CompilerOptions,
-  found: &Found,
-  is_declaration: bool
-) -> Option<Message> {
-  let extension = &found.extension;
-  if is_one_of(extension, ".ts .d.ts .mts .d.mts .cts .d.cts") {
-    return Option<Message>::None;
+  names: Vec<Vec<u8>>,
+  library_folder: Vec<u8>,
+  library: Option<PreparedLibrary>
+) -> Program {
+  let mut loader = Loader::new(Guide::new(settings, copy_bytes(&library_folder), library_folder, library, ReferencedProjects::new(), KnownPlaces::new(), KnownFiles::none()));
+  for name in names.into_iter() {
+    loader.add_library(files, name, ReasonKind::Library, 0);
   }
-  if is_text(extension, ".json") {
-    return if options.resolve_json {
-      Option<Message>::None
+  loader.read_ahead(files);
+  loader.run(files);
+  return collect_program(files, loader, Vec<Vec<u8>>::new(), Option<Project>::None);
+}
+
+/// Whether the files from the prepared library come before all others and in the order that they have there. The
+/// tables of the program need this.
+fn starts_like_library(program: &Program) -> bool {
+  let mut last = NOT_PREPARED;
+  let mut is_after = false;
+  for i in 0..program.files.len() {
+    let prepared = program.files.get_ref(i).prepared;
+    if prepared == NOT_PREPARED {
+      is_after = true;
+    } else if is_after || prepared <= last {
+      return false;
     } else {
-      Option<Message>::Some(Message::Module_0_was_resolved_to_1_but_resolveJsonModule_is_not_used)
+      last = prepared;
+    }
+  }
+  return true;
+}
+
+/// Reads the files of the library that came from the prepared one, so that the program does not need that.
+fn leave_library(files: &Disk, program: &mut Program) -> void {
+  let jsx_names = JsxNames::of(&program.settings);
+  for i in 0..program.files.len() {
+    if !program.files.get_ref(i).is_prepared() {
+      continue;
+    }
+    let mut old = &mut program.files[i];
+    let package = PackageAround {
+      folder: Vec<u8>::new(),
+      format: Vec<u8>::new()
     };
+    let mut file = read_program_file(copy_bytes(&old.path), old.text.take(), package, old.options, &jsx_names);
+    file.is_library = true;
+    file.is_from_packages = old.is_from_packages;
+    swap(&mut file.reasons, &mut old.reasons);
+    swap(&mut file.modules, &mut old.modules);
+    swap(&mut file.types, &mut old.types);
+    program.files.set(i, file);
   }
-  if is_one_of(extension, ".tsx .jsx") && settings.number(OPTION_JSX) == JSX_OFF {
-    return Option<Message>::Some(Message::Module_0_was_resolved_to_1_but_jsx_is_not_set);
-  }
-  if is_text(extension, ".tsx") {
-    return Option<Message>::None;
-  }
-  if is_one_of(extension, ".js .jsx .mjs .cjs") {
-    let is_checked = if settings.has(OPTION_NO_IMPLICIT_ANY) {
-      settings.is_on(OPTION_NO_IMPLICIT_ANY)
-    } else {
-      settings.is_on(OPTION_STRICT)
-    };
-    return if options.allow_js || !is_checked {
-      Option<Message>::None
-    } else {
-      Option<Message>::Some(Message::Could_not_find_a_declaration_file_for_module_0_1_implicitly_has_an_any_type)
-    };
-  }
-  let is_allowed = is_declaration || settings.is_on(OPTION_ALLOW_ARBITRARY_EXTENSIONS);
-  return if is_allowed {
-    Option<Message>::None
-  } else {
-    Option<Message>::Some(Message::Module_0_was_resolved_to_1_but_allowArbitraryExtensions_is_not_set)
-  };
 }

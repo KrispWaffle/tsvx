@@ -2,21 +2,22 @@
 // properties.
 import core::convert;
 import core::marker;
+import core::mem;
 import core::option;
 import core::result;
-import std::fs;
-import std::hash_map;
 import std::vec;
 import tsvx::files::disk;
 import tsvx::files::path;
 import tsvx::files::read;
 import tsvx::syntax::json_file;
 import tsvx::syntax::kind;
+import tsvx::syntax::script;
 import tsvx::syntax::source_file;
 import tsvx::syntax::tree;
 import tsvx::text::bytes;
 import tsvx::text::characters;
 import tsvx::text::strict_json;
+import tsvx::text::text_numbers;
 
 pub struct PackageFile {
   // The folder with the file.
@@ -47,7 +48,7 @@ impl PackageNumber {
 
 impl PackageFile {
   /// Reads the file in `folder`, if there is one.
-  fn read(files: &Files, folder: Vec<u8>) -> PackageFile {
+  fn read(files: &Disk, folder: Vec<u8>) -> PackageFile {
     let has_folder = has_folder(files, &folder);
     let path = joined(&folder, &bytes_of("package.json"));
     let is_there = has_folder && has_file(files, &path);
@@ -60,11 +61,13 @@ impl PackageFile {
         Result::Err(_) => {}
       }
     }
-    if !is_strict_json(&text) {
-      text = bytes_of("{}");
-    }
-    let json = parse_json_file(&text);
-    let root = json_root(&json);
+    let has_json = is_strict_json(&text);
+    let json = if has_json {
+      parse_json_file(&text)
+    } else {
+      SourceFile::without_text(ScriptKind::Json)
+    };
+    let root = if has_json { json_root(&json) } else { Node::none() };
     return PackageFile {
       folder: folder,
       has_folder: has_folder,
@@ -195,27 +198,98 @@ impl PackageFile {
 /// All `package.json` files that the compiler looked for, each read once.
 pub struct Packages {
   list: Vec<PackageFile>,
-  numbers: HashMap<Vec<u8>, i32>,
+  numbers: TextNumbers,
+  // Which of them were used since the last look at this, when somebody wants to know it. `last_round` says for each
+  // when it was used last, so that it is in the list once for each round.
+  is_noting: bool,
+  used: Vec<i32>,
+  last_round: Vec<i32>,
+  round: i32,
 }
 
 impl Packages {
   pub fn new() -> Packages {
     return Packages {
       list: Vec<PackageFile>::new(),
-      numbers: HashMap<Vec<u8>, i32>::new()
+      numbers: TextNumbers::new(),
+      is_noting: false,
+      used: Vec<i32>::new(),
+      last_round: Vec<i32>::new(),
+      round: 1
     };
+  }
+
+  /// Notes from now on which packages are used.
+  pub fn note_use(self: &mut Packages) -> void {
+    self.is_noting = true;
+  }
+
+  /// The numbers of the packages that were used since the last call. Some can be there more than once.
+  pub fn take_used(self: &mut Packages) -> Vec<i32> {
+    let mut used = Vec<i32>::with_capacity(0);
+    swap(&mut used, &mut self.used);
+    self.round += 1;
+    return used;
+  }
+
+  /// Says that something new starts to use packages. `used_since` takes what this gives.
+  pub fn start_use(self: &mut Packages) -> i32 {
+    self.round += 1;
+    return self.used.len();
+  }
+
+  pub fn used_since(self: &Packages, start: i32) -> Vec<i32> {
+    let mut used = Vec<i32>::with_capacity(self.used.len() - start);
+    for i in start..self.used.len() {
+      used.push(self.used[i]);
+    }
+    return used;
+  }
+
+  /// Notes that these packages are used one more time.
+  pub fn use_again(self: &mut Packages, numbers: &Vec<i32>) -> void {
+    for i in 0..numbers.len() {
+      self.used.push(numbers[i]);
+    }
+  }
+
+  fn note(self: &mut Packages, number: i32) -> void {
+    if !self.is_noting {
+      return;
+    }
+    while self.last_round.len() <= number {
+      self.last_round.push(0);
+    }
+    if self.last_round[number] != self.round {
+      self.last_round[number] = self.round;
+      self.used.push(number);
+    }
+  }
+
+  /// Adds what another list has, except for the folders that this one knows.
+  pub fn add_all(self: &mut Packages, files: Vec<PackageFile>) -> void {
+    for file in files.into_iter() {
+      if !self.knows(&file.folder) {
+        self.numbers.put(&file.folder, self.list.len());
+        self.list.push(file);
+      }
+    }
+  }
+
+  pub fn into_list(self: Packages) -> Vec<PackageFile> {
+    return self.list;
   }
 
   /// Whether the folder was looked at before.
   pub fn knows(self: &Packages, folder: &Vec<u8>) -> bool {
-    return self.numbers.contains_key(folder);
+    return self.numbers.has(folder);
   }
 
   /// The file of a folder that was looked at before.
   pub fn known(self: &Packages, folder: &Vec<u8>) -> PackageNumber {
     return match self.numbers.get(folder) {
       Option::Some(number) => {
-        PackageNumber { number: *number }
+        PackageNumber { number: number }
       },
       Option::None => {
         PackageNumber::none()
@@ -224,13 +298,15 @@ impl Packages {
   }
 
   /// The file of a folder. It is in the list also when there is no such file.
-  pub fn look_up(self: &mut Packages, files: &Files, folder: &Vec<u8>) -> PackageNumber {
+  pub fn look_up(self: &mut Packages, files: &Disk, folder: &Vec<u8>) -> PackageNumber {
     let known = self.known(folder);
     if known.exists() {
+      self.note(known.number);
       return known;
     }
     let number = self.list.len();
-    let _old = self.numbers.insert(copy_bytes(folder), number);
+    self.note(number);
+    self.numbers.put(folder, number);
     self.list.push(PackageFile::read(files, copy_bytes(folder)));
     return PackageNumber { number: number };
   }

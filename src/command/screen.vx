@@ -2,16 +2,17 @@
 import core::convert;
 import core::option;
 import core::result;
-import std::fs;
 import std::string;
 import std::vec;
 import tsvx::command::clock;
 import tsvx::command::look;
 import tsvx::diagnostics::diagnostic;
+import tsvx::diagnostics::file_lines;
 import tsvx::diagnostics::messages;
 import tsvx::diagnostics::print;
 import tsvx::diagnostics::sources;
 import tsvx::diagnostics::words;
+import tsvx::files::disk;
 import tsvx::options::option_table;
 import tsvx::options::settings;
 import tsvx::text::bytes;
@@ -57,9 +58,13 @@ pub struct Screen {
   is_quiet: bool,
   // Whether the messages of an earlier run stay in the terminal.
   keeps_output: bool,
+  // All text that was written, when somebody wants to know it.
+  is_noted: bool,
+  shown: Vec<u8>,
 }
 
-fn variable(env: &Environment, name: *const i8) -> Option<Vec<u8>> {
+/// The text of a variable of the environment, if it is there.
+pub fn variable(env: &Environment, name: *const i8) -> Option<Vec<u8>> {
   let text = String::from_utf8(&bytes_of(name)).expect("the names are ASCII");
   return match env.var(&text) {
     Result::Ok(value) => {
@@ -97,7 +102,9 @@ impl Screen {
       look: look,
       is_pretty: has_colors,
       is_quiet: false,
-      keeps_output: false
+      keeps_output: false,
+      is_noted: false,
+      shown: Vec<u8>::new()
     };
   }
 
@@ -118,10 +125,24 @@ impl Screen {
     self.look.words = words;
   }
 
+  /// Keeps all text from now on for `shown`, or none.
+  pub fn note_text(self: &mut Screen, is_noted: bool) -> void {
+    self.is_noted = is_noted;
+    self.shown = Vec<u8>::new();
+  }
+
+  /// The text that was written since `note_text`.
+  pub fn shown(self: &Screen) -> &Vec<u8> {
+    return &self.shown;
+  }
+
   /// Writes text as it is.
   pub fn write(self: &mut Screen, text: &Vec<u8>) -> void {
     if text.is_empty() {
       return;
+    }
+    if self.is_noted {
+      push_all(&mut self.shown, text);
     }
     // Nobody can see a message about it when the output is gone, so go on.
     let _ = self.output.write_all(text);
@@ -133,11 +154,12 @@ impl Screen {
       return;
     }
     let mut out = Vec<u8>::new();
+    let mut known_lines = FileLines::new();
     for i in 0..errors.len() {
       if self.is_pretty {
-        push_pretty(&mut out, &self.look.words, errors.get_ref(i), sources, &self.folder);
+        push_pretty(&mut out, &self.look.words, errors.get_ref(i), sources, &mut known_lines, &self.folder);
       } else {
-        push_plain(&mut out, &self.look.words, errors.get_ref(i), sources, &self.folder);
+        push_plain(&mut out, &self.look.words, errors.get_ref(i), sources, &mut known_lines, &self.folder);
       }
     }
     self.write(&out);
@@ -151,7 +173,7 @@ impl Screen {
   }
 
   /// Shows what the compiler does now, with the time.
-  pub fn show_status(self: &mut Screen, files: &Files, message: &Diagnostic) -> void {
+  pub fn show_status(self: &mut Screen, files: &Disk, message: &Diagnostic) -> void {
     if self.is_quiet {
       return;
     }
@@ -161,7 +183,7 @@ impl Screen {
   }
 
   /// Shows what the compiler does while it waits for changes. The terminal is empty before a new run.
-  pub fn show_watch_status(self: &mut Screen, files: &Files, message: &Diagnostic) -> void {
+  pub fn show_watch_status(self: &mut Screen, files: &Disk, message: &Diagnostic) -> void {
     let code = message.message.code();
     let is_start = code == Message::Starting_compilation_in_watch_mode.code() || code == Message::File_change_detected_Starting_incremental_compilation.code();
     let mut out = Vec<u8>::new();
@@ -178,7 +200,8 @@ impl Screen {
       return;
     }
     let mut out = Vec<u8>::new();
-    push_summary(&mut out, &self.look.words, errors, sources, &self.folder);
+    let mut known_lines = FileLines::new();
+    push_summary(&mut out, &self.look.words, errors, sources, &mut known_lines, &self.folder);
     self.write(&out);
   }
 

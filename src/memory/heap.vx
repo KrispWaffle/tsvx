@@ -1,0 +1,124 @@
+// How the memory of the process comes from the system and goes back to it.
+import core::convert;
+import core::ptr;
+import std::alloc;
+import tsvx::memory::limits;
+
+extern "C" {
+  fn mallopt(option: i32, value: i32) -> i32;
+  fn sbrk(more: i64) -> *mut i8;
+  fn madvise(start: *mut i8, size: i64, advice: i32) -> i32;
+  fn exit(code: i32) -> void;
+}
+
+// For `mallopt`, on Linux.
+const TRIM_THRESHOLD : i32 = -1;
+const TOP_PAD : i32 = -2;
+const MMAP_THRESHOLD : i32 = -3;
+const MOST_ARENAS : i32 = -8;
+
+/// For `madvise`: pages of two megabytes are better here.
+pub const LARGE_PAGES : i32 = 14;
+
+/// For `madvise`: the system can take the pages back.
+pub const NOT_NEEDED : i32 = 4;
+
+/// How much the heap asks for at a time, and how many times it can do so when the address space is limited.
+const SIZE_OF_HEAP : i64 = 268435456i64;
+const HEAPS_IN_SPACE : i64 = 64i64;
+
+const LARGEST_BLOCK : i32 = 33554432;
+
+/// Each task has its own heap, which the system calls an arena. When the address space is limited, there is one for each
+/// part of it with this size. Without a limit there are more than anybody needs.
+const SPACE_FOR_ARENA : i64 = 1073741824i64;
+const MANY_ARENAS : i64 = 1024i64;
+
+/// The usual size of a page.
+pub const PAGE : i64 = 4096i64;
+
+pkg fn whole_pages(size: i64) -> i64 {
+  return (size + PAGE - 1i64) / PAGE * PAGE;
+}
+
+/// More than the heap has before the program starts.
+const FIRST_BLOCK : i64 = 262144i64;
+
+/// Has the heap ask the system seldom, but for much. Without this, each task asks for every 4096 bytes, and all
+/// tasks wait while one does it. Memory that nobody writes in is only a number for the system.
+pub fn prepare_heap() -> void {
+  // The heap also works when it does not know an option.
+  let _trim = unsafe { mallopt(TRIM_THRESHOLD, 2147483647) };
+  let _pad = unsafe {
+    mallopt(TOP_PAD, share_of_space(SIZE_OF_HEAP, HEAPS_IN_SPACE) as i32)
+  };
+  let _large = unsafe { mallopt(MMAP_THRESHOLD, LARGEST_BLOCK) };
+  let arenas = share_of_space(MANY_ARENAS, SPACE_FOR_ARENA) as i32;
+  let _arenas = unsafe {
+    mallopt(MOST_ARENAS, if arenas > 1 { arenas } else { 1 })
+  };
+  // This block does not fit in what the heap has, so it gets all of its new memory now.
+  let block = alloc(FIRST_BLOCK, 16i64);
+  let address = address_of(block);
+  // The advice is for the pages from the block to the end of the new memory. A large page is there after one stop of the
+  // program and not after 512. When the system does not like the advice, all works the same but slower.
+  unsafe {
+    let end = address_of(sbrk(0i64));
+    let inside = address % PAGE;
+    let _advised = madvise(offset_mut(block, 0i64 - inside), end - address + inside, LARGE_PAGES);
+  }
+  // The block is not used again.
+  unsafe { dealloc(block, 16i64); }
+}
+
+/// The address as a number.
+pkg fn address_of(block: *mut i8) -> i64 {
+  let mut copy = block;
+  let bytes: *mut i8 = (&mut copy) as *mut *mut i8;
+  let number: *mut i64 = bytes;
+  // An address has 64 bits.
+  return unsafe { *number };
+}
+
+/// Each task other than the first one has a heap of its own. It consists of parts of this size, and each starts at a
+/// multiple of it.
+const SIZE_OF_TASK_HEAP : i64 = 67108864i64;
+
+/// A block that comes from the newest part of the heap of a task.
+const TASK_BLOCK : i64 = 65536i64;
+
+/// The heap of a task that needs much memory.
+pub struct TaskHeap {
+  // Where the newest part starts that has large pages.
+  start: i64,
+}
+
+impl TaskHeap {
+  pub fn new() -> TaskHeap {
+    return TaskHeap { start: 0i64 };
+  }
+
+  /// Has the heap of the calling task get large pages from now on. This costs little, so the task can do it often: the
+  /// heap gets another part when one is full.
+  pub fn use_large_pages(self: &mut TaskHeap) -> void {
+    let block = alloc(TASK_BLOCK, 16i64);
+    let address = address_of(block);
+    let inside = address % SIZE_OF_TASK_HEAP;
+    if address - inside != self.start {
+      self.start = address - inside;
+      // The advice changes nothing but the speed, whatever the memory there is used for. The system leaves out what is
+      // not there.
+      let _advised = unsafe {
+        madvise(offset_mut(block, 0i64 - inside), SIZE_OF_TASK_HEAP, LARGE_PAGES)
+      };
+    }
+    // The block is not used again.
+    unsafe { dealloc(block, 16i64); }
+  }
+}
+
+/// Ends the process. The system takes back all memory at once, which is faster than to free each part of it.
+pub fn end_process(code: i32) -> ! {
+  unsafe { exit(code); }
+  loop {}
+}

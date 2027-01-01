@@ -1,0 +1,452 @@
+// Reads the files of a program before their turn, with several tasks.
+//
+// A task reads a file and finds what it leads to. Then one task, the one that started the others, gives the new
+// paths among these to those that have nothing to do. So nobody waits for a whole wave of files. When there are only
+// a few small files, this one reads them itself, because it takes longer to start a task than to read a small file.
+//
+// This does not decide which files the program has, or in which order. The loader does that later, and a file
+// that is not here is read then. So the result is the same as without this.
+import core::option;
+import core::result;
+import std::hash_set;
+import std::sync::channel;
+import std::sync::jobs;
+import std::sync::work_queue;
+import std::vec;
+import tsvx::binding::program_size;
+import tsvx::files::disk;
+import tsvx::files::path;
+import tsvx::modules::package_file;
+import tsvx::memory::heap;
+import tsvx::memory::large_stack;
+import tsvx::modules::resolver;
+import tsvx::options::option_table;
+import tsvx::options::settings;
+import tsvx::program::guide;
+import tsvx::program::leads;
+import tsvx::program::program;
+import tsvx::text::bytes;
+import tsvx::text::text_numbers;
+
+/// A file that was read, with what it leads to.
+pkg struct ReadyFile {
+  pkg file: ProgramFile,
+  pkg leads: Leads,
+  // The task that read it, and which packages it looked at for this.
+  worker: i32,
+  packages: Vec<SeenPackage>,
+}
+
+/// One of the packages that a task knows.
+struct SeenPackage {
+  resolver: i32,
+  package: i32,
+}
+
+impl Copy for SeenPackage {}
+
+struct Job {
+  // The place of the file in the list of results.
+  number: i32,
+  path: Vec<u8>,
+  is_library: bool,
+}
+
+struct Report {
+  number: i32,
+  ready: Option<ReadyFile>,
+}
+
+/// What a task knows at its end, for each of its resolvers.
+struct Harvest {
+  worker: i32,
+  packages: Vec<Vec<PackageFile>>,
+  places: Vec<Vec<Vec<u8>>>,
+}
+
+/// The files that were read before their turn.
+pkg struct Crawl {
+  numbers: TextNumbers,
+  ready: Vec<Option<ReadyFile>>,
+  // For each task and each of its resolvers, the packages. Only those that a file of the program needs count.
+  harvests: Vec<Harvest>,
+  is_used: Vec<Vec<Vec<bool>>>,
+}
+
+/// So many files can be read or wait for it at the same time. The other ones are only in a list.
+const ROOM : i32 = 1024;
+
+/// With more files than this, or after one that is not small, there are several tasks.
+const FEW_FILES : i32 = 4;
+const SMALL_FILE : i32 = 32768;
+
+/// The number of the task that starts the others.
+const COORDINATOR : i32 = 0;
+
+fn read_ready(
+  files: &Disk,
+  guide: &Guide,
+  resolvers: &mut Resolvers,
+  worker: i32,
+  job: &Job
+) -> Option<ReadyFile> {
+  let file = match guide.read_file_at(files, resolvers, &job.path, job.is_library) {
+    Option::Some(file) => {
+      file
+    },
+    Option::None => {
+      return Option<ReadyFile>::None;
+    }
+  };
+  return Option<ReadyFile>::Some(with_leads(files, guide, resolvers, worker, file));
+}
+
+/// Finds what a file leads to.
+fn with_leads(
+  files: &Disk,
+  guide: &Guide,
+  resolvers: &mut Resolvers,
+  worker: i32,
+  file: ProgramFile
+) -> ReadyFile {
+  let leads = find_leads(files, guide, resolvers, &file);
+  let mut packages = Vec<SeenPackage>::new();
+  for i in 0..resolvers.list.len() {
+    for number in resolvers.list[i].take_used_packages().into_iter() {
+      packages.push(SeenPackage { resolver: i, package: number });
+    }
+  }
+  return ReadyFile {
+    file: file,
+    leads: leads,
+    worker: worker,
+    packages: packages
+  };
+}
+
+/// What the coordinator knows while the others read.
+struct Frontier {
+  numbers: TextNumbers,
+  waiting: Vec<Job>,
+  // How many paths there are.
+  count: i32,
+}
+
+impl Frontier {
+  /// Adds a path, unless it is there already. Gives its number, or `NOT_AHEAD` when nobody has to read it before its
+  /// turn.
+  fn add(self: &mut Frontier, guide: &Guide, path: &Vec<u8>, is_library: bool) -> i32 {
+    if is_library && guide.library.is_some() {
+      return NOT_AHEAD;
+    }
+    match self.numbers.get(path) {
+      Option::Some(number) => {
+        return number;
+      },
+      Option::None => {}
+    }
+    if !guide.has_source_extension(path) {
+      return NOT_AHEAD;
+    }
+    let number = self.count;
+    self.count += 1;
+    self.numbers.put(path, number);
+    self.waiting.push(Job {
+      number: number,
+      path: copy_bytes(path),
+      is_library: is_library
+    });
+    return number;
+  }
+
+  /// Adds the files that a file leads to.
+  fn follow(
+    self: &mut Frontier,
+    guide: &Guide,
+    leads: &mut Leads,
+    can_replace_library: bool
+  ) -> void {
+    let is_alone = guide.referenced.projects.is_empty();
+    for i in 0..leads.links.len() {
+      let link = &mut leads.links[i];
+      if link.is_optional || link.is_library && can_replace_library {
+        continue;
+      }
+      if link.is_library {
+        let _number = self.add(guide, &joined(&guide.library_folder, &link.path), true);
+      } else if is_alone {
+        link.ahead = self.add(guide, &link.path, false);
+      } else {
+        // The number would be the one of another path.
+        let _number = self.add(guide, &guide.referenced.read_instead_of(&link.path), false);
+      }
+    }
+  }
+}
+
+impl Crawl {
+  /// Nothing, so that each file is read when it has its turn.
+  pkg fn empty() -> Crawl {
+    return Crawl {
+      numbers: TextNumbers::new(),
+      ready: Vec<Option<ReadyFile>>::new(),
+      harvests: Vec<Harvest>::new(),
+      is_used: Vec<Vec<Vec<bool>>>::new()
+    };
+  }
+
+  /// Reads the files at these paths, and all that they lead to. `are_libraries` says which of them are parts of
+  /// the library.
+  pkg fn start(
+    files: &Disk,
+    guide: &Guide,
+    paths: Vec<Vec<u8>>,
+    are_libraries: Vec<bool>
+  ) -> Crawl {
+    let can_replace_library = guide.settings().is_on(OPTION_LIB_REPLACEMENT);
+    let mut frontier = Frontier {
+      numbers: TextNumbers::new(),
+      waiting: Vec<Job>::new(),
+      count: 0
+    };
+    let mut place = 0;
+    for path in paths.into_iter() {
+      let _number = frontier.add(guide, &path, are_libraries[place]);
+      place += 1;
+    }
+    let mut crawl = Crawl::empty();
+    let mut resolvers = Resolvers::new(guide);
+    resolvers.note_packages();
+    let mut is_small = true;
+    while is_small && !frontier.waiting.is_empty() && frontier.waiting.len() <= FEW_FILES {
+      let job = frontier.waiting.pop().expect("there is another file");
+      let mut ready = read_ready(files, guide, &mut resolvers, COORDINATOR, &job);
+      match &mut ready {
+        Option::Some(found) => {
+          is_small = found.file.text.len() <= SMALL_FILE;
+          frontier.follow(guide, &mut found.leads, can_replace_library);
+        },
+        Option::None => {}
+      }
+      crawl.keep(job.number, ready);
+    }
+    let workers = if frontier.waiting.is_empty() {
+      0
+    } else {
+      crawl.read_together(files, guide, &mut frontier, can_replace_library)
+    };
+    crawl.harvests.push(harvest_of(COORDINATOR, resolvers));
+    let numbers = frontier.numbers;
+    crawl.numbers = numbers;
+    crawl.prepare_packages(workers + 1);
+    return crawl;
+  }
+
+  /// Reads all files that wait, and all that they lead to, with several tasks. Gives the number of tasks.
+  fn read_together(
+    self: &mut Crawl,
+    files: &Disk,
+    guide: &Guide,
+    frontier: &mut Frontier,
+    can_replace_library: bool
+  ) -> i32 {
+    let most = available_parallelism() as i32;
+    let (queue, jobs) = work_queue<Job>(i64::from(ROOM));
+    let (sender, reports) = channel<Report>(i64::from(ROOM));
+    let (last_sender, harvests) = channel<Harvest>(i64::from(most));
+    let mut workers = 0;
+    tasks {
+      let mut open = 0;
+      loop {
+        while open < ROOM && !frontier.waiting.is_empty() {
+          let job = frontier.waiting.pop().expect("there is another file");
+          if workers < most && workers <= open {
+            // All others have something to do.
+            let own_jobs = jobs.clone();
+            let own_sender = sender.clone();
+            let own_last_sender = last_sender.clone();
+            let worker = COORDINATOR + 1 + workers;
+            spawn {
+              let mut resolvers = Resolvers::new(guide);
+              resolvers.note_packages();
+              let mut heap = TaskHeap::new();
+              let mut stack = LargeStack::new();
+              let mut count = 0;
+              loop {
+                match own_jobs.recv() {
+                  Result::Ok(job) => {
+                    count += 1;
+                    if count > FEW_FILES {
+                      heap.use_large_pages();
+                    }
+                    let ready: Option<ReadyFile> = stack.result_of(|| -> Option<ReadyFile> {
+                      return read_ready(files, guide, &mut resolvers, worker, &job);
+                    });
+                    if own_sender.send(Report { number: job.number, ready: ready }).is_err() {
+                      return;
+                    }
+                  },
+                  Result::Err(_) => {
+                    break;
+                  }
+                }
+              }
+              drop(own_sender);
+              let _sent = own_last_sender.send(harvest_of(worker, resolvers));
+            };
+            workers += 1;
+          }
+          // There is room for it.
+          let _sent = queue.send(job);
+          open += 1;
+        }
+        if open == 0 {
+          break;
+        }
+        let mut report = reports.recv().expect("each file has a report");
+        open -= 1;
+        match &mut report.ready {
+          Option::Some(ready) => {
+            frontier.follow(guide, &mut ready.leads, can_replace_library);
+          },
+          Option::None => {}
+        }
+        self.keep(report.number, report.ready);
+      }
+      drop(sender);
+      drop(last_sender);
+      drop(queue);
+      loop {
+        match harvests.recv() {
+          Result::Ok(harvest) => {
+            self.harvests.push(harvest);
+          },
+          Result::Err(_) => {
+            break;
+          }
+        }
+      }
+    };
+    return workers;
+  }
+
+  /// Keeps what came of the file with this number.
+  fn keep(self: &mut Crawl, number: i32, ready: Option<ReadyFile>) -> void {
+    while self.ready.len() <= number {
+      self.ready.push(Option<ReadyFile>::None);
+    }
+    self.ready.set(number, ready);
+  }
+
+  /// The size of the tables of all files that were read.
+  pkg fn size(self: &Crawl) -> ProgramSize {
+    let mut size = ProgramSize::start();
+    for i in 0..self.ready.len() {
+      match self.ready.get_ref(i) {
+        Option::Some(ready) => {
+          size = size.with(&ready.file.bound);
+        },
+        Option::None => {}
+      }
+    }
+    return size;
+  }
+
+  fn prepare_packages(self: &mut Crawl, workers: i32) -> void {
+    for _ in 0..workers {
+      self.is_used.push(Vec<Vec<bool>>::new());
+    }
+    for i in 0..self.harvests.len() {
+      let harvest = self.harvests.get_ref(i);
+      let mut marks = Vec<Vec<bool>>::new();
+      for j in 0..harvest.packages.len() {
+        let mut own = Vec<bool>::new();
+        for _ in 0..harvest.packages.get_ref(j).len() {
+          own.push(false);
+        }
+        marks.push(own);
+      }
+      self.is_used.set(harvest.worker, marks);
+    }
+  }
+
+  /// Takes the file at a path, when it was read in the way that it is needed.
+  pkg fn take(self: &mut Crawl, path: &Vec<u8>, is_library: bool) -> Option<ReadyFile> {
+    let number = match self.numbers.get(path) {
+      Option::Some(number) => {
+        number
+      },
+      Option::None => {
+        return Option<ReadyFile>::None;
+      }
+    };
+    if number >= self.ready.len() {
+      return Option<ReadyFile>::None;
+    }
+    let ready = self.ready[number].take();
+    match &ready {
+      Option::Some(found) => {
+        if found.file.is_library != is_library {
+          return Option<ReadyFile>::None;
+        }
+        let own = &mut self.is_used[found.worker];
+        for i in 0..found.packages.len() {
+          let seen = found.packages[i];
+          let marks = &mut own[seen.resolver];
+          marks[seen.package] = true;
+        }
+      },
+      Option::None => {}
+    }
+    return ready;
+  }
+
+  /// All packages that were needed for the files that were taken.
+  pkg fn take_packages(self: &mut Crawl) -> Vec<PackageFile> {
+    let mut all = Vec<PackageFile>::new();
+    let mut harvests = Vec<Harvest>::new();
+    swap(&mut harvests, &mut self.harvests);
+    for harvest in harvests.into_iter() {
+      let marks = self.is_used.get_ref(harvest.worker);
+      let mut resolver = 0;
+      for packages in harvest.packages.into_iter() {
+        let mut number = 0;
+        for package in packages.into_iter() {
+          if marks.get_ref(resolver)[number] {
+            all.push(package);
+          }
+          number += 1;
+        }
+        resolver += 1;
+      }
+    }
+    return all;
+  }
+
+  /// Where all tasks looked. It is only known with the option `watch`.
+  pkg fn seen_places(self: &Crawl) -> Vec<Vec<u8>> {
+    let mut all = Vec<Vec<u8>>::new();
+    for i in 0..self.harvests.len() {
+      let places = &self.harvests.get_ref(i).places;
+      for j in 0..places.len() {
+        for k in 0..places.get_ref(j).len() {
+          all.push(copy_bytes(places.get_ref(j).get_ref(k)));
+        }
+      }
+    }
+    return all;
+  }
+}
+
+fn harvest_of(worker: i32, resolvers: Resolvers) -> Harvest {
+  let mut harvest = Harvest {
+    worker: worker,
+    packages: Vec<Vec<PackageFile>>::new(),
+    places: Vec<Vec<Vec<u8>>>::new()
+  };
+  for resolver in resolvers.list.into_iter() {
+    harvest.places.push(copy_texts(resolver.seen_places()));
+    harvest.packages.push(resolver.into_packages());
+  }
+  return harvest;
+}

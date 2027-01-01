@@ -1,0 +1,67 @@
+// How large the tables of some files are.
+import core::marker;
+import core::option;
+import tsvx::binding::bound_file;
+import tsvx::binding::flow;
+import tsvx::binding::node_tables;
+import tsvx::binding::offsets;
+import tsvx::binding::symbols;
+import tsvx::memory::shared;
+import tsvx::syntax::tree;
+
+pub struct ProgramSize {
+  pub get tree: TreeSize,
+  pub get symbols: SymbolsSize,
+  pub get nodes: NodeTablesSize,
+  pub get flows: FlowSize,
+}
+
+impl Copy for ProgramSize {}
+
+/// From how many nodes on it pays to have several tasks that put the tables of the files together.
+pub const MANY_NODES : i32 = 200000;
+
+impl ProgramSize {
+  /// The size of the tables without a file. They have the records for "none".
+  pub fn start() -> ProgramSize {
+    return ProgramSize {
+      tree: Tree::new().size(),
+      symbols: Symbols::new().size(),
+      nodes: NodeTables::new(1).size(),
+      flows: FlowGraph::new().size()
+    };
+  }
+
+  pub fn with(self: ProgramSize, bound: &BoundFile) -> ProgramSize {
+    return ProgramSize {
+      tree: self.tree.with(bound.file.tree.size()),
+      symbols: self.symbols.with(bound.symbols.size()),
+      nodes: self.nodes.with(bound.nodes.size()),
+      flows: self.flows.with(bound.flows.size())
+    };
+  }
+
+  /// Memory for the tables of this size, or nothing when they are small. The names of the program come on top of it.
+  pub fn memory_ahead(self: ProgramSize) -> Option<MemoryAhead> {
+    if self.tree.nodes() < MANY_NODES {
+      return Option<MemoryAhead>::None;
+    }
+    let mut layout = Layout::new();
+    let _tree = TreePlaces::new(&mut layout, self.tree);
+    let _symbols = SymbolsPlaces::new(&mut layout, self.symbols, Option<SymbolsSize>::None);
+    let _nodes = NodeTablesPlaces::new(&mut layout, self.nodes);
+    let _flows = FlowPlaces::new(&mut layout, self.flows);
+    return MemoryAhead::for_layout(&layout);
+  }
+
+  /// Where the next file starts.
+  pub fn offsets(self: ProgramSize) -> Offsets {
+    return Offsets {
+      nodes: self.tree.nodes() - 1,
+      symbols: self.symbols.symbols() - 1,
+      scopes: self.symbols.scopes() - 1,
+      // Step 1 of each file is step 1 of the program.
+      flows: self.flows.steps() - 2
+    };
+  }
+}

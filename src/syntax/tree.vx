@@ -14,6 +14,7 @@ import core::iter;
 import core::marker;
 import core::option;
 import std::vec;
+import tsvx::memory::table;
 import tsvx::syntax::fields;
 import tsvx::syntax::kind;
 import tsvx::syntax::node_flags;
@@ -104,8 +105,42 @@ pub const NAME_FIRST : i32 = 64;
 /// `@typedef {Object[]} name`
 pub const ARRAY_TYPE : i32 = 128;
 
+/// The kind of a node and its token in one number, so that a record has 32 bytes and is never in two parts of the
+/// memory that the processor gets at once.
+struct TwoKinds {
+  // The code of the kind is in the lower half. In the upper half is that of the operator of a unary expression, or of
+  // the keyword that a node starts with.
+  codes: i32,
+}
+
+impl Copy for TwoKinds {}
+
+/// The kind with this code, which must be from `SyntaxKind::code`.
+unsafe fn kind_of_code(code: i32) -> SyntaxKind {
+  let mut number = code;
+  let bytes: *mut i8 = (&mut number) as *mut i32;
+  // An enum whose variants have no values is the number of the variant, and that is also its code.
+  let kind: *mut SyntaxKind = bytes;
+  return unsafe { *kind };
+}
+
+impl TwoKinds {
+  fn new(kind: SyntaxKind, token: SyntaxKind) -> TwoKinds {
+    return TwoKinds { codes: kind.code() | token.code() << 16 };
+  }
+
+  fn kind(self: TwoKinds) -> SyntaxKind {
+    // Only `new` makes the numbers.
+    return unsafe { kind_of_code(self.codes & 65535) };
+  }
+
+  fn token(self: TwoKinds) -> SyntaxKind {
+    return unsafe { kind_of_code(self.codes >> 16) };
+  }
+}
+
 struct NodeRecord {
-  kind: SyntaxKind,
+  kinds: TwoKinds,
   flags: i32,
   start: i32,
   end: i32,
@@ -114,8 +149,6 @@ struct NodeRecord {
   slots: i32,
   // The name of an identifier, or the text that a literal stands for.
   text: Name,
-  // The operator of a unary expression, or the keyword that a node starts with.
-  token: SyntaxKind,
   // The token flags of a literal, or bits such as `MULTI_LINE`.
   details: i32,
 }
@@ -186,12 +219,58 @@ pub struct TreeSize {
 
 impl Copy for TreeSize {}
 
-pub struct Tree {
-  records: Vec<NodeRecord>,
-  slots: Vec<i32>,
-  lists: Vec<ListRecord>,
-  elements: Vec<Node>,
+impl TreeSize {
+  /// The size of a tree that has the records of both. They share those for "none".
+  pub fn with(self: TreeSize, other: TreeSize) -> TreeSize {
+    return TreeSize {
+      records: self.records + other.records - 1,
+      slots: self.slots + other.slots,
+      lists: self.lists + other.lists - 1,
+      elements: self.elements + other.elements
+    };
+  }
+
+  /// How many nodes there are, with node 0.
+  pub fn nodes(self: TreeSize) -> i32 {
+    return self.records;
+  }
 }
+
+pub struct Tree {
+  records: Table<NodeRecord>,
+  slots: Table<i32>,
+  lists: Table<ListRecord>,
+  elements: Table<Node>,
+}
+
+/// Where the tree of a whole program is in the shared memory.
+pub struct TreePlaces {
+  records: TablePlace,
+  slots: TablePlace,
+  lists: TablePlace,
+  elements: TablePlace,
+}
+
+impl Copy for TreePlaces {}
+
+impl TreePlaces {
+  /// Places for a tree of this size.
+  pub fn new(layout: &mut Layout, size: TreeSize) -> TreePlaces {
+    return TreePlaces {
+      records: Table<NodeRecord>::place_in(layout, size.records),
+      slots: Table<i32>::place_in(layout, size.slots),
+      lists: Table<ListRecord>::place_in(layout, size.lists),
+      elements: Table<Node>::place_in(layout, size.elements)
+    };
+  }
+}
+
+/// About as many bytes of a text have one node, one slot and so on, or some more bytes. In VS Code the averages are 9, 6,
+/// 50 and 28.
+const TEXT_PER_NODE : i32 = 7;
+const TEXT_PER_SLOT : i32 = 5;
+const TEXT_PER_LIST : i32 = 32;
+const TEXT_PER_ELEMENT : i32 = 20;
 
 /// How many slots a node of this kind has.
 fn slot_count(kind: SyntaxKind) -> i32 {
@@ -203,12 +282,27 @@ fn slot_count(kind: SyntaxKind) -> i32 {
 }
 
 impl Tree {
+  /// A tree for a file whose nodes are somewhere else. It has not even the node 0.
+  pub fn nothing() -> Tree {
+    return Tree {
+      records: Table<NodeRecord>::large(),
+      slots: Table<i32>::large(),
+      lists: Table<ListRecord>::large(),
+      elements: Table<Node>::large()
+    };
+  }
+
   pub fn new() -> Tree {
+    return Tree::for_text(0);
+  }
+
+  /// A tree with room for the nodes of most texts of this length. `fit` gives back what is too much.
+  pub fn for_text(length: i32) -> Tree {
     let mut tree = Tree {
-      records: Vec<NodeRecord>::new(),
-      slots: Vec<i32>::new(),
-      lists: Vec<ListRecord>::new(),
-      elements: Vec<Node>::new()
+      records: Table<NodeRecord>::with_capacity(length / TEXT_PER_NODE + 2),
+      slots: Table<i32>::with_capacity(length / TEXT_PER_SLOT + 2),
+      lists: Table<ListRecord>::with_capacity(length / TEXT_PER_LIST + 2),
+      elements: Table<Node>::with_capacity(length / TEXT_PER_ELEMENT + 2)
     };
     tree.add(SyntaxKind::Unknown);
     tree.lists.push(ListRecord {
@@ -221,6 +315,14 @@ impl Tree {
     return tree;
   }
 
+  /// Gives back the memory that is too much for the nodes so far.
+  pub fn fit(self: &mut Tree) -> void {
+    self.records.fit();
+    self.slots.fit();
+    self.lists.fit();
+    self.elements.fit();
+  }
+
   /// How many nodes there are, with node 0.
   pub fn len(self: &Tree) -> i32 {
     return self.records.len();
@@ -230,14 +332,13 @@ impl Tree {
   pub fn add(self: &mut Tree, kind: SyntaxKind) -> Node {
     let node = Node { number: self.records.len() };
     self.records.push(NodeRecord {
-      kind: kind,
+      kinds: TwoKinds::new(kind, SyntaxKind::Unknown),
       flags: NODE_NONE,
       start: 0,
       end: 0,
       parent: Node::none(),
       slots: self.slots.len(),
       text: Name::empty(),
-      token: SyntaxKind::Unknown,
       details: 0
     });
     for _i in 0..slot_count(kind) {
@@ -293,11 +394,11 @@ impl Tree {
   }
 
   pub fn kind(self: &Tree, node: Node) -> SyntaxKind {
-    return self.records[node.number].kind;
+    return self.records[node.number].kinds.kind();
   }
 
   pub fn is(self: &Tree, node: Node, kind: SyntaxKind) -> bool {
-    return self.records[node.number].kind == kind;
+    return self.records[node.number].kinds.kind() == kind;
   }
 
   pub fn flags(self: &Tree, node: Node) -> i32 {
@@ -328,7 +429,7 @@ impl Tree {
 
   /// The operator of a unary expression, or the keyword that a node starts with.
   pub fn token(self: &Tree, node: Node) -> SyntaxKind {
-    return self.records[node.number].token;
+    return self.records[node.number].kinds.token();
   }
 
   /// The token flags of a literal, or bits such as `MULTI_LINE`.
@@ -343,7 +444,7 @@ impl Tree {
   /// Whether there is no node, or one that the parser made up for a part that is not in the text.
   pub fn is_missing(self: &Tree, node: Node) -> bool {
     let record = self.records.get_ref(node.number);
-    return record.start == record.end && record.start >= 0 && record.kind != SyntaxKind::EndOfFile;
+    return record.start == record.end && record.start >= 0 && record.kinds.kind() != SyntaxKind::EndOfFile;
   }
 
   pub fn set_range(self: &mut Tree, node: Node, start: i32, end: i32) -> void {
@@ -372,7 +473,8 @@ impl Tree {
   }
 
   pub fn set_token(self: &mut Tree, node: Node, token: SyntaxKind) -> void {
-    self.records[node.number].token = token;
+    let kinds = TwoKinds::new(self.kind(node), token);
+    self.records[node.number].kinds = kinds;
   }
 
   pub fn set_details(self: &mut Tree, node: Node, details: i32) -> void {
@@ -382,7 +484,7 @@ impl Tree {
   /// The slot of a field, or -1 when nodes of this kind do not have it.
   fn slot(self: &Tree, node: Node, field: Field) -> i32 {
     let record = self.records.get_ref(node.number);
-    let row = record.kind.code() - FIRST_LAYOUT_KIND;
+    let row = record.kinds.kind().code() - FIRST_LAYOUT_KIND;
     if row < 0 {
       return -1;
     }
@@ -406,7 +508,7 @@ impl Tree {
   pub fn set_list(self: &mut Tree, node: Node, field: Field, list: NodeList) -> void {
     let slot = self.slot(node, field);
     self.slots[slot] = -list.number;
-    let record = self.lists[list.number];
+    let record = self.lists.get(list.number);
     for i in record.first..record.first + record.count {
       self.records[self.elements[i].number].parent = node;
     }
@@ -451,13 +553,13 @@ impl Tree {
   /// Adds a node with the same parts and the same details as another one, and no parent.
   pub fn add_copy(self: &mut Tree, node: Node) -> Node {
     let copy = Node { number: self.records.len() };
-    let mut record = self.records[node.number];
+    let mut record = self.records.get(node.number);
     let first = record.slots;
     record.slots = self.slots.len();
     record.parent = Node::none();
     self.records.push(record);
-    for i in first..first + slot_count(record.kind) {
-      let part = self.slots[i];
+    for i in first..first + slot_count(record.kinds.kind()) {
+      let part = self.slots.get(i);
       self.slots.push(part);
     }
     return copy;
@@ -465,39 +567,56 @@ impl Tree {
 
   /// A copy of the whole tree.
   pub fn copy(self: &Tree) -> Tree {
-    let mut copy = Tree {
-      records: Vec<NodeRecord>::with_capacity(self.records.len()),
-      slots: Vec<i32>::with_capacity(self.slots.len()),
-      lists: Vec<ListRecord>::with_capacity(self.lists.len()),
-      elements: Vec<Node>::with_capacity(self.elements.len())
+    return Tree {
+      records: self.records.copy(),
+      slots: self.slots.copy(),
+      lists: self.lists.copy(),
+      elements: self.elements.copy()
     };
-    for i in 0..self.records.len() {
-      copy.records.push(self.records[i]);
-    }
-    for i in 0..self.slots.len() {
-      copy.slots.push(self.slots[i]);
-    }
-    for i in 0..self.lists.len() {
-      copy.lists.push(self.lists[i]);
-    }
-    for i in 0..self.elements.len() {
-      copy.elements.push(self.elements[i]);
-    }
-    return copy;
   }
 
-  /// Adds all nodes of another tree. `names` gives the name in this program for each name of the other
-  /// tree. The nodes keep their order: what was node 1 there is now node `len()` as it was before.
-  pub fn append(self: &mut Tree, other: &Tree, names: &Vec<Name>) -> void {
-    let first_node = self.records.len() - 1;
-    let first_slot = self.slots.len();
-    let first_list = self.lists.len() - 1;
-    let first_element = self.elements.len();
-    self.records.reserve(other.records.len());
-    self.slots.reserve(other.slots.len());
-    self.elements.reserve(other.elements.len());
-    for i in 1..other.records.len() {
-      let mut record = other.records[i];
+  /// The tree in the shared memory. What is changed in it does not change the shared memory.
+  pub fn copy_of(memory: &SharedMemory, places: &TreePlaces) -> Tree {
+    return Tree {
+      records: Table<NodeRecord>::copy_of(memory, places.records),
+      slots: Table<i32>::copy_of(memory, places.slots),
+      lists: Table<ListRecord>::copy_of(memory, places.lists),
+      elements: Table<Node>::copy_of(memory, places.elements)
+    };
+  }
+
+  /// Writes the nodes and lists for "none", with which the tree in the shared memory starts.
+  pub unsafe fn start_shared(memory: &SharedMemory, places: &TreePlaces) -> void {
+    let empty = Tree::new();
+    let mut records = unsafe {
+      Table<NodeRecord>::part_of(memory, places.records, 0, 1)
+    };
+    records.push(empty.records[0]);
+    let mut lists = unsafe {
+      Table<ListRecord>::part_of(memory, places.lists, 0, 1)
+    };
+    lists.push(empty.lists[0]);
+  }
+
+  /// Writes all nodes of this tree into the shared memory, after a tree of the size `before`. `names`
+  /// gives the name in the program for each name of this tree. The nodes keep their order: what is node 1
+  /// here is node `before.nodes()` there. Several tasks can do this for different trees.
+  pub unsafe fn write_shared(
+    self: &Tree,
+    memory: &SharedMemory,
+    places: &TreePlaces,
+    before: TreeSize,
+    names: &Vec<Name>
+  ) -> void {
+    let first_node = before.records - 1;
+    let first_slot = before.slots;
+    let first_list = before.lists - 1;
+    let first_element = before.elements;
+    let mut records = unsafe {
+      Table<NodeRecord>::part_of(memory, places.records, before.records, self.records.len() - 1)
+    };
+    for i in 1..self.records.len() {
+      let mut record = self.records.get(i);
       record.slots += first_slot;
       record.text = names[record.text.index()];
       if record.parent.exists() {
@@ -505,11 +624,14 @@ impl Tree {
           number: record.parent.number + first_node
         };
       }
-      self.records.push(record);
+      records.push(record);
     }
-    for i in 0..other.slots.len() {
-      let slot = other.slots[i];
-      self.slots.push(if slot > 0 {
+    let mut slots = unsafe {
+      Table<i32>::part_of(memory, places.slots, before.slots, self.slots.len())
+    };
+    for i in 0..self.slots.len() {
+      let slot = self.slots.get(i);
+      slots.push(if slot > 0 {
         slot + first_node
       } else if slot < 0 {
         slot - first_list
@@ -517,14 +639,20 @@ impl Tree {
         0
       });
     }
-    for i in 1..other.lists.len() {
-      let mut list = other.lists[i];
+    let mut lists = unsafe {
+      Table<ListRecord>::part_of(memory, places.lists, before.lists, self.lists.len() - 1)
+    };
+    for i in 1..self.lists.len() {
+      let mut list = self.lists.get(i);
       list.first += first_element;
-      self.lists.push(list);
+      lists.push(list);
     }
-    for i in 0..other.elements.len() {
-      self.elements.push(Node {
-        number: other.elements[i].number + first_node
+    let mut elements = unsafe {
+      Table<Node>::part_of(memory, places.elements, before.elements, self.elements.len())
+    };
+    for i in 0..self.elements.len() {
+      elements.push(Node {
+        number: self.elements[i].number + first_node
       });
     }
   }
@@ -568,7 +696,7 @@ impl Tree {
 
   /// The last node of the list, or none when it is empty.
   pub fn last(self: &Tree, list: NodeList) -> Node {
-    let record = self.lists[list.number];
+    let record = self.lists.get(list.number);
     if record.count == 0 {
       return Node::none();
     }
@@ -615,7 +743,7 @@ impl Tree {
 
   /// The nodes of a list, for a `for` loop.
   pub fn items(self: &Tree, list: NodeList) -> Items {
-    let record = self.lists[list.number];
+    let record = self.lists.get(list.number);
     return Items {
       tree: self,
       at: record.first,
@@ -629,7 +757,7 @@ impl Tree {
     let record = self.records.get_ref(node.number);
     return Walk {
       slot: record.slots,
-      last_slot: record.slots + slot_count(record.kind),
+      last_slot: record.slots + slot_count(record.kinds.kind()),
       item: 0,
       last_item: 0
     };
@@ -641,12 +769,12 @@ impl Tree {
       if walk.slot >= walk.last_slot {
         return Node::none();
       }
-      let value = self.slots[walk.slot];
+      let value = self.slots.get(walk.slot);
       walk.slot += 1;
       if value > 0 {
         return Node { number: value };
       }
-      let list = self.lists[-value];
+      let list = self.lists.get(-value);
       walk.item = list.first;
       walk.last_item = list.first + list.count;
     }

@@ -1,0 +1,162 @@
+// How much the system lets this program have.
+//
+// Tables and stacks take parts of the address space that are much larger than what they need: see `table.vx` and
+// `large_stack.vx`. That costs nothing, but somebody can limit the address space of a program, for example with
+// `ulimit -v`. Then each of them takes only a share of what there is.
+import core::convert;
+import std::vec;
+import tsvx::text::bytes;
+import tsvx::text::characters;
+
+extern "C" {
+  fn getrlimit(what: i32, limits: *mut i64) -> i32;
+  fn setrlimit(what: i32, limits: *mut i64) -> i32;
+  fn sysconf(what: i32) -> i64;
+  fn open(path: *const i8, flags: i32) -> i32;
+  fn read(file: i32, out: *mut u8, size: i64) -> i64;
+  fn close(file: i32) -> i32;
+}
+
+// For `getrlimit`, on Linux.
+const STACK_OF_FIRST_THREAD : i32 = 3;
+const ADDRESS_SPACE : i32 = 9;
+
+// For `sysconf`: how many pages of memory the computer has, and their size.
+const PAGES_OF_COMPUTER : i32 = 85;
+const SIZE_OF_PAGE : i32 = 30;
+
+/// For `open`: only to read, and not for other programs.
+const ONLY_TO_READ : i32 = 524288;
+
+/// More than any of the files has that are read here.
+const SIZE_OF_FILE : i32 = 8192;
+
+/// In the file of `prepare_limits`: the address space counts.
+const STRICT : i64 = 2i64;
+
+const WITHOUT_LIMIT : i64 = 9223372036854775807i64;
+
+struct Limit {
+  now: i64,
+  // The highest one that the program can choose.
+  most: i64,
+}
+
+/// The system has a negative number for no limit.
+fn limit_from(number: i64) -> i64 {
+  return if number < 0i64 { WITHOUT_LIMIT } else { number };
+}
+
+fn limit_of(what: i32) -> Limit {
+  let mut numbers = Vec<i64>::with_capacity(2);
+  numbers.push(-1i64);
+  numbers.push(-1i64);
+  // The system writes two numbers, or nothing when it does not know this limit.
+  let _result = unsafe { getrlimit(what, numbers.as_mut_ptr()) };
+  return Limit {
+    now: limit_from(numbers[0]),
+    most: limit_from(numbers[1])
+  };
+}
+
+/// Sets the limit that counts now. Says whether the system allows it.
+fn set_limit(what: i32, now: i64, most: i64) -> bool {
+  let mut numbers = Vec<i64>::with_capacity(2);
+  numbers.push(now);
+  numbers.push(if most == WITHOUT_LIMIT { -1i64 } else { most });
+  return unsafe { setrlimit(what, numbers.as_mut_ptr()) } == 0;
+}
+
+/// Some systems count all of the address space as if it was in use, and give no more than they have memory for. There
+/// the program limits itself to what is left.
+pub fn prepare_limits() -> void {
+  if limit_in_file("/proc/sys/vm/overcommit_memory") != STRICT {
+    return;
+  }
+  // In kilobytes.
+  let memory = start_of_file("/proc/meminfo");
+  let most = number_after(&memory, "CommitLimit:");
+  let used = number_after(&memory, "Committed_AS:");
+  let limit = limit_of(ADDRESS_SPACE);
+  if most == WITHOUT_LIMIT || used >= most || (most - used) * 1024i64 >= limit.now {
+    return;
+  }
+  let _is_set = set_limit(ADDRESS_SPACE, (most - used) * 1024i64, limit.most);
+}
+
+fn memory_of_computer() -> i64 {
+  let size = unsafe { sysconf(PAGES_OF_COMPUTER) * sysconf(SIZE_OF_PAGE) };
+  return if size > 0i64 { size } else { WITHOUT_LIMIT };
+}
+
+/// What a file of the system starts with. Nothing when there is no such file.
+fn start_of_file(path: *const i8) -> Vec<u8> {
+  let mut text = Vec<u8>::new();
+  let file = unsafe { open(path, ONLY_TO_READ) };
+  if file < 0 {
+    return text;
+  }
+  text.reserve(SIZE_OF_FILE);
+  // The text has room for as many bytes, and has those that were read.
+  unsafe {
+    let size = read(file, text.as_mut_ptr(), i64::from(SIZE_OF_FILE));
+    if size > 0i64 {
+      text.set_len(size as i32);
+    }
+    let _closed = close(file);
+  }
+  return text;
+}
+
+/// The number that follows at `start`. A word there, or nothing, is no limit.
+fn number_at(text: &Vec<u8>, start: i32) -> i64 {
+  let mut at = start;
+  while code_at(text, at) == SPACE {
+    at += 1;
+  }
+  let first = at;
+  let mut number = 0i64;
+  while is_digit(code_at(text, at)) && number < WITHOUT_LIMIT / 10i64 {
+    number = number * 10i64 + i64::from(code_at(text, at) - DIGIT_0);
+    at += 1;
+  }
+  return if at == first { WITHOUT_LIMIT } else { number };
+}
+
+fn number_after(text: &Vec<u8>, name: *const i8) -> i64 {
+  let name = bytes_of(name);
+  let at = find_text(text, &name, 0);
+  return if at < 0 { WITHOUT_LIMIT } else { number_at(text, at + name.len()) };
+}
+
+fn limit_in_file(path: *const i8) -> i64 {
+  return number_at(&start_of_file(path), 0);
+}
+
+/// How much memory there is: that of the computer, or less in a container.
+pub fn memory_size() -> i64 {
+  let mut size = memory_of_computer();
+  // The second one is for older systems.
+  let own = limit_in_file("/sys/fs/cgroup/memory.max");
+  let older = limit_in_file("/sys/fs/cgroup/memory/memory.limit_in_bytes");
+  size = if own < size { own } else { size };
+  return if older < size { older } else { size };
+}
+
+/// Lets the stack of the first thread grow up to `size`, or as far as the program can choose it. Gives the size that it
+/// can have now.
+pub fn extend_first_stack(size: i64) -> i64 {
+  let limit = limit_of(STACK_OF_FIRST_THREAD);
+  if limit.now >= size {
+    return limit.now;
+  }
+  let wanted = if limit.most < size { limit.most } else { size };
+  // The system looks at the limit each time that the stack grows.
+  return if set_limit(STACK_OF_FIRST_THREAD, wanted, limit.most) { wanted } else { limit.now };
+}
+
+/// How much of the address space something can take that wants `most` bytes, when there is room for so many of them.
+pub fn share_of_space(most: i64, count: i64) -> i64 {
+  let share = limit_of(ADDRESS_SPACE).now / count;
+  return if share < most { share } else { most };
+}

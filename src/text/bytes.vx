@@ -1,6 +1,7 @@
 // Texts that are lists of bytes, such as the paths of files. They need not be UTF-8.
 import core::convert;
 import core::option;
+import core::ptr;
 import std::string;
 import std::vec;
 import tsvx::text::characters;
@@ -40,9 +41,71 @@ pub fn push_all(out: &mut Vec<u8>, more: &Vec<u8>) -> void {
   push_range(out, more, 0, more.len());
 }
 
+/// How many bytes `word` has from its byte `start` up to a space or its end. It has to be a string literal.
+pub fn length_of_word(word: *const i8, start: i32) -> i32 {
+  let mut count = 0;
+  loop {
+    // A string literal ends with a zero, and this does not go on after it.
+    let code = i32::from(unsafe { *offset(word, i64::from(start + count)) } as u8);
+    if code == 0 || code == SPACE {
+      return count;
+    }
+    count += 1;
+  }
+}
+
+/// Whether the text has the `count` bytes of `word` from `start` on at the place `at`.
+fn has_part_at(text: &Vec<u8>, at: i32, word: *const i8, start: i32, count: i32) -> bool {
+  if at < 0 || at + count > text.len() {
+    return false;
+  }
+  for i in 0..count {
+    // All callers know that the word is that long.
+    if text[at + i] != unsafe { *offset(word, i64::from(start + i)) } as u8 {
+      return false;
+    }
+  }
+  return true;
+}
+
 /// Whether the text is `word`, which has to be a string literal.
 pub fn is_text(text: &Vec<u8>, word: *const i8) -> bool {
-  return *text == bytes_of(word);
+  for i in 0..text.len() {
+    // The bytes before this one are those of the text, so they are not the zero at the end of the literal unless
+    // the text has a zero there too.
+    let byte = unsafe { *offset(word, i64::from(i)) } as u8;
+    if byte == 0u8 || byte != text[i] {
+      return false;
+    }
+  }
+  return unsafe { *offset(word, i64::from(text.len())) } as u8 == 0u8;
+}
+
+/// Whether the text has one of the words at its start, and then has no more, or at its end.
+fn finds_word(text: &Vec<u8>, words: *const i8, is_at_end: bool) -> bool {
+  let mut start = 0;
+  loop {
+    let count = length_of_word(words, start);
+    let at = if is_at_end { text.len() - count } else { 0 };
+    if (is_at_end || count == text.len()) && has_part_at(text, at, words, start, count) {
+      return true;
+    }
+    start += count + 1;
+    // This is the space or the zero after the word.
+    if unsafe { *offset(words, i64::from(start - 1)) } as u8 == 0u8 {
+      return false;
+    }
+  }
+}
+
+/// Whether the text is one of the words, which are a string literal with spaces between them.
+pub fn is_one_of(text: &Vec<u8>, words: *const i8) -> bool {
+  return !text.is_empty() && finds_word(text, words, false);
+}
+
+/// Whether the text ends with one of the words.
+pub fn ends_with_one(text: &Vec<u8>, words: *const i8) -> bool {
+  return finds_word(text, words, true);
 }
 
 pub fn has_text(texts: &Vec<Vec<u8>>, text: &Vec<u8>) -> bool {
@@ -212,5 +275,14 @@ pub fn trim(text: &Vec<u8>) -> Vec<u8> {
 
 /// Whether the text has `ending` at its end.
 pub fn ends_with_text(text: &Vec<u8>, ending: &Vec<u8>) -> bool {
-  return text.len() >= ending.len() && &part_of(text, text.len() - ending.len(), text.len()) == ending;
+  let start = text.len() - ending.len();
+  if start < 0 {
+    return false;
+  }
+  for i in 0..ending.len() {
+    if text[start + i] != ending[i] {
+      return false;
+    }
+  }
+  return true;
 }

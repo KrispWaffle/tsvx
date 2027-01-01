@@ -1,0 +1,288 @@
+// Files so large that several checkers work on them.
+//
+// A checker that has a much larger file than the others is still at work when they are done. So the checker of such
+// a file gives some of its functions and methods to other checkers, and does the rest itself. What is in a function
+// does not matter for the code around it, apart from the names that it uses. The checker of the file gets to know
+// these at the end, and then finds the names that nothing uses.
+import core::convert;
+import std::vec;
+import tsvx::binding::bound_file;
+import tsvx::binding::node_tables;
+import tsvx::binding::symbols;
+import tsvx::checking::alias_uses;
+import tsvx::checking::check_element;
+import tsvx::checking::checker;
+import tsvx::checking::late_members;
+import tsvx::checking::merge_symbols;
+import tsvx::diagnostics::diagnostic;
+import tsvx::diagnostics::messages;
+import tsvx::options::option_table;
+import tsvx::options::settings;
+import tsvx::program::program;
+import tsvx::syntax::kind;
+import tsvx::syntax::node_flags;
+import tsvx::syntax::script;
+import tsvx::syntax::tree;
+
+/// Functions and methods of a file that one checker looks at, in their order in the text.
+pub struct FilePart {
+  pub file: i32,
+  pub functions: Vec<Node>,
+}
+
+/// Some functions of a file that are next to each other, with the numbers of the nodes in the file.
+pub struct Piece {
+  pub file: i32,
+  pub functions: Vec<Node>,
+  // How long the text of them all is.
+  pub length: i32,
+}
+
+/// The functions of a file that other checkers can look at, in pieces of about this length. Functions that are
+/// longer than this stay where they are, but not those in them.
+pub fn pieces_of(program: &Program, number: i32, length: i32) -> Vec<Piece> {
+  let mut pieces = Vec<Piece>::new();
+  let file = program.files.get_ref(number);
+  let source = &file.bound.file;
+  // A helper that `tslib` does not have is only reported once for a file.
+  if program.settings.is_on(OPTION_IMPORT_HELPERS) {
+    return pieces;
+  }
+  // Some errors in the grammar are only reported once for a file or a block.
+  if file.is_prepared() || source.options.is_declaration || source.options.script.is_javascript() || source.errors.len() > 0 {
+    return pieces;
+  }
+  let mut functions = Vec<Node>::new();
+  collect_functions(&file.bound, source.tree.statements(source.root), length, &mut functions);
+  let mut piece = Piece {
+    file: number,
+    functions: Vec<Node>::new(),
+    length: 0
+  };
+  for function in functions.iter() {
+    piece.functions.push(*function);
+    piece.length += length_of(&source.tree, *function);
+    if piece.length >= length {
+      pieces.push(piece);
+      piece = Piece {
+        file: number,
+        functions: Vec<Node>::new(),
+        length: 0
+      };
+    }
+  }
+  if piece.length > 0 {
+    pieces.push(piece);
+  }
+  return pieces;
+}
+
+fn length_of(tree: &Tree, node: Node) -> i32 {
+  return tree.end(node) - tree.start(node);
+}
+
+/// Adds the functions and methods in the list that are not longer than `most`, and those in the longer ones.
+fn collect_functions(
+  bound: &BoundFile,
+  list: NodeList,
+  most: i32,
+  functions: &mut Vec<Node>
+) -> void {
+  let tree = &bound.file.tree;
+  for node in tree.items(list) {
+    if tree.has_flag(node, NODE_AMBIENT) {
+      continue;
+    }
+    let kind = tree.kind(node);
+    if kind == SyntaxKind::ClassDeclaration {
+      collect_functions(bound, tree.members(node), most, functions);
+    } else if kind == SyntaxKind::ModuleDeclaration {
+      if tree.is(tree.body(node), SyntaxKind::ModuleBlock) {
+        collect_functions(bound, tree.statements(tree.body(node)), most, functions);
+      }
+    } else if can_be_given(kind) && tree.body(node).exists() {
+      if length_of(tree, node) > most {
+        collect_functions(bound, tree.statements(tree.body(node)), most, functions);
+      } else if has_one_declaration(&bound.symbols, bound.nodes.symbol(node)) {
+        // The checks of functions with several declarations look at all of them.
+        functions.push(node);
+      }
+    }
+  }
+}
+
+fn has_one_declaration(symbols: &Symbols, symbol: Symbol) -> bool {
+  let mut count = 0;
+  for _declaration in symbols.declarations(symbol) {
+    count += 1;
+  }
+  return count == 1;
+}
+
+fn can_be_given(kind: SyntaxKind) -> bool {
+  return kind == SyntaxKind::FunctionDeclaration || kind == SyntaxKind::MethodDeclaration || kind == SyntaxKind::Constructor;
+}
+
+/// A symbol of the file that a function uses.
+struct UsedSymbol {
+  // One that the binder made. All checkers have the same number for it.
+  symbol: Symbol,
+  // Whether this is about the symbol that a checker has instead of it: the one with the computed name, or the one for
+  // several files.
+  is_followed: bool,
+  // The `SYMBOL_..` flags of the meanings in which it is used.
+  meanings: i32,
+  // Whether the output needs it, when it is an alias.
+  is_noted: bool,
+}
+
+impl Copy for UsedSymbol {}
+
+/// What the checker of the file has to know about a part that another one looked at.
+pub struct PartNotes {
+  used: Vec<UsedSymbol>,
+  // The places with names that something has to use.
+  places: Vec<Node>,
+}
+
+impl PartNotes {
+  /// Notes how `followed` is used, which is what the checker has for this symbol.
+  fn add_uses(self: &mut PartNotes, c: &Checker, symbol: Symbol, followed: Symbol) -> void {
+    let meanings = c.references.get(followed);
+    let is_noted = is_noted_alias(c, followed);
+    if meanings != 0 || is_noted {
+      self.used.push(UsedSymbol {
+        symbol: symbol,
+        is_followed: followed != symbol,
+        meanings: meanings,
+        is_noted: is_noted
+      });
+    }
+  }
+}
+
+/// Checks the functions of a part, and adds what is wrong to the errors of `c`. The checker of the file is another
+/// one.
+pub fn check_part(c: &mut Checker, part: &FilePart) -> PartNotes {
+  for function in part.functions.iter() {
+    check_function_of_part(c, *function);
+  }
+  check_waiting(c, part.file);
+  check_noted(c, part.file);
+  let mut notes = PartNotes {
+    used: Vec<UsedSymbol>::new(),
+    places: Vec<Node>::new()
+  };
+  let start = c.files.get_ref(part.file).start.symbols;
+  let count = c.program.get().files.get_ref(part.file).bound.symbols.len();
+  for i in start + 1..start + count {
+    let symbol = Symbol::at(i);
+    notes.add_uses(c, symbol, symbol);
+    let late = c.late_symbols.get(symbol);
+    let followed = merged_symbol(c, if late.exists() { late } else { symbol });
+    if followed != symbol {
+      notes.add_uses(c, symbol, followed);
+    }
+  }
+  for node in c.names_to_check.get_ref(part.file).iter() {
+    notes.places.push(*node);
+  }
+  return notes;
+}
+
+/// Tells the checker of a file what is known about a part of it.
+pub fn add_notes(c: &mut Checker, file: i32, notes: &PartNotes) -> void {
+  for used in notes.used.iter() {
+    let mut symbol = used.symbol;
+    if used.is_followed {
+      let late = late_symbol(c, symbol);
+      symbol = merged_symbol(c, late);
+    }
+    if used.meanings != 0 {
+      let known = c.references.edit(symbol);
+      *known = *known | used.meanings;
+    }
+    if used.is_noted {
+      note_alias(c, symbol);
+    }
+  }
+  for node in notes.places.iter() {
+    c.names_to_check[file].push(*node);
+  }
+}
+
+/// Whether some of these errors depend on what the checker looked at before. That is so for types that need themselves,
+/// and for those that are too much work.
+pub fn depend_on_order(errors: &Vec<Diagnostic>) -> bool {
+  for i in 0..errors.len() {
+    if depends_on_order(errors.get_ref(i).message) {
+      return true;
+    }
+  }
+  return false;
+}
+
+fn depends_on_order(message: Message) -> bool {
+  return match message {
+    Message::Type_is_referenced_directly_or_indirectly_in_the_fulfillment_callback_of_its_own_then_method => {
+      true
+    },
+    Message::Type_0_recursively_references_itself_as_a_base_type => {
+      true
+    },
+    Message::Type_parameter_0_has_a_circular_constraint => {
+      true
+    },
+    Message::Type_alias_0_circularly_references_itself => {
+      true
+    },
+    Message::X_0_is_referenced_directly_or_indirectly_in_its_own_type_annotation => {
+      true
+    },
+    Message::X_0_is_referenced_directly_or_indirectly_in_its_own_base_expression => {
+      true
+    },
+    Message::The_containing_function_or_module_body_is_too_large_for_control_flow_analysis => {
+      true
+    },
+    Message::Return_type_annotation_circularly_references_itself => {
+      true
+    },
+    Message::Type_instantiation_is_excessively_deep_and_possibly_infinite => {
+      true
+    },
+    Message::Expression_produces_a_union_type_that_is_too_complex_to_represent => {
+      true
+    },
+    Message::Type_of_property_0_circularly_references_itself_in_mapped_type_1 => {
+      true
+    },
+    Message::Type_parameter_0_has_a_circular_default => {
+      true
+    },
+    Message::Type_arguments_for_0_circularly_reference_themselves => {
+      true
+    },
+    Message::Tuple_type_arguments_circularly_reference_themselves => {
+      true
+    },
+    Message::Instantiations_of_type_0_appear_infinitely_circular => {
+      true
+    },
+    Message::Instantiations_of_the_following_types_appear_infinitely_circular_Colon_0 => {
+      true
+    },
+    Message::X_0_implicitly_has_type_any_because_it_does_not_have_a_type_annotation_and_is_referenced_directly_or_indirectly_in_its_own_initializer => {
+      true
+    },
+    Message::X_0_implicitly_has_return_type_any_because_it_does_not_have_a_return_type_annotation_and_is_referenced_directly_or_indirectly_in_one_of_its_return_expressions => {
+      true
+    },
+    Message::Function_implicitly_has_return_type_any_because_it_does_not_have_a_return_type_annotation_and_is_referenced_directly_or_indirectly_in_one_of_its_return_expressions => {
+      true
+    },
+    _ => {
+      false
+    }
+  };
+}

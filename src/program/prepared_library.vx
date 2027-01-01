@@ -1,0 +1,385 @@
+// The files of the library that comes with the compiler, as they are after the parser and the binder.
+//
+// Almost every program has the same large files in it. So a file beside the compiler, `library.tables`, has the
+// tables for all of them together, made by `tsvx --prepareLibrary`: see `src/command/prepare_library.vx`. A program
+// starts with these tables and adds its own files after them. Parts of the library that the program does not use
+// are in the tables too, but nothing leads to them.
+//
+// The compiler works without this file, and with one that does not fit it. Then it reads the library as it reads all
+// other files.
+import core::cmp;
+import core::marker;
+import core::option;
+import core::result;
+import std::fs;
+import std::sync::arc;
+import std::vec;
+import tsvx::binding::bound_file;
+import tsvx::binding::offsets;
+import tsvx::binding::program_size;
+import tsvx::binding::symbols;
+import tsvx::files::disk;
+import tsvx::files::path;
+import tsvx::files::read;
+import tsvx::memory::shared;
+import tsvx::memory::table;
+import tsvx::syntax::file_comments;
+import tsvx::syntax::tree;
+import tsvx::text::bytes;
+import tsvx::text::names;
+
+/// The name of the file.
+pub fn name_of_prepared_library() -> Vec<u8> {
+  return bytes_of("library.tables");
+}
+
+/// With what the file starts: the bytes `tsvxlibr`, and the number of its format.
+const MARK : i64 = 8242266182639842164i64;
+const FORMAT : i64 = 1i64;
+
+/// The first page of the file has numbers: the mark, the format, the size of the program that made it, the size of
+/// the file and the number of tables. Then each table has its start and its length.
+pub const DIRECTORY_SIZE : i32 = 4096;
+const DIRECTORY_NUMBERS : i32 = 512;
+const NUMBERS_BEFORE_PLACES : i32 = 5;
+
+/// How many tables a program has: see `put_together`.
+pub const PROGRAM_TABLES : i32 = 19;
+
+/// The tables after those of the program.
+const SIZES : i32 = 19;
+const LIBRARY_FILES : i32 = 20;
+const REFERENCES : i32 = 21;
+const TEXTS : i32 = 22;
+const NAME_MARKS : i32 = 23;
+const LIBRARY_SETS : i32 = 24;
+const COMMENTS : i32 = 25;
+const ALL_TABLES : i32 = 26;
+
+/// A part of the table with the texts.
+pub struct TextPlace {
+  pub start: i32,
+  pub count: i32,
+}
+
+impl Copy for TextPlace {}
+
+/// What the prepared library has about one of its files.
+pub struct PreparedFile {
+  pub name: TextPlace,
+  pub text: TextPlace,
+  pub root: Node,
+  pub start: Offsets,
+  pub global_exports: Scope,
+  // What makes the file a module, and the name of its one `declare global`, or none.
+  pub module_mark: Node,
+  pub addition: Node,
+  // How many nodes it has.
+  pub nodes: i32,
+  // Its `/// <reference .. />`, as places in the table for them.
+  pub first_reference: i32,
+  pub reference_count: i32,
+  // The same for its JSDoc comments.
+  pub first_comment: i32,
+  pub comment_count: i32,
+  // Whether it declares anything itself, and does not only ask for other files.
+  pub has_names: bool,
+}
+
+impl Copy for PreparedFile {}
+
+/// Files of the library that a program can have together, and with which options they are known to have no errors.
+pub struct LibrarySet {
+  // One bit for each file with names, by its number.
+  pub files: FileBits,
+  // One bit for each choice of options, by the number that `library_options` gives.
+  pub is_fine: u64,
+}
+
+impl Copy for LibrarySet {}
+
+/// Some of the files of the library, which has less than 128.
+pub struct FileBits {
+  low: u64,
+  high: u64,
+}
+
+impl Copy for FileBits {}
+
+impl PartialEq for FileBits {
+  fn eq(self: &FileBits, other: &FileBits) -> bool {
+    return self.low == other.low && self.high == other.high;
+  }
+}
+
+/// The largest number of files that `FileBits` can have.
+pub const MOST_FILES : i32 = 128;
+
+impl FileBits {
+  pub fn none() -> FileBits {
+    return FileBits { low: 0u64, high: 0u64 };
+  }
+
+  pub fn add(self: &mut FileBits, number: i32) -> void {
+    if number < 64 {
+      self.low = self.low | 1u64 << number as u64;
+    } else {
+      self.high = self.high | 1u64 << (number - 64) as u64;
+    }
+  }
+}
+
+/// The tables that the prepared library has beside those of a program, while it is made.
+pub struct LibraryTables {
+  pub files: Vec<PreparedFile>,
+  pub references: Vec<Reference>,
+  pub texts: Vec<u8>,
+  // For each name of the library, 1 when it matters that a program declares it for all files, or 0.
+  pub name_marks: Vec<u8>,
+  pub sets: Vec<LibrarySet>,
+  // The comments of all files, with their nodes in the program.
+  pub comments: Vec<CommentAbout>,
+}
+
+impl LibraryTables {
+  pub fn new() -> LibraryTables {
+    return LibraryTables {
+      files: Vec<PreparedFile>::new(),
+      references: Vec<Reference>::new(),
+      texts: Vec<u8>::new(),
+      name_marks: Vec<u8>::new(),
+      sets: Vec<LibrarySet>::new(),
+      comments: Vec<CommentAbout>::new()
+    };
+  }
+
+  pub fn add_text(self: &mut LibraryTables, text: &Vec<u8>) -> TextPlace {
+    let place = TextPlace {
+      start: self.texts.len(),
+      count: text.len()
+    };
+    push_all(&mut self.texts, text);
+    return place;
+  }
+}
+
+pub struct PreparedLibrary {
+  memory: Arc<PreparedMemory>,
+  // The places of the tables of a program.
+  places: Vec<TablePlace>,
+  pub get size: ProgramSize,
+  files: Table<PreparedFile>,
+  references: Table<Reference>,
+  texts: Table<u8>,
+  texts_place: TablePlace,
+  names: Names,
+  name_marks: Table<u8>,
+  sets: Table<LibrarySet>,
+  comments: Table<CommentAbout>,
+  folder: Vec<u8>,
+  // When the file was made.
+  time: i64,
+}
+
+fn numbers_of(memory: &PreparedMemory) -> Table<i64> {
+  // The file has at least one page, and any bytes are numbers.
+  return unsafe {
+    Table<i64>::prepared(memory, TablePlace::at(0i64, DIRECTORY_NUMBERS))
+  };
+}
+
+/// The size of the program that runs. Another program can have other tables.
+fn size_of_program(files: &Disk) -> i64 {
+  return facts_of(files, &bytes_of("/proc/self/exe")).size;
+}
+
+/// The first page of the file for tables at these places.
+pub fn directory_of(files: &Disk, places: &Vec<TablePlace>, size: i64) -> Vec<u8> {
+  let mut numbers = Vec<i64>::with_capacity(DIRECTORY_NUMBERS);
+  numbers.push(MARK);
+  numbers.push(FORMAT);
+  numbers.push(size_of_program(files));
+  numbers.push(size);
+  numbers.push(i64::from(places.len()));
+  for i in 0..places.len() {
+    numbers.push(places[i].start());
+    numbers.push(i64::from(places[i].len));
+  }
+  while numbers.len() < DIRECTORY_NUMBERS {
+    numbers.push(0i64);
+  }
+  let mut bytes = Vec<u8>::with_capacity(DIRECTORY_SIZE);
+  for i in 0..numbers.len() {
+    let mut number = numbers[i] as u64;
+    for _ in 0..8 {
+      bytes.push((number & 255u64) as u8);
+      number = number >> 8u64;
+    }
+  }
+  return bytes;
+}
+
+impl PreparedLibrary {
+  /// The prepared library in the folder with the library, when it is there and fits this program.
+  pub fn open_in(files: &Disk, folder: &Vec<u8>) -> Option<PreparedLibrary> {
+    let path = joined(folder, &name_of_prepared_library());
+    let mut text = copy_bytes(&path);
+    text.push(0);
+    let memory = match PreparedMemory::open_file(&text) {
+      Option::Some(memory) => {
+        Arc<PreparedMemory>::new(memory)
+      },
+      Option::None => {
+        return Option<PreparedLibrary>::None;
+      }
+    };
+    let numbers = numbers_of(memory.get());
+    let is_right = numbers[0] == MARK && numbers[1] == FORMAT && numbers[2] == size_of_program(files) && numbers[3] == memory.get().size() && numbers[4] == i64::from(ALL_TABLES);
+    if !is_right {
+      return Option<PreparedLibrary>::None;
+    }
+    let mut places = Vec<TablePlace>::with_capacity(ALL_TABLES);
+    for i in 0..ALL_TABLES {
+      let at = NUMBERS_BEFORE_PLACES + i * 2;
+      places.push(TablePlace::at(numbers[at], numbers[at + 1] as i32));
+    }
+    // The program that wrote these tables is this one, so they have records of these types.
+    let sizes = unsafe {
+      Table<ProgramSize>::prepared(memory.get(), places[SIZES])
+    };
+    let library_files = unsafe {
+      Table<PreparedFile>::prepared(memory.get(), places[LIBRARY_FILES])
+    };
+    let references = unsafe {
+      Table<Reference>::prepared(memory.get(), places[REFERENCES])
+    };
+    let texts = unsafe { Table<u8>::prepared(memory.get(), places[TEXTS]) };
+    let texts_place = places[TEXTS];
+    let names = unsafe { Names::prepared(memory.get(), &places) };
+    let name_marks = unsafe {
+      Table<u8>::prepared(memory.get(), places[NAME_MARKS])
+    };
+    let comments = unsafe {
+      Table<CommentAbout>::prepared(memory.get(), places[COMMENTS])
+    };
+    let sets = unsafe {
+      Table<LibrarySet>::prepared(memory.get(), places[LIBRARY_SETS])
+    };
+    places.truncate(PROGRAM_TABLES);
+    return Option<PreparedLibrary>::Some(PreparedLibrary {
+      memory: memory,
+      places: places,
+      size: sizes.get(0),
+      files: library_files,
+      references: references,
+      texts: texts,
+      texts_place: texts_place,
+      names: names,
+      name_marks: name_marks,
+      sets: sets,
+      comments: comments,
+      folder: copy_bytes(folder),
+      time: time_of(files, &path)
+    });
+  }
+
+  pub fn memory(self: &PreparedLibrary) -> Arc<PreparedMemory> {
+    return self.memory.clone();
+  }
+
+  /// The places of its tables, in the order in which `put_together` makes them.
+  pub fn places(self: &PreparedLibrary) -> &Vec<TablePlace> {
+    return &self.places;
+  }
+
+  pub fn file(self: &PreparedLibrary, number: i32) -> PreparedFile {
+    return self.files.get(number);
+  }
+
+  /// The number of the file at `path`, or -1. The file must still be the one that was prepared.
+  pub fn number_of(self: &PreparedLibrary, files: &Disk, path: &Vec<u8>) -> i32 {
+    if folder_of(path) != self.folder {
+      return -1;
+    }
+    let name = base_name(path);
+    for i in 0..self.files.len() {
+      if self.is_text_at(self.files[i].name, &name) {
+        return if self.is_unchanged(files, path, i) { i } else { -1 };
+      }
+    }
+    return -1;
+  }
+
+  fn is_text_at(self: &PreparedLibrary, place: TextPlace, text: &Vec<u8>) -> bool {
+    if place.count != text.len() {
+      return false;
+    }
+    for i in 0..place.count {
+      if self.texts[place.start + i] != text[i] {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  fn is_unchanged(self: &PreparedLibrary, files: &Disk, path: &Vec<u8>, number: i32) -> bool {
+    let place = self.files[number].text;
+    let facts = facts_of(files, path);
+    if facts.size != i64::from(place.count) {
+      return false;
+    }
+    if facts.time <= self.time {
+      return true;
+    }
+    // Somebody has written the file since, for example to put the compiler in another folder.
+    return match read_source(files, path) {
+      Result::Ok(text) => {
+        self.is_text_at(place, &text)
+      },
+      Result::Err(_) => {
+        false
+      }
+    };
+  }
+
+  /// Whether the library can be different when a program declares this name for all files: the library declares it too,
+  /// or it uses the name somewhere.
+  pub fn has_name(self: &PreparedLibrary, text: &Vec<u8>) -> bool {
+    return match self.names.find(text) {
+      Option::Some(name) => {
+        self.name_marks[name.index()] != 0u8
+      },
+      Option::None => {
+        false
+      }
+    };
+  }
+
+  /// Whether these files are known to have no errors, with the options that have this number.
+  pub fn is_fine(self: &PreparedLibrary, together: FileBits, options: i32) -> bool {
+    for i in 0..self.sets.len() {
+      if self.sets[i].files == together {
+        return self.sets[i].is_fine >> options as u64 & 1u64 != 0u64;
+      }
+    }
+    return false;
+  }
+
+  /// Where the text of the file is in the memory.
+  pub fn text_place(self: &PreparedLibrary, number: i32) -> TablePlace {
+    let place = self.files[number].text;
+    return TablePlace::at(self.texts_place.start() + i64::from(place.start), place.count);
+  }
+
+  /// The JSDoc comments of the file.
+  pub fn comments(self: &PreparedLibrary, number: i32) -> Vec<CommentAbout> {
+    let file = self.files[number];
+    return self.comments.part(file.first_comment, file.first_comment + file.comment_count);
+  }
+
+  /// The files that this one asks for in its comments.
+  pub fn references(self: &PreparedLibrary, number: i32) -> Vec<Reference> {
+    let file = self.files[number];
+    return self.references.part(file.first_reference, file.first_reference + file.reference_count);
+  }
+}

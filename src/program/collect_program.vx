@@ -1,29 +1,33 @@
 // Puts the files that the loader found in their order, and makes them a program.
 import core::option;
 import std::fs;
-import std::hash_map;
 import std::vec;
 import tsvx::diagnostics::diagnostic;
 import tsvx::diagnostics::messages;
+import tsvx::files::disk;
 import tsvx::files::path;
-import tsvx::modules::resolver;
+import tsvx::memory::parallel;
+import tsvx::memory::shared;
 import tsvx::options::config_file;
 import tsvx::options::library_names;
 import tsvx::options::option_table;
+import tsvx::program::crawl;
+import tsvx::program::guide;
 import tsvx::program::loader;
 import tsvx::program::module_places;
 import tsvx::program::program;
 import tsvx::program::reason;
 import tsvx::text::bytes;
+import tsvx::text::text_numbers;
 
 /// What was found on the walk from the files that the user names to all others. The files are the
 /// numbers of their places.
 struct Walk {
   is_seen: Vec<bool>,
   // The places by their paths in small letters.
-  small_paths: HashMap<Vec<u8>, i32>,
+  small_paths: TextNumbers,
   // The places by the versions of their packages.
-  versions: HashMap<Vec<u8>, i32>,
+  versions: TextNumbers,
   libraries: Vec<i32>,
   files: Vec<i32>,
   reasons: Vec<Vec<Reason>>,
@@ -35,10 +39,10 @@ struct Walk {
   traces: Vec<Diagnostic>,
 }
 
-fn known(numbers: &HashMap<Vec<u8>, i32>, key: &Vec<u8>) -> i32 {
+fn known(numbers: &TextNumbers, key: &Vec<u8>) -> i32 {
   return match numbers.get(key) {
     Option::Some(number) => {
-      *number
+      number
     },
     Option::None => {
       -1
@@ -53,7 +57,7 @@ impl Walk {
     let small = lower_case(path);
     let other = known(&self.small_paths, &small);
     if other < 0 {
-      let _old = self.small_paths.insert(small, place);
+      self.small_paths.put(&small, place);
       return;
     }
     let other_path = &places.get_ref(other).path;
@@ -90,7 +94,7 @@ impl Walk {
     let other = known(&self.versions, &version);
     if other < 0 {
       if place.file != NO_FILE {
-        let _old = self.versions.insert(version, number);
+        self.versions.put(&version, number);
       }
       return false;
     }
@@ -219,9 +223,32 @@ fn put_in_order(files: &mut Vec<ProgramFile>, order: &Vec<i32>) -> void {
   files.truncate(order.len());
 }
 
+/// With so many files, it is worth it to have several tasks for something small about each of them.
+const MANY_FILES : i32 = 100;
+
+/// Notes the number of the file that each import leads to.
+fn number_modules(files: &mut Vec<ProgramFile>, numbers: &TextNumbers, workers: i32) -> void {
+  let sources = &*files;
+  let mut found: Vec<Vec<i32>> = values_for_each(sources.len(), workers, |i: i32| -> Vec<i32> {
+    let modules = &sources.get_ref(i).modules;
+    let mut own = Vec<i32>::with_capacity(modules.len());
+    for j in 0..modules.len() {
+      own.push(numbers.get(&modules.get_ref(j).answer.found.path).unwrap_or(NO_FILE));
+    }
+    return own;
+  });
+  for i in 0..files.len() {
+    let source = &mut files[i];
+    for j in 0..source.modules.len() {
+      let module = &mut source.modules[j];
+      module.file = found.get_ref(i)[j];
+    }
+  }
+}
+
 /// Makes the program out of what the loader found.
 pkg fn collect_program(
-  disk: &Files,
+  disk: &Disk,
   loader: Loader,
   roots: Vec<Vec<u8>>,
   project: Option<Project>
@@ -229,8 +256,8 @@ pkg fn collect_program(
   let count = loader.places.len();
   let mut walk = Walk {
     is_seen: Vec<bool>::new(),
-    small_paths: HashMap<Vec<u8>, i32>::new(),
-    versions: HashMap<Vec<u8>, i32>::new(),
+    small_paths: TextNumbers::new(),
+    versions: TextNumbers::new(),
     libraries: Vec<i32>::new(),
     files: Vec<i32>::new(),
     reasons: Vec<Vec<Reason>>::new(),
@@ -244,8 +271,8 @@ pkg fn collect_program(
     walk.is_seen.push(false);
     walk.reasons.push(Vec<Reason>::new());
   }
-  walk.follow(&loader.places, 0, !loader.settings.is_off(OPTION_DEDUPLICATE_PACKAGES));
-  sort_libraries(&loader.places, &loader.library_folder, &loader.library_names, &mut walk.libraries);
+  walk.follow(&loader.places, 0, !loader.guide.settings().is_off(OPTION_DEDUPLICATE_PACKAGES));
+  sort_libraries(&loader.places, &loader.guide.library_folder, &loader.guide.library_names, &mut walk.libraries);
   let mut file_of_place = Vec<i32>::new();
   for _ in 0..count {
     file_of_place.push(NO_FILE);
@@ -259,13 +286,13 @@ pkg fn collect_program(
     taken.push(place);
     order.push(loader.places.get_ref(place).file);
   }
-  let mut numbers = HashMap<Vec<u8>, i32>::new();
+  let mut numbers = TextNumbers::new();
   let mut same = Vec<SameFile>::new();
   for i in 0..walk.left_out.len() {
     let place = walk.left_out[i];
     let file = file_of_place[walk.kept[i]];
     file_of_place[place] = file;
-    let _old = numbers.insert(copy_bytes(&loader.places.get_ref(place).path), file);
+    numbers.put(&loader.places.get_ref(place).path, file);
     same.push(SameFile {
       path: copy_bytes(&loader.places.get_ref(place).path),
       file: file,
@@ -277,16 +304,22 @@ pkg fn collect_program(
   put_in_order(&mut files, &order);
   for i in 0..files.len() {
     let place = taken[i];
-    let _old = numbers.insert(copy_bytes(&files.get_ref(i).path), i);
+    numbers.put(&files.get_ref(i).path, i);
     files[i].is_from_packages = loader.places.get_ref(place).depth > 0;
     files[i].reasons = take_reasons(&mut walk, place, &file_of_place);
   }
   for i in 0..loader.replaced.len() {
     let source = loader.replaced.get_ref(i);
     if file_of_place[source.place] != NO_FILE {
-      let _old = numbers.insert(copy_bytes(&source.path), file_of_place[source.place]);
+      numbers.put(&source.path, file_of_place[source.place]);
     }
   }
+  let workers = if files.len() < MANY_FILES {
+    1
+  } else {
+    most_workers(loader.guide.settings().is_on(OPTION_SINGLE_THREADED))
+  };
+  number_modules(&mut files, &numbers, workers);
   let mut problems = Vec<FileProblem>::new();
   for i in 0..walk.problems.len() {
     let mut problem = walk.problems.get_ref(i).copy();
@@ -303,47 +336,30 @@ pkg fn collect_program(
   }
   let mut traces = walk.traces;
   add_library_traces(&loader.libraries, &mut traces);
-  let resolver = join_resolvers(disk, loader.contexts);
-  let places = find_module_places(disk, resolver, &loader.settings, &loader.referenced, &files);
+  let mut crawl = loader.crawl;
+  let seen = crawl.seen_places();
+  let resolver = loader.resolvers.joined_with(&loader.guide, crawl.take_packages(), &seen);
+  let guide = loader.guide;
+  let places = find_module_places(disk, resolver, guide.settings(), &guide.referenced, &files);
+  let settings = guide.settings().copy();
+  let options = guide.options();
   return Program {
-    settings: loader.settings,
-    options: loader.options,
-    folder: loader.folder,
+    settings: settings,
+    options: options,
+    folder: guide.folder,
     roots: roots,
     project: project,
-    referenced: loader.referenced,
+    referenced: guide.referenced,
     files: files,
+    library: guide.library,
     numbers: numbers,
     same: same,
     problems: problems,
     traces: traces,
-    places: places
+    places: places,
+    memory: Option<MemoryAhead>::None,
+    used: Vec<UsedFile>::new()
   };
-}
-
-/// The resolver of the program, which then knows all packages that those of the referenced projects know.
-fn join_resolvers(files: &Files, contexts: Vec<FileContext>) -> Resolver {
-  let mut folders = Vec<Vec<u8>>::new();
-  let mut places = Vec<Vec<u8>>::new();
-  for i in 1..contexts.len() {
-    let packages = contexts.get_ref(i).resolver.seen_packages();
-    let seen = contexts.get_ref(i).resolver.seen_places();
-    for j in 0..seen.len() {
-      places.push(copy_bytes(seen.get_ref(j)));
-    }
-    for j in 0..packages.len() {
-      folders.push(copy_bytes(&packages.get_ref(j).folder));
-    }
-  }
-  let mut all = contexts;
-  all.truncate(1);
-  let own = all.pop().expect("a program has a context of its own");
-  let mut resolver = own.resolver;
-  for i in 0..folders.len() {
-    resolver.learn_package(files, folders.get_ref(i));
-  }
-  resolver.add_seen_places(&places);
-  return resolver;
 }
 
 /// The messages about packages for parts of the library come last, in the order of the names.

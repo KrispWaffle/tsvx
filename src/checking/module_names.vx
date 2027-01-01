@@ -1,6 +1,5 @@
 // Finds the module that a string such as `"./a"` in an import means, and reports when there is none.
 import core::option;
-import std::string;
 import std::vec;
 import tsvx::binding::bound_file;
 import tsvx::binding::symbol_flags;
@@ -22,7 +21,7 @@ import tsvx::modules::resolver;
 import tsvx::options::compiler_options;
 import tsvx::options::option_table;
 import tsvx::options::settings;
-import tsvx::program::loader;
+import tsvx::program::guide;
 import tsvx::program::module_uses;
 import tsvx::program::output_paths;
 import tsvx::program::read_program_file;
@@ -32,6 +31,7 @@ import tsvx::syntax::node_groups;
 import tsvx::syntax::tree;
 import tsvx::text::bytes;
 import tsvx::text::characters;
+import tsvx::types::cache;
 import tsvx::types::numbers;
 
 /// What an import asks for.
@@ -61,6 +61,10 @@ pub fn module_named(
   ignores_errors: bool,
   attributes: Type
 ) -> Symbol {
+  let known = known_module(c, place, specifier, ignores_errors, attributes);
+  if known.exists() {
+    return known;
+  }
   if ignores_errors || c.program.get().settings.is_on(OPTION_NO_CHECK) {
     return find_module(c, place, specifier, Option<Message>::None, false, false, attributes);
   }
@@ -76,6 +80,35 @@ pub fn module_named(
   return find_module(c, place, specifier, Option<Message>::Some(message), true, false, attributes);
 }
 
+/// The module that was found before for the same string, when nothing was wrong with it. Each name that is imported
+/// asks for the module again.
+fn known_module(
+  c: &Checker,
+  place: Node,
+  specifier: Node,
+  ignores_errors: bool,
+  attributes: Type
+) -> Symbol {
+  let is_plain = !attributes.exists() || attributes == c.empty_object_type;
+  if !is_plain || string_with_mode(&c.tree, place) != specifier {
+    return Symbol::none();
+  }
+  let mut known = Symbol::of_number(c.cache.number(key2(CACHED_MODULE, specifier, WITH_ERRORS)));
+  if !known.exists() && ignores_errors {
+    known = Symbol::of_number(c.cache.number(key2(CACHED_MODULE, specifier, WITHOUT_ERRORS)));
+  }
+  return if known.exists() { merged_symbol(c, known) } else { known };
+}
+
+/// Notes a module for `known_module`, unless the answer depends on more than the string.
+fn note_module(c: &mut Checker, request: &Request, module: Symbol) -> void {
+  let is_plain = request.attributes == c.empty_object_type && !request.is_addition;
+  if module.exists() && is_plain && string_with_mode(&c.tree, request.place) == request.specifier {
+    let errors = if request.has_errors { WITH_ERRORS } else { WITHOUT_ERRORS };
+    c.cache.put_number(key2(CACHED_MODULE, request.specifier, errors), module.index());
+  }
+}
+
 /// The module that `declare module "name"` adds to, or none.
 pub fn module_to_add_to(c: &mut Checker, name: Node, not_found: Option<Message>) -> Symbol {
   return find_module(c, name, name, not_found, true, true, Type::none());
@@ -87,6 +120,10 @@ pub fn has_all_types(c: &Checker) -> bool {
 }
 
 const NODE_MODULES_COUNT : i32 = 4;
+
+// Whether errors were reported when a module was found.
+const WITHOUT_ERRORS : i32 = 0;
+const WITH_ERRORS : i32 = 1;
 
 fn node_module_line(index: i32) -> *const i8 {
   return match index {
@@ -249,16 +286,23 @@ pub fn module_with_name(c: &mut Checker, place: Node, name: Vec<u8>, message: Me
   return answer(c, &request);
 }
 
-/// What the program found for the import, or nothing.
-fn found_file(c: &Checker, request: &Request) -> Found {
-  let modules = &c.program.get().files.get_ref(request.file).modules;
+/// Which of the names in the file is the one of the import, or -1.
+fn place_of_name(modules: &Vec<ResolvedName>, request: &Request) -> i32 {
   for i in 0..modules.len() {
     let resolved = modules.get_ref(i);
     if resolved.name == request.text && resolved.mode.is_same(request.mode) {
-      return resolved.answer.found.copy();
+      return i;
     }
   }
-  return Found::never();
+  return -1;
+}
+
+/// What was found for the name at this place, or `never` when the place is -1.
+fn found_at(modules: &Vec<ResolvedName>, place: i32, never: &Found) -> &Found {
+  if place < 0 {
+    return never;
+  }
+  return &modules[place].answer.found;
 }
 
 fn report(c: &mut Checker, request: &Request, message: Message, other: &Vec<u8>) -> void {
@@ -267,38 +311,50 @@ fn report(c: &mut Checker, request: &Request, message: Message, other: &Vec<u8>)
 
 fn answer(c: &mut Checker, request: &Request) -> Symbol {
   let types_prefix = bytes_of("@types/");
-  if request.has_errors && find_text(&request.text, &types_prefix, 0) == 0 {
+  let is_of_types = find_text(&request.text, &types_prefix, 0) == 0;
+  if request.has_errors && is_of_types {
     let name = part_of(&request.text, types_prefix.len(), request.text.len());
     error2(c, request.specifier, Message::Cannot_import_type_declaration_files_Consider_importing_0_instead_of_1, name, copy_bytes(&request.text));
   }
   let declared = declared_module(c, &request.text);
   if declared.exists() {
-    return with_pattern(c, declared, request);
+    let module = with_pattern(c, declared, request);
+    if !is_of_types {
+      note_module(c, request, module);
+    }
+    return module;
   }
-  let found = found_file(c, request);
+  let program = c.program.clone();
+  let modules = &program.get().files.get_ref(request.file).modules;
+  let place = place_of_name(modules, request);
+  let never = Found::never();
+  let found = found_at(modules, place, &never);
+  let file = if place < 0 { NO_FILE } else { modules.get_ref(place).file };
   let mut problem = Option<Message>::None;
   if request.has_errors && found.has_file() {
     let is_declaration = c.files.get_ref(request.file).is_declaration;
-    problem = import_problem(&c.program.get().settings, c.options, &found, is_declaration);
+    problem = import_problem(&c.program.get().settings, c.options, found, is_declaration);
   }
   let needs_jsx = is_jsx_problem(&problem);
-  let number = if found.has_file() && (problem.is_none() || needs_jsx) {
-    c.program.get().number_of(&found.path)
-  } else {
-    NO_FILE
-  };
+  let number = if found.has_file() && (problem.is_none() || needs_jsx) { file } else { NO_FILE };
   if number != NO_FILE {
     if needs_jsx {
       report(c, request, Message::Module_0_was_resolved_to_1_but_jsx_is_not_set, &found.path);
     }
     if request.has_errors {
-      check_extension(c, request, &found, number);
+      check_extension(c, request, found, number);
     }
-    return module_of_file(c, request, &found, number);
+    let module = module_of_file(c, request, found, number);
+    // What `check_extension` and `check_format` report also depends on where the string is.
+    let has_same_errors = !found.uses_ts_extension && !c.options.rewrite_relative_import_extensions && c.module_kind != MODULE_NODE16 && c.module_kind != MODULE_NODE18;
+    if !needs_jsx && !is_of_types && has_same_errors {
+      note_module(c, request, module);
+    }
+    return module;
   }
   let by_pattern = with_pattern(c, Symbol::none(), request);
   if !by_pattern.exists() && request.has_errors {
-    report_missing(c, request, &found, &problem);
+    report_missing(c, request, found, &problem);
   }
   return by_pattern;
 }
@@ -553,7 +609,7 @@ fn check_format(c: &mut Checker, request: &Request, number: i32) -> void {
   };
   let mut found = message_at(c, request.specifier, message, texts1(text));
   let path = &c.program.get().files.get_ref(request.file).path;
-  let is_plain = has_ending(path, String::from_literal(".ts")) && !is_declaration_file(path) || has_ending(path, String::from_literal(".js")) || has_ending(path, String::from_literal(".tsx")) || has_ending(path, String::from_literal(".jsx"));
+  let is_plain = ends_with_one(path, ".ts") && !is_declaration_file(path) || ends_with_one(path, ".js") || ends_with_one(path, ".tsx") || ends_with_one(path, ".jsx");
   if is_plain {
     found.explain(how_to_be_module(c, request.file));
   }
@@ -583,9 +639,9 @@ fn how_to_be_module(c: &Checker, number: i32) -> Diagnostic {
 
 fn words_for_module(c: &Checker, number: i32) -> Diagnostic {
   let file = c.program.get().files.get_ref(number);
-  let better = if has_ending(&file.path, String::from_literal(".ts")) {
+  let better = if ends_with_one(&file.path, ".ts") {
     ".mts"
-  } else if has_ending(&file.path, String::from_literal(".js")) {
+  } else if ends_with_one(&file.path, ".js") {
     ".mjs"
   } else {
     ""
@@ -648,7 +704,7 @@ fn report_missing(
     },
     Option::None => {}
   }
-  let is_json = request.text.len() > 5 && has_ending(&request.text, String::from_literal(".json"));
+  let is_json = request.text.len() > 5 && ends_with_one(&request.text, ".json");
   if !c.options.resolve_json && is_json {
     error1(c, request.specifier, Message::Cannot_find_module_0_Consider_using_resolveJsonModule_to_import_module_with_json_extension, copy_bytes(&request.text));
     return;

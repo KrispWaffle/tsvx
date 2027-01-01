@@ -1,4 +1,5 @@
 // The 128 bit hash XXH3, by which incremental builds tell whether a text has changed.
+import core::ptr;
 import std::vec;
 import tsvx::text::characters;
 
@@ -206,14 +207,25 @@ fn hash_of_middle(text: &Vec<u8>) -> TextHash {
   };
 }
 
-/// Adds the 64 bytes at a place to the sums.
+/// Adds the 64 bytes at a place to the sums. This is where the time goes for a long text.
 fn add_stripe(sums: &mut Vec<u64>, keys: &Vec<u64>, text: &Vec<u8>, at: i32) -> void {
-  for lane in 0..LANES {
-    let word = word_at(text, at + lane * 8);
-    let mixed = word ^ keys[lane];
-    let neighbour = lane ^ 1;
-    sums.set(neighbour, sums[neighbour] + word);
-    sums.set(lane, sums[lane] + (mixed & LOW_HALF) * (mixed >> 32u64));
+  if sums.len() < LANES || keys.len() < LANES || at < 0 || at > text.len() - STRIPE {
+    panic("a stripe is outside of its text");
+  }
+  let bytes: *const i8 = add(text.as_mut_ptr() as *const u8, at as usize);
+  let words: *const u64 = bytes;
+  let own_keys = keys.as_mut_ptr();
+  let own_sums = sums.as_mut_ptr();
+  for pair in 0..LANES / 2 {
+    // All three have at least so many numbers.
+    unsafe {
+      let first = words[pair * 2];
+      let second = words[pair * 2 + 1];
+      let first_mixed = first ^ own_keys[pair * 2];
+      let second_mixed = second ^ own_keys[pair * 2 + 1];
+      own_sums[pair * 2] = own_sums[pair * 2] + second + (first_mixed & LOW_HALF) * (first_mixed >> 32u64);
+      own_sums[pair * 2 + 1] = own_sums[pair * 2 + 1] + first + (second_mixed & LOW_HALF) * (second_mixed >> 32u64);
+    }
   }
 }
 

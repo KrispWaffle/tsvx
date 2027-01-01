@@ -1,0 +1,522 @@
+// Memory that the tables of several tasks start with.
+//
+// The tables of a whole program are in a `SharedMemory`. The first records of each of them can also come from a
+// file that was made before, a `PreparedMemory`: the library that comes with the compiler is in one. Then they
+// are neither read nor copied, and the system only gets the pages of the file that somebody looks at.
+import core::marker;
+import core::mem;
+import core::option;
+import core::ptr;
+import core::result;
+import std::mmap;
+import std::sync::arc;
+import std::vec;
+import tsvx::memory::heap;
+import tsvx::memory::parallel;
+
+extern "C" {
+  fn memfd_create(name: *const i8, flags: i32) -> i32;
+  fn ftruncate(file: i32, size: i64) -> i32;
+  fn open(path: *const i8, flags: i32) -> i32;
+  fn openat(folder: i32, path: *const i8, flags: i32, rights: i32) -> i32;
+  fn lseek(file: i32, offset: i64, from: i32) -> i64;
+  fn close(file: i32) -> i32;
+  fn madvise(start: *mut i8, size: i64, advice: i32) -> i32;
+}
+
+// For `mmap`, on Linux.
+const ONLY_READ : i32 = 1;
+const READ_AND_WRITE : i32 = 3;
+const FOR_ALL : i32 = 1;
+const FOR_ITSELF : i32 = 2;
+const AT_THIS_PLACE : i32 = 16;
+const WITHOUT_FILE : i32 = 32;
+const ONLY_WHERE_USED : i32 = 16384;
+
+// For `open` and `lseek`: only to read, not for other programs that this one starts, and from the end.
+const TO_READ : i32 = 524288;
+const FROM_END : i32 = 2;
+
+// For `openat`: to read and write, a file that is in no folder and that is gone when it is closed.
+const FROM_FOLDER_OF_PROGRAM : i32 = -100;
+const WITHOUT_NAME : i32 = 4784130;
+const ONLY_FOR_USER : i32 = 384;
+
+// For `madvise`: make one page of two megabytes of this part now.
+const ONE_LARGE_PAGE : i32 = 25;
+pub const LARGE_PAGE : i64 = 2097152i64;
+
+pkg fn whole_large_pages(size: i64) -> i64 {
+  return (size + LARGE_PAGE - 1i64) / LARGE_PAGE * LARGE_PAGE;
+}
+
+/// A part of the address space, or null.
+pkg fn address_space(size: i64) -> *mut i8 {
+  let data = unsafe {
+    mmap(null_mut<i8>(), size, READ_AND_WRITE, FOR_ITSELF | WITHOUT_FILE | ONLY_WHERE_USED, -1, 0i64)
+  };
+  return if mapping_failed(data) { null_mut<i8>() } else { data };
+}
+
+/// Tables that were written to a file with `SharedMemory::bytes`. Nobody can change them.
+pub struct PreparedMemory {
+  file: i32,
+  data: *mut i8,
+  size: i64,
+}
+
+// Nobody writes there.
+unsafe impl Send for PreparedMemory {}
+unsafe impl Sync for PreparedMemory {}
+
+impl PreparedMemory {
+  /// The file at `path`, which ends with a zero, or nothing when there is none.
+  pub fn open_file(path: &Vec<u8>) -> Option<PreparedMemory> {
+    if path.is_empty() || path[path.len() - 1] != 0u8 {
+      panic("the path of a file does not end with a zero");
+    }
+    // The path ends with a zero.
+    let file = unsafe { open(path.as_mut_ptr() as *const i8, TO_READ) };
+    if file < 0 {
+      return Option<PreparedMemory>::None;
+    }
+    let size = unsafe { lseek(file, 0i64, FROM_END) };
+    if size < PAGE {
+      let _closed = unsafe { close(file) };
+      return Option<PreparedMemory>::None;
+    }
+    let data = unsafe {
+      mmap(null_mut<i8>(), size, ONLY_READ, FOR_ITSELF, file, 0i64)
+    };
+    if mapping_failed(data) {
+      let _closed = unsafe { close(file) };
+      return Option<PreparedMemory>::None;
+    }
+    return Option<PreparedMemory>::Some(PreparedMemory { file: file, data: data, size: size });
+  }
+
+  pub fn size(self: &PreparedMemory) -> i64 {
+    return self.size;
+  }
+
+  /// Whether a table is inside of the file.
+  pub fn has(self: &PreparedMemory, place: &TablePlace, size: i64) -> bool {
+    return place.start >= 0i64 && size >= 0i64 && place.start <= self.size - size;
+  }
+
+  /// The address of a byte of the file.
+  pkg fn at(self: &PreparedMemory, start: i64) -> *mut i8 {
+    if start < 0i64 || start > self.size {
+      panic("a table is outside of its file");
+    }
+    return unsafe { offset_mut(self.data, start) };
+  }
+}
+
+impl Drop for PreparedMemory {
+  fn drop(self: &mut PreparedMemory) -> void {
+    let _unmapped = unsafe { munmap(self.data, self.size) };
+    let _closed = unsafe { close(self.file) };
+  }
+}
+
+/// The place of a table in a `SharedMemory`.
+pub struct TablePlace {
+  pkg start: i64,
+  pub get len: i32,
+  // So many of the first bytes are in the prepared memory, from `prepared_start` on. These are whole pages.
+  pkg prepared: i64,
+  pkg prepared_start: i64,
+}
+
+impl Copy for TablePlace {}
+
+impl TablePlace {
+  /// The place of a table that is not there.
+  pub fn nothing() -> TablePlace {
+    return TablePlace {
+      start: 0i64,
+      len: 0,
+      prepared: 0i64,
+      prepared_start: 0i64
+    };
+  }
+
+  /// The place of a table in a prepared memory, as the one who wrote it knows it.
+  pub fn at(start: i64, len: i32) -> TablePlace {
+    return TablePlace {
+      start: start,
+      len: len,
+      prepared: 0i64,
+      prepared_start: 0i64
+    };
+  }
+
+  /// Where it starts.
+  pub fn start(self: &TablePlace) -> i64 {
+    return self.start;
+  }
+
+  /// How many bytes after `space` a copy of the table has to start, so that its part in the shared memory can have large
+  /// pages. In such a page, a byte is as far from the start in the address space as it is in the shared memory.
+  pkg fn bytes_before_copy(self: &TablePlace, space: *mut i8) -> i64 {
+    let own = (self.start - self.prepared - address_of(space) % LARGE_PAGE) % LARGE_PAGE;
+    return if own < 0i64 { own + LARGE_PAGE } else { own };
+  }
+}
+
+/// A part of a page of the prepared memory that has to be copied.
+struct Tail {
+  from: i64,
+  to: i64,
+  size: i64,
+}
+
+impl Copy for Tail {}
+
+/// Where the tables of a `SharedMemory` are.
+///
+/// A layout can continue a prepared memory. Its first table then starts with the records of the first one there, and
+/// so on, so both must have their tables in the same order.
+pub struct Layout {
+  size: i64,
+  // All places so far, in their order.
+  places: Vec<TablePlace>,
+  prepared: Option<Arc<PreparedMemory>>,
+  prepared_places: Vec<TablePlace>,
+  tails: Vec<Tail>,
+}
+
+impl Layout {
+  pub fn new() -> Layout {
+    return Layout {
+      size: 0i64,
+      places: Vec<TablePlace>::new(),
+      prepared: Option<Arc<PreparedMemory>>::None,
+      prepared_places: Vec<TablePlace>::new(),
+      tails: Vec<Tail>::new()
+    };
+  }
+
+  /// A layout whose tables start with those at the places in a prepared memory.
+  pub fn after(memory: Arc<PreparedMemory>, places: &Vec<TablePlace>) -> Layout {
+    let mut layout = Layout::new();
+    layout.prepared = Option<Arc<PreparedMemory>>::Some(memory);
+    for i in 0..places.len() {
+      layout.prepared_places.push(places[i]);
+    }
+    return layout;
+  }
+
+  /// All places so far, for one who keeps them longer than the layout.
+  pub fn copy_of_places(self: &Layout) -> Vec<TablePlace> {
+    let mut copy = Vec<TablePlace>::with_capacity(self.places.len());
+    for i in 0..self.places.len() {
+      copy.push(self.places[i]);
+    }
+    return copy;
+  }
+
+  fn room_for(self: &mut Layout, size: i64) -> i64 {
+    // A large table starts where a large page can start.
+    let start = if size < LARGE_PAGE { self.size } else { whole_large_pages(self.size) };
+    self.size = start + whole_pages(size);
+    return start;
+  }
+
+  /// The table of the prepared memory with the number of the next table, or nothing.
+  pkg fn earlier(self: &Layout) -> TablePlace {
+    let number = self.places.len();
+    return if number < self.prepared_places.len() {
+      self.prepared_places[number]
+    } else {
+      TablePlace::nothing()
+    };
+  }
+
+  /// A place for a table with `len` records of `record_size` bytes. The first ones are those of the next table of the
+  /// prepared memory.
+  pkg fn place(self: &mut Layout, len: i32, record_size: i64) -> TablePlace {
+    let earlier = self.earlier();
+    if earlier.len > len {
+      panic("a table is shorter than its prepared part");
+    }
+    let prepared = earlier.len as i64 * record_size;
+    let whole = prepared / PAGE * PAGE;
+    let place = TablePlace {
+      start: self.room_for(len as i64 * record_size - whole),
+      len: len,
+      prepared: whole,
+      prepared_start: earlier.start
+    };
+    if prepared > whole {
+      self.tails.push(Tail {
+        from: earlier.start + whole,
+        to: place.start,
+        size: prepared - whole
+      });
+    }
+    self.places.push(place);
+    return place;
+  }
+
+  /// The place of the next table of the prepared memory as a table of its own, or of nothing. This does not go on to
+  /// the table after it.
+  pkg fn whole_earlier(self: &Layout, record_size: i64) -> TablePlace {
+    let earlier = self.earlier();
+    return TablePlace {
+      start: 0i64,
+      len: earlier.len,
+      prepared: whole_pages(earlier.len as i64 * record_size),
+      prepared_start: earlier.start
+    };
+  }
+
+  /// A place for a table that has nothing of the prepared one with the same number.
+  pkg fn place_without(self: &mut Layout, len: i32, record_size: i64) -> TablePlace {
+    let place = TablePlace::at(self.room_for(len as i64 * record_size), len);
+    self.places.push(place);
+    return place;
+  }
+}
+
+/// Memory for tables that nobody has the exact size of yet. Tasks can make its pages while others find that out, and a
+/// `SharedMemory` can take it then.
+pub struct MemoryAhead {
+  file: i32,
+  data: *mut i8,
+  size: i64,
+}
+
+// The pages are zero, whoever makes them.
+unsafe impl Send for MemoryAhead {}
+unsafe impl Sync for MemoryAhead {}
+
+impl MemoryAhead {
+  /// Memory of about the size of the layout, or nothing when the system does not give it.
+  pub fn for_layout(layout: &Layout) -> Option<MemoryAhead> {
+    let size = whole_large_pages(layout.size);
+    let file = new_memory_file(size);
+    if file < 0 {
+      return Option<MemoryAhead>::None;
+    }
+    let data = map_whole_file(file, size);
+    if is_null_mut(data) {
+      let _closed = unsafe { close(file) };
+      return Option<MemoryAhead>::None;
+    }
+    return Option<MemoryAhead>::Some(MemoryAhead { file: file, data: data, size: size });
+  }
+
+  /// Makes the pages with so many tasks.
+  pub fn make_pages(self: &MemoryAhead, workers: i32) -> void {
+    // Nobody has the memory yet, and it goes on to `size`.
+    unsafe { make_large_pages(self.data, self.size, workers); }
+  }
+
+  /// Gives away the file, whose pages stay as they are.
+  fn into_file(self: MemoryAhead) -> i32 {
+    let file = self.file;
+    let _unmapped = unsafe { munmap(self.data, self.size) };
+    forget(self);
+    return file;
+  }
+}
+
+impl Drop for MemoryAhead {
+  fn drop(self: &mut MemoryAhead) -> void {
+    let _unmapped = unsafe { munmap(self.data, self.size) };
+    let _closed = unsafe { close(self.file) };
+  }
+}
+
+/// A file that is only in memory, or a number below 0.
+fn new_memory_file(size: i64) -> i32 {
+  let mut file = unsafe { memfd_create("tsvx", 1) };
+  if file < 0 {
+    // Some systems for containers do not have such files. One without a name is almost the same there.
+    file = unsafe {
+      openat(FROM_FOLDER_OF_PROGRAM, "/dev/shm", WITHOUT_NAME, ONLY_FOR_USER)
+    };
+  }
+  if file < 0 {
+    file = unsafe {
+      openat(FROM_FOLDER_OF_PROGRAM, "/tmp", WITHOUT_NAME, ONLY_FOR_USER)
+    };
+  }
+  if file >= 0 && unsafe { ftruncate(file, size) } != 0 {
+    let _closed = unsafe { close(file) };
+    return -1;
+  }
+  return file;
+}
+
+/// The address of the first `size` bytes of a file in memory, or null. What is written there is in the file. The
+/// address is one where a large page can start.
+fn map_whole_file(file: i32, size: i64) -> *mut i8 {
+  // The system gives a part of this size such an address.
+  let space = address_space(whole_large_pages(size));
+  if is_null_mut(space) {
+    return space;
+  }
+  let data = unsafe {
+    mmap(space, size, READ_AND_WRITE, FOR_ALL | AT_THIS_PLACE, file, 0i64)
+  };
+  return if mapping_failed(data) { null_mut<i8>() } else { data };
+}
+
+/// The start of memory of which each task makes other pages.
+struct FreshMemory {
+  data: *mut i8,
+}
+
+unsafe impl Sync for FreshMemory {}
+
+/// Gets memory in large pages for the first `size` bytes from `data` on, with several tasks. Such a page is one entry
+/// in the tables of the processor and not 512, and it is there without 512 stops of the program. Nobody can have
+/// written there.
+unsafe fn make_large_pages(data: *mut i8, size: i64, workers: i32) -> void {
+  let count = (size / LARGE_PAGE) as i32;
+  let fresh = FreshMemory { data: data };
+  for_each_number(count, workers, |number: i32| -> void {
+    let page = unsafe {
+      offset_mut(fresh.data, i64::from(number) * LARGE_PAGE)
+    };
+    // The byte is zero already. The system only makes a large page out of one that is there.
+    unsafe { *page = 0i8; }
+    // Without this advice, or with a system that does not know it, all works the same but slower.
+    let _made = unsafe { madvise(page, LARGE_PAGE, ONE_LARGE_PAGE) };
+  });
+}
+
+/// Memory that the tables of all tasks can start with.
+pub struct SharedMemory {
+  file: i32,
+  data: *mut i8,
+  // The size of the part that has tables, and that of its part of the address space.
+  used: i64,
+  size: i64,
+  prepared: Option<Arc<PreparedMemory>>,
+}
+
+// Each task writes only its own parts, and after that nobody writes.
+unsafe impl Send for SharedMemory {}
+unsafe impl Sync for SharedMemory {}
+
+impl SharedMemory {
+  /// Memory for the tables of the layout. All of it is zero, except for the records that come from the prepared
+  /// memory. With several workers it is worth it to have large pages. Some of them can be there already, in `ahead`.
+  pub fn new(layout: Layout, workers: i32, ahead: Option<MemoryAhead>) -> SharedMemory {
+    let size = layout.size + PAGE;
+    let file = match ahead {
+      Option::Some(ahead) => {
+        let file = ahead.into_file();
+        if unsafe { ftruncate(file, size) } == 0 {
+          file
+        } else {
+          -1
+        }
+      },
+      Option::None => {
+        new_memory_file(size)
+      }
+    };
+    let data = if file < 0 { null_mut<i8>() } else { map_whole_file(file, size) };
+    if is_null_mut(data) {
+      panic("there is no memory for the program");
+    }
+    let memory = SharedMemory {
+      file: file,
+      data: data,
+      used: layout.size,
+      size: whole_large_pages(size),
+      prepared: layout.prepared
+    };
+    if workers > 1 {
+      // Only this function has the memory so far, and it has more than `used` bytes.
+      unsafe { make_large_pages(memory.data, memory.used, workers); }
+    }
+    memory.copy_tails(&layout.tails);
+    return memory;
+  }
+
+  /// Copies the records of prepared tables that are on a page with new ones.
+  fn copy_tails(self: &SharedMemory, tails: &Vec<Tail>) -> void {
+    match &self.prepared {
+      Option::Some(memory) => {
+        for i in 0..tails.len() {
+          let tail = tails[i];
+          // The layout has room for it, and nobody else writes there.
+          unsafe {
+            copy_nonoverlapping(memory.get().at(tail.from) as *const i8, offset_mut(self.data, tail.to), tail.size as usize);
+          }
+        }
+      },
+      Option::None => {}
+    }
+  }
+
+  /// All bytes, for a file that becomes a prepared memory.
+  pub fn bytes(self: &SharedMemory) -> Vec<u8> {
+    if self.used > 2147483647i64 {
+      panic("the tables are too large for a file");
+    }
+    let mut bytes = Vec<u8>::with_capacity(self.used as i32);
+    let first: *const u8 = self.data;
+    // The memory has `used` bytes.
+    let _count = unsafe { bytes.extend_from_raw(first, self.used as i32) };
+    return bytes;
+  }
+
+  /// The address of the byte of a table that is so far from its start. It must not be in the prepared memory.
+  pkg fn at(self: &SharedMemory, place: &TablePlace, offset: i64) -> *mut i8 {
+    if offset < place.prepared {
+      panic("nobody can write to a prepared table");
+    }
+    return unsafe {
+      offset_mut(self.data, place.start + offset - place.prepared)
+    };
+  }
+
+  /// Has the memory from `data` on start with a table of `size` bytes, as a copy that costs nothing. Says whether
+  /// that worked.
+  pkg unsafe fn map_copy(
+    self: &SharedMemory,
+    place: &TablePlace,
+    size: i64,
+    data: *mut i8
+  ) -> bool {
+    let how = FOR_ITSELF | AT_THIS_PLACE | ONLY_WHERE_USED;
+    if place.prepared > 0i64 {
+      let is_there = match &self.prepared {
+        Option::Some(memory) => {
+          let first = unsafe {
+            mmap(data, place.prepared, READ_AND_WRITE, how, memory.get().file, place.prepared_start)
+          };
+          !mapping_failed(first)
+        },
+        Option::None => {
+          false
+        }
+      };
+      if !is_there {
+        return false;
+      }
+    }
+    let rest = whole_pages(size - place.prepared);
+    if rest == 0i64 {
+      return true;
+    }
+    let after = unsafe { offset_mut(data, place.prepared) };
+    return !mapping_failed(unsafe {
+      mmap(after, rest, READ_AND_WRITE, how, self.file, place.start)
+    });
+  }
+}
+
+impl Drop for SharedMemory {
+  fn drop(self: &mut SharedMemory) -> void {
+    let _unmapped = unsafe { munmap(self.data, self.size) };
+    let _closed = unsafe { close(self.file) };
+  }
+}

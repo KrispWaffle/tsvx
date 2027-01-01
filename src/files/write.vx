@@ -6,6 +6,14 @@ import std::vec;
 import tsvx::files::disk;
 import tsvx::files::path;
 import tsvx::text::bytes;
+import tsvx::text::characters;
+import tsvx::text::number;
+
+extern "C" {
+  // The library of Vx does not have these.
+  fn getpid() -> i32;
+  fn rename(from: *const i8, to: *const i8) -> i32;
+}
 
 fn path_text(path: &Vec<u8>) -> Result<String, FileError> {
   return match String::from_utf8(path) {
@@ -19,8 +27,8 @@ fn path_text(path: &Vec<u8>) -> Result<String, FileError> {
 }
 
 /// Makes a folder, and those that it is in.
-fn make_folder(files: &Files, path: &Vec<u8>) -> Result<i32, FileError> {
-  if path.is_empty() || has_folder(files, path) {
+fn make_folder(files: &Disk, path: &Vec<u8>) -> Result<i32, FileError> {
+  if path.is_empty() || has_folder_for_output(files, path) {
     return Result<i32, FileError>::Ok(0);
   }
   let around = folder_of(path);
@@ -28,13 +36,13 @@ fn make_folder(files: &Files, path: &Vec<u8>) -> Result<i32, FileError> {
   if around != *path {
     make_folder(files, &around)?;
   }
-  return match create_folder(files, &path_text(path)?) {
+  return match create_folder(files.to_change(), &path_text(path)?) {
     Result::Ok(made) => {
       Result<i32, FileError>::Ok(made)
     },
     Result::Err(error) => {
       // Another task can have made it in the meantime.
-      if has_folder(files, path) {
+      if has_folder_for_output(files, path) {
         Result<i32, FileError>::Ok(0)
       } else {
         Result<i32, FileError>::Err(error)
@@ -44,9 +52,9 @@ fn make_folder(files: &Files, path: &Vec<u8>) -> Result<i32, FileError> {
 }
 
 /// Writes a file, in the place of the one that is there. Makes the folders that it needs.
-pub fn write_file(files: &Files, path: &Vec<u8>, bytes: &Vec<u8>) -> Result<i32, FileError> {
+pub fn write_file(files: &Disk, path: &Vec<u8>, bytes: &Vec<u8>) -> Result<i32, FileError> {
   make_folder(files, &folder_of(path))?;
-  let mut file = File::open(files, &path_text(path)?, OpenMode::Write())?;
+  let mut file = File::open(files.to_change(), &path_text(path)?, OpenMode::Write())?;
   let mut done = 0;
   while done < bytes.len() {
     // One call can take only a part, for example when the disk is almost full.
@@ -63,11 +71,36 @@ pub fn write_file(files: &Files, path: &Vec<u8>, bytes: &Vec<u8>) -> Result<i32,
   return Result<i32, FileError>::Ok(done);
 }
 
+/// Writes a file under another name first, so that others see all of it or what was there before. Says whether that
+/// worked.
+pub fn write_whole_file(files: &Disk, path: &Vec<u8>, bytes: &Vec<u8>) -> bool {
+  let mut draft = copy_bytes(path);
+  draft.push(DOT as u8);
+  // Another process that writes the same file has another number.
+  push_decimal(&mut draft, unsafe { getpid() } as u64, 1);
+  if write_file(files, &draft, bytes).is_err() {
+    return false;
+  }
+  let mut from = copy_bytes(&draft);
+  let mut to = copy_bytes(path);
+  from.push(0);
+  to.push(0);
+  let _right = files.to_change();
+  // Both paths end with a zero.
+  let result = unsafe {
+    rename(from.as_mut_ptr() as *const i8, to.as_mut_ptr() as *const i8)
+  };
+  if result != 0 {
+    let _gone = delete_file(files, &draft);
+  }
+  return result == 0;
+}
+
 /// Deletes a file. Says whether that worked.
-pub fn delete_file(files: &Files, path: &Vec<u8>) -> bool {
+pub fn delete_file(files: &Disk, path: &Vec<u8>) -> bool {
   return match path_text(path) {
     Result::Ok(text) => {
-      remove_file(files, &text).is_ok()
+      remove_file(files.to_change(), &text).is_ok()
     },
     Result::Err(_) => {
       false

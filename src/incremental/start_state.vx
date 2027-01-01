@@ -1,15 +1,14 @@
 // Compares a program with what is known from the last run, and finds out what has to be done again.
 import core::option;
-import std::string;
 import std::vec;
 import tsvx::checking::checker;
 import tsvx::checking::module_names;
 import tsvx::diagnostics::diagnostic;
-import tsvx::files::kinds;
 import tsvx::incremental::build_state;
 import tsvx::incremental::changed_options;
 import tsvx::incremental::output_work;
 import tsvx::incremental::used_files;
+import tsvx::memory::parallel;
 import tsvx::options::compiler_options;
 import tsvx::options::option_table;
 import tsvx::options::settings;
@@ -45,10 +44,10 @@ fn format_of(file: &ProgramFile) -> i32 {
     return MODULE_COMMONJS;
   }
   let path = &file.path;
-  if has_ending(path, String::from_literal(".mts")) || has_ending(path, String::from_literal(".mjs")) {
+  if ends_with_one(path, ".mts") || ends_with_one(path, ".mjs") {
     return MODULE_ESNEXT;
   }
-  if has_ending(path, String::from_literal(".cts")) || has_ending(path, String::from_literal(".cjs")) {
+  if ends_with_one(path, ".cts") || ends_with_one(path, ".cjs") {
     return MODULE_COMMONJS;
   }
   if file.format.is_json {
@@ -103,11 +102,58 @@ pub fn start_state(c: &mut Checker, old: &Option<BuildState>) -> BuildState {
   return state;
 }
 
+/// The state for a program that is the one of the last run, but for the texts of these files. All names of modules lead
+/// to the same files as before.
+pub fn next_state(program: &Program, old: BuildState, read: &Vec<i32>) -> BuildState {
+  let mut state = old;
+  let keeps_written = state.settings.is_on(OPTION_COMPOSITE);
+  if !keeps_written {
+    state.latest_declaration.clear();
+  }
+  state.is_check_pending = state.settings.is_on(OPTION_NO_CHECK);
+  state.has_errors = false;
+  state.has_type_errors = false;
+  state.has_new_declaration = false;
+  for i in 0..state.files.len() {
+    let file = &mut state.files[i];
+    if file.is_changed {
+      file.forget_errors();
+      file.declaration_errors.clear();
+    }
+    if !keeps_written && file.written.is_there() {
+      file.written = WrittenDeclaration::none();
+    }
+  }
+  for number in read.iter() {
+    let version = hash_text(program.files.get_ref(*number).text.get());
+    if version != state.files.get_ref(*number).version {
+      state.files[*number].version = version;
+      state.files[*number].forget_errors();
+      state.files[*number].declaration_errors.clear();
+      state.add_change(*number);
+    }
+  }
+  return state;
+}
+
+/// With so many files, several tasks work at the same time.
+const MANY_VERSIONS : i32 = 50;
+
 fn add_files(c: &mut Checker, state: &mut BuildState) -> void {
+  let sources = &c.program.get().files;
+  let workers = if sources.len() < MANY_VERSIONS {
+    1
+  } else {
+    most_workers(state.settings.is_on(OPTION_SINGLE_THREADED))
+  };
+  let hashes: Vec<Vec<u8>> = values_for_each(sources.len(), workers, |i: i32| -> Vec<u8> {
+    return hash_text(sources.get_ref(i).text.get());
+  });
+  let mut versions = hashes.into_iter();
   for i in 0..c.program.get().files.len() {
     let source = c.program.get().files.get_ref(i);
     let _number = state.add_path(&source.path);
-    let mut file = FileState::new(hash_text(&source.text));
+    let mut file = FileState::new(versions.next().expect("each file has a version"));
     file.is_global = is_seen_by_all(c, i);
     file.format = format_of(source);
     state.files.push(file);
@@ -119,16 +165,55 @@ fn add_files(c: &mut Checker, state: &mut BuildState) -> void {
   }
 }
 
+/// The numbers of the same paths in both states.
+struct SamePaths {
+  // For each path of the new state its number in the old one, or -1.
+  old: Vec<i32>,
+  // For each file of the old state its number in the new one, or -1 when it is not in the program any more.
+  new: Vec<i32>,
+}
+
+impl SamePaths {
+  fn of(state: &BuildState, old: &BuildState) -> SamePaths {
+    let mut same = SamePaths {
+      old: Vec<i32>::with_capacity(state.paths.len()),
+      new: Vec<i32>::with_capacity(old.files.len())
+    };
+    for _i in 0..old.files.len() {
+      same.new.push(-1);
+    }
+    for i in 0..state.paths.len() {
+      let number = old.number_of(state.paths.get_ref(i));
+      same.old.push(number);
+      if i < state.files.len() && number >= 0 && number < old.files.len() {
+        same.new[number] = i;
+      }
+    }
+    return same;
+  }
+
+  /// The number that a file has in the old state, or -1 when it is new in the program.
+  fn old_file(self: &SamePaths, file: i32) -> i32 {
+    let number = self.old[file];
+    return if number < self.new.len() { number } else { -1 };
+  }
+}
+
 /// Whether a file depends on other files than before, or on one that is gone.
-fn has_other_uses(state: &BuildState, file: i32, old: &BuildState, old_file: i32) -> bool {
+fn has_other_uses(
+  state: &BuildState,
+  file: i32,
+  old: &BuildState,
+  old_file: i32,
+  same: &SamePaths
+) -> bool {
   let uses = &state.files.get_ref(file).uses;
   let old_uses = &old.files.get_ref(old_file).uses;
   if uses.len() != old_uses.len() {
     return true;
   }
   for i in 0..uses.len() {
-    let path = state.paths.get_ref(uses[i]);
-    let old_number = old.number_of(path);
+    let old_number = same.old[uses[i]];
     if old_number < 0 || !has_number(old_uses, old_number) {
       return true;
     }
@@ -162,9 +247,10 @@ fn compare(c: &Checker, state: &mut BuildState, old: &BuildState) -> void {
     state.latest_declaration = copy_bytes(&old.latest_declaration);
   }
   state.needs_writing = old.needs_writing;
+  let same = SamePaths::of(state, old);
   for i in 0..old.files.len() {
     let before = old.files.get_ref(i);
-    let file = state.file_of(old.paths.get_ref(i));
+    let file = same.new[i];
     if file >= 0 {
       state.files[file].is_changed = before.is_changed;
       state.files[file].work = before.work;
@@ -174,17 +260,17 @@ fn compare(c: &Checker, state: &mut BuildState, old: &BuildState) -> void {
   }
   let reuse = reuse_of(&old.settings, &state.settings);
   for i in 0..state.files.len() {
-    compare_file(c, state, i, old, &reuse);
+    compare_file(c, state, i, old, &same, &reuse);
   }
-  if has_other_order(state, old) {
+  if has_other_order(state, old, &same) {
     for i in 0..state.files.len() {
       state.add_change(i);
       state.files[i].forget_errors();
       state.files[i].declaration_errors.clear();
     }
   }
-  let is_global_gone = has_lost_file(state, old);
-  if is_global_gone || has_lost_scope(state, old) {
+  let is_global_gone = has_lost_file(state, old, &same);
+  if is_global_gone || has_lost_scope(state, old, &same) {
     forget_global(c, state);
   }
   if !is_global_gone {
@@ -201,9 +287,10 @@ fn compare_file(
   state: &mut BuildState,
   file: i32,
   old: &BuildState,
+  same: &SamePaths,
   reuse: &Reuse
 ) -> void {
-  let old_file = old.file_of(state.paths.get_ref(file));
+  let old_file = same.old_file(file);
   if old_file < 0 {
     state.add_change(file);
     return;
@@ -211,7 +298,7 @@ fn compare_file(
   let before = old.files.get_ref(old_file);
   state.files[file].signature = copy_bytes(&before.signature);
   let now = state.files.get_ref(file);
-  if now.version != before.version || now.is_global != before.is_global || now.format != before.format || has_other_uses(state, file, old, old_file) {
+  if now.version != before.version || now.is_global != before.is_global || now.format != before.format || has_other_uses(state, file, old, old_file, same) {
     state.add_change(file);
   }
   let source = c.program.get().files.get_ref(file);
@@ -285,16 +372,16 @@ fn renewed_error(
 }
 
 /// Whether files that all others see come in another order. It decides which declaration comes first.
-fn has_other_order(state: &BuildState, old: &BuildState) -> bool {
+fn has_other_order(state: &BuildState, old: &BuildState, same: &SamePaths) -> bool {
   let mut at = 0;
   for i in 0..state.files.len() {
-    if !is_shared(state, i, old) {
+    if !is_shared(state, i, old, same.old_file(i)) {
       continue;
     }
-    while at < old.files.len() && !is_shared(old, at, state) {
+    while at < old.files.len() && !is_shared(old, at, state, same.new[at]) {
       at += 1;
     }
-    if at == old.files.len() || old.paths.get_ref(at) != state.paths.get_ref(i) {
+    if at == old.files.len() || same.new[at] != i {
       return true;
     }
     at += 1;
@@ -302,20 +389,16 @@ fn has_other_order(state: &BuildState, old: &BuildState) -> bool {
   return false;
 }
 
-/// Whether both states have a file, and all files see it in both.
-fn is_shared(state: &BuildState, file: i32, other: &BuildState) -> bool {
-  if !state.files.get_ref(file).is_global {
-    return false;
-  }
-  let number = other.file_of(state.paths.get_ref(file));
-  return number >= 0 && other.files.get_ref(number).is_global;
+/// Whether both states have a file, and all files see it in both. `number` is its number in the other one, or -1.
+fn is_shared(state: &BuildState, file: i32, other: &BuildState, number: i32) -> bool {
+  return state.files.get_ref(file).is_global && number >= 0 && other.files.get_ref(number).is_global;
 }
 
 /// Whether a file is gone that all others could see. Any file that is gone changes the state.
-fn has_lost_file(state: &mut BuildState, old: &BuildState) -> bool {
+fn has_lost_file(state: &mut BuildState, old: &BuildState, same: &SamePaths) -> bool {
   let mut is_global_gone = false;
   for i in 0..old.files.len() {
-    if state.file_of(old.paths.get_ref(i)) < 0 {
+    if same.new[i] < 0 {
       state.needs_writing = true;
       is_global_gone = is_global_gone || old.files.get_ref(i).is_global;
     }
@@ -324,9 +407,9 @@ fn has_lost_file(state: &mut BuildState, old: &BuildState) -> bool {
 }
 
 /// Whether a file has become a module.
-fn has_lost_scope(state: &BuildState, old: &BuildState) -> bool {
+fn has_lost_scope(state: &BuildState, old: &BuildState, same: &SamePaths) -> bool {
   for i in 0..old.files.len() {
-    let file = state.file_of(old.paths.get_ref(i));
+    let file = same.new[i];
     if file >= 0 && old.files.get_ref(i).is_global && !state.files.get_ref(file).is_global {
       return true;
     }

@@ -3,7 +3,8 @@
 // All kinds of types share one hash table. The key is the kind of the question and up to four numbers,
 // such as those of the object and of the index of `T[K]`.
 import core::marker;
-import std::vec;
+import tsvx::memory::hash_slots;
+import tsvx::memory::table;
 import tsvx::syntax::numbered;
 import tsvx::types::numbers;
 
@@ -148,6 +149,10 @@ pub const NOTED_ALIAS : i32 = 105;
 pub const CACHED_VISIBILITY : i32 = 106;
 pub const NOTED_EXPORTS : i32 = 107;
 pub const CACHED_SPECIFIER : i32 = 108;
+/// The module that a string in an import names.
+pub const CACHED_MODULE : i32 = 109;
+/// Functions that another checker looks at.
+pub const GIVEN_FUNCTION : i32 = 110;
 
 struct CacheEntry {
   kind: i32,
@@ -161,9 +166,10 @@ struct CacheEntry {
 impl Copy for CacheEntry {}
 
 pub struct Cache {
-  entries: Vec<CacheEntry>,
-  // Places in `entries`, or 0. The length is a power of two.
-  slots: Vec<i32>,
+  entries: Table<CacheEntry>,
+  // For each entry its place in `entries` in the lower half, and the hash of its key in the upper half. Or 0,
+  // when the slot is free. The length is a power of two.
+  slots: Table<u64>,
 }
 
 /// The key of an answer: what kind of question it is, and the numbers that it is about.
@@ -227,31 +233,24 @@ pub fn key4<A: Numbered, B: Numbered, C: Numbered, D: Numbered>(
 const FIRST_CACHE_SLOTS : i32 = 4096;
 const FEW_SLOTS : i32 = 32;
 
-fn mixed(hash: u32, number: i32) -> u32 {
-  let next = (hash ^ number as u32) * 2654435769u32;
-  return next ^ next >> 15;
-}
-
+/// The hash of a key. The two halves can be made at the same time, which is faster than one number after the other.
 fn hash_of_key(key: Key) -> u32 {
-  return mixed(mixed(mixed(mixed(mixed(17u32, key.kind), key.a), key.b), key.c), key.d);
-}
-
-fn no_slots(count: i32) -> Vec<i32> {
-  let mut slots = Vec<i32>::with_capacity(count);
-  for _i in 0..count {
-    slots.push(0);
-  }
-  return slots;
+  let first = (key.a as u32 as u64) << 32u64 | key.b as u32 as u64;
+  let second = (key.c as u32 as u64) << 32u64 | key.d as u32 as u64;
+  let left = (first ^ first >> 29u64) * 11400714785074694791u64;
+  let right = (second ^ key.kind as u64) * 14029467366897019727u64;
+  let both = (left ^ left >> 32u64) + (right ^ right >> 31u64);
+  return (both * 1609587929392839161u64 >> 32u64) as u32;
 }
 
 impl Cache {
   pub fn new() -> Cache {
-    return Cache::with_slots(FIRST_CACHE_SLOTS);
+    return Cache::with_slots(Table<CacheEntry>::large(), FIRST_CACHE_SLOTS);
   }
 
   /// A table that is not expected to have more than a few entries.
   pub fn small() -> Cache {
-    return Cache::with_slots(FEW_SLOTS);
+    return Cache::with_slots(Table<CacheEntry>::with_capacity(FEW_SLOTS / 2 + 2), FEW_SLOTS);
   }
 
   /// Forgets all entries of a small table.
@@ -260,10 +259,10 @@ impl Cache {
       return;
     }
     if self.slots.len() > FEW_SLOTS {
-      self.slots = no_slots(FEW_SLOTS);
+      self.slots = zeros(FEW_SLOTS);
     } else {
       for i in 0..self.slots.len() {
-        self.slots[i] = 0;
+        self.slots[i] = 0u64;
       }
     }
     self.entries.truncate(1);
@@ -274,11 +273,8 @@ impl Cache {
     return self.entries.len() - 1;
   }
 
-  fn with_slots(count: i32) -> Cache {
-    let mut cache = Cache {
-      entries: Vec<CacheEntry>::new(),
-      slots: no_slots(count)
-    };
+  fn with_slots(entries: Table<CacheEntry>, count: i32) -> Cache {
+    let mut cache = Cache { entries: entries, slots: zeros(count) };
     cache.entries.push(CacheEntry {
       kind: 0,
       a: 0,
@@ -290,31 +286,44 @@ impl Cache {
     return cache;
   }
 
-  fn slot_of(self: &Cache, key: Key) -> i32 {
+  /// The slot that the key has, or the free one that it would get.
+  fn slot_of(self: &Cache, key: Key, hash: u32) -> i32 {
     let mask = self.slots.len() - 1;
-    let mut slot = hash_of_key(key) as i32 & mask;
-    while self.slots[slot] != 0 {
-      let entry = self.entries[self.slots[slot]];
-      if entry.a == key.a && entry.b == key.b && entry.kind == key.kind && entry.c == key.c && entry.d == key.d {
-        break;
+    let mut slot = first_slot(hash, self.slots.len());
+    loop {
+      let found = self.slots.get(slot);
+      if found == 0u64 {
+        return slot;
+      }
+      if hash_in(found) == hash {
+        let entry = self.entries.get_ref(place_in_slot(found));
+        if entry.a == key.a && entry.b == key.b && entry.kind == key.kind && entry.c == key.c && entry.d == key.d {
+          return slot;
+        }
       }
       slot = slot + 1 & mask;
     }
-    return slot;
+  }
+
+  /// The place of the key in `entries`, or 0.
+  fn place_of(self: &Cache, key: Key) -> i32 {
+    return place_in_slot(self.slots.get(self.slot_of(key, hash_of_key(key))));
   }
 
   /// Whether nobody asked this for the key before.
   pub fn is_first(self: &mut Cache, key: Key) -> bool {
-    let is_new = !self.has(key);
-    if is_new {
-      self.put_number(key, 1);
+    let hash = hash_of_key(key);
+    let slot = self.slot_of(key, hash);
+    if self.slots.get(slot) != 0u64 {
+      return false;
     }
-    return is_new;
+    self.add(slot, hash, key, 1);
+    return true;
   }
 
   /// The number that was put for the key, or 0.
   pub fn number(self: &Cache, key: Key) -> i32 {
-    return self.entries[self.slots[self.slot_of(key)]].value;
+    return self.entries.get_ref(self.place_of(key)).value;
   }
 
   /// The type for the key, or none.
@@ -324,7 +333,7 @@ impl Cache {
 
   /// Whether something was put for the key, even if it is none.
   pub fn has(self: &Cache, key: Key) -> bool {
-    return self.slots[self.slot_of(key)] != 0;
+    return self.place_of(key) != 0;
   }
 
   pub fn put(self: &mut Cache, key: Key, value: Type) -> void {
@@ -332,12 +341,18 @@ impl Cache {
   }
 
   pub fn put_number(self: &mut Cache, key: Key, value: i32) -> void {
-    let slot = self.slot_of(key);
-    let found = self.slots[slot];
+    let hash = hash_of_key(key);
+    let slot = self.slot_of(key, hash);
+    let found = place_in_slot(self.slots.get(slot));
     if found != 0 {
       self.entries[found].value = value;
       return;
     }
+    self.add(slot, hash, key, value);
+  }
+
+  /// Adds an entry for a key that has the free slot `slot`.
+  fn add(self: &mut Cache, slot: i32, hash: u32, key: Key, value: i32) -> void {
     let place = self.entries.len();
     self.entries.push(CacheEntry {
       kind: key.kind,
@@ -347,20 +362,9 @@ impl Cache {
       d: key.d,
       value: value
     });
-    self.slots[slot] = place;
+    self.slots[slot] = slot_with(hash, place);
     if place * 2 > self.slots.len() {
-      self.slots = no_slots(self.slots.len() * 2);
-      for i in 1..self.entries.len() {
-        let entry = self.entries[i];
-        let free = self.slot_of(Key {
-          kind: entry.kind,
-          a: entry.a,
-          b: entry.b,
-          c: entry.c,
-          d: entry.d
-        });
-        self.slots[free] = i;
-      }
+      self.slots = with_twice_the_slots(&self.slots);
     }
   }
 }
@@ -375,7 +379,7 @@ impl ActiveMapper {
   pub fn new() -> ActiveMapper {
     return ActiveMapper {
       mapper: Mapper::none(),
-      instances: Cache::with_slots(FEW_SLOTS)
+      instances: Cache::small()
     };
   }
 

@@ -1,0 +1,450 @@
+// What a file leads to: the files of its imports and of its references, and what is wrong with those that lead
+// to nothing. To find that takes the file, the guide and the disk, but not the other files of the program.
+import core::convert;
+import core::option;
+import std::string;
+import std::vec;
+import tsvx::diagnostics::diagnostic;
+import tsvx::diagnostics::messages;
+import tsvx::files::disk;
+import tsvx::files::path;
+import tsvx::modules::found;
+import tsvx::modules::resolver;
+import tsvx::options::library_names;
+import tsvx::options::option_table;
+import tsvx::options::settings;
+import tsvx::output::file_format;
+import tsvx::program::guide;
+import tsvx::program::module_uses;
+import tsvx::program::program;
+import tsvx::program::read_program_file;
+import tsvx::program::reason;
+import tsvx::syntax::file_comments;
+import tsvx::syntax::kind;
+import tsvx::syntax::source_file;
+import tsvx::text::bytes;
+import tsvx::text::characters;
+import tsvx::text::number;
+
+/// One file that another one leads to.
+pkg struct Lead {
+  // The path, or the name of the file when it is a part of the library.
+  pkg path: Vec<u8>,
+  pkg is_library: bool,
+  pkg version: PackageVersion,
+  // Its number for the file is only right later: see `Leads`.
+  pkg reason: Reason,
+  // The other file is in a package.
+  pkg is_deeper: bool,
+  // JavaScript files that are too deep in packages are left out.
+  pkg is_optional: bool,
+  // The number that the crawl gave the path, or `NOT_AHEAD`. Equal paths have the same number, so nobody has to compare
+  // them again.
+  pkg ahead: i32,
+}
+
+pkg const NOT_AHEAD : i32 = -1;
+
+/// The reasons in it are all about the file itself. Its number is not known yet, so they have `NO_FILE`.
+pkg struct Leads {
+  pkg links: Vec<Lead>,
+  pkg problems: Vec<FileProblem>,
+  pkg traces: Vec<Diagnostic>,
+  pkg modules: Vec<ResolvedName>,
+  pkg types: Vec<ResolvedName>,
+}
+
+pkg fn reason_for(kind: ReasonKind, file: i32, index: i32) -> Reason {
+  return Reason {
+    kind: kind,
+    file: file,
+    index: index,
+    name: Vec<u8>::new(),
+    version: Vec<u8>::new()
+  };
+}
+
+pkg fn problem_with(
+  message: Message,
+  arguments: Vec<Vec<u8>>,
+  reason: Reason,
+  is_short: bool
+) -> FileProblem {
+  return FileProblem {
+    message: message,
+    arguments: arguments,
+    file: NO_FILE,
+    reason: Option<Reason>::Some(reason),
+    is_short: is_short
+  };
+}
+
+impl Lead {
+  /// The file at a path, which is not in a package.
+  pkg fn to_path(path: Vec<u8>, reason: Reason) -> Lead {
+    return Lead {
+      path: path,
+      is_library: false,
+      version: PackageVersion::none(),
+      reason: reason,
+      is_deeper: false,
+      is_optional: false,
+      ahead: NOT_AHEAD
+    };
+  }
+
+  /// A file that the resolver found.
+  pkg fn to_found(found: &Found, own_reason: Reason, is_optional: bool) -> Lead {
+    let mut reason = own_reason;
+    if found.version.name.len() > 0 {
+      reason.version = found.version.text();
+    }
+    return Lead {
+      path: copy_bytes(&found.path),
+      is_library: false,
+      version: found.version.copy(),
+      reason: reason,
+      is_deeper: found.is_in_packages,
+      is_optional: is_optional,
+      ahead: NOT_AHEAD
+    };
+  }
+}
+
+/// Finds what a file leads to.
+pkg fn find_leads(
+  files: &Disk,
+  guide: &Guide,
+  resolvers: &mut Resolvers,
+  file: &ProgramFile
+) -> Leads {
+  let mut leads = Leads {
+    links: Vec<Lead>::new(),
+    problems: Vec<FileProblem>::new(),
+    traces: Vec<Diagnostic>::new(),
+    modules: Vec<ResolvedName>::new(),
+    types: Vec<ResolvedName>::new()
+  };
+  let references = references_of(file);
+  let context = guide.context_of(&file.path);
+  let resolver = resolvers.of(guide, context);
+  // The modules of a referenced project are looked for from its source files.
+  let written = guide.referenced.written_from(&file.path);
+  if !guide.settings().is_on(OPTION_NO_RESOLVE) {
+    leads.follow_paths(files, guide, &file.path, &references.paths);
+    leads.follow_types(files, resolver, file, &written, &references.types);
+  }
+  if !guide.settings().is_on(OPTION_NO_LIB) {
+    leads.follow_libraries(guide, &references.libraries);
+  }
+  leads.follow_imports(files, guide, context, resolver, file, &written);
+  return leads;
+}
+
+impl Leads {
+  fn follow_paths(
+    self: &mut Leads,
+    files: &Disk,
+    guide: &Guide,
+    path: &Vec<u8>,
+    references: &Vec<WrittenReference>
+  ) -> void {
+    let folder = folder_of(path);
+    for i in 0..references.len() {
+      let reference = references.get_ref(i);
+      let why = reason_for(ReasonKind::ReferencedFile, NO_FILE, i);
+      let found = guide.find_named_file(files, &absolute(&reference.name, &folder), &reference.name);
+      match found.problem {
+        Option::Some(message) => {
+          self.problems.push(problem_with(message, found.arguments, why, false));
+        },
+        Option::None => {
+          if &found.path == path {
+            self.problems.push(problem_with(Message::A_file_cannot_have_a_reference_to_itself, Vec<Vec<u8>>::new(), why, false));
+          } else {
+            self.links.push(Lead::to_path(found.path, why));
+          }
+        }
+      }
+    }
+  }
+
+  fn add_traces(self: &mut Leads, resolver: &mut Resolver) -> void {
+    let traces = resolver.take_traces();
+    for trace in traces.into_iter() {
+      self.traces.push(trace);
+    }
+  }
+
+  fn follow_types(
+    self: &mut Leads,
+    files: &Disk,
+    resolver: &mut Resolver,
+    file: &ProgramFile,
+    path: &Vec<u8>,
+    references: &Vec<WrittenReference>
+  ) -> void {
+    let folder = folder_of(path);
+    let own_mode = mode_of_file(file);
+    for i in 0..references.len() {
+      let reference = references.get_ref(i);
+      let mode = if reference.mode.is_unset() { own_mode } else { reference.mode };
+      let answer = resolver.resolve_types(files, &reference.name, path, &folder, mode, false);
+      self.add_traces(resolver);
+      let mut why = reason_for(ReasonKind::ReferencedTypes, NO_FILE, i);
+      why.name = copy_bytes(&reference.name);
+      if answer.found.has_file() {
+        self.links.push(Lead::to_found(&answer.found, why, false));
+      } else {
+        self.problems.push(problem_with(Message::Cannot_find_type_definition_file_for_0, one_text(&reference.name), why, true));
+      }
+      add_resolved(&mut self.types, copy_bytes(&reference.name), mode, answer);
+    }
+  }
+
+  fn follow_libraries(self: &mut Leads, guide: &Guide, references: &Vec<WrittenReference>) -> void {
+    for i in 0..references.len() {
+      let reference = references.get_ref(i);
+      let why = reason_for(ReasonKind::ReferencedLibrary, NO_FILE, i);
+      let library = guide.library_file(&reference.name);
+      if library.len() > 0 {
+        let mut link = Lead::to_path(library, why);
+        link.is_library = true;
+        self.links.push(link);
+        continue;
+      }
+      let name = lower_case(&reference.name);
+      let start = if starts_with(&name, 0, &String::from_literal("lib.")) { 4 } else { 0 };
+      let end = if ends_with_one(&name, ".d.ts") { name.len() - 5 } else { name.len() };
+      let guess = if start < end {
+        guess_library(&guide.library_names, &part_of(&name, start, end))
+      } else {
+        Vec<u8>::new()
+      };
+      let mut arguments = one_text(&name);
+      let message = if guess.is_empty() {
+        Message::Cannot_find_lib_definition_for_0
+      } else {
+        arguments.push(guess);
+        Message::Cannot_find_lib_definition_for_0_Did_you_mean_1
+      };
+      self.problems.push(problem_with(message, arguments, why, true));
+    }
+  }
+
+  fn follow_imports(
+    self: &mut Leads,
+    files: &Disk,
+    guide: &Guide,
+    context: i32,
+    resolver: &mut Resolver,
+    file: &ProgramFile,
+    written: &Vec<u8>
+  ) -> void {
+    let folder = folder_of(written);
+    let declared = &file.uses.declared;
+    let is_tracing = guide.settings().is_on(OPTION_TRACE_RESOLUTION);
+    for one_import in imports_of(file).into_iter() {
+      let name = &one_import.name;
+      let mode = one_import.mode;
+      if has_text(declared, name) {
+        if is_tracing {
+          let mut arguments = one_text(name);
+          arguments.push(copy_bytes(&file.path));
+          self.traces.push(Diagnostic::general(Message::Module_0_was_resolved_as_locally_declared_ambient_module_in_file_1, arguments));
+        }
+        add_resolved(&mut self.modules, copy_bytes(name), mode, Resolution::none());
+        continue;
+      }
+      let answer = resolver.resolve_module(files, name, written, &folder, mode);
+      self.add_traces(resolver);
+      if answer.found.has_file() && one_import.is_followed && guide.takes_import(&answer.found, context, file.format.is_declaration) {
+        let mut why = reason_for(one_import.kind, NO_FILE, one_import.index);
+        why.name = copy_bytes(name);
+        let path = &answer.found.path;
+        let is_optional = answer.found.is_in_packages && guide.reads_javascript(path) && is_in_node_modules(path);
+        self.links.push(Lead::to_found(&answer.found, why, is_optional));
+      }
+      add_resolved(&mut self.modules, copy_bytes(name), mode, answer);
+    }
+  }
+}
+
+/// A name in a `/// <reference .. />`.
+struct WrittenReference {
+  name: Vec<u8>,
+  mode: ImportMode,
+}
+
+struct WrittenReferences {
+  paths: Vec<WrittenReference>,
+  types: Vec<WrittenReference>,
+  libraries: Vec<WrittenReference>,
+}
+
+fn references_of(file: &ProgramFile) -> WrittenReferences {
+  let mut all = WrittenReferences {
+    paths: Vec<WrittenReference>::new(),
+    types: Vec<WrittenReference>::new(),
+    libraries: Vec<WrittenReference>::new()
+  };
+  let references = &file.bound.file.comments.references;
+  for i in 0..references.len() {
+    let reference = references[i];
+    let written = WrittenReference {
+      name: file.text.part(reference.start, reference.end),
+      mode: match reference.mode {
+        ResolutionMode::Import => {
+          ImportMode::EsModule
+        },
+        ResolutionMode::Require => {
+          ImportMode::CommonJs
+        },
+        ResolutionMode::Default => {
+          ImportMode::Unset
+        }
+      }
+    };
+    match reference.kind {
+      ReferenceKind::File => {
+        all.paths.push(written);
+      },
+      ReferenceKind::Types => {
+        all.types.push(written);
+      },
+      ReferenceKind::Library => {
+        all.libraries.push(written);
+      }
+    }
+  }
+  return all;
+}
+
+/// An import, also one that only the output has.
+struct OneImport {
+  kind: ReasonKind,
+  name: Vec<u8>,
+  mode: ImportMode,
+  index: i32,
+  // The file of an import in a comment does not become a part of the program.
+  is_followed: bool,
+}
+
+/// All imports of a file, those that the compiler adds first.
+fn imports_of(file: &ProgramFile) -> Vec<OneImport> {
+  let options = file.options;
+  let mut list = Vec<OneImport>::new();
+  let source = &file.bound.file;
+  let is_javascript = source.options.script.is_javascript();
+  let added_mode = mode_of_statements(file.format);
+  if options.import_helpers && (is_javascript || !file.format.is_declaration && (options.has_isolated_modules() || file.format.is_module)) {
+    list.push(OneImport {
+      kind: ReasonKind::HelperImport,
+      name: bytes_of("tslib"),
+      mode: added_mode,
+      index: 0,
+      is_followed: true
+    });
+  }
+  if file.jsx_module.len() > 0 {
+    list.push(OneImport {
+      kind: ReasonKind::JsxImport,
+      name: copy_bytes(&file.jsx_module),
+      mode: added_mode,
+      index: 0,
+      is_followed: true
+    });
+  }
+  let count = file.uses.imports.len();
+  for i in 0..count + file.uses.additions.len() {
+    let node = if i < count { file.uses.imports[i] } else { file.uses.additions[i - count] };
+    let name = source.names.bytes(source.tree.text(node));
+    let is_global = source.tree.is(node, SyntaxKind::Identifier);
+    if name.len() == 0 || is_global || is_source_import(&source.tree, node) {
+      continue;
+    }
+    list.push(OneImport {
+      kind: ReasonKind::Import,
+      name: name,
+      mode: mode_of_import(source, node, options, file.format),
+      index: i,
+      is_followed: i < count
+    });
+  }
+  return list;
+}
+
+/// All of a file that decides which files it leads to, and what other files know about it without looking into it. Two
+/// files with the same path and the same text here have the same place in a program. It is empty for a file whose names
+/// all other files see, because such a file can change what those find.
+pub fn text_of_leads(file: &ProgramFile) -> Vec<u8> {
+  let mut text = Vec<u8>::new();
+  let source = &file.bound.file;
+  if !source.module_mark.exists() || file.uses.declared.len() > 0 || file.bound.pattern_modules.len() > 0 || file.bound.global_exports.exists() {
+    return text;
+  }
+  let format = file.format;
+  push_mark(&mut text, format.is_module);
+  push_mark(&mut text, format.is_commonjs);
+  push_mark(&mut text, format.has_only_commonjs);
+  push_mark(&mut text, format.is_declaration);
+  push_mark(&mut text, format.is_json);
+  push_decimal(&mut text, (format.module + 1) as u64, 1);
+  let references = references_of(file);
+  push_references(&mut text, &references.paths);
+  push_references(&mut text, &references.types);
+  push_references(&mut text, &references.libraries);
+  for one_import in imports_of(file).iter() {
+    push_name(&mut text, &one_import.name, one_import.mode);
+    push_decimal(&mut text, reason_for(one_import.kind, NO_FILE, 0).number() as u64, 1);
+    text.push(COMMA as u8);
+    push_decimal(&mut text, one_import.index as u64, 1);
+    push_mark(&mut text, one_import.is_followed);
+  }
+  text.push(SEMICOLON as u8);
+  for addition in file.uses.additions.iter() {
+    push_name(&mut text, &source.names.bytes(source.tree.text(*addition)), ImportMode::Unset);
+    push_mark(&mut text, source.tree.is(*addition, SyntaxKind::Identifier));
+  }
+  return text;
+}
+
+fn push_references(text: &mut Vec<u8>, references: &Vec<WrittenReference>) -> void {
+  for reference in references.iter() {
+    push_name(text, &reference.name, reference.mode);
+  }
+  text.push(SEMICOLON as u8);
+}
+
+fn push_mark(text: &mut Vec<u8>, is_on: bool) -> void {
+  text.push(if is_on { DIGIT_1 as u8 } else { DIGIT_0 as u8 });
+}
+
+/// Adds a name with its length, so that no two lists of names look the same.
+fn push_name(text: &mut Vec<u8>, name: &Vec<u8>, mode: ImportMode) -> void {
+  push_decimal(text, name.len() as u64, 1);
+  text.push(COLON as u8);
+  push_all(text, name);
+  push_decimal(text, (mode.format() + 1) as u64, 1);
+  text.push(COMMA as u8);
+}
+
+/// Adds the answer for a name, unless the file has the same name for the same kind of import before.
+fn add_resolved(
+  list: &mut Vec<ResolvedName>,
+  name: Vec<u8>,
+  mode: ImportMode,
+  answer: Resolution
+) -> void {
+  for i in 0..list.len() {
+    if list.get_ref(i).name == name && list.get_ref(i).mode.is_same(mode) {
+      return;
+    }
+  }
+  list.push(ResolvedName {
+    name: name,
+    mode: mode,
+    answer: answer,
+    file: NO_FILE
+  });
+}

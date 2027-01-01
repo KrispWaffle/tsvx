@@ -1,6 +1,5 @@
 // The program `tsvx`, which compiles TypeScript.
 import core::option;
-import std::fs;
 import std::root;
 import std::string;
 import std::vec;
@@ -9,6 +8,8 @@ import tsvx::command::compile;
 import tsvx::command::help;
 import tsvx::command::init;
 import tsvx::command::language;
+import tsvx::command::last_run;
+import tsvx::command::prepare_library;
 import tsvx::command::screen;
 import tsvx::command::show_config;
 import tsvx::diagnostics::diagnostic;
@@ -16,11 +17,15 @@ import tsvx::diagnostics::messages;
 import tsvx::diagnostics::sources;
 import tsvx::files::disk;
 import tsvx::files::path;
+import tsvx::memory::heap;
+import tsvx::memory::large_stack;
+import tsvx::memory::limits;
 import tsvx::modules::found;
 import tsvx::options::command_line;
 import tsvx::options::config_file;
 import tsvx::options::option_table;
 import tsvx::options::settings;
+import tsvx::program::known_files;
 import tsvx::program::loader;
 import tsvx::program::referenced_projects;
 import tsvx::text::bytes;
@@ -37,7 +42,7 @@ fn one(argument: Vec<u8>) -> Vec<Vec<u8>> {
 }
 
 /// The first `tsconfig.json` in a folder or in those around it, or an empty path.
-fn find_config(files: &Files, folder: &Vec<u8>) -> Vec<u8> {
+fn find_config(files: &Disk, folder: &Vec<u8>) -> Vec<u8> {
   let name = bytes_of("tsconfig.json");
   let mut around = copy_bytes(folder);
   loop {
@@ -56,7 +61,7 @@ fn find_config(files: &Files, folder: &Vec<u8>) -> Vec<u8> {
 /// The `tsconfig.json` that the options and the folder ask for, or an empty path when there is none.
 /// Gives nothing after a message about a mistake.
 fn choose_config(
-  files: &Files,
+  files: &Disk,
   screen: &mut Screen,
   line: &CommandLine,
   folder: &Vec<u8>
@@ -95,20 +100,27 @@ fn choose_config(
   return Option<Vec<u8>>::None;
 }
 
-/// Ends the messages about a program with a summary, and gives the number for the system.
-fn show_outcome(screen: &mut Screen, outcome: Outcome) -> i32 {
+/// Ends the messages about a program with a summary, and then the process.
+fn show_outcome(files: &Disk, screen: &mut Screen, key: &RunKey, outcome: Outcome) -> ! {
   screen.show_summary(&outcome.messages, &outcome.sources);
-  return outcome.code;
+  if outcome.is_settled {
+    note_run(files, screen, key, outcome.code, &outcome.state_file);
+  }
+  end_process(outcome.code);
 }
 
 /// Compiles the files that the user names.
 fn compile_files(
-  files: &Files,
+  files: &Disk,
   screen: &mut Screen,
+  key: &RunKey,
   line: CommandLine,
   folder: Vec<u8>,
   library_folder: Vec<u8>
 ) -> i32 {
+  if !key.is_for(&line.settings) {
+    files.stop_notes();
+  }
   let mut paths = Vec<Vec<u8>>::new();
   for i in 0..line.files.len() {
     paths.push(absolute(line.files.get_ref(i), &folder));
@@ -119,16 +131,18 @@ fn compile_files(
     files: paths,
     written: line.files,
     project: Option<Project>::None,
-    referenced: ReferencedProjects::new()
+    referenced: ReferencedProjects::new(),
+    parsed: KnownFiles::none()
   };
-  let outcome = compile(files, screen, wish, library_folder, Vec<Diagnostic>::new(), Sources::new(), EarlierState::OnDisk);
-  return show_outcome(screen, outcome);
+  let outcome = compile(files, screen, wish, library_folder, Vec<Diagnostic>::new(), Sources::new(), EarlierState::OnDisk, true);
+  show_outcome(files, screen, key, outcome);
 }
 
 /// Compiles the files that `tsconfig.json` asks for.
 fn compile_project(
-  files: &Files,
+  files: &Disk,
   screen: &mut Screen,
+  key: &RunKey,
   line: CommandLine,
   path: &Vec<u8>,
   library_folder: Vec<u8>
@@ -146,6 +160,9 @@ fn compile_project(
         screen.write(&shown_config(&config.settings, &config.files, &Option<Project>::Some(config.project), &folder));
         return ALL_WELL;
       }
+      if !key.is_for(&config.settings) {
+        files.stop_notes();
+      }
       // The options of the command line are not about the projects that this one needs.
       let referenced = read_referenced_projects(files, &config.project, &Settings::new(), &mut sources);
       let wish = Wish {
@@ -154,10 +171,11 @@ fn compile_project(
         files: copy_texts(&config.files),
         written: config.files,
         project: Option<Project>::Some(config.project),
-        referenced: referenced
+        referenced: referenced,
+        parsed: KnownFiles::none()
       };
-      let outcome = compile(files, screen, wish, library_folder, errors, sources, EarlierState::OnDisk);
-      show_outcome(screen, outcome)
+      let outcome = compile(files, screen, wish, library_folder, errors, sources, EarlierState::OnDisk, true);
+      show_outcome(files, screen, key, outcome)
     },
     Option::None => {
       screen.show(&errors, &sources);
@@ -171,13 +189,29 @@ fn is_build_word(argument: &Vec<u8>) -> bool {
   return is_one_of(&lower_case(argument), "-b --b -build --build");
 }
 
+/// Writes a file beside the program with which it starts faster.
+fn make_prepared_library(files: &Disk, screen: &mut Screen, has_checks: bool) -> i32 {
+  return match prepare_library(files, &library_folder_of(files), has_checks) {
+    Option::Some(problem) => {
+      let mut line = bytes_of("tsvx: ");
+      push_all(&mut line, &problem);
+      line.push(LINE_FEED as u8);
+      screen.write(&line);
+      ERRORS_WITHOUT_OUTPUT
+    },
+    Option::None => {
+      ALL_WELL
+    }
+  };
+}
+
 /// Where the files with the types of the language are, which is beside the program.
-fn library_folder_of(files: &Files) -> Vec<u8> {
+fn library_folder_of(files: &Disk) -> Vec<u8> {
   return folder_of(&real_path(files, &bytes_of("/proc/self/exe")));
 }
 
 /// Has the screen use the language that the options ask for.
-fn choose_language(files: &Files, screen: &mut Screen, settings: &Settings) -> void {
+fn choose_language(files: &Disk, screen: &mut Screen, settings: &Settings) -> void {
   let locale = settings.text(OPTION_LOCALE);
   if !locale.is_empty() {
     screen.speak(read_words(files, &library_folder_of(files), &locale));
@@ -189,44 +223,81 @@ fn show_version(screen: &mut Screen) -> void {
   screen.write(&line);
 }
 
+/// Whether what `--build` shows can only change when something on the disk changes.
+fn is_plain_build(settings: &Settings) -> bool {
+  let shows_time = settings.is_on(OPTION_VERBOSE) || settings.is_on(OPTION_DRY);
+  return !shows_time && !settings.is_on(OPTION_CLEAN) && !settings.is_on(OPTION_FORCE) && !settings.is_on(OPTION_WATCH);
+}
+
 /// Builds projects with the options in the arguments.
-fn build(root: Root, arguments: &Vec<Vec<u8>>, folder: Vec<u8>) -> i32 {
-  let line = read_build_line(&root.files, arguments, copy_bytes(&folder));
-  let mut screen = Screen::new(root.stdout, &root.env, folder);
+fn build(
+  files: &Disk,
+  screen: &mut Screen,
+  key: &RunKey,
+  arguments: &Vec<Vec<u8>>,
+  folder: Vec<u8>
+) -> i32 {
+  let line = read_build_line(files, arguments, folder);
   screen.follow(&line.settings);
-  choose_language(&root.files, &mut screen, &line.settings);
+  choose_language(files, screen, &line.settings);
   if !line.errors.is_empty() {
     screen.show(&line.errors, &Sources::new());
     return ERRORS_WITHOUT_OUTPUT;
   }
   if line.settings.is_on(OPTION_HELP) {
-    show_version(&mut screen);
+    show_version(screen);
     let help = build_help(&screen.look);
     screen.write(&help);
     return ALL_WELL;
   }
-  return build_projects(&root.files, &mut screen, line, library_folder_of(&root.files));
+  let is_plain = is_plain_build(&line.settings);
+  if !is_plain {
+    files.stop_notes();
+    screen.note_text(false);
+  }
+  let code = build_projects(files, screen, line, library_folder_of(files));
+  if is_plain && files.changes() == 0 {
+    note_run(files, screen, key, code, &Vec<u8>::new());
+  }
+  return code;
 }
 
-fn main(root: Root, args: Vec<String>) -> i32 {
-  let folder = current_folder(&root.files);
+/// Does what the arguments ask for, and gives the number that the process ends with.
+fn run_program(root: Root, args: &Vec<String>) -> i32 {
+  let mut disk = Disk::new(root.files);
+  let folder = current_folder(&disk);
   let mut arguments = Vec<Vec<u8>>::new();
   for i in 1..args.len() {
     arguments.push(args.get_ref(i).to_bytes());
   }
-  if !arguments.is_empty() && is_build_word(arguments.get_ref(0)) {
-    return build(root, &arguments, folder);
-  }
-  let line = read_command_line(&root.files, &arguments, copy_bytes(&folder));
   let mut screen = Screen::new(root.stdout, &root.env, copy_bytes(&folder));
+  if !arguments.is_empty() && is_text(arguments.get_ref(0), "--prepareLibrary") {
+    let has_checks = arguments.len() == 1 || !is_text(arguments.get_ref(1), "--noCheck");
+    return make_prepared_library(&disk, &mut screen, has_checks);
+  }
+  let key = RunKey::new(&disk, &root.env, &arguments, &folder, &screen.look);
+  match repeat_last_run(&mut screen, &key) {
+    Option::Some(code) => {
+      end_process(code);
+    },
+    Option::None => {}
+  }
+  if key.has_place() {
+    disk.start_notes();
+    screen.note_text(true);
+  }
+  if !arguments.is_empty() && is_build_word(arguments.get_ref(0)) {
+    return build(&disk, &mut screen, &key, &arguments, folder);
+  }
+  let line = read_command_line(&disk, &arguments, copy_bytes(&folder));
   screen.follow(&line.settings);
-  choose_language(&root.files, &mut screen, &line.settings);
+  choose_language(&disk, &mut screen, &line.settings);
   if line.errors.len() > 0 {
     screen.show(&line.errors, &Sources::new());
     return ERRORS_WITHOUT_OUTPUT;
   }
   if line.settings.is_on(OPTION_INIT) {
-    write_new_config(&root.files, &mut screen, line.settings, line.chosen);
+    write_new_config(&disk, &mut screen, line.settings, line.chosen);
     return ALL_WELL;
   }
   if line.settings.is_on(OPTION_VERSION) {
@@ -248,8 +319,8 @@ fn main(root: Root, args: Vec<String>) -> i32 {
     screen.show_general(Message::Options_0_and_1_cannot_be_combined, names);
     return ERRORS_WITHOUT_OUTPUT;
   }
-  let library_folder = library_folder_of(&root.files);
-  let config = match choose_config(&root.files, &mut screen, &line, &folder) {
+  let library_folder = library_folder_of(&disk);
+  let config = match choose_config(&disk, &mut screen, &line, &folder) {
     Option::Some(path) => {
       path
     },
@@ -259,11 +330,14 @@ fn main(root: Root, args: Vec<String>) -> i32 {
   };
   let is_watching = line.settings.is_on(OPTION_WATCH) && !line.settings.is_on(OPTION_SHOW_CONFIG);
   if is_watching && (!config.is_empty() || !line.files.is_empty()) {
-    watch_program(&root.files, &mut screen, line, config, library_folder);
+    // The notes say what to look at after a change.
+    disk.start_notes();
+    screen.note_text(false);
+    watch_program(&disk, &mut screen, line, config, library_folder);
     return ALL_WELL;
   }
   if !config.is_empty() {
-    return compile_project(&root.files, &mut screen, line, &config, library_folder);
+    return compile_project(&disk, &mut screen, &key, line, &config, library_folder);
   }
   if line.files.is_empty() {
     if line.settings.is_on(OPTION_SHOW_CONFIG) {
@@ -283,5 +357,17 @@ fn main(root: Root, args: Vec<String>) -> i32 {
     screen.write(&shown_config(&line.settings, &paths, &Option<Project>::None, &folder));
     return ALL_WELL;
   }
-  return compile_files(&root.files, &mut screen, line, folder, library_folder);
+  return compile_files(&disk, &mut screen, &key, line, folder, library_folder);
+}
+
+fn main(root: Root, args: Vec<String>) -> i32 {
+  prepare_limits();
+  prepare_heap();
+  if has_large_first_stack() {
+    return run_program(root, &args);
+  }
+  let mut given = Option<Root>::Some(root);
+  return on_large_stack(|| -> i32 {
+    return run_program(given.take().expect("this runs once"), &args);
+  });
 }

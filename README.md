@@ -50,22 +50,80 @@ itself. TypeScript points to one that comes before it.
 File systems that do not tell `a.ts` and `A.ts` apart, and the content mappers of TypeScript 7, are not
 supported.
 
+## Speed
+
+Measured on an i7-12700 with 20 threads, with the build of `tools/release.py`. `tsc` is TypeScript 7.1.2. Both use
+their own number of checkers, which is 8 here and 4 for `tsc`. These are medians in milliseconds:
+
+| | tsvx | tsc |
+| --- | --- | --- |
+| A file with one line, `--noEmit` | 4 | 107 |
+| The compiler of TypeScript 5.9 (156 files), `--noEmit` | 252 | 511 |
+| The same with JavaScript, declarations and source maps | 250 | 517 |
+| VS Code (5,204 files), `--noEmit` | 1,415 | 2,561 |
+| VS Code, `--noEmit --checkers 8` | 1,415 | 1,868 |
+| VS Code, `--incremental` when nothing has changed | 6 | 720 |
+| VS Code, `--watch`, after a change inside of a function | 187 | 246 |
+| VS Code, `--watch`, after a new export in a file that many others use | 1,258 | 2,334 |
+
+It needs more memory than `tsc`: 7.4 GB for VS Code with 8 checkers, and 5.0 GB with 4, where `tsc` needs
+2.1 GB. When the computer or the container has less, a large program gets fewer checkers.
+
 ## Several cores
 
 The work is split between Vx tasks:
 
-- Reading: `src/program/loader.vx` reads and parses the files that the last ones import, all at once
-- Checking: `src/checking/shares.vx` splits the files between four checkers, in the same way as
-  TypeScript, and `src/checking/team.vx` runs each checker in a task of its own. They share the program,
-  which does not change any more. Errors and declaration files come from them in the order of the files
+- Reading: `src/program/crawl.vx` reads and parses files as soon as another one imports them. Then
+  `src/program/loader.vx` puts them in the same order as TypeScript
+- One set of tables: `src/checking/whole_program.vx` puts the trees and symbols of all files into the
+  same tables, a part of the files in each task
+- Checking: `src/checking/shares.vx` splits the files between the checkers, in the same way as
+  TypeScript, and `src/checking/team.vx` runs each checker in a task of its own. They share the tables of
+  the program. When a checker writes to them, it gets a copy of only the pages that it changes. The
+  functions of very large files are split between the checkers too: see `src/checking/file_parts.vx`.
+  Errors and declaration files come from the checkers in the order of the files
 - Writing: `src/program/emit.vx` has a queue of files, and one task for each core takes from it
 
-`--checkers 8` changes the number of checkers. More of them are faster on large programs and need more
-memory. `--singleThreaded` does everything in one task. All of these gave the same output for the programs
-that were compared.
+There are up to eight checkers, fewer for small programs. `--checkers 4` changes the number.
+`--singleThreaded` does everything in one task. All of these gave the same output for the programs that
+were compared.
+
+A few errors depend on what a checker did before: types that need themselves, and code that is too much
+work. When there is one of these, the compiler checks the files again with as many checkers as TypeScript
+has, and with the same files for each. So a program with such an error takes up to twice as long.
+
+Each task has a stack of 1 GB, of which the system only gives what is used: see
+`src/memory/large_stack.vx`. So code can be nested deeply, such as an expression with 200,000 terms.
+Tables take such parts of the address space too. When that is limited, for example with `ulimit -v`, all of
+them take less: see `src/memory/limits.vx`.
+
+## Waiting for changes
+
+With `--watch`, the compiler keeps the program of the last run:
+
+- When only the texts of some files changed and their imports are the same, it reads just these files:
+  see `src/program/next_program.vx`. The system does not tell about all changes, such as those behind links
+  and in the hidden folders in `node_modules`. So the compiler looks at all places that the last run has
+  seen before it does so: see `src/watching/last_look.vx`
+- After all other changes it finds the files of the program again, but it only parses those with another
+  text: see `src/program/known_files.vx`
+- Then it only checks the files that can see the change, as TypeScript does, but with all checkers
+
+## What it keeps on the disk
+
+- `library.tables`, beside the compiler, has the types of the language as they are after the parser and
+  the binder, and says which of these files have no errors. `tsvx --prepareLibrary` writes it once, and
+  it only fits the program that wrote it. Without it the compiler does the same, but small programs take
+  about 100 ms more. Large ones take as long as with it
+- Notes about the last run, in `$XDG_CACHE_HOME/tsvx` or `~/.cache/tsvx`. Runs with `--incremental`,
+  `composite` or `--build` leave the state of each file and folder that they looked at, and their messages.
+  When nothing has changed, the next run with the same arguments shows the same messages without reading
+  the program. The variable `TSVX_CACHE` names another folder for them. Then runs with `--noEmit` leave
+  notes too. When `TSVX_CACHE` is empty, there are no notes. The folder can be deleted at any time
 
 ## Folders
 
+- `src/memory/`: tables that tasks share, and how memory comes from the system
 - `src/text/`: characters, names and numbers
 - `src/diagnostics/`: the messages of the compiler, and lists of errors
 - `src/syntax/`: from text to a syntax tree
@@ -83,6 +141,7 @@ that were compared.
 - `src/output/`: the changes that turn TypeScript into JavaScript, and the text of the result with its comments and source map
 - `src/files/`: reading files and folders, the parts of their paths, and patterns such as `src/**/*.ts`
 - `tests/`: programs that print what one part of the compiler does
+- `tools/release.py`: builds the compiler for use
 - `tools/check/`: compares those programs, and the whole compiler, with Microsoft's
 - `tools/tables.py`: writes the tables of kinds, messages and characters from TypeScript's source.
   The files that it writes say so in their first line. Everything else is written by hand
@@ -92,18 +151,26 @@ Go source to Vx, and the runtime for it. This branch uses it only to compare res
 
 ## Building
 
-You need `vxc` from the Vx repository.
+You need `vxc` from the Vx repository, and the types of the language and the messages from TypeScript's
+repository. This makes a folder with the compiler and all files that it needs:
+
+    python3 tools/release.py path/to/vxc path/to/TypeScript out path/to/project
+
+The project is any large TypeScript project with its packages installed, or several of them. The compiler is
+built once to count what it does with them, and then again with these counts. This makes it about 10%
+faster, and takes about 15 minutes. It needs the runtime of `clang` (`libclang-rt-dev`). Without a project the
+compiler is built once. Then use it like `tsc`:
+
+    out/tsvx --outDir dist src/index.ts
+
+While you work on the compiler, this is enough:
 
     vxc -O2 --action emit-exe --package tsvx=src -o tsvx src/main.vx
 
-This takes about 20 minutes and 3 GB of memory. The program needs the libraries of `vxc` where they were
-when it was built.
-
-The files with the types of the language (`lib.*.d.ts`) must be in the same folder as `tsvx`. They
-are in TypeScript's repository, in `tsc/internal/bundled/libs`. For messages in other languages, copy the
-folder `tsc/internal/diagnostics/loc` from there too. Then use it like `tsc`:
-
-    ./tsvx --outDir out src/index.ts
+This program needs the libraries of `vxc` where they were when it was built. The files with the types of
+the language (`lib.*.d.ts`, from `tsc/internal/bundled/libs`) must be in the same folder as `tsvx`, and the
+folder `tsc/internal/diagnostics/loc` for messages in other languages. `./tsvx --prepareLibrary` is
+optional: see above.
 
 `tools/check/cases.py` runs it on the test cases of TypeScript, and compares the messages and all
 files with those of Microsoft's compiler.

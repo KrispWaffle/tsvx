@@ -2,12 +2,13 @@
 // for one character, and `**` for any folders.
 import core::convert;
 import core::marker;
-import std::fs;
+import core::mem;
 import std::hash_set;
 import std::string;
 import std::vec;
 import tsvx::files::disk;
 import tsvx::files::path;
+import tsvx::memory::parallel;
 import tsvx::text::bytes;
 import tsvx::text::characters;
 
@@ -231,11 +232,42 @@ impl FilePatterns {
   }
 }
 
+/// What patterns want of one folder.
+struct SearchedFolder {
+  // The files, each with the number of its pattern.
+  files: Vec<MatchingFile>,
+  folders: Vec<FolderInside>,
+}
+
+struct MatchingFile {
+  pattern: i32,
+  path: Vec<u8>,
+}
+
+struct FolderInside {
+  path: Vec<u8>,
+  // The path without links.
+  real: Vec<u8>,
+  // Its number in the search, or `NOT_SEARCHED`.
+  number: i32,
+}
+
+/// For a folder that is only a link. Such folders are searched when it is their turn, because links can lead in a
+/// circle.
+const NOT_SEARCHED : i32 = -1;
+
+/// With so many folders to search, it is worth it to have several tasks.
+const MANY_FOLDERS : i32 = 8;
+
 struct Search {
   include: FilePatterns,
   exclude: FilePatterns,
   extensions: Vec<Vec<u8>>,
-  // The real paths of the folders that were visited. Links can lead in a circle.
+  // The most tasks that can search at the same time.
+  workers: i32,
+  // The folders that were searched.
+  folders: Vec<SearchedFolder>,
+  // The real paths of the folders whose files were taken.
   visited: HashSet<Vec<u8>>,
   // The files for each pattern.
   found: Vec<Vec<Vec<u8>>>,
@@ -244,17 +276,20 @@ struct Search {
 /// The files in `folder`, and in the folders that patterns name, that are like one of the patterns in
 /// `include` and none of those in `exclude`. Those for the first pattern come first.
 pub fn find_matching_files(
-  files: &Files,
+  files: &Disk,
   folder: &Vec<u8>,
   include: &Vec<Vec<u8>>,
   exclude: &Vec<Vec<u8>>,
-  extensions: &Vec<Vec<u8>>
+  extensions: &Vec<Vec<u8>>,
+  workers: i32
 ) -> Vec<Vec<u8>> {
   let include_patterns = FilePatterns::of(include, folder, PatternUse::Include);
   let mut search = Search {
     include: include_patterns,
     exclude: FilePatterns::of(exclude, folder, PatternUse::Exclude),
     extensions: copy_texts(extensions),
+    workers: workers,
+    folders: Vec<SearchedFolder>::new(),
     visited: HashSet<Vec<u8>>::new(),
     found: Vec<Vec<Vec<u8>>>::new()
   };
@@ -263,14 +298,18 @@ pub fn find_matching_files(
   }
   let starts = folders_to_search(folder, include);
   for i in 0..starts.len() {
-    let real = real_path(files, starts.get_ref(i));
-    search.visit(files, starts.get_ref(i), real);
+    let start = starts.get_ref(i);
+    search.visit(files, FolderInside {
+      path: copy_bytes(start),
+      real: real_path(files, start),
+      number: NOT_SEARCHED
+    });
   }
   let mut all = Vec<Vec<u8>>::new();
-  for i in 0..search.found.len() {
-    let list = search.found.get_ref(i);
-    for j in 0..list.len() {
-      all.push(copy_bytes(list.get_ref(j)));
+  let found = search.found;
+  for list in found.into_iter() {
+    for path in list.into_iter() {
+      all.push(path);
     }
   }
   return all;
@@ -314,38 +353,110 @@ fn folder_of_pattern(pattern: &Vec<u8>) -> Vec<u8> {
 }
 
 impl Search {
-  fn visit(self: &mut Search, files: &Files, folder: &Vec<u8>, real: Vec<u8>) -> void {
-    if self.visited.contains(&real) {
-      return;
-    }
-    let _is_new = self.visited.insert(real);
+  /// What the patterns want of a folder, without what is in the folders inside.
+  fn look_into(self: &Search, files: &Disk, folder: &Vec<u8>, real: &Vec<u8>) -> SearchedFolder {
+    let mut wanted = SearchedFolder {
+      files: Vec<MatchingFile>::new(),
+      folders: Vec<FolderInside>::new()
+    };
     let listing = list_folder(files, folder);
     let mut parts = split_at_code(folder, SLASH);
     if parts.get_ref(parts.len() - 1).len() == 0 {
       let _part = parts.pop();
     }
-    for i in 0..listing.files.len() {
-      let name = listing.files.get_ref(i);
+    for name in listing.files.iter() {
       if !self.has_wanted_extension(name) {
         continue;
       }
       parts.push(copy_bytes(name));
       let number = self.include.find(&parts, PatternUse::Include);
       if number >= 0 && self.exclude.find(&parts, PatternUse::Exclude) < 0 {
-        self.found[number].push(joined(folder, name));
+        wanted.files.push(MatchingFile {
+          pattern: number,
+          path: joined(folder, name)
+        });
       }
       let _name = parts.pop();
     }
-    for i in 0..listing.folders.len() {
-      let name = listing.folders.get_ref(i);
+    for name in listing.folders.iter() {
       parts.push(copy_bytes(name));
-      let is_wanted = self.exclude.find(&parts, PatternUse::Exclude) < 0 && self.include.find(&parts, PatternUse::IncludeFolder) >= 0;
-      if is_wanted {
+      if self.exclude.find(&parts, PatternUse::Exclude) < 0 && self.include.find(&parts, PatternUse::IncludeFolder) >= 0 {
         let path = joined(folder, name);
-        let real = real_path(files, &path);
-        self.visit(files, &path, real);
+        let is_link = has_text(&listing.linked, name);
+        let own_real = if is_link { real_path(files, &path) } else { joined(real, name) };
+        wanted.folders.push(FolderInside {
+          path: path,
+          real: own_real,
+          number: if is_link { NOT_SEARCHED } else { 0 }
+        });
       }
       let _name = parts.pop();
+    }
+    return wanted;
+  }
+
+  /// Looks into a folder and into all folders inside, but not into those that are only links there. Gives the number
+  /// of the folder. Many folders are searched at the same time.
+  fn search_all(self: &mut Search, files: &Disk, path: &Vec<u8>, real: &Vec<u8>) -> i32 {
+    let first = self.folders.len();
+    let start = self.look_into(files, path, real);
+    self.folders.push(start);
+    // The folders from `done` on are those whose folders inside still have to be searched.
+    let mut done = first;
+    while done < self.folders.len() {
+      let end = self.folders.len();
+      let mut open = Vec<FolderInside>::new();
+      for i in done..end {
+        for j in 0..self.folders.get_ref(i).folders.len() {
+          let inside = self.folders.get_ref(i).folders.get_ref(j);
+          if inside.number == NOT_SEARCHED {
+            continue;
+          }
+          let number = end + open.len();
+          open.push(FolderInside {
+            path: copy_bytes(&inside.path),
+            real: copy_bytes(&inside.real),
+            number: number
+          });
+          let place = &mut self.folders[i];
+          let same = &mut place.folders[j];
+          same.number = number;
+        }
+      }
+      let workers = if open.len() < MANY_FOLDERS { 1 } else { self.workers };
+      let own = &*self;
+      let more: Vec<SearchedFolder> = values_for_each(open.len(), workers, |i: i32| -> SearchedFolder {
+        return own.look_into(files, &open.get_ref(i).path, &open.get_ref(i).real);
+      });
+      for each in more.into_iter() {
+        self.folders.push(each);
+      }
+      done = end;
+    }
+    return first;
+  }
+
+  /// Takes the files of a folder, and then those of the folders inside.
+  fn visit(self: &mut Search, files: &Disk, folder: FolderInside) -> void {
+    if self.visited.contains(&folder.real) {
+      return;
+    }
+    let number = if folder.number == NOT_SEARCHED {
+      self.search_all(files, &folder.path, &folder.real)
+    } else {
+      folder.number
+    };
+    let _is_new = self.visited.insert(folder.real);
+    let mut wanted = SearchedFolder {
+      files: Vec<MatchingFile>::new(),
+      folders: Vec<FolderInside>::new()
+    };
+    swap(&mut wanted, &mut self.folders[number]);
+    for file in wanted.files.into_iter() {
+      self.found[file.pattern].push(file.path);
+    }
+    for inside in wanted.folders.into_iter() {
+      self.visit(files, inside);
     }
   }
 
