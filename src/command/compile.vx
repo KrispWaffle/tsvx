@@ -1,14 +1,17 @@
 // Compiles a program: finds its files, shows what is wrong, and writes the output.
 import core::clone;
+import core::mem;
 import core::option;
 import core::result;
-import std::fs;
 import std::sync::arc;
+import std::sync::channel;
 import std::vec;
 import tsvx::checking::check_element;
 import tsvx::checking::checker;
 import tsvx::checking::file_answers;
+import tsvx::checking::file_parts;
 import tsvx::checking::team;
+import tsvx::checking::unused_names;
 import tsvx::command::screen;
 import tsvx::declaring::file;
 import tsvx::diagnostics::diagnostic;
@@ -16,6 +19,7 @@ import tsvx::diagnostics::order;
 import tsvx::diagnostics::print;
 import tsvx::diagnostics::sources;
 import tsvx::diagnostics::words;
+import tsvx::files::disk;
 import tsvx::files::read;
 import tsvx::incremental::affected_files;
 import tsvx::incremental::build_state;
@@ -84,12 +88,15 @@ fn no_output(errors: Vec<Diagnostic>) -> ChosenOutput {
 }
 
 /// Finds the errors in the program and chooses its output. Errors of a later step only show when there are none
-/// before. `old` is the state after the last run, and `has_config_errors` is about `tsconfig.json`.
+/// before. `old` is the state after the last run, and `next` the one for this run when it is known already.
+/// `has_config_errors` is about `tsconfig.json`.
 fn check_program(
   program: Program,
   option_errors: &OptionErrors,
   old: &Option<BuildState>,
-  has_config_errors: bool
+  next: Option<BuildState>,
+  has_config_errors: bool,
+  is_last_run: bool
 ) -> CheckedProgram {
   let mut list = Vec<Diagnostic>::new();
   for i in 0..program.files.len() {
@@ -111,17 +118,34 @@ fn check_program(
       state: Option<BuildState>::None
     };
   }
-  let mut team = Team::new(program);
-  let mut state = start_state(&mut team.first, old);
+  // After a change there is something to do for a part of the files, which is not known yet.
+  let mut is_shared = old.is_none();
+  let mut team = Team::new(program, is_shared);
+  let mut state = match next {
+    Option::Some(state) => {
+      state
+    },
+    Option::None => {
+      start_state(&mut team.first, old)
+    }
+  };
   let mut made = MadeDeclarations::new(team.first.program.get());
   let has_files = !team.first.program.get().files.is_empty();
   if !has_syntax_errors && has_files {
     push_general_errors(&mut list, &team.first.errors);
     if list.is_empty() && !team.first.program.get().settings.is_on(OPTION_NO_CHECK) {
-      made = follow_changes(&mut team.first, &mut state, made);
+      let has_changes = state.has_changes();
+      made = follow_changes(&mut team, &mut state, made);
+      if !is_shared && !has_changes {
+        share_rest(&mut team, &state);
+      }
+      is_shared = true;
       check_files(&mut team, &mut state);
       list = errors_of_files(team.first.program.get(), &state, option_errors);
     }
+  }
+  if !is_shared {
+    share_rest(&mut team, &state);
   }
   let output = choose_output(&mut team, &mut state, made, list, &option_errors.blocked, has_config_errors);
   let mut kept = Option<BuildState>::None;
@@ -135,7 +159,7 @@ fn check_program(
     kept = Option<BuildState>::Some(state);
   }
   return CheckedProgram {
-    program: team.into_program(),
+    program: team.into_program(is_last_run),
     output: output,
     state: kept
   };
@@ -159,14 +183,23 @@ fn has_general_error(errors: &Vec<Diagnostic>) -> bool {
 /// Finds the errors in the names and types of the files for which they are not known.
 fn check_files(team: &mut Team, state: &mut BuildState) -> void {
   let mut files = Vec<i32>::new();
+  let program = team.first.program.clone();
   for i in 0..state.files.len() {
-    if !state.files.get_ref(i).is_checked {
+    if state.files.get_ref(i).is_checked {
+      continue;
+    }
+    if team.skips_library && program.get().files.get_ref(i).is_prepared() {
+      state.files[i].is_checked = true;
+      state.needs_writing = true;
+    } else {
       files.push(i);
     }
   }
-  let mut errors: Vec<Vec<Diagnostic>> = team.for_files(&files, |c: &mut Checker, file: i32| -> Vec<Diagnostic> {
-    return errors_in_file(c, file);
-  });
+  let mut errors = errors_in_files(team, &files);
+  if (team.has_given_up_flow() || have_order(&errors)) && team.start_as_usual(&files) {
+    // These errors depend on what a checker did before, and so do others after them.
+    errors = errors_in_files(team, &files);
+  }
   while !files.is_empty() {
     let file = files.pop().expect("there is another file");
     state.files[file].errors = errors.pop().expect("each file has its errors");
@@ -175,22 +208,122 @@ fn check_files(team: &mut Team, state: &mut BuildState) -> void {
   }
 }
 
+/// Whether some of the errors in the files can be others when the checkers share the work in another way.
+fn have_order(errors: &Vec<Vec<Diagnostic>>) -> bool {
+  for i in 0..errors.len() {
+    if depend_on_order(errors.get_ref(i)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// What a checker found in a file, or in a part of one.
+struct Checked {
+  // For a file with parts, and for a part, they are not complete and not sorted.
+  errors: Vec<Diagnostic>,
+  notes: Option<PartNotes>,
+}
+
+/// The errors in the names and types of each of these files.
+fn errors_in_files(team: &mut Team, files: &Vec<i32>) -> Vec<Vec<Diagnostic>> {
+  let all_parts = team.parts.clone();
+  let parts = all_parts.get();
+  let count = team.first.files.len();
+  let list = team.files_and_parts(files);
+  let mut found: Vec<Checked> = team.for_files(&list, |c: &mut Checker, number: i32| -> Checked {
+    if number >= count {
+      let part = parts.get_ref(number - count);
+      let known = c.errors.len();
+      let notes = check_part(c, part);
+      return Checked {
+        errors: new_errors(c, part.file, known),
+        notes: Option<PartNotes>::Some(notes)
+      };
+    }
+    if has_parts(parts, number) {
+      let known = c.errors.len();
+      let notes = check_around_parts(c, number, parts);
+      return Checked {
+        errors: new_errors(c, number, known),
+        notes: Option<PartNotes>::Some(notes)
+      };
+    }
+    return Checked {
+      errors: errors_in_file(c, number),
+      notes: Option<PartNotes>::None
+    };
+  });
+  let mut errors = Vec<Vec<Diagnostic>>::with_capacity(files.len());
+  let mut i = 0;
+  while i < list.len() {
+    let file = list[i];
+    let mut of_file = replace(&mut found[i].errors, Vec<Diagnostic>::new());
+    if has_parts(parts, file) {
+      // Now the checker of the file finds out how the functions use its names.
+      let c = team.checker_of(file);
+      let known = c.errors.len();
+      let first = i;
+      while i == first || i < list.len() && list[i] >= count {
+        push_errors(&mut of_file, &found.get_ref(i).errors);
+        match &found.get_ref(i).notes {
+          Option::Some(notes) => {
+            add_notes(c, file, notes);
+          },
+          Option::None => {}
+        }
+        i += 1;
+      }
+      finish_parts(c, file);
+      for number in known..c.errors.len() {
+        of_file.push(c.errors.get_ref(number).copy());
+      }
+      of_file = sorted_errors(c.program.get(), file, &of_file);
+    } else {
+      i += 1;
+    }
+    errors.push(of_file);
+  }
+  return errors;
+}
+
+fn has_parts(parts: &Vec<FilePart>, file: i32) -> bool {
+  for part in parts.iter() {
+    if part.file == file {
+      return true;
+    }
+  }
+  return false;
+}
+
 /// The errors in the names and types of a file, in their order.
-fn errors_in_file(c: &mut Checker, file: i32) -> Vec<Diagnostic> {
+pub fn errors_in_file(c: &mut Checker, file: i32) -> Vec<Diagnostic> {
   if never_checks(c.program.get(), file) {
     return Vec<Diagnostic>::new();
   }
   let known = c.errors.len();
   check_file(c, file);
-  // Errors in this file that only show in a later one do not count, as in TypeScript.
-  let mut errors = checked_errors(c.program.get(), file, &errors_of_file(&c.errors, file));
+  return sorted_errors(c.program.get(), file, &new_errors(c, file, known));
+}
+
+/// The errors in the file, and those that are in no file and were not there when `c` had so many errors. Errors in this
+/// file that only show in a later one do not count, as in TypeScript.
+fn new_errors(c: &Checker, file: i32, known: i32) -> Vec<Diagnostic> {
+  let mut errors = errors_of_file(&c.errors, file);
   for i in known..c.errors.len() {
     if c.errors.get_ref(i).file < 0 {
       errors.push(c.errors.get_ref(i).copy());
     }
   }
+  return errors;
+}
+
+/// The errors that the user gets to see of those that the checkers found in a file, in their order.
+fn sorted_errors(program: &Program, file: i32, found: &Vec<Diagnostic>) -> Vec<Diagnostic> {
+  let mut errors = checked_errors(program, file, &errors_of_file(found, file));
+  push_general_errors(&mut errors, found);
   let mut sources = Sources::new();
-  add_sources(&mut sources, c.program.get(), &errors);
+  add_sources(&mut sources, program, &errors);
   return sorted_messages(&errors, &sources);
 }
 
@@ -314,6 +447,7 @@ pub struct Trail {
   pub files: Vec<Vec<u8>>,
   // All places that the run looked at.
   pub seen: Vec<Vec<u8>>,
+  pub program: Option<Program>,
 }
 
 /// What became of a program.
@@ -329,11 +463,15 @@ pub struct Outcome {
   pub has_new_declaration: bool,
   // Only complete with the option `watch`.
   pub trail: Trail,
+  // Whether another run would only show the same messages, unless something changes on the disk.
+  pub is_settled: bool,
+  // The file with the state when this run has written it, or empty.
+  pub state_file: Vec<u8>,
 }
 
 /// The state after the last run, which is in the file `path`. There is none when this run cannot use it.
 fn old_state(
-  files: &Files,
+  files: &Disk,
   path: &Vec<u8>,
   settings: &Settings,
   library_folder: &Vec<u8>
@@ -363,9 +501,66 @@ fn old_state(
   };
 }
 
+/// A program that is loaded, and the state from which this run starts.
+struct Start {
+  program: Program,
+  old: Option<BuildState>,
+  // The state for this run, when it is known without a look at the whole program.
+  next: Option<BuildState>,
+}
+
+/// A state file with fewer bytes is read before another task could start.
+const SMALL_STATE : i64 = 16384i64;
+
+/// Loads the program. If the state comes from the file `state_path`, another task reads it at the same time.
+fn load_and_read_state(
+  files: &Disk,
+  wish: Wish,
+  library_folder: Vec<u8>,
+  state_path: &Vec<u8>,
+  earlier: EarlierState
+) -> Start {
+  let known = match earlier {
+    EarlierState::OnDisk => {
+      let is_kept = !state_path.is_empty() && keeps_state(&wish.settings);
+      if is_kept && !wish.settings.is_on(OPTION_SINGLE_THREADED) && facts_of(files, state_path).size >= SMALL_STATE {
+        let settings = wish.settings.copy();
+        let folder = copy_bytes(&library_folder);
+        let (sender, states) = channel<Option<BuildState>>(1);
+        let mut program = Option<Program>::None;
+        tasks {
+          spawn {
+            let own_sender = sender;
+            let _sent = own_sender.send(old_state(files, state_path, &settings, &folder));
+          };
+          program = Option<Program>::Some(load_program(files, wish, library_folder));
+        };
+        let old = states.recv().expect("the other task sends the state");
+        return Start {
+          program: program.expect("the program is loaded"),
+          old: old,
+          next: Option<BuildState>::None
+        };
+      }
+      old_state(files, state_path, &wish.settings, &library_folder)
+    },
+    EarlierState::Forgotten => {
+      Option<BuildState>::None
+    },
+    EarlierState::Known(state) => {
+      Option<BuildState>::Some(state)
+    }
+  };
+  return Start {
+    program: load_program(files, wish, library_folder),
+    old: known,
+    next: Option<BuildState>::None
+  };
+}
+
 /// The text of the state after this run, or nothing when it is on the disk already.
 fn text_to_keep(
-  files: &Files,
+  files: &Disk,
   program: &Program,
   state: &mut BuildState,
   old: &Option<BuildState>,
@@ -387,14 +582,16 @@ fn text_to_keep(
   };
 }
 
-/// The places that matter for a program: its own files, and all that imports could have led to.
-fn trail_of(program: &Program) -> Trail {
+/// The places that matter for a program: its own files, and all that imports could have led to. There are none if they
+/// are not wanted.
+fn trail_of(program: &Program, is_wanted: bool) -> Trail {
   let mut trail = Trail {
     state: Option<BuildState>::None,
     files: Vec<Vec<u8>>::new(),
-    seen: Vec<Vec<u8>>::new()
+    seen: Vec<Vec<u8>>::new(),
+    program: Option<Program>::None
   };
-  if !program.settings.is_on(OPTION_WATCH) {
+  if !is_wanted {
     return trail;
   }
   for i in 0..program.files.len() {
@@ -409,37 +606,68 @@ fn trail_of(program: &Program) -> Trail {
   return trail;
 }
 
-/// Compiles what the user asks for, and shows the messages. `errors` are those in `tsconfig.json`.
+/// Compiles what the user asks for, and shows the messages. `errors` are those in `tsconfig.json`. `is_last_run`
+/// says that the process ends after this, so that nothing has to be freed.
 pub fn compile(
-  files: &Files,
+  files: &Disk,
   screen: &mut Screen,
   wish: Wish,
   library_folder: Vec<u8>,
   errors: Vec<Diagnostic>,
   known_sources: Sources,
-  earlier: EarlierState
+  earlier: EarlierState,
+  is_last_run: bool
+) -> Outcome {
+  let state_path = build_info_path(&wish.settings);
+  let start = load_and_read_state(files, wish, library_folder, &state_path, earlier);
+  return compile_loaded(files, screen, start, errors, known_sources, is_last_run);
+}
+
+/// Compiles the program of the last run again, with new texts for the files with the numbers `read`, which lead to the
+/// same files as before. `state` is the one that the last run left. This is only for a compiler that waits for changes,
+/// and the trail has no places.
+pub fn compile_again(
+  files: &Disk,
+  screen: &mut Screen,
+  program: Program,
+  state: BuildState,
+  read: &Vec<i32>,
+  known_sources: Sources
+) -> Outcome {
+  let old = state.without_files();
+  let next = next_state(&program, state, read);
+  let start = Start {
+    program: program,
+    old: Option<BuildState>::Some(old),
+    next: Option<BuildState>::Some(next)
+  };
+  return compile_loaded(files, screen, start, Vec<Diagnostic>::new(), known_sources, false);
+}
+
+fn compile_loaded(
+  files: &Disk,
+  screen: &mut Screen,
+  start: Start,
+  errors: Vec<Diagnostic>,
+  known_sources: Sources,
+  is_last_run: bool
 ) -> Outcome {
   let mut sources = known_sources;
   let folder = copy_bytes(&screen.folder);
-  let state_path = build_info_path(&wish.settings);
-  let old = match earlier {
-    EarlierState::OnDisk => {
-      old_state(files, &state_path, &wish.settings, &library_folder)
-    },
-    EarlierState::Forgotten => {
-      Option<BuildState>::None
-    },
-    EarlierState::Known(state) => {
-      Option<BuildState>::Some(state)
-    }
-  };
-  let loaded = load_program(files, wish, library_folder);
+  let old = start.old;
+  let next = start.next;
+  let loaded = start.program;
+  let state_path = build_info_path(&loaded.settings);
+  let is_kept = !state_path.is_empty() && keeps_state(&loaded.settings);
+  let is_never_written = loaded.settings.is_on(OPTION_NO_EMIT);
+  let is_watched = loaded.settings.is_on(OPTION_WATCH);
+  let has_new_places = is_watched && next.is_none();
   for i in 0..loaded.traces.len() {
     screen.show_line("", loaded.traces.get_ref(i));
   }
   let option_errors = check_options(&loaded);
-  let checked = check_program(loaded, &option_errors, &old, !errors.is_empty());
-  let program = checked.program;
+  let checked = check_program(loaded, &option_errors, &old, next, !errors.is_empty(), is_last_run);
+  let mut program = checked.program;
   let output = checked.output;
   let is_stopped = output.is_stopped;
   let mut all = errors;
@@ -450,7 +678,7 @@ pub fn compile(
   }
   let mut state_text = Vec<u8>::new();
   let mut has_new_declaration = false;
-  let mut trail = trail_of(&program);
+  let mut trail = trail_of(&program, has_new_places);
   match checked.state {
     Option::Some(found) => {
       let mut state = found;
@@ -465,16 +693,24 @@ pub fn compile(
   }
   let listing = list_files(&screen.look.words, &program, &folder);
   let lists_output = program.settings.is_on(OPTION_LIST_EMITTED_FILES);
-  // Nothing is skipped with `noEmit`, because nothing was to be written.
-  let is_skipped = is_stopped && !program.settings.is_on(OPTION_NO_EMIT);
   let mut result = if is_stopped {
     Emitted::nothing()
   } else {
-    emit_program(files, program, output.answers, output.declarations, &output.parts, &option_errors.blocked)
+    emit_program(files, &mut program, output.answers, output.declarations, &output.parts, &option_errors.blocked)
   };
-  result.is_skipped = result.is_skipped || is_skipped || output.is_skipped;
+  if is_watched {
+    trail.program = Option<Program>::Some(program);
+  } else if is_last_run {
+    forget(program);
+  } else {
+    drop(program);
+  }
+  // Nothing is skipped with `noEmit`, because nothing was to be written.
+  result.is_skipped = result.is_skipped || is_stopped && !is_never_written || output.is_skipped;
+  let mut state_file = Vec<u8>::new();
   if !state_text.is_empty() {
     result.write(files, copy_bytes(&state_path), &state_text, &state_path);
+    state_file = copy_bytes(&state_path);
   }
   push_errors(&mut all, &result.errors);
   let sorted = sorted_messages(&all, &sources);
@@ -495,13 +731,17 @@ pub fn compile(
   } else {
     ERRORS_WITH_OUTPUT
   };
+  // After a run that has written something, the next one can say less: it does not write that again.
+  let is_same_again = files.changes() == 0 || !lists_output && (is_never_written || code == ALL_WELL);
   return Outcome {
     code: code,
     messages: sorted,
     sources: sources,
     written: result.written,
     has_new_declaration: has_new_declaration,
-    trail: trail
+    trail: trail,
+    is_settled: is_same_again && (is_kept || is_never_written),
+    state_file: state_file
   };
 }
 

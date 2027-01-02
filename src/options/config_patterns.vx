@@ -4,15 +4,18 @@ import core::option;
 import std::string;
 import std::vec;
 import tsvx::diagnostics::messages;
+import tsvx::files::disk;
 import tsvx::files::kinds;
 import tsvx::files::path;
 import tsvx::files::pattern;
+import tsvx::memory::parallel;
 import tsvx::options::compiler_options;
 import tsvx::options::config_folder;
 import tsvx::options::option_table;
 import tsvx::options::settings;
 import tsvx::text::bytes;
 import tsvx::text::characters;
+import tsvx::text::text_numbers;
 
 pub struct PatternList {
   // Whether the property is there. It can have a value that is not a list.
@@ -306,7 +309,7 @@ struct FoundFiles {
   paths: Vec<Vec<u8>>,
   // Whether a file with a better extension took the place of the one with this number.
   is_gone: Vec<bool>,
-  numbers: HashMap<Vec<u8>, i32>,
+  numbers: TextNumbers,
 }
 
 impl FoundFiles {
@@ -314,14 +317,14 @@ impl FoundFiles {
     return FoundFiles {
       paths: Vec<Vec<u8>>::new(),
       is_gone: Vec<bool>::new(),
-      numbers: HashMap<Vec<u8>, i32>::new()
+      numbers: TextNumbers::new()
     };
   }
 
   fn has(self: &FoundFiles, path: &Vec<u8>) -> bool {
     return match self.numbers.get(path) {
       Option::Some(number) => {
-        !self.is_gone[*number]
+        !self.is_gone[number]
       },
       Option::None => {
         false
@@ -331,7 +334,7 @@ impl FoundFiles {
 
   fn add(self: &mut FoundFiles, path: &Vec<u8>) -> void {
     if !self.has(path) {
-      let _old = self.numbers.insert(copy_bytes(path), self.paths.len());
+      self.numbers.put(path, self.paths.len());
       self.paths.push(copy_bytes(path));
       self.is_gone.push(false);
     }
@@ -340,7 +343,7 @@ impl FoundFiles {
   fn remove(self: &mut FoundFiles, path: &Vec<u8>) -> void {
     let number = match self.numbers.get(path) {
       Option::Some(number) => {
-        *number
+        number
       },
       Option::None => {
         return;
@@ -422,7 +425,7 @@ fn add_matched(
 
 /// The source files of a project in `folder`.
 pub fn find_project_files(
-  files: &Files,
+  files: &Disk,
   patterns: &ConfigPatterns,
   settings: &Settings,
   folder: &Vec<u8>
@@ -446,7 +449,7 @@ pub fn find_project_files(
     if options.resolve_json {
       wanted.push(bytes_of(".json"));
     }
-    let found = find_matching_files(files, folder, &patterns.include.texts, &patterns.exclude.texts, &wanted);
+    let found = find_matching_files(files, folder, &patterns.include.texts, &patterns.exclude.texts, &wanted, most_workers(settings.is_on(OPTION_SINGLE_THREADED)));
     // A pattern has to say `.json` to mean such files.
     let json_patterns = FilePatterns::new(&patterns_for_json(&patterns.include.texts), folder);
     for i in 0..found.len() {
@@ -474,7 +477,7 @@ pub fn find_project_files(
 fn patterns_for_json(patterns: &Vec<Vec<u8>>) -> Vec<Vec<u8>> {
   let mut wanted = Vec<Vec<u8>>::new();
   for i in 0..patterns.len() {
-    if has_ending(patterns.get_ref(i), String::from_literal(".json")) {
+    if ends_with_one(patterns.get_ref(i), ".json") {
       wanted.push(copy_bytes(patterns.get_ref(i)));
     }
   }

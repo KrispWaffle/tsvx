@@ -1,10 +1,19 @@
 // The folders and files of the computer, by their paths.
+//
+// Everything that the compiler finds out about them goes through here and through `read.vx`. So a `Disk` can note all
+// places that the compiler looked at. When these are still the same, a run with the same arguments finds the same:
+// see `src/command/last_run.vx`.
+import core::convert;
+import core::mem;
 import core::result;
+import core::sync::atomic;
 import std::fs;
 import std::string;
+import std::sync::mutex;
 import std::vec;
 import tsvx::files::path;
 import tsvx::text::bytes;
+import tsvx::text::names;
 
 extern "C" {
   // The library of Vx does not have these.
@@ -14,6 +23,7 @@ extern "C" {
   fn getcwd(out: *mut i8, size: i64) -> *mut i8;
   fn realpath(path: *const i8, out: *mut i8) -> *mut i8;
   fn stat(path: *const i8, out: *mut i64) -> i32;
+  fn lstat(path: *const i8, out: *mut i64) -> i32;
   fn utimensat(folder: i32, path: *const i8, times: *mut i64, flags: i32) -> i32;
   fn clock_gettime(clock: i32, out: *mut i64) -> i32;
 }
@@ -21,12 +31,26 @@ extern "C" {
 /// The longest path that Linux has, with the zero at its end.
 const LONGEST_PATH : i32 = 4097;
 
-/// Where the name of a file is in what `readdir` gives, on Linux with 64 bits.
+/// Where the name of a file is in what `readdir` gives, on Linux with 64 bits, and before it what the name is for.
 const NAME_OFFSET : i64 = 19;
+const KIND_OFFSET : i64 = 18;
+const KIND_FOLDER : u8 = 4u8;
+const KIND_FILE : u8 = 8u8;
 
-/// How many numbers of 64 bits `stat` needs room for, and where the time of the last change is among them.
+/// How many numbers of 64 bits `stat` needs room for, and where these are among them, on Linux with 64 bits: the
+/// device, the number of the file, its kind, its size, and the times of the last change of its bytes and of anything
+/// about it.
 const STAT_SIZE : i32 = 32;
+const STAT_DEVICE : i32 = 0;
+const STAT_NUMBER : i32 = 1;
+const STAT_KIND : i32 = 3;
+const STAT_LENGTH : i32 = 6;
 const STAT_TIME : i32 = 11;
+const STAT_CHANGE : i32 = 13;
+
+/// The bits of the kind that say whether it is a folder.
+const KIND_BITS : i64 = 61440i64;
+const FOLDER_BITS : i64 = 16384i64;
 
 /// For `utimensat`: a path without a folder counts from the current one.
 const CURRENT_FOLDER : i32 = -100;
@@ -34,12 +58,141 @@ const CURRENT_FOLDER : i32 = -100;
 /// Instead of the part of a second, for `utimensat`: leave this time as it is.
 const LEAVE_TIME : i64 = 1073741822i64;
 
-const NANOSECONDS : i64 = 1000000000i64;
+/// So many are in a second.
+pub const NANOSECONDS : i64 = 1000000000i64;
 
 /// What is directly in a folder, in the order of the names.
 pub struct Listing {
   pub files: Vec<Vec<u8>>,
   pub folders: Vec<Vec<u8>>,
+  // The folders of the list that are somewhere else, and only have a link here.
+  pub linked: Vec<Vec<u8>>,
+}
+
+/// What the compiler saw at a place. A place can have several of these marks.
+pub const SAW_SOMETHING : u8 = 1u8;
+pub const SAW_NOTHING : u8 = 2u8;
+/// All names in the folder.
+pub const SAW_LIST : u8 = 4u8;
+
+/// A place that the compiler looked at.
+pub struct SeenPlace {
+  pub path: Vec<u8>,
+  pub marks: u8,
+}
+
+/// Some of the places. A lock for each part keeps the tasks from waiting for each other.
+struct SeenPart {
+  paths: Names,
+  // The marks of each path.
+  marks: Vec<u8>,
+}
+
+const PARTS : i32 = 16;
+
+/// The right to use the disk.
+pub struct Disk {
+  files: Files,
+  // The places that the compiler looked at, as long as `notes` is not 0.
+  parts: Vec<Mutex<SeenPart>>,
+  notes: AtomicI32,
+  // How often it changed something.
+  changes: AtomicI32,
+}
+
+impl Disk {
+  pub fn new(files: Files) -> Disk {
+    return Disk {
+      files: files,
+      parts: Vec<Mutex<SeenPart>>::new(),
+      notes: AtomicI32::new(0),
+      changes: AtomicI32::new(0)
+    };
+  }
+
+  /// Notes all places from now on.
+  pub fn start_notes(self: &mut Disk) -> void {
+    while self.parts.len() < PARTS {
+      self.parts.push(Mutex<SeenPart>::new(SeenPart {
+        paths: Names::new(),
+        marks: Vec<u8>::new()
+      }));
+    }
+    self.notes.store(1, AtomicOrdering::Relaxed);
+  }
+
+  /// Forgets all places, and notes them again from now on. This needs a call of `start_notes` before.
+  pub fn restart_notes(self: &Disk) -> void {
+    for i in 0..self.parts.len() {
+      let mut part = SeenPart {
+        paths: Names::new(),
+        marks: Vec<u8>::new()
+      };
+      let mut guard = self.parts.get_ref(i).lock();
+      swap(guard.get(), &mut part);
+    }
+    self.notes.store(1, AtomicOrdering::Relaxed);
+  }
+
+  /// Nobody wants to know the places any more.
+  pub fn stop_notes(self: &Disk) -> void {
+    self.notes.store(0, AtomicOrdering::Relaxed);
+  }
+
+  pub fn has_notes(self: &Disk) -> bool {
+    return self.notes.load(AtomicOrdering::Relaxed) != 0;
+  }
+
+  /// How often the compiler changed something on the disk.
+  pub fn changes(self: &Disk) -> i32 {
+    return self.changes.load(AtomicOrdering::Relaxed);
+  }
+
+  /// The right itself, for one who changes something.
+  pkg fn to_change(self: &Disk) -> &Files {
+    let _before = self.changes.fetch_add(1, AtomicOrdering::Relaxed);
+    return &self.files;
+  }
+
+  /// The right itself, for one who notes what it sees.
+  pkg fn to_look(self: &Disk) -> &Files {
+    return &self.files;
+  }
+
+  pkg fn note(self: &Disk, path: &Vec<u8>, mark: u8) -> void {
+    if !self.has_notes() {
+      return;
+    }
+    let mut mixed = path.len();
+    if !path.is_empty() {
+      mixed += i32::from(path[path.len() - 1]) * 7 + i32::from(path[path.len() / 2]) * 3;
+    }
+    let mut guard = self.parts.get_ref(mixed % PARTS).lock();
+    let part = guard.get();
+    let place = part.paths.intern_all(path).index();
+    while part.marks.len() <= place {
+      part.marks.push(0u8);
+    }
+    part.marks[place] = part.marks[place] | mark;
+  }
+
+  /// All places so far, each once, in any order.
+  pub fn seen_places(self: &Disk) -> Vec<SeenPlace> {
+    let mut all = Vec<SeenPlace>::new();
+    for i in 0..self.parts.len() {
+      let mut guard = self.parts.get_ref(i).lock();
+      let part = guard.get();
+      for place in 0..part.marks.len() {
+        if part.marks[place] != 0u8 {
+          all.push(SeenPlace {
+            path: part.paths.bytes(Name::at(place)),
+            marks: part.marks[place]
+          });
+        }
+      }
+    }
+    return all;
+  }
 }
 
 /// What is at a path.
@@ -49,7 +202,7 @@ enum Found {
   Folder,
 }
 
-fn find(files: &Files, path: &Vec<u8>) -> Found {
+fn find_without_note(disk: &Disk, path: &Vec<u8>) -> Found {
   let path = match String::from_utf8(path) {
     Result::Ok(text) => {
       text
@@ -58,7 +211,7 @@ fn find(files: &Files, path: &Vec<u8>) -> Found {
       return Found::Nothing;
     }
   };
-  let kind = match file_kind(files, &path) {
+  let kind = match file_kind(&disk.files, &path) {
     Result::Ok(kind) => {
       kind
     },
@@ -79,8 +232,22 @@ fn find(files: &Files, path: &Vec<u8>) -> Found {
   };
 }
 
-pub fn has_file(files: &Files, path: &Vec<u8>) -> bool {
-  return match find(files, path) {
+fn find(disk: &Disk, path: &Vec<u8>) -> Found {
+  let found = find_without_note(disk, path);
+  let mark = match &found {
+    Found::Nothing => {
+      SAW_NOTHING
+    },
+    _ => {
+      SAW_SOMETHING
+    }
+  };
+  disk.note(path, mark);
+  return found;
+}
+
+pub fn has_file(disk: &Disk, path: &Vec<u8>) -> bool {
+  return match find(disk, path) {
     Found::File => {
       true
     },
@@ -90,8 +257,20 @@ pub fn has_file(files: &Files, path: &Vec<u8>) -> bool {
   };
 }
 
-pub fn has_folder(files: &Files, path: &Vec<u8>) -> bool {
-  return match find(files, path) {
+pub fn has_folder(disk: &Disk, path: &Vec<u8>) -> bool {
+  return match find(disk, path) {
+    Found::Folder => {
+      true
+    },
+    _ => {
+      false
+    }
+  };
+}
+
+/// The same for one who only wants to write there. What the compiler finds out does not depend on this folder.
+pkg fn has_folder_for_output(disk: &Disk, path: &Vec<u8>) -> bool {
+  return match find_without_note(disk, path) {
     Found::Folder => {
       true
     },
@@ -116,36 +295,42 @@ unsafe fn copy_of_c_text(text: *const i8) -> Vec<u8> {
 }
 
 /// Everything in a folder, or nothing when it cannot be read. A link counts as what it leads to.
-pub fn list_folder(files: &Files, path: &Vec<u8>) -> Listing {
+pub fn list_folder(disk: &Disk, path: &Vec<u8>) -> Listing {
   let mut listing = Listing {
     files: Vec<Vec<u8>>::new(),
-    folders: Vec<Vec<u8>>::new()
+    folders: Vec<Vec<u8>>::new(),
+    linked: Vec<Vec<u8>>::new()
   };
-  let mut names = names_in(files, path);
-  sort_texts(&mut names);
-  for i in 0..names.len() {
-    let name = names.get_ref(i);
-    match find(files, &joined(path, name)) {
+  let mut others = Vec<Vec<u8>>::new();
+  let is_there = read_names(path, &mut listing, &mut others);
+  disk.note(path, if is_there { SAW_LIST } else { SAW_NOTHING });
+  // The folder does not say what a link leads to.
+  for name in others.into_iter() {
+    match find(disk, &joined(path, &name)) {
       Found::File => {
-        listing.files.push(copy_bytes(name));
+        listing.files.push(name);
       },
       Found::Folder => {
-        listing.folders.push(copy_bytes(name));
+        listing.linked.push(copy_bytes(&name));
+        listing.folders.push(name);
       },
       _ => {}
     }
   }
+  sort_texts(&mut listing.files);
+  sort_texts(&mut listing.folders);
   return listing;
 }
 
-fn names_in(_files: &Files, path: &Vec<u8>) -> Vec<Vec<u8>> {
-  let mut names = Vec<Vec<u8>>::new();
+/// Finds the names in a folder. `others` gets those of links and of all that the folder does not know the kind of.
+/// Says whether the folder can be read.
+fn read_names(path: &Vec<u8>, listing: &mut Listing, others: &mut Vec<Vec<u8>>) -> bool {
   let mut path = copy_bytes(path);
   path.push(0);
   // The path ends with a zero.
   let folder = unsafe { opendir(path.as_mut_ptr() as *const i8) };
   if is_null_mut(folder) {
-    return names;
+    return false;
   }
   loop {
     // `folder` is open until `closedir`.
@@ -157,12 +342,21 @@ fn names_in(_files: &Files, path: &Vec<u8>) -> Vec<Vec<u8>> {
     let name = unsafe {
       copy_of_c_text(offset_mut(entry, NAME_OFFSET) as *const i8)
     };
-    if !is_text(&name, ".") && !is_text(&name, "..") {
-      names.push(name);
+    if is_text(&name, ".") || is_text(&name, "..") {
+      continue;
+    }
+    // The entry has this byte before the name.
+    let kind = unsafe { *offset_mut(entry, KIND_OFFSET) } as u8;
+    if kind == KIND_FILE {
+      listing.files.push(name);
+    } else if kind == KIND_FOLDER {
+      listing.folders.push(name);
+    } else {
+      others.push(name);
     }
   }
   let _closed = unsafe { closedir(folder) };
-  return names;
+  return true;
 }
 
 fn room_for_path() -> Vec<u8> {
@@ -178,7 +372,7 @@ fn up_to_zero(room: &Vec<u8>) -> Vec<u8> {
 }
 
 /// The folder that the program was started in.
-pub fn current_folder(_files: &Files) -> Vec<u8> {
+pub fn current_folder(_disk: &Disk) -> Vec<u8> {
   let mut room = room_for_path();
   // `room` has as many bytes as the call says, and the last one stays zero.
   let found = unsafe {
@@ -191,7 +385,7 @@ pub fn current_folder(_files: &Files) -> Vec<u8> {
 }
 
 /// The path without links to other folders and files. A path that is not there stays as it is.
-pub fn real_path(_files: &Files, path: &Vec<u8>) -> Vec<u8> {
+pub fn real_path(disk: &Disk, path: &Vec<u8>) -> Vec<u8> {
   let mut room = room_for_path();
   let mut text = copy_bytes(path);
   text.push(0);
@@ -200,9 +394,15 @@ pub fn real_path(_files: &Files, path: &Vec<u8>) -> Vec<u8> {
     realpath(text.as_mut_ptr() as *const i8, room.as_mut_ptr() as *mut i8)
   };
   if is_null_mut(found) {
+    disk.note(path, SAW_NOTHING);
     return copy_bytes(path);
   }
-  return up_to_zero(&room);
+  let real = up_to_zero(&room);
+  disk.note(path, SAW_SOMETHING);
+  if real != *path {
+    disk.note(&real, SAW_SOMETHING);
+  }
+  return real;
 }
 
 fn numbers(count: i32) -> Vec<i64> {
@@ -213,23 +413,73 @@ fn numbers(count: i32) -> Vec<i64> {
   return list;
 }
 
-/// When a file was last changed, in nanoseconds since 1970. It is 0 when there is no such file.
-pub fn time_of(_files: &Files, path: &Vec<u8>) -> i64 {
+/// What the system knows about a file.
+pub struct FileFacts {
+  // How many bytes it has, or -1 when there is no such file.
+  pub size: i64,
+  // When it was last changed, in nanoseconds since 1970, or 0.
+  pub time: i64,
+  // The same for all that the system knows about it. Nobody can set this time to another one.
+  pub change: i64,
+  // What tells it from all other files.
+  pub device: i64,
+  pub number: i64,
+  pub is_folder: bool,
+}
+
+impl Copy for FileFacts {}
+
+pub fn facts_of(disk: &Disk, path: &Vec<u8>) -> FileFacts {
+  let mut text = copy_bytes(path);
+  text.push(0);
+  // The path ends with a zero.
+  let facts = unsafe { facts_of_c_path(text.as_mut_ptr() as *const i8) };
+  disk.note(path, if facts.size < 0i64 { SAW_NOTHING } else { SAW_SOMETHING });
+  return facts;
+}
+
+/// The same for a path that ends with a zero. Nobody notes this.
+pub unsafe fn facts_of_c_path(path: *const i8) -> FileFacts {
+  let mut room = numbers(STAT_SIZE);
+  // `room` is longer than what `stat` writes.
+  let result = unsafe { stat(path, room.as_mut_ptr()) };
+  if result != 0 {
+    return FileFacts {
+      size: -1i64,
+      time: 0i64,
+      change: 0i64,
+      device: 0i64,
+      number: 0i64,
+      is_folder: false
+    };
+  }
+  return FileFacts {
+    size: room[STAT_LENGTH],
+    time: room[STAT_TIME] * NANOSECONDS + room[STAT_TIME + 1],
+    change: room[STAT_CHANGE] * NANOSECONDS + room[STAT_CHANGE + 1],
+    device: room[STAT_DEVICE],
+    number: room[STAT_NUMBER],
+    is_folder: (room[STAT_KIND] & KIND_BITS) == FOLDER_BITS
+  };
+}
+
+/// Whether a folder has this path in it, even as a link that leads to nothing. Nobody notes this.
+pub fn has_entry(_disk: &Disk, path: &Vec<u8>) -> bool {
   let mut text = copy_bytes(path);
   text.push(0);
   let mut room = numbers(STAT_SIZE);
-  // `text` ends with a zero, and `room` is longer than what `stat` writes.
-  let result = unsafe {
-    stat(text.as_mut_ptr() as *const i8, room.as_mut_ptr())
-  };
-  if result != 0 {
-    return 0i64;
-  }
-  return room[STAT_TIME] * NANOSECONDS + room[STAT_TIME + 1];
+  // The path ends with a zero, and `room` is longer than what `lstat` writes.
+  return unsafe { lstat(text.as_mut_ptr() as *const i8, room.as_mut_ptr()) } == 0;
+}
+
+/// When a file was last changed, in nanoseconds since 1970. It is 0 when there is no such file.
+pub fn time_of(disk: &Disk, path: &Vec<u8>) -> i64 {
+  return facts_of(disk, path).time;
 }
 
 /// Changes when a file was last changed. Says whether that worked.
-pub fn set_time(_files: &Files, path: &Vec<u8>, time: i64) -> bool {
+pub fn set_time(disk: &Disk, path: &Vec<u8>, time: i64) -> bool {
+  let _right = disk.to_change();
   let mut text = copy_bytes(path);
   text.push(0);
   // The time of the last look at the file, and that of its last change.
@@ -246,7 +496,7 @@ pub fn set_time(_files: &Files, path: &Vec<u8>, time: i64) -> bool {
 }
 
 /// The time now, in nanoseconds since 1970.
-pub fn time_now(_files: &Files) -> i64 {
+pub fn time_now(_disk: &Disk) -> i64 {
   let mut room = numbers(2);
   // The clock 0 counts from 1970, and gives two numbers.
   let _result = unsafe { clock_gettime(0, room.as_mut_ptr()) };

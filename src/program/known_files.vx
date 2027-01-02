@@ -1,0 +1,110 @@
+// The files that the last run has parsed, for a compiler that waits for changes.
+//
+// A file with the same text has the same tree and the same symbols as before, when the options are the same too. So
+// only the files with another text are parsed again. What the names of modules in a file mean is always found again,
+// because it depends on the other files.
+import core::option;
+import std::sync::mutex;
+import std::vec;
+import tsvx::modules::found;
+import tsvx::modules::resolver;
+import tsvx::options::settings;
+import tsvx::program::file_text;
+import tsvx::program::program;
+import tsvx::program::reason;
+import tsvx::text::bytes;
+import tsvx::text::text_numbers;
+
+pub struct KnownFiles {
+  // The options with which the files were parsed.
+  settings: Settings,
+  // The place of each file in the list, by its path.
+  numbers: TextNumbers,
+  // Each file is there until somebody takes it.
+  files: Vec<Mutex<Option<ProgramFile>>>,
+}
+
+impl KnownFiles {
+  pub fn none() -> KnownFiles {
+    return KnownFiles {
+      settings: Settings::new(),
+      numbers: TextNumbers::new(),
+      files: Vec<Mutex<Option<ProgramFile>>>::new()
+    };
+  }
+
+  /// The files of a program with these options, without those that its output has used up.
+  pub fn of(settings: Settings, program: Program) -> KnownFiles {
+    let count = program.files.len();
+    let mut known = KnownFiles {
+      settings: settings,
+      numbers: TextNumbers::new(),
+      files: Vec<Mutex<Option<ProgramFile>>>::with_capacity(count)
+    };
+    let mut is_used = Vec<bool>::with_capacity(count);
+    for _i in 0..count {
+      is_used.push(false);
+    }
+    for used in program.used.iter() {
+      is_used[used.file] = true;
+    }
+    let mut number = 0;
+    let files = program.files;
+    for file in files.into_iter() {
+      // The prepared library is there in any case.
+      if !file.is_prepared() && !is_used[number] {
+        known.numbers.put(&file.path, known.files.len());
+        known.files.push(Mutex<Option<ProgramFile>>::new(Option<ProgramFile>::Some(file)));
+      }
+      number += 1;
+    }
+    return known;
+  }
+
+  /// Whether a program with these options can use the files.
+  pub fn fits(self: &KnownFiles, settings: &Settings) -> bool {
+    return self.files.len() > 0 && self.settings.is_same_as(settings);
+  }
+
+  /// The file at this path as the parser and the binder leave it, if it still has this text and is in a package of the
+  /// same kind.
+  pub fn take(
+    self: &KnownFiles,
+    path: &Vec<u8>,
+    text: &Vec<u8>,
+    package: &PackageAround
+  ) -> Option<ProgramFile> {
+    let number = match self.numbers.get(path) {
+      Option::Some(number) => {
+        number
+      },
+      Option::None => {
+        return Option<ProgramFile>::None;
+      }
+    };
+    let mut guard = self.files.get_ref(number).lock();
+    let place = guard.get();
+    let is_same = match place.as_ref() {
+      Option::Some(file) => {
+        file.text.get() == text && file.package.format == package.format
+      },
+      Option::None => {
+        false
+      }
+    };
+    if !is_same {
+      return Option<ProgramFile>::None;
+    }
+    let mut file = place.take().expect("the file is there");
+    file.package = PackageAround {
+      folder: copy_bytes(&package.folder),
+      format: copy_bytes(&package.format)
+    };
+    file.is_library = false;
+    file.is_from_packages = false;
+    file.modules = Vec<ResolvedName>::new();
+    file.types = Vec<ResolvedName>::new();
+    file.reasons = Vec<Reason>::new();
+    return Option<ProgramFile>::Some(file);
+  }
+}

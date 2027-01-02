@@ -2,6 +2,7 @@
 import core::convert;
 import std::vec;
 import tsvx::diagnostics::diagnostic;
+import tsvx::diagnostics::file_lines;
 import tsvx::diagnostics::messages;
 import tsvx::diagnostics::sources;
 import tsvx::diagnostics::words;
@@ -26,7 +27,7 @@ const PLAIN : i32 = 0;
 const MOST_LINES : i32 = 4;
 
 /// Writes the text of a message with its arguments in it.
-fn push_message(
+pub fn push_message(
   out: &mut Vec<u8>,
   words: &Words,
   message: Message,
@@ -111,11 +112,12 @@ pub fn push_plain(
   words: &Words,
   error: &Diagnostic,
   sources: &Sources,
+  known_lines: &mut FileLines,
   folder: &Vec<u8>
 ) -> void {
   if error.file != NO_FILE {
     let text = sources.text(error.file);
-    let lines = Lines::new(text);
+    let lines = known_lines.of_file(sources, error.file);
     let line = lines.line_of(error.start);
     push_all(out, &relative_path(sources.path(error.file), folder));
     push_all(out, &bytes_of("("));
@@ -151,9 +153,15 @@ fn push_colored_number(out: &mut Vec<u8>, number: i32, color: i32) -> void {
   push_color(out, PLAIN);
 }
 
-fn push_place(out: &mut Vec<u8>, error: &Diagnostic, sources: &Sources, folder: &Vec<u8>) -> void {
+fn push_place(
+  out: &mut Vec<u8>,
+  error: &Diagnostic,
+  sources: &Sources,
+  known_lines: &mut FileLines,
+  folder: &Vec<u8>
+) -> void {
   let text = sources.text(error.file);
-  let lines = Lines::new(text);
+  let lines = known_lines.of_file(sources, error.file);
   let line = lines.line_of(error.start);
   push_colored(out, &relative_path(sources.path(error.file), folder), CYAN);
   push_all(out, &bytes_of(":"));
@@ -208,11 +216,12 @@ fn push_source(
   out: &mut Vec<u8>,
   error: &Diagnostic,
   sources: &Sources,
+  known_lines: &mut FileLines,
   color: i32,
   indent: *const i8
 ) -> void {
   let text = sources.text(error.file);
-  let lines = Lines::new(text);
+  let lines = known_lines.of_file(sources, error.file);
   let end = error.start + error.length;
   let first_line = lines.line_of(error.start);
   let last_line = lines.line_of(end);
@@ -234,7 +243,7 @@ fn push_source(
       out.push(LINE_FEED as u8);
       line = last_line - 1;
     }
-    let shown = shown_line(text, &lines, line);
+    let shown = shown_line(text, lines, line);
     push_margin(out, indent, &whole_text(line + 1), width);
     push_all(out, &shown);
     out.push(LINE_FEED as u8);
@@ -255,11 +264,12 @@ pub fn push_pretty(
   words: &Words,
   error: &Diagnostic,
   sources: &Sources,
+  known_lines: &mut FileLines,
   folder: &Vec<u8>
 ) -> void {
   let color = category_color(error.message.category());
   if error.file != NO_FILE {
-    push_place(out, error, sources, folder);
+    push_place(out, error, sources, known_lines, folder);
     push_all(out, &bytes_of(" - "));
   }
   push_colored(out, &category_name(error.message.category()), color);
@@ -271,17 +281,17 @@ pub fn push_pretty(
   push_words(out, words, error);
   if error.file != NO_FILE && error.message.code() != Message::File_appears_to_be_binary.code() {
     out.push(LINE_FEED as u8);
-    push_source(out, error, sources, color, "");
+    push_source(out, error, sources, known_lines, color, "");
     out.push(LINE_FEED as u8);
   }
   for i in 0..error.related.len() {
     let related = error.related.get_ref(i);
     if related.file != NO_FILE {
       push_all(out, &bytes_of("\n  "));
-      push_place(out, related, sources, folder);
+      push_place(out, related, sources, known_lines, folder);
       push_all(out, &bytes_of(" - "));
       push_words(out, words, related);
-      push_source(out, related, sources, CYAN, "    ");
+      push_source(out, related, sources, known_lines, CYAN, "    ");
     }
     out.push(LINE_FEED as u8);
   }
@@ -330,12 +340,13 @@ fn push_first_place(
   out: &mut Vec<u8>,
   errors: &FileErrors,
   sources: &Sources,
+  known_lines: &mut FileLines,
   folder: &Vec<u8>
 ) -> void {
   push_all(out, &relative_path(sources.path(errors.file), folder));
   push_color(out, GREY);
   push_all(out, &bytes_of(":"));
-  push_whole(out, Lines::new(sources.text(errors.file)).line_of(errors.start) + 1);
+  push_whole(out, known_lines.of_file(sources, errors.file).line_of(errors.start) + 1);
   push_color(out, PLAIN);
 }
 
@@ -365,6 +376,7 @@ pub fn push_summary(
   words: &Words,
   errors: &Vec<Diagnostic>,
   sources: &Sources,
+  known_lines: &mut FileLines,
   folder: &Vec<u8>
 ) -> void {
   let mut files = Vec<FileErrors>::new();
@@ -396,7 +408,7 @@ pub fn push_summary(
   let mut arguments = Vec<Vec<u8>>::new();
   let mut first_place = Vec<u8>::new();
   if files.len() > 0 {
-    push_first_place(&mut first_place, files.get_ref(0), sources, folder);
+    push_first_place(&mut first_place, files.get_ref(0), sources, known_lines, folder);
   }
   out.push(LINE_FEED as u8);
   if count == 1 {
@@ -426,7 +438,7 @@ pub fn push_summary(
   }
   push_all(out, &bytes_of("\n\n"));
   if files.len() > 1 {
-    push_file_table(out, words, &files, sources, folder);
+    push_file_table(out, words, &files, sources, known_lines, folder);
   }
 }
 
@@ -436,6 +448,7 @@ fn push_file_table(
   words: &Words,
   files: &Vec<FileErrors>,
   sources: &Sources,
+  known_lines: &mut FileLines,
   folder: &Vec<u8>
 ) -> void {
   let mut most = 0;
@@ -455,7 +468,7 @@ fn push_file_table(
     push_times(out, SPACE, width - count.len());
     push_all(out, &count);
     push_all(out, &bytes_of("  "));
-    push_first_place(out, files.get_ref(i), sources, folder);
+    push_first_place(out, files.get_ref(i), sources, known_lines, folder);
     out.push(LINE_FEED as u8);
   }
   out.push(LINE_FEED as u8);

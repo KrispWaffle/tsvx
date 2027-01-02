@@ -1,0 +1,134 @@
+// A program after a change in the texts of some of its files, for a compiler that waits for changes.
+//
+// Most changes are inside of a function. Then the program has the same files as before in the same order, and all names
+// of modules lead to the same places. So only the files with another text are read again. This is only right when each
+// of them leads to the same files as before, and when nothing else on the disk has changed.
+import core::marker;
+import core::mem;
+import core::option;
+import core::result;
+import std::vec;
+import tsvx::files::disk;
+import tsvx::files::path;
+import tsvx::files::read;
+import tsvx::memory::parallel;
+import tsvx::modules::found;
+import tsvx::modules::resolver;
+import tsvx::options::option_table;
+import tsvx::options::settings;
+import tsvx::program::file_text;
+import tsvx::program::leads;
+import tsvx::program::program;
+import tsvx::program::read_program_file;
+import tsvx::syntax::jsx_settings;
+import tsvx::text::bytes;
+
+/// With so many files, several tasks read them.
+const MANY_NEW_TEXTS : i32 = 16;
+
+/// Reads the files at these paths again, and those that the output of the last run has used up. Gives the numbers of
+/// all of them. Gives nothing and leaves the program as it is when it needs more than new texts.
+pub fn take_new_texts(
+  files: &Disk,
+  program: &mut Program,
+  paths: &Vec<Vec<u8>>
+) -> Option<Vec<i32>> {
+  let nothing = Option<Vec<i32>>::None;
+  if program.settings.is_on(OPTION_TRACE_RESOLUTION) || !program.referenced.projects.is_empty() {
+    return nothing;
+  }
+  let mut is_wanted = Vec<bool>::with_capacity(program.files.len());
+  for _i in 0..program.files.len() {
+    is_wanted.push(false);
+  }
+  for path in paths.iter() {
+    let number = program.number_of(path);
+    if number == NO_FILE || program.files.get_ref(number).path != *path || is_text(&base_name(path), "package.json") {
+      return nothing;
+    }
+    is_wanted[number] = true;
+  }
+  for used in program.used.iter() {
+    is_wanted[used.file] = true;
+  }
+  let mut numbers = Vec<i32>::new();
+  for i in 0..is_wanted.len() {
+    if is_wanted[i] {
+      numbers.push(i);
+    }
+  }
+  let is_alone = numbers.len() < MANY_NEW_TEXTS || program.settings.is_on(OPTION_SINGLE_THREADED);
+  let jsx_names = JsxNames::of(&program.settings);
+  let known = &*program;
+  let wanted = &numbers;
+  let found: Vec<Option<ProgramFile>> = values_for_each(numbers.len(), most_workers(is_alone), |i: i32| -> Option<ProgramFile> {
+    return with_new_text(files, known, wanted[i], &jsx_names);
+  });
+  let mut new_files = Vec<ProgramFile>::with_capacity(numbers.len());
+  for one in found.into_iter() {
+    match one {
+      Option::Some(file) => {
+        new_files.push(file);
+      },
+      Option::None => {
+        return nothing;
+      }
+    }
+  }
+  let mut place = 0;
+  for new_file in new_files.into_iter() {
+    let mut file = new_file;
+    let old = &mut program.files[numbers[place]];
+    file.is_library = old.is_library;
+    file.is_from_packages = old.is_from_packages;
+    swap(&mut file.modules, &mut old.modules);
+    swap(&mut file.types, &mut old.types);
+    swap(&mut file.reasons, &mut old.reasons);
+    program.files.set(numbers[place], file);
+    place += 1;
+  }
+  program.used.clear();
+  return Option<Vec<i32>>::Some(numbers);
+}
+
+/// The file with this number as the parser and the binder leave it, with the text that it has now. Gives nothing when it
+/// does not lead to the same files as before.
+fn with_new_text(
+  files: &Disk,
+  program: &Program,
+  number: i32,
+  jsx_names: &JsxNames
+) -> Option<ProgramFile> {
+  let old = program.files.get_ref(number);
+  if old.is_prepared() {
+    return Option<ProgramFile>::None;
+  }
+  let text = match read_source(files, &old.path) {
+    Result::Ok(text) => {
+      text
+    },
+    Result::Err(_) => {
+      return Option<ProgramFile>::None;
+    }
+  };
+  let package = PackageAround {
+    folder: copy_bytes(&old.package.folder),
+    format: copy_bytes(&old.package.format)
+  };
+  let file = read_program_file(copy_bytes(&old.path), text, package, old.options, jsx_names);
+  let leads = text_of_leads(&file);
+  if leads.is_empty() || leads != leads_before(program, number) {
+    return Option<ProgramFile>::None;
+  }
+  return Option<ProgramFile>::Some(file);
+}
+
+/// What the file has led to until now.
+fn leads_before(program: &Program, number: i32) -> Vec<u8> {
+  for used in program.used.iter() {
+    if used.file == number {
+      return copy_bytes(&used.leads);
+    }
+  }
+  return text_of_leads(program.files.get_ref(number));
+}

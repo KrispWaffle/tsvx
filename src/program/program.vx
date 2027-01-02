@@ -1,33 +1,46 @@
 // All files of a program, and what the names of modules in them mean.
+import core::mem;
 import core::option;
-import std::hash_map;
 import std::vec;
 import tsvx::binding::bound_file;
 import tsvx::diagnostics::diagnostic;
 import tsvx::diagnostics::messages;
 import tsvx::files::path;
+import tsvx::memory::shared;
 import tsvx::modules::resolver;
 import tsvx::options::compiler_options;
 import tsvx::options::config_file;
 import tsvx::options::settings;
 import tsvx::output::file_format;
+import tsvx::program::file_text;
 import tsvx::program::module_places;
 import tsvx::program::module_uses;
+import tsvx::program::prepared_library;
 import tsvx::program::reason;
 import tsvx::program::referenced_projects;
+import tsvx::syntax::file_comments;
+import tsvx::syntax::source_file;
+import tsvx::syntax::tree;
 import tsvx::text::bytes;
+import tsvx::text::names;
+import tsvx::text::text_numbers;
 
 /// What a name of a module or of a library with types means in one file.
 pub struct ResolvedName {
   pub name: Vec<u8>,
   pub mode: ImportMode,
   pub answer: Resolution,
+  // The number of the file that it leads to, or `NO_FILE` when that is not in the program.
+  pub file: i32,
 }
 
 pub struct ProgramFile {
   pub path: Vec<u8>,
-  pub text: Vec<u8>,
+  pub text: FileText,
+  // For a file of the prepared library, this has no nodes and no symbols.
   pub bound: BoundFile,
+  // Its number in the prepared library, or `NOT_PREPARED`.
+  pub prepared: i32,
   pub format: FileFormat,
   // The options for the file. A file of a referenced project has those of that project.
   pub options: CompilerOptions,
@@ -42,6 +55,21 @@ pub struct ProgramFile {
   pub modules: Vec<ResolvedName>,
   pub types: Vec<ResolvedName>,
   pub reasons: Vec<Reason>,
+}
+
+/// For a file that is not from the prepared library.
+pub const NOT_PREPARED : i32 = -1;
+
+impl ProgramFile {
+  /// Whether its nodes and symbols are those of the prepared library.
+  pub fn is_prepared(self: &ProgramFile) -> bool {
+    return self.prepared != NOT_PREPARED;
+  }
+
+  /// The names of the file.
+  pub fn names(self: &ProgramFile) -> &Names {
+    return &self.bound.file.names;
+  }
 }
 
 /// Something that is wrong with the list of files.
@@ -77,6 +105,38 @@ impl FileProblem {
 }
 
 impl ProgramFile {
+  /// The file with all that its output needs. This one keeps the rest, without a text and without trees.
+  pub fn take_for_output(self: &mut ProgramFile) -> ProgramFile {
+    let source = &self.bound.file;
+    let mut taken = ProgramFile {
+      path: copy_bytes(&self.path),
+      text: FileText::of(Vec<u8>::with_capacity(0)),
+      bound: BoundFile::without_symbols(SourceFile::without_nodes(source.options, source.module_mark, Vec<Reference>::with_capacity(0))),
+      prepared: self.prepared,
+      format: self.format,
+      options: self.options,
+      package: PackageAround {
+        folder: copy_bytes(&self.package.folder),
+        format: copy_bytes(&self.package.format)
+      },
+      uses: ModuleUses {
+        imports: Vec<Node>::with_capacity(0),
+        additions: Vec<Node>::with_capacity(0),
+        declared: Vec<Vec<u8>>::with_capacity(0)
+      },
+      jsx_module: copy_bytes(&self.jsx_module),
+      is_library: self.is_library,
+      is_from_packages: self.is_from_packages,
+      modules: Vec<ResolvedName>::with_capacity(0),
+      types: Vec<ResolvedName>::with_capacity(0),
+      reasons: Vec<Reason>::with_capacity(0)
+    };
+    swap(&mut taken.text, &mut self.text);
+    swap(&mut taken.bound, &mut self.bound);
+    swap(&mut taken.uses, &mut self.uses);
+    return taken;
+  }
+
   /// The path of the `package.json` that the file belongs to.
   pub fn package_path(self: &ProgramFile) -> Vec<u8> {
     return joined(&self.package.folder, &bytes_of("package.json"));
@@ -93,6 +153,13 @@ pub struct SameFile {
   pub reasons: Vec<Reason>,
 }
 
+/// A file whose text and trees were used up by its output.
+pub struct UsedFile {
+  pub file: i32,
+  // What `text_of_leads` said about it.
+  pub leads: Vec<u8>,
+}
+
 pub struct Program {
   pub settings: Settings,
   pub options: CompilerOptions,
@@ -104,14 +171,20 @@ pub struct Program {
   pub referenced: ReferencedProjects,
   // First the library, then the files in the order in which one leads to another.
   pub files: Vec<ProgramFile>,
+  // When this is there, the first files can be from it, in the same order.
+  pub library: Option<PreparedLibrary>,
   // The numbers of the files by their paths, also for those in `same`. The source file of a referenced
   // project has the number of its declaration file.
-  pub numbers: HashMap<Vec<u8>, i32>,
+  pub numbers: TextNumbers,
   pub same: Vec<SameFile>,
   pub problems: Vec<FileProblem>,
   // The messages for the option `traceResolution`.
   pub traces: Vec<Diagnostic>,
   pub places: ModulePlaces,
+  // Memory for the tables of the whole program, which was made while the loader was at work.
+  pub memory: Option<MemoryAhead>,
+  // The files that are not whole any more. It is only right when the compiler waits for changes.
+  pub used: Vec<UsedFile>,
 }
 
 impl Program {
@@ -119,7 +192,7 @@ impl Program {
   pub fn number_of(self: &Program, path: &Vec<u8>) -> i32 {
     return match self.numbers.get(path) {
       Option::Some(number) => {
-        *number
+        number
       },
       Option::None => {
         NO_FILE

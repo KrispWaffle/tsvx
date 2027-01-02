@@ -4,13 +4,12 @@
 import core::marker;
 import core::mem;
 import core::option;
-import std::fs;
-import std::hash_map;
 import std::vec;
 import tsvx::building::project_status;
 import tsvx::diagnostics::diagnostic;
 import tsvx::diagnostics::messages;
 import tsvx::diagnostics::sources;
+import tsvx::files::disk;
 import tsvx::incremental::build_state;
 import tsvx::incremental::start_state;
 import tsvx::options::config_file;
@@ -19,6 +18,7 @@ import tsvx::options::settings;
 import tsvx::program::referenced_projects;
 import tsvx::text::bytes;
 import tsvx::text::characters;
+import tsvx::text::text_numbers;
 
 /// A project that another one needs.
 pub struct NeededProject {
@@ -116,7 +116,7 @@ pub struct BuildProject {
 
 pub struct BuildGraph {
   pub projects: Vec<BuildProject>,
-  numbers: HashMap<Vec<u8>, i32>,
+  numbers: TextNumbers,
   // The numbers of the projects in the order in which they are built.
   pub order: Vec<i32>,
   // The `tsconfig.json` files and what they extend.
@@ -126,10 +126,10 @@ pub struct BuildGraph {
 }
 
 /// Reads the projects at these paths, and all that they need.
-pub fn read_projects(files: &Files, paths: &Vec<Vec<u8>>, command_line: &Settings) -> BuildGraph {
+pub fn read_projects(files: &Disk, paths: &Vec<Vec<u8>>, command_line: &Settings) -> BuildGraph {
   let mut graph = BuildGraph {
     projects: Vec<BuildProject>::new(),
-    numbers: HashMap<Vec<u8>, i32>::new(),
+    numbers: TextNumbers::new(),
     order: Vec<i32>::new(),
     sources: Sources::new(),
     circles: Vec<Diagnostic>::new()
@@ -142,7 +142,7 @@ pub fn read_projects(files: &Files, paths: &Vec<Vec<u8>>, command_line: &Setting
 }
 
 pkg fn read_project(
-  files: &Files,
+  files: &Disk,
   path: &Vec<u8>,
   command_line: &Settings,
   sources: &mut Sources
@@ -213,19 +213,19 @@ impl BuildGraph {
   /// The number of the project with this `tsconfig.json`, which is read when it was not yet.
   fn number_of(
     self: &mut BuildGraph,
-    files: &Files,
+    files: &Disk,
     path: &Vec<u8>,
     command_line: &Settings
   ) -> i32 {
     match self.numbers.get(path) {
       Option::Some(number) => {
-        return *number;
+        return number;
       },
       Option::None => {}
     }
     let number = self.projects.len();
     self.projects.push(read_project(files, path, command_line, &mut self.sources));
-    let _old = self.numbers.insert(copy_bytes(path), number);
+    self.numbers.put(path, number);
     return number;
   }
 
@@ -234,7 +234,7 @@ impl BuildGraph {
   /// or -1 when it is on the way already.
   fn place(
     self: &mut BuildGraph,
-    files: &Files,
+    files: &Disk,
     path: &Vec<u8>,
     command_line: &Settings,
     may_circle: bool,
@@ -283,7 +283,7 @@ impl BuildGraph {
     for project in projects {
       let number = match self.numbers.get(&project.path) {
         Option::Some(number) => {
-          *number
+          number
         },
         Option::None => {
           -1
@@ -319,7 +319,7 @@ impl BuildGraph {
       if &path == own_path || found.number_of(&path) >= 0 {
         continue;
       }
-      let number = *self.numbers.get(&path).expect("all references were read");
+      let number = self.numbers.get(&path).expect("all references were read");
       let needed = self.projects.get_ref(number);
       if needed.is_there {
         found.add(&path, needed.settings.copy(), &needed.files, &needed.references);

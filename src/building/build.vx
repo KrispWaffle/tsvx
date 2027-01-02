@@ -1,7 +1,6 @@
 // Builds projects and those that they need, with `--build`.
 import core::mem;
 import core::option;
-import std::fs;
 import std::vec;
 import tsvx::building::build_report;
 import tsvx::building::output_files;
@@ -21,6 +20,7 @@ import tsvx::options::command_line;
 import tsvx::options::config_file;
 import tsvx::options::option_table;
 import tsvx::options::settings;
+import tsvx::program::known_files;
 import tsvx::program::loader;
 import tsvx::program::output_paths;
 import tsvx::program::referenced_projects;
@@ -44,7 +44,7 @@ struct Build {
 
 /// Builds the projects that the user names, or deletes their output. Gives the number for the system.
 pub fn build_projects(
-  files: &Files,
+  files: &Disk,
   screen: &mut Screen,
   line: CommandLine,
   library_folder: Vec<u8>
@@ -89,7 +89,7 @@ impl Build {
     return self.command_line.is_on(option);
   }
 
-  fn run(self: &mut Build, files: &Files, screen: &mut Screen) -> void {
+  fn run(self: &mut Build, files: &Disk, screen: &mut Screen) -> void {
     let cleans = self.is_on(OPTION_CLEAN);
     if !cleans && self.is_on(OPTION_VERBOSE) {
       self.show_order(files, screen);
@@ -114,7 +114,7 @@ impl Build {
   }
 
   /// Shows the summary at the end.
-  fn finish(self: &Build, files: &Files, screen: &mut Screen) -> void {
+  fn finish(self: &Build, files: &Disk, screen: &mut Screen) -> void {
     screen.show_summary(&self.report.errors, &self.report.sources);
     if !self.to_delete.is_empty() {
       let list = listed_paths(&self.to_delete, "\r\n * ");
@@ -125,7 +125,7 @@ impl Build {
   /// Builds the projects each time when something in them has changed. Ends only with the process.
   fn run_forever(
     self: &mut Build,
-    files: &Files,
+    files: &Disk,
     screen: &mut Screen,
     paths: &Vec<Vec<u8>>
   ) -> void {
@@ -147,12 +147,7 @@ impl Build {
   }
 
   /// Finds the projects that changes are about. Says whether there is one.
-  fn take_changes(
-    self: &mut Build,
-    files: &Files,
-    paths: &Vec<Vec<u8>>,
-    changes: &Changes
-  ) -> bool {
+  fn take_changes(self: &mut Build, files: &Disk, paths: &Vec<Vec<u8>>, changes: &Changes) -> bool {
     let changed = if changes.is_incomplete {
       paths_of_projects(&self.graph)
     } else {
@@ -166,7 +161,7 @@ impl Build {
     return has_work || !changed.is_empty();
   }
 
-  fn show_order(self: &Build, files: &Files, screen: &mut Screen) -> void {
+  fn show_order(self: &Build, files: &Disk, screen: &mut Screen) -> void {
     let mut paths = Vec<Vec<u8>>::new();
     for i in 0..self.graph.order.len() {
       paths.push(relative_path(&self.graph.projects.get_ref(self.graph.order[i]).path, &screen.folder));
@@ -219,7 +214,7 @@ impl Build {
   }
 
   /// Shows the messages of an earlier run again, because nothing in the project has changed.
-  fn repeat_messages(self: &mut Build, files: &Files, screen: &mut Screen, number: i32) -> void {
+  fn repeat_messages(self: &mut Build, files: &Disk, screen: &mut Screen, number: i32) -> void {
     let project = self.graph.projects.get_ref(number);
     match &project.shown {
       Option::Some(shown) => {
@@ -240,7 +235,7 @@ impl Build {
   /// Shows what happens with a project, with the option `verbose`.
   fn tell(
     self: &Build,
-    files: &Files,
+    files: &Disk,
     screen: &mut Screen,
     message: Message,
     path: &Vec<u8>
@@ -254,7 +249,7 @@ impl Build {
   /// Shows why a project is built or not, with the option `verbose`.
   fn tell_status(
     self: &Build,
-    files: &Files,
+    files: &Disk,
     screen: &mut Screen,
     status: &ProjectStatus,
     path: &Vec<u8>
@@ -270,7 +265,7 @@ impl Build {
     }
   }
 
-  fn build(self: &mut Build, files: &Files, screen: &mut Screen, number: i32) -> void {
+  fn build(self: &mut Build, files: &Disk, screen: &mut Screen, number: i32) -> void {
     let path = copy_bytes(&self.graph.projects.get_ref(number).path);
     let known = self.graph.take_status(number);
     let status = if known.is_unknown() {
@@ -301,7 +296,7 @@ impl Build {
   /// project that does have to.
   fn finish_without_build(
     self: &mut Build,
-    files: &Files,
+    files: &Disk,
     screen: &mut Screen,
     number: i32,
     status: ProjectStatus,
@@ -349,7 +344,7 @@ impl Build {
 
   fn tell_skipped(
     self: &Build,
-    files: &Files,
+    files: &Disk,
     screen: &mut Screen,
     message: Message,
     path: &Vec<u8>,
@@ -367,7 +362,7 @@ impl Build {
   /// Gives new times to the output of a project that is right as it is.
   fn renew(
     self: &mut Build,
-    files: &Files,
+    files: &Disk,
     screen: &mut Screen,
     number: i32,
     span: Span,
@@ -385,7 +380,7 @@ impl Build {
   /// Gives the time now to the output that was not written.
   fn touch(
     self: &mut Build,
-    files: &Files,
+    files: &Disk,
     screen: &mut Screen,
     number: i32,
     written: &Vec<Vec<u8>>,
@@ -410,7 +405,7 @@ impl Build {
 
   fn compile_project(
     self: &mut Build,
-    files: &Files,
+    files: &Disk,
     screen: &mut Screen,
     number: i32,
     path: &Vec<u8>,
@@ -438,14 +433,15 @@ impl Build {
       files: copy_texts(&config.files),
       written: config.files,
       project: Option<Project>::Some(config.project),
-      referenced: self.graph.needed_projects(number)
+      referenced: self.graph.needed_projects(number),
+      parsed: KnownFiles::none()
     };
     let earlier = if self.is_on(OPTION_FORCE) {
       EarlierState::Forgotten
     } else {
       EarlierState::OnDisk
     };
-    let outcome = compile(files, screen, wish, copy_bytes(&self.library_folder), errors, sources, earlier);
+    let outcome = compile(files, screen, wish, copy_bytes(&self.library_folder), errors, sources, earlier, false);
     self.report.add(&outcome.messages, &outcome.sources);
     self.report.raise_code(outcome.code);
     if has_text(&outcome.written, &info_path) {
@@ -489,7 +485,7 @@ impl Build {
   }
 
   /// Deletes the output of a project.
-  fn clean(self: &mut Build, files: &Files, screen: &mut Screen, number: i32) -> void {
+  fn clean(self: &mut Build, files: &Disk, screen: &mut Screen, number: i32) -> void {
     if !self.graph.projects.get_ref(number).is_there {
       let path = copy_bytes(&self.graph.projects.get_ref(number).path);
       self.report_error(screen, Message::File_0_not_found, &path);

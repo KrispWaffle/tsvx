@@ -1,4 +1,5 @@
 // The 128 bit hash XXH3, by which incremental builds tell whether a text has changed.
+import core::ptr;
 import std::vec;
 import tsvx::text::characters;
 
@@ -41,7 +42,7 @@ const KEY : Tensor<i32, [192]> = [
 /// A hash, as its upper and its lower half.
 pub struct TextHash {
   high: u64,
-  low: u64
+  pub get low: u64
 }
 
 fn byte_of_key(at: i32) -> u64 {
@@ -206,14 +207,25 @@ fn hash_of_middle(text: &Vec<u8>) -> TextHash {
   };
 }
 
-/// Adds the 64 bytes at a place to the sums.
+/// Adds the 64 bytes at a place to the sums. This is where the time goes for a long text.
 fn add_stripe(sums: &mut Vec<u64>, keys: &Vec<u64>, text: &Vec<u8>, at: i32) -> void {
-  for lane in 0..LANES {
-    let word = word_at(text, at + lane * 8);
-    let mixed = word ^ keys[lane];
-    let neighbour = lane ^ 1;
-    sums.set(neighbour, sums[neighbour] + word);
-    sums.set(lane, sums[lane] + (mixed & LOW_HALF) * (mixed >> 32u64));
+  if sums.len() < LANES || keys.len() < LANES || at < 0 || at > text.len() - STRIPE {
+    panic("a stripe is outside of its text");
+  }
+  let bytes: *const i8 = add(text.as_mut_ptr() as *const u8, at as usize);
+  let words: *const u64 = bytes;
+  let own_keys = keys.as_mut_ptr();
+  let own_sums = sums.as_mut_ptr();
+  for pair in 0..LANES / 2 {
+    // All three have at least so many numbers.
+    unsafe {
+      let first = words[pair * 2];
+      let second = words[pair * 2 + 1];
+      let first_mixed = first ^ own_keys[pair * 2];
+      let second_mixed = second ^ own_keys[pair * 2 + 1];
+      own_sums[pair * 2] = own_sums[pair * 2] + second + (first_mixed & LOW_HALF) * (first_mixed >> 32u64);
+      own_sums[pair * 2 + 1] = own_sums[pair * 2 + 1] + first + (second_mixed & LOW_HALF) * (second_mixed >> 32u64);
+    }
   }
 }
 
@@ -305,6 +317,9 @@ fn push_hexadecimal(out: &mut Vec<u8>, value: u64) -> void {
   }
 }
 
+/// How long the result of `hash_text` is.
+pub const LENGTH_OF_HASH_TEXT : i32 = 32;
+
 /// The hash of a text as 32 hexadecimal digits.
 pub fn hash_text(text: &Vec<u8>) -> Vec<u8> {
   let hash = hash_of(text);
@@ -312,4 +327,32 @@ pub fn hash_text(text: &Vec<u8>) -> Vec<u8> {
   push_hexadecimal(&mut out, hash.high);
   push_hexadecimal(&mut out, hash.low);
   return out;
+}
+
+fn added_word(sum: u64, word: u64) -> u64 {
+  let mixed = (sum ^ word) * PRIME_1;
+  return mixed ^ mixed >> 32u64;
+}
+
+/// A number for `count` words of 64 bits from `first` on. It is another one when any one of them changes. This is faster
+/// than `hash_of`, for data that is only damaged by accident.
+pub unsafe fn sum_of_words(first: *const u64, count: i64) -> u64 {
+  // Four sums at a time, so that none has to wait for the one before.
+  let mut a = PRIME_1;
+  let mut b = PRIME_2;
+  let mut c = PRIME_3;
+  let mut d = count as u64;
+  let mut at = 0i64;
+  while at + 4i64 <= count {
+    a = added_word(a, unsafe { *offset(first, at) });
+    b = added_word(b, unsafe { *offset(first, at + 1i64) });
+    c = added_word(c, unsafe { *offset(first, at + 2i64) });
+    d = added_word(d, unsafe { *offset(first, at + 3i64) });
+    at += 4i64;
+  }
+  while at < count {
+    a = added_word(a, unsafe { *offset(first, at) });
+    at += 1i64;
+  }
+  return added_word(added_word(added_word(a, b), c), d);
 }

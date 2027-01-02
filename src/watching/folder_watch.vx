@@ -3,13 +3,10 @@
 // The system watches single folders, so a folder with all that is in it means one watch for each folder there.
 import core::convert;
 import core::option;
-import std::fs;
 import std::hash_map;
 import std::hash_set;
-import std::string;
 import std::vec;
 import tsvx::files::disk;
-import tsvx::files::kinds;
 import tsvx::files::path;
 import tsvx::text::bytes;
 import tsvx::watching::wanted_folders;
@@ -44,9 +41,9 @@ const ROOM_SIZE : i32 = 65536;
 const CAN_READ : i32 = 1;
 
 /// How long nothing has to happen before the changes count as complete, in milliseconds.
-const QUIET_TIME : i32 = 50;
+const QUIET_TIME : i32 = 10;
 /// How often it waits like that when changes come all the time.
-const MOST_WAITS : i32 = 10;
+const MOST_WAITS : i32 = 50;
 
 /// A file or a folder that is not what it was.
 pub struct FileChange {
@@ -56,6 +53,8 @@ pub struct FileChange {
 
 pub struct Changes {
   pub list: Vec<FileChange>,
+  // Whether a folder has come or gone, or was moved.
+  pub has_folders: bool,
   // Whether there were so many that some got lost.
   pub is_incomplete: bool,
 }
@@ -79,7 +78,7 @@ pub struct FolderWatch {
 
 /// Whether nobody wants to know about changes at a path, such as those that `git` makes.
 fn is_ignored(path: &Vec<u8>) -> bool {
-  return has_ending(path, String::from_literal("/.git")) || find_text(path, &bytes_of("/.git/"), 0) >= 0 || find_text(path, &bytes_of("/node_modules/."), 0) >= 0 || find_text(path, &bytes_of("/.#"), 0) >= 0;
+  return ends_with_one(path, "/.git") || find_text(path, &bytes_of("/.git/"), 0) >= 0 || find_text(path, &bytes_of("/node_modules/."), 0) >= 0 || find_text(path, &bytes_of("/.#"), 0) >= 0;
 }
 
 fn number_at(bytes: &Vec<u8>, at: i32) -> i32 {
@@ -103,7 +102,7 @@ impl FolderWatch {
   }
 
   /// Watches these folders from now on, and no others.
-  pub fn follow(self: &mut FolderWatch, files: &Files, wanted: &WantedFolders) -> void {
+  pub fn follow(self: &mut FolderWatch, files: &Disk, wanted: &WantedFolders) -> void {
     let mut before = Vec<i32>::new();
     for i in 0..self.watches.len() {
       before.push(self.watches[i]);
@@ -155,7 +154,7 @@ impl FolderWatch {
   }
 
   /// Watches a folder and all in it.
-  fn add_deep(self: &mut FolderWatch, files: &Files, path: &Vec<u8>) -> void {
+  fn add_deep(self: &mut FolderWatch, files: &Disk, path: &Vec<u8>) -> void {
     self.add(path, true);
     let listing = list_folder(files, path);
     for i in 0..listing.folders.len() {
@@ -168,9 +167,10 @@ impl FolderWatch {
   }
 
   /// Waits until something happens in the folders, and then until it is quiet again.
-  pub fn wait(self: &mut FolderWatch, files: &Files) -> Changes {
+  pub fn wait(self: &mut FolderWatch, files: &Disk) -> Changes {
     let mut changes = Changes {
       list: Vec<FileChange>::new(),
+      has_folders: false,
       is_incomplete: false
     };
     while changes.list.is_empty() && !changes.is_incomplete {
@@ -195,7 +195,7 @@ impl FolderWatch {
     return unsafe { poll(file.as_mut_ptr(), 1i64, time) } > 0;
   }
 
-  fn read_changes(self: &mut FolderWatch, files: &Files, changes: &mut Changes) -> void {
+  fn read_changes(self: &mut FolderWatch, files: &Disk, changes: &mut Changes) -> void {
     let mut room = Vec<u8>::with_capacity(ROOM_SIZE);
     for _i in 0..ROOM_SIZE {
       room.push(0);
@@ -225,7 +225,7 @@ impl FolderWatch {
 
   fn note_event(
     self: &mut FolderWatch,
-    files: &Files,
+    files: &Disk,
     watch: i32,
     what: i32,
     name: &Vec<u8>,
@@ -248,6 +248,11 @@ impl FolderWatch {
     let is_gone = (what & (DELETED | MOVED_FROM | DELETED_ITSELF | MOVED_ITSELF)) != 0;
     if !is_there && !is_gone || is_ignored(&path) {
       return;
+    }
+    // A link to a folder counts too, and the system does not say that it is one.
+    let is_folder = (what & (IS_FOLDER | DELETED_ITSELF | MOVED_ITSELF)) != 0 || self.known.contains(&path);
+    if is_folder || (what & (CREATED | MOVED_TO)) != 0 && has_folder(files, &path) {
+      changes.has_folders = true;
     }
     if is_there && is_deep && (what & IS_FOLDER) != 0 {
       self.add_deep(files, &path);

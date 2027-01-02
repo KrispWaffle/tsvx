@@ -7,7 +7,6 @@
 import core::convert;
 import core::option;
 import core::result;
-import std::fs;
 import std::io;
 import std::root;
 import std::string;
@@ -15,6 +14,7 @@ import std::vec;
 import tsvx::diagnostics::diagnostic;
 import tsvx::diagnostics::messages;
 import tsvx::diagnostics::sources;
+import tsvx::files::disk;
 import tsvx::files::path;
 import tsvx::files::read;
 import tsvx::modules::found;
@@ -23,19 +23,21 @@ import tsvx::options::command_line;
 import tsvx::options::config_file;
 import tsvx::options::option_table;
 import tsvx::options::settings;
+import tsvx::program::known_files;
 import tsvx::program::loader;
 import tsvx::program::program;
+import tsvx::program::referenced_projects;
 import tsvx::text::bytes;
 import tsvx::text::characters;
 import tsvx::text::number;
 
-fn wish_for(files: &Files, parts: &Vec<Vec<u8>>) -> Wish {
+fn wish_for(disk: &Disk, parts: &Vec<Vec<u8>>) -> Wish {
   let mut arguments = Vec<Vec<u8>>::new();
   for i in 1..parts.len() {
     arguments.push(copy_bytes(parts.get_ref(i)));
   }
   let folder = copy_bytes(parts.get_ref(0));
-  let command = read_command_line(files, &arguments, copy_bytes(&folder));
+  let command = read_command_line(disk, &arguments, copy_bytes(&folder));
   if !command.settings.has_text(OPTION_PROJECT) {
     let mut paths = Vec<Vec<u8>>::new();
     for i in 0..command.files.len() {
@@ -47,19 +49,24 @@ fn wish_for(files: &Files, parts: &Vec<Vec<u8>>) -> Wish {
       folder: folder,
       files: paths,
       written: written,
-      project: Option<Project>::None
+      project: Option<Project>::None,
+      referenced: ReferencedProjects::new(),
+      parsed: KnownFiles::none()
     };
   }
   let project = command.settings.text(OPTION_PROJECT);
   let mut sources = Sources::new();
   let mut errors = Vec<Diagnostic>::new();
-  let config = read_config_file(files, &project, &command.settings, &mut sources, &mut errors).expect("cannot read the project");
+  let config = read_config_file(disk, &project, &command.settings, &mut sources, &mut errors).expect("cannot read the project");
+  let referenced = read_referenced_projects(disk, &config.project, &Settings::new(), &mut sources);
   return Wish {
     settings: config.settings,
     folder: copy_bytes(&config.project.source.folder),
     files: copy_texts(&config.files),
     written: config.files,
-    project: Option<Project>::Some(config.project)
+    project: Option<Project>::Some(config.project),
+    referenced: referenced,
+    parsed: KnownFiles::none()
   };
 }
 
@@ -141,7 +148,8 @@ fn main(root: Root, args: Vec<String>) -> i32 {
     eprintln!("Use: programs <list> <folder with the library>");
     return 2;
   }
-  let list = read_file(&root.files, args.get_ref(1)).expect("cannot read the list");
+  let disk = Disk::new(root.files);
+  let list = read_file(&disk, args.get_ref(1)).expect("cannot read the list");
   let library = args.get_ref(2).to_bytes();
   let lines = split_at_code(&list, LINE_FEED);
   let mut output = root.stdout;
@@ -153,7 +161,7 @@ fn main(root: Root, args: Vec<String>) -> i32 {
     let mut out = bytes_of("== ");
     push_all(&mut out, lines.get_ref(i));
     out.push(LINE_FEED as u8);
-    let program = load_program(&root.files, wish_for(&root.files, &parts), copy_bytes(&library));
+    let program = load_program(&disk, wish_for(&disk, &parts), copy_bytes(&library));
     push_program(&mut out, &program);
     output.write_all(&out).expect("cannot write the output");
   }

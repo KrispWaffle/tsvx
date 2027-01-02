@@ -8,12 +8,16 @@ import tsvx::binding::symbols;
 import tsvx::checking::checker;
 import tsvx::checking::checker_errors;
 import tsvx::checking::resolve_alias;
+import tsvx::checking::team;
 import tsvx::incremental::build_state;
 import tsvx::incremental::output_work;
 import tsvx::incremental::signatures;
+import tsvx::memory::parallel;
 import tsvx::options::option_table;
+import tsvx::options::settings;
 import tsvx::program::file_errors;
 import tsvx::program::output_paths;
+import tsvx::program::program;
 import tsvx::text::bytes;
 
 /// What is found out about the files. The state only gets it at the end, because the old one is needed until then.
@@ -33,6 +37,9 @@ struct Findings {
   is_everywhere: bool,
   declarations: MadeDeclarations,
 }
+
+/// With so many files, several tasks work out the signatures.
+const MANY_SIGNATURES : i32 = 50;
 
 const NOT_FOLLOWED : i32 = 0;
 const FOLLOWED_FOR_DECLARATIONS : i32 = 1;
@@ -77,9 +84,10 @@ fn start_findings(state: &BuildState, declarations: MadeDeclarations) -> Finding
 }
 
 /// Takes the changes of all files into account: errors that can be others are forgotten, and output that can be
-/// other output has to be written again. Gives the declarations that were made for that.
+/// other output has to be written again. Gives the declarations that were made for that. Then the team has the work
+/// that is left.
 pub fn follow_changes(
-  c: &mut Checker,
+  team: &mut Team,
   state: &mut BuildState,
   declarations: MadeDeclarations
 ) -> MadeDeclarations {
@@ -87,11 +95,21 @@ pub fn follow_changes(
     return declarations;
   }
   let mut f = start_findings(state, declarations);
+  let mut changed = Vec<i32>::new();
   for i in 0..state.files.len() {
     if state.files.get_ref(i).is_changed {
-      find_affected(c, state, &mut f, i);
+      changed.push(i);
     }
   }
+  find_signatures(team, &mut f, &changed);
+  for file in changed.iter() {
+    find_affected(team, state, &mut f, *file);
+  }
+  if f.is_everywhere {
+    let all = affected_files(&f);
+    find_signatures(team, &mut f, &all);
+  }
+  let c = &mut team.first;
   let work = work_of(&state.settings);
   for i in 0..state.files.len() {
     if f.is_affected[i] {
@@ -112,7 +130,57 @@ pub fn follow_changes(
     state.files[i].is_changed = false;
   }
   state.needs_writing = true;
+  share_rest(team, state);
   return f.declarations;
+}
+
+/// Shares the work that is left between the checkers, for a program that starts with what is known from the last run.
+pub fn share_rest(team: &mut Team, state: &BuildState) -> void {
+  let is_written = !state.settings.is_on(OPTION_NO_EMIT);
+  let mut files = Vec<i32>::new();
+  for i in 0..state.files.len() {
+    let file = state.files.get_ref(i);
+    if !file.is_checked || is_written && file.work != WORK_NONE {
+      files.push(i);
+    }
+  }
+  team.share_work(&files);
+}
+
+/// Whether the signature of a file is the hash of its declarations, and not that of its text.
+fn has_own_signature(program: &Program, file: i32) -> bool {
+  let source = program.files.get_ref(file);
+  return !source.format.is_declaration && !source.format.is_json && !source.is_from_packages;
+}
+
+/// Finds the signatures of these files that are not known, with all checkers at the same time.
+fn find_signatures(team: &mut Team, f: &mut Findings, files: &Vec<i32>) -> void {
+  let program = team.first.program.clone();
+  let mut missing = Vec<i32>::new();
+  for file in files.iter() {
+    if f.signatures.get_ref(*file).is_empty() && has_own_signature(program.get(), *file) {
+      missing.push(*file);
+    }
+  }
+  if missing.is_empty() {
+    return;
+  }
+  team.share_work(&missing);
+  f.declarations.make_all(team, &missing);
+  let made = &f.declarations;
+  let workers = if missing.len() < MANY_SIGNATURES {
+    1
+  } else {
+    most_workers(program.get().settings.is_on(OPTION_SINGLE_THREADED))
+  };
+  let hashes: Vec<Vec<u8>> = values_for_each(missing.len(), workers, |i: i32| -> Vec<u8> {
+    return signature_of(program.get(), missing[i], made.get(missing[i]));
+  });
+  let mut place = 0;
+  for hash in hashes.into_iter() {
+    f.signatures.set(missing[place], hash);
+    place += 1;
+  }
 }
 
 /// Finds the signature of a file, unless it is known. Says whether it is another one than before. With
@@ -125,8 +193,7 @@ fn update_signature(
   takes_version: bool
 ) -> bool {
   if f.signatures.get_ref(file).is_empty() {
-    let source = c.program.get().files.get_ref(file);
-    let has_own = !takes_version && !source.format.is_declaration && !source.format.is_json && !source.is_from_packages;
+    let has_own = !takes_version && has_own_signature(c.program.get(), file);
     let signature = if has_own {
       f.declarations.make(c, file);
       signature_of(c.program.get(), file, f.declarations.get(file))
@@ -138,17 +205,28 @@ fn update_signature(
   return has_new_signature(state, f, file);
 }
 
+fn affected_files(f: &Findings) -> Vec<i32> {
+  let mut files = Vec<i32>::new();
+  for i in 0..f.is_affected.len() {
+    if f.is_affected[i] {
+      files.push(i);
+    }
+  }
+  return files;
+}
+
 fn has_new_signature(state: &BuildState, f: &Findings, file: i32) -> bool {
   return f.signatures.get_ref(file) != &state.files.get_ref(file).signature;
 }
 
 /// Marks a file with a change, and those that can see the change.
-fn find_affected(c: &mut Checker, state: &BuildState, f: &mut Findings, file: i32) -> void {
-  let is_new = update_signature(c, state, f, file, false);
+fn find_affected(team: &mut Team, state: &BuildState, f: &mut Findings, file: i32) -> void {
+  let is_new = update_signature(&mut team.first, state, f, file, false);
   if is_new && state.files.get_ref(file).is_global {
     f.is_everywhere = true;
+    let program = team.first.program.clone();
     for i in 0..state.files.len() {
-      if !c.program.get().files.get_ref(i).is_library {
+      if !program.get().files.get_ref(i).is_library {
         f.is_affected[i] = true;
       }
     }
@@ -158,20 +236,28 @@ fn find_affected(c: &mut Checker, state: &BuildState, f: &mut Findings, file: i3
   if !is_new || state.settings.is_on(OPTION_ISOLATED_MODULES) {
     return;
   }
-  let mut waiting = Vec<i32>::new();
-  waiting.push(file);
-  while !waiting.is_empty() {
-    let next = waiting.pop().expect("the list is not empty");
-    let count = f.users.get_ref(next).len();
-    for i in 0..count {
-      let user = f.users.get_ref(next)[i];
-      if f.is_affected[user] {
-        continue;
+  // A wave has the files that use one of the last wave, and that nobody has looked at before.
+  let mut wave = Vec<i32>::new();
+  take_users(f, file, &mut wave);
+  while !wave.is_empty() {
+    find_signatures(team, f, &wave);
+    let mut next = Vec<i32>::new();
+    for user in wave.iter() {
+      if update_signature(&mut team.first, state, f, *user, false) {
+        take_users(f, *user, &mut next);
       }
+    }
+    wave = next;
+  }
+}
+
+/// Marks all files that use this one, and adds those that were not marked before to the list.
+fn take_users(f: &mut Findings, file: i32, wave: &mut Vec<i32>) -> void {
+  for i in 0..f.users.get_ref(file).len() {
+    let user = f.users.get_ref(file)[i];
+    if !f.is_affected[user] {
       f.is_affected[user] = true;
-      if update_signature(c, state, f, user, false) {
-        waiting.push(user);
-      }
+      wave.push(user);
     }
   }
 }

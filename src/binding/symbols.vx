@@ -4,8 +4,12 @@
 // declarations of an interface, or a function and the namespace that adds members to it.
 //
 // The names that belong to something are in a scope: the members of a class, the exports of a
-// module, or the variables of a block. All scopes share one hash table, with the scope and the name as
-// the key, so the many scopes with one or two names in them need no table of their own.
+// module, or the variables of a block. Most scopes have only a few names, so a search looks at all of them.
+// The names of larger scopes are in one hash table for all scopes, with the scope and the name as the key.
+//
+// The type checker makes many scopes with the names of another one, for example for the members of
+// `Array<string>`. The entries of such a scope are after each other in the same order as those of the other one.
+// So a search in it finds the name in the other scope, and with that its place in this one.
 import core::cmp;
 import core::iter;
 import core::marker;
@@ -13,6 +17,9 @@ import core::option;
 import std::vec;
 import tsvx::binding::offsets;
 import tsvx::binding::symbol_flags;
+import tsvx::memory::hash_slots;
+import tsvx::memory::shared;
+import tsvx::memory::table;
 import tsvx::syntax::numbered;
 import tsvx::syntax::tree;
 import tsvx::text::names;
@@ -124,9 +131,35 @@ struct ScopeRecord {
   first: i32,
   last: i32,
   count: i32,
+  // A bit for each name, by its number. When the bit of a name is not there, neither is the name.
+  marks: u32,
+  // The first `like_count` names are names of this scope too, in the same order, and their entries are after each
+  // other. `skips` is how many names of that scope are not here at most, among those before the last one that is.
+  like: Scope,
+  like_count: i32,
+  skips: i32,
 }
 
 impl Copy for ScopeRecord {}
+
+impl ScopeRecord {
+  fn empty() -> ScopeRecord {
+    return ScopeRecord {
+      first: 0,
+      last: 0,
+      count: 0,
+      marks: 0u32,
+      like: Scope::none(),
+      like_count: 0,
+      skips: 0
+    };
+  }
+
+  /// Whether the entry with this rank is in the hash table.
+  fn is_hashed(self: &ScopeRecord, rank: i32) -> bool {
+    return rank >= self.like_count && self.count - self.like_count > FEW_NAMES;
+  }
+}
 
 struct Entry {
   scope: Scope,
@@ -134,33 +167,145 @@ struct Entry {
   symbol: Symbol,
   // The next entry of the same scope, or 0.
   next: i32,
+  // How many names of the scope come before it.
+  rank: i32,
 }
 
 impl Copy for Entry {}
 
+/// How many symbols and scopes there are in the tables.
+pub struct SymbolsSize {
+  records: i32,
+  declarations: i32,
+  scopes: i32,
+  entries: i32,
+  // How many of the entries are in the hash table.
+  hashed: i32,
+}
+
+impl Copy for SymbolsSize {}
+
+impl SymbolsSize {
+  /// The size of tables that have the records of both. They share those for "none".
+  pub fn with(self: SymbolsSize, other: SymbolsSize) -> SymbolsSize {
+    return SymbolsSize {
+      records: self.records + other.records - 1,
+      declarations: self.declarations + other.declarations - 1,
+      scopes: self.scopes + other.scopes - 1,
+      entries: self.entries + other.entries - 1,
+      hashed: self.hashed + other.hashed
+    };
+  }
+
+  /// How many symbols there are, with symbol 0.
+  pub fn symbols(self: SymbolsSize) -> i32 {
+    return self.records;
+  }
+
+  /// How many scopes there are, with scope 0.
+  pub fn scopes(self: SymbolsSize) -> i32 {
+    return self.scopes;
+  }
+}
+
+/// A hash table of entries. The upper half of a slot is the hash of an entry, and the lower one its place in
+/// `entries`. 0 is a free slot. The length is a power of two.
+struct ScopeSlots {
+  slots: Table<u64>,
+  // How many slots are in use.
+  count: i32,
+}
+
+impl ScopeSlots {
+  /// Puts an entry in the free slot that `Symbols::slot_of` found for it.
+  fn fill(self: &mut ScopeSlots, slot: i32, hash: u32, place: i32) -> void {
+    self.slots[slot] = slot_with(hash, place);
+    self.count += 1;
+    // At most half of the slots are in use, so a search ends soon.
+    if self.count * 2 > self.slots.len() {
+      self.slots = with_twice_the_slots(&self.slots);
+    }
+  }
+}
+
 /// The symbols and scopes of a source file.
 pub struct Symbols {
-  records: Vec<SymbolRecord>,
-  declarations: Vec<Declaration>,
-  scopes: Vec<ScopeRecord>,
-  entries: Vec<Entry>,
-  // The hash table: places in `entries`, or 0. The length is a power of two.
-  slots: Vec<i32>,
+  records: Table<SymbolRecord>,
+  declarations: Table<Declaration>,
+  scopes: Table<ScopeRecord>,
+  entries: Table<Entry>,
+  slots: ScopeSlots,
+  // The same for the scopes before `first_scope`, which come from a prepared memory, and for those from
+  // `first_own_scope` on. All type checkers of a program share the first two, and what a checker adds is in the last.
+  early_slots: ScopeSlots,
+  own_slots: ScopeSlots,
+  first_scope: i32,
+  first_own_scope: i32,
+}
+
+/// Where the symbols of a whole program are in the shared memory.
+pub struct SymbolsPlaces {
+  records: TablePlace,
+  declarations: TablePlace,
+  scopes: TablePlace,
+  entries: TablePlace,
+  // Those for the prepared scopes, and those for all others.
+  early_slots: TablePlace,
+  slots: TablePlace,
+  // How many scopes are prepared, and how many entries are in the slots.
+  early_scopes: i32,
+  early_hashed: i32,
+  hashed: i32,
+}
+
+impl Copy for SymbolsPlaces {}
+
+impl SymbolsPlaces {
+  /// Places for tables of this size. Those of the size `early` come from a prepared memory.
+  pub fn new(layout: &mut Layout, size: SymbolsSize, early: Option<SymbolsSize>) -> SymbolsPlaces {
+    let mut early_scopes = 0;
+    let mut early_hashed = 0;
+    match early {
+      Option::Some(early) => {
+        early_scopes = early.scopes;
+        early_hashed = early.hashed;
+      },
+      Option::None => {}
+    }
+    let mut slots = FIRST_SCOPE_SLOTS;
+    while slots < (size.hashed - early_hashed) * 2 {
+      slots *= 2;
+    }
+    return SymbolsPlaces {
+      records: Table<SymbolRecord>::place_in(layout, size.records),
+      declarations: Table<Declaration>::place_in(layout, size.declarations),
+      scopes: Table<ScopeRecord>::place_in(layout, size.scopes),
+      entries: Table<Entry>::place_in(layout, size.entries),
+      early_slots: Table<u64>::earlier_in(layout),
+      slots: Table<u64>::place_alone(layout, slots),
+      early_scopes: early_scopes,
+      early_hashed: early_hashed,
+      hashed: size.hashed - early_hashed
+    };
+  }
 }
 
 const FIRST_SCOPE_SLOTS : i32 = 64;
+const FIRST_OWN_SLOTS : i32 = 1024;
+const NO_OWN_SCOPES : i32 = 2147483647;
 
-fn empty_slots(count: i32) -> Vec<i32> {
-  let mut slots = Vec<i32>::with_capacity(count);
-  for _i in 0..count {
-    slots.push(0);
-  }
-  return slots;
-}
+/// With more names than this, a scope has them in the hash table.
+const FEW_NAMES : i32 = 8;
 
 fn hash_of(scope: Scope, name: Name) -> u32 {
-  let mixed = (scope.number as u32 * 2654435769u32 ^ name.index() as u32) * 2246822519u32;
-  return mixed ^ mixed >> 15;
+  let key = (scope.number as u64) << 32u64 | name.index() as u64;
+  let mixed = (key ^ key >> 23u64) * 11400714785074694791u64;
+  return (mixed >> 32u64) as u32;
+}
+
+/// The bit of the name in the marks of a scope.
+fn mark_of(name: Name) -> u32 {
+  return 1u32 << (name.index() & 31) as u32;
 }
 
 /// The place in the tables of the program of what a file has at `place`, or 0.
@@ -169,13 +314,35 @@ fn place_after(place: i32, first: i32) -> i32 {
 }
 
 impl Symbols {
+  /// Tables for a file whose symbols are somewhere else.
+  pub fn nothing() -> Symbols {
+    return Symbols {
+      records: Table<SymbolRecord>::large(),
+      declarations: Table<Declaration>::large(),
+      scopes: Table<ScopeRecord>::large(),
+      entries: Table<Entry>::large(),
+      slots: ScopeSlots { slots: Table<u64>::large(), count: 0 },
+      early_slots: ScopeSlots { slots: Table<u64>::large(), count: 0 },
+      own_slots: ScopeSlots { slots: Table<u64>::large(), count: 0 },
+      first_scope: 0,
+      first_own_scope: NO_OWN_SCOPES
+    };
+  }
+
   pub fn new() -> Symbols {
     let mut symbols = Symbols {
-      records: Vec<SymbolRecord>::new(),
-      declarations: Vec<Declaration>::new(),
-      scopes: Vec<ScopeRecord>::new(),
-      entries: Vec<Entry>::new(),
-      slots: empty_slots(FIRST_SCOPE_SLOTS)
+      records: Table<SymbolRecord>::new(),
+      declarations: Table<Declaration>::new(),
+      scopes: Table<ScopeRecord>::new(),
+      entries: Table<Entry>::new(),
+      slots: ScopeSlots {
+        slots: zeros(FIRST_SCOPE_SLOTS),
+        count: 0
+      },
+      early_slots: ScopeSlots { slots: Table<u64>::new(), count: 0 },
+      own_slots: ScopeSlots { slots: Table<u64>::new(), count: 0 },
+      first_scope: 0,
+      first_own_scope: NO_OWN_SCOPES
     };
     // What is asked of "none" gives none again.
     symbols.add(SYMBOL_NONE, Name::empty());
@@ -185,24 +352,82 @@ impl Symbols {
       scope: Scope::none(),
       name: Name::empty(),
       symbol: Symbol::none(),
-      next: 0
+      next: 0,
+      rank: 0
     });
     return symbols;
   }
 
-  /// How many scopes there are, with scope 0.
-  pub fn scope_count(self: &Symbols) -> i32 {
-    return self.scopes.len();
+  pub fn size(self: &Symbols) -> SymbolsSize {
+    return SymbolsSize {
+      records: self.records.len(),
+      declarations: self.declarations.len(),
+      scopes: self.scopes.len(),
+      entries: self.entries.len(),
+      hashed: self.slots.count
+    };
   }
 
-  /// Adds all symbols and scopes of a file. `names` gives the name in this program for each name of the
-  /// file.
-  pub fn append(self: &mut Symbols, other: &Symbols, start: &Offsets, names: &Vec<Name>) -> void {
-    let first_declaration = self.declarations.len() - 1;
-    let first_entry = self.entries.len() - 1;
-    for i in 1..other.records.len() {
-      let record = other.records[i];
-      self.records.push(SymbolRecord {
+  /// The symbols in the shared memory. What is changed in them does not change the shared memory.
+  pub fn copy_of(memory: &SharedMemory, places: &SymbolsPlaces) -> Symbols {
+    return Symbols {
+      records: Table<SymbolRecord>::copy_of(memory, places.records),
+      declarations: Table<Declaration>::copy_of(memory, places.declarations),
+      scopes: Table<ScopeRecord>::copy_of(memory, places.scopes),
+      entries: Table<Entry>::copy_of(memory, places.entries),
+      slots: ScopeSlots {
+        slots: Table<u64>::copy_of(memory, places.slots),
+        count: places.hashed
+      },
+      early_slots: ScopeSlots {
+        slots: Table<u64>::copy_of(memory, places.early_slots),
+        count: places.early_hashed
+      },
+      own_slots: ScopeSlots { slots: zeros(FIRST_OWN_SLOTS), count: 0 },
+      first_scope: places.early_scopes,
+      first_own_scope: places.scopes.len
+    };
+  }
+
+  /// Writes the records for "none", with which the tables in the shared memory start.
+  pub unsafe fn start_shared(memory: &SharedMemory, places: &SymbolsPlaces) -> void {
+    let empty = Symbols::new();
+    let mut records = unsafe {
+      Table<SymbolRecord>::part_of(memory, places.records, 0, 1)
+    };
+    records.push(empty.records[0]);
+    let mut declarations = unsafe {
+      Table<Declaration>::part_of(memory, places.declarations, 0, 1)
+    };
+    declarations.push(empty.declarations[0]);
+    let mut scopes = unsafe {
+      Table<ScopeRecord>::part_of(memory, places.scopes, 0, 1)
+    };
+    scopes.push(ScopeRecord::empty());
+    let mut entries = unsafe {
+      Table<Entry>::part_of(memory, places.entries, 0, 1)
+    };
+    entries.push(empty.entries[0]);
+  }
+
+  /// Writes all symbols and scopes of a file into the shared memory, after tables of the size `before`. `names`
+  /// gives the name in the program for each name of the file. Several tasks can do this for different files.
+  pub unsafe fn write_shared(
+    self: &Symbols,
+    memory: &SharedMemory,
+    places: &SymbolsPlaces,
+    before: SymbolsSize,
+    start: &Offsets,
+    names: &Vec<Name>
+  ) -> void {
+    let first_declaration = before.declarations - 1;
+    let first_entry = before.entries - 1;
+    let mut records = unsafe {
+      Table<SymbolRecord>::part_of(memory, places.records, before.records, self.records.len() - 1)
+    };
+    for i in 1..self.records.len() {
+      let record = self.records.get(i);
+      records.push(SymbolRecord {
         flags: record.flags,
         name: names[record.name.index()],
         first_declaration: place_after(record.first_declaration, first_declaration),
@@ -214,36 +439,56 @@ impl Symbols {
         export_symbol: start.symbol(record.export_symbol)
       });
     }
-    for i in 1..other.declarations.len() {
-      let declaration = other.declarations[i];
-      self.declarations.push(Declaration {
+    let mut declarations = unsafe {
+      Table<Declaration>::part_of(memory, places.declarations, before.declarations, self.declarations.len() - 1)
+    };
+    for i in 1..self.declarations.len() {
+      let declaration = self.declarations.get(i);
+      declarations.push(Declaration {
         node: start.node(declaration.node),
         next: place_after(declaration.next, first_declaration)
       });
     }
-    for i in 1..other.scopes.len() {
-      let scope = other.scopes[i];
-      self.scopes.push(ScopeRecord {
+    let mut scopes = unsafe {
+      Table<ScopeRecord>::part_of(memory, places.scopes, before.scopes, self.scopes.len() - 1)
+    };
+    for i in 1..self.scopes.len() {
+      let scope = self.scopes.get(i);
+      scopes.push(ScopeRecord {
         first: place_after(scope.first, first_entry),
         last: place_after(scope.last, first_entry),
-        count: scope.count
+        count: scope.count,
+        marks: 0u32,
+        like: start.scope(scope.like),
+        like_count: scope.like_count,
+        skips: scope.skips
       });
     }
-    for i in 1..other.entries.len() {
-      let entry = other.entries[i];
-      let place = self.entries.len();
+    let mut entries = unsafe {
+      Table<Entry>::part_of(memory, places.entries, before.entries, self.entries.len() - 1)
+    };
+    let slots = unsafe { Table<u64>::whole_part_of(memory, places.slots) };
+    for i in 1..self.entries.len() {
+      let entry = self.entries.get(i);
       let scope = start.scope(entry.scope);
       let name = names[entry.name.index()];
-      self.entries.push(Entry {
+      entries.push(Entry {
         scope: scope,
         name: name,
         symbol: start.symbol(entry.symbol),
-        next: place_after(entry.next, first_entry)
+        next: place_after(entry.next, first_entry),
+        rank: entry.rank
       });
-      let slot = self.slot_of(scope, name);
-      self.slots[slot] = place;
-      if place * 2 > self.slots.len() {
-        self.grow();
+      let own_scope = entry.scope.number;
+      // The part has no record for scope 0.
+      scopes[own_scope - 1].marks |= mark_of(name);
+      if self.scopes[own_scope].is_hashed(entry.rank) {
+        // No other file has this scope, so the entry is not there yet.
+        let hash = hash_of(scope, name);
+        let mut slot = first_slot(hash, slots.len());
+        while !put_at_free_place(&slots, slot, slot_with(hash, i + first_entry)) {
+          slot = slot + 1 & slots.len() - 1;
+        }
       }
     }
   }
@@ -377,7 +622,7 @@ impl Symbols {
   /// Adds a symbol that has all of another one, but other flags. They share the declarations, so neither
   /// can get more of them.
   pub fn add_like(self: &mut Symbols, symbol: Symbol, flags: i32) -> Symbol {
-    let mut record = self.records[symbol.number];
+    let mut record = self.records.get(symbol.number);
     record.flags = flags;
     self.records.push(record);
     return Symbol { number: self.records.len() - 1 };
@@ -408,7 +653,7 @@ impl Symbols {
 
   /// Whether the symbol has more than one declaration.
   pub fn has_many_declarations(self: &Symbols, symbol: Symbol) -> bool {
-    let record = self.records[symbol.number];
+    let record = self.records.get(symbol.number);
     return record.first_declaration != record.last_declaration;
   }
 
@@ -425,13 +670,51 @@ impl Symbols {
       return scope;
     }
     let copy = self.add_scope();
-    let mut at = self.scopes[scope.number].first;
+    let from = self.scopes.get(scope.number);
+    let mut at = from.first;
     while at != 0 {
-      let entry = self.entries[at];
-      self.put(copy, entry.name, entry.symbol);
+      let entry = self.entries.get(at);
+      self.push_entry(copy, entry.name, entry.symbol);
       at = entry.next;
     }
+    // When all names of the other scope come from a third one, a search can start there.
+    let is_like_third = from.like_count == from.count && from.count > 0;
+    let like = if is_like_third { from.like } else { scope };
+    let record = &mut self.scopes[copy.number];
+    record.like = like;
+    record.like_count = from.count;
+    record.skips = if is_like_third { from.skips } else { 0 };
     return copy;
+  }
+
+  /// A new scope with these names, which are nearly always names of `source` in the same order.
+  pub fn scope_like(self: &mut Symbols, source: Scope, names: &Vec<Binding>) -> Scope {
+    let scope = self.add_scope();
+    let from = self.scopes.get(source.number);
+    let mut at = from.first;
+    let mut skips = 0;
+    let mut count = 0;
+    while count < names.len() && at != 0 {
+      let entry = self.entries.get(at);
+      let wanted = names[count];
+      if entry.name == wanted.name {
+        self.push_entry(scope, wanted.name, wanted.symbol);
+        count += 1;
+      } else {
+        skips += 1;
+      }
+      at = entry.next;
+    }
+    let is_like_third = from.like_count == from.count && from.count > 0;
+    let like = if is_like_third { from.like } else { source };
+    let record = &mut self.scopes[scope.number];
+    record.like = like;
+    record.like_count = count;
+    record.skips = if is_like_third { from.skips + skips } else { skips };
+    for i in count..names.len() {
+      self.put(scope, names[i].name, names[i].symbol);
+    }
+    return scope;
   }
 
   /// All names of the scope with their symbols, for code that changes the tables on the way.
@@ -439,7 +722,7 @@ impl Symbols {
     let mut list = Vec<Binding>::with_capacity(self.scopes[scope.number].count);
     let mut at = self.scopes[scope.number].first;
     while at != 0 {
-      let entry = self.entries[at];
+      let entry = self.entries.get(at);
       list.push(Binding { name: entry.name, symbol: entry.symbol });
       at = entry.next;
     }
@@ -448,7 +731,7 @@ impl Symbols {
 
   pub fn add_scope(self: &mut Symbols) -> Scope {
     let scope = Scope { number: self.scopes.len() };
-    self.scopes.push(ScopeRecord { first: 0, last: 0, count: 0 });
+    self.scopes.push(ScopeRecord::empty());
     return scope;
   }
 
@@ -458,61 +741,159 @@ impl Symbols {
   }
 
   /// The slot of a name of the scope, or the free slot where it would go.
-  fn slot_of(self: &Symbols, scope: Scope, name: Name) -> i32 {
-    let mask = self.slots.len() - 1;
-    let mut slot = hash_of(scope, name) as i32 & mask;
-    while self.slots[slot] != 0 {
-      let entry = self.entries.get_ref(self.slots[slot]);
-      if entry.name == name && entry.scope.number == scope.number {
-        break;
+  fn slot_of(self: &Symbols, slots: &Table<u64>, scope: Scope, name: Name, hash: u32) -> i32 {
+    let mask = slots.len() - 1;
+    let mut slot = first_slot(hash, slots.len());
+    loop {
+      let found = slots[slot];
+      if found == 0u64 {
+        return slot;
+      }
+      if hash_in(found) == hash {
+        let entry = self.entries.get_ref(place_in_slot(found));
+        if entry.name == name && entry.scope.number == scope.number {
+          return slot;
+        }
       }
       slot = slot + 1 & mask;
     }
     return slot;
   }
 
+  /// The hash table that has the names of the scope, if it has many.
+  fn slots_for(self: &Symbols, scope: Scope) -> &Table<u64> {
+    if scope.number >= self.first_own_scope {
+      return &self.own_slots.slots;
+    }
+    return if scope.number >= self.first_scope {
+      &self.slots.slots
+    } else {
+      &self.early_slots.slots
+    };
+  }
+
+  /// The place of the name in `entries`, or 0 when it is not in the scope.
+  fn place_of(self: &Symbols, scope: Scope, name: Name) -> i32 {
+    let record = self.scopes.get_ref(scope.number);
+    if record.marks & mark_of(name) == 0u32 {
+      return 0;
+    }
+    if record.like_count > 0 {
+      let place = self.place_in_like(record, name);
+      if place != 0 {
+        return place;
+      }
+    }
+    let count = record.count - record.like_count;
+    if count > FEW_NAMES {
+      let slots = self.slots_for(scope);
+      return place_in_slot(slots[self.slot_of(slots, scope, name, hash_of(scope, name))]);
+    }
+    if count == 0 {
+      return 0;
+    }
+    // The entries of the names that are not like those of another scope come after the others.
+    let mut at = if record.like_count > 0 {
+      self.entries[record.first + record.like_count - 1].next
+    } else {
+      record.first
+    };
+    while at != 0 {
+      let entry = self.entries.get_ref(at);
+      if entry.name == name {
+        return at;
+      }
+      at = entry.next;
+    }
+    return 0;
+  }
+
+  /// The same among the names that are in the same order as those of another scope.
+  fn place_in_like(self: &Symbols, record: &ScopeRecord, name: Name) -> i32 {
+    let place = self.place_of(record.like, name);
+    if place == 0 {
+      return 0;
+    }
+    // Some of the names before this one may not be here. Then its place here is a bit earlier.
+    let rank = self.entries.get_ref(place).rank;
+    let last = record.like_count - 1;
+    let mut at = if rank < last { rank } else { last };
+    while at >= 0 && at >= rank - record.skips {
+      if self.entries.get_ref(record.first + at).name == name {
+        return record.first + at;
+      }
+      at -= 1;
+    }
+    return 0;
+  }
+
   /// What the name stands for in the scope, or none.
   pub fn find(self: &Symbols, scope: Scope, name: Name) -> Symbol {
-    return self.entries[self.slots[self.slot_of(scope, name)]].symbol;
+    return self.entries.get_ref(self.place_of(scope, name)).symbol;
   }
 
   /// Makes the name stand for the symbol. A name that is in the scope already keeps its place in the
   /// order.
   pub fn put(self: &mut Symbols, scope: Scope, name: Name, symbol: Symbol) -> void {
-    let slot = self.slot_of(scope, name);
-    let found = self.slots[slot];
+    let found = self.place_of(scope, name);
     if found != 0 {
       self.entries[found].symbol = symbol;
       return;
     }
+    let place = self.push_entry(scope, name, symbol);
+    let record = self.scopes.get(scope.number);
+    let count = record.count - record.like_count;
+    if count == FEW_NAMES + 1 {
+      // Now there are many names, so they all go into the hash table.
+      let mut at = if record.like_count > 0 {
+        self.entries[record.first + record.like_count - 1].next
+      } else {
+        record.first
+      };
+      while at != 0 {
+        self.put_in_slots(scope, at);
+        at = self.entries[at].next;
+      }
+    } else if count > FEW_NAMES {
+      self.put_in_slots(scope, place);
+    }
+  }
+
+  /// Adds an entry after the others of the scope, but not to the hash table, and gives its place.
+  fn push_entry(self: &mut Symbols, scope: Scope, name: Name, symbol: Symbol) -> i32 {
     let place = self.entries.len();
+    let record = &mut self.scopes[scope.number];
+    let last = record.last;
+    let rank = record.count;
+    if last == 0 {
+      record.first = place;
+    }
+    record.last = place;
+    record.count += 1;
+    record.marks |= mark_of(name);
     self.entries.push(Entry {
       scope: scope,
       name: name,
       symbol: symbol,
-      next: 0
+      next: 0,
+      rank: rank
     });
-    self.slots[slot] = place;
-    let last = self.scopes[scope.number].last;
-    if last == 0 {
-      self.scopes[scope.number].first = place;
-    } else {
+    if last != 0 {
       self.entries[last].next = place;
     }
-    self.scopes[scope.number].last = place;
-    self.scopes[scope.number].count += 1;
-    // At most half of the slots are in use, so a search ends soon.
-    if place * 2 > self.slots.len() {
-      self.grow();
-    }
+    return place;
   }
 
-  fn grow(self: &mut Symbols) -> void {
-    self.slots = empty_slots(self.slots.len() * 2);
-    for place in 1..self.entries.len() {
-      let entry = self.entries[place];
-      let slot = self.slot_of(entry.scope, entry.name);
-      self.slots[slot] = place;
+  fn put_in_slots(self: &mut Symbols, scope: Scope, place: i32) -> void {
+    let name = self.entries[place].name;
+    let hash = hash_of(scope, name);
+    let slot = self.slot_of(self.slots_for(scope), scope, name, hash);
+    if scope.number >= self.first_own_scope {
+      self.own_slots.fill(slot, hash, place);
+    } else if scope.number >= self.first_scope {
+      self.slots.fill(slot, hash, place);
+    } else {
+      self.early_slots.fill(slot, hash, place);
     }
   }
 
@@ -551,6 +932,12 @@ pub struct Binding {
 }
 
 impl Copy for Binding {}
+
+impl Binding {
+  pub fn new(name: Name, symbol: Symbol) -> Binding {
+    return Binding { name: name, symbol: symbol };
+  }
+}
 
 /// The names of a scope, one after the other.
 pub struct ScopeEntries {

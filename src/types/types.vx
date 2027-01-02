@@ -10,6 +10,7 @@ import core::cmp;
 import core::marker;
 import std::vec;
 import tsvx::binding::symbols;
+import tsvx::memory::table;
 import tsvx::syntax::numbered;
 import tsvx::syntax::tree;
 import tsvx::text::names;
@@ -422,29 +423,29 @@ impl Copy for MapperRecord {}
 
 /// All types of a program.
 pub struct Types {
-  records: Vec<TypeRecord>,
-  shapes: Vec<Shape>,
-  names: Vec<Name>,
-  literals: Vec<LiteralType>,
-  interfaces: Vec<InterfaceType>,
-  tuples: Vec<TupleType>,
-  tuple_elements: Vec<TupleElement>,
-  mapped_types: Vec<MappedType>,
-  reverse_mapped_types: Vec<ReverseMappedType>,
-  evolving_arrays: Vec<EvolvingArrayType>,
-  unions: Vec<UnionType>,
-  parameters: Vec<TypeParameter>,
-  indexes: Vec<IndexType>,
-  accesses: Vec<IndexedAccessType>,
-  templates: Vec<TemplateType>,
-  substitutions: Vec<SubstitutionType>,
-  conditionals: Vec<ConditionalType>,
-  roots: Vec<RootRecord>,
-  aliases: Vec<AliasRecord>,
-  signatures: Vec<SignatureRecord>,
-  infos: Vec<IndexInfoRecord>,
-  predicates: Vec<PredicateRecord>,
-  mappers: Vec<MapperRecord>,
+  records: Table<TypeRecord>,
+  shapes: Table<Shape>,
+  names: Table<Name>,
+  literals: Table<LiteralType>,
+  interfaces: Table<InterfaceType>,
+  tuples: Table<TupleType>,
+  tuple_elements: Table<TupleElement>,
+  mapped_types: Table<MappedType>,
+  reverse_mapped_types: Table<ReverseMappedType>,
+  evolving_arrays: Table<EvolvingArrayType>,
+  unions: Table<UnionType>,
+  parameters: Table<TypeParameter>,
+  indexes: Table<IndexType>,
+  accesses: Table<IndexedAccessType>,
+  templates: Table<TemplateType>,
+  substitutions: Table<SubstitutionType>,
+  conditionals: Table<ConditionalType>,
+  roots: Table<RootRecord>,
+  aliases: Table<AliasRecord>,
+  signatures: Table<SignatureRecord>,
+  infos: Table<IndexInfoRecord>,
+  predicates: Table<PredicateRecord>,
+  mappers: Table<MapperRecord>,
 }
 
 fn no_shape() -> Shape {
@@ -514,8 +515,8 @@ fn no_mapper(kind: MapperKind) -> MapperRecord {
 }
 
 /// `T[]` with the first record, so that place 0 stands for no record.
-pub fn started<T>(first: T) -> Vec<T> {
-  let mut records = Vec<T>::new();
+pub fn started<T: Copy>(first: T) -> Table<T> {
+  let mut records = Table<T>::large();
   records.push(first);
   return records;
 }
@@ -550,7 +551,7 @@ impl Types {
         combined_flags: ELEMENT_NONE,
         is_readonly: false
       }),
-      tuple_elements: Vec<TupleElement>::new(),
+      tuple_elements: Table<TupleElement>::large(),
       mapped_types: started(MappedType {
         declaration: Node::none(),
         type_parameter: none,
@@ -672,7 +673,7 @@ impl Types {
   }
 
   pub fn is_object(self: &Types, t: Type, flags: i32) -> bool {
-    let record = self.records[t.number()];
+    let record = self.records.get(t.number());
     return record.flags & TYPE_OBJECT != 0 && record.object_flags & flags != 0;
   }
 
@@ -714,7 +715,7 @@ impl Types {
 
   /// The members of an object type, a union or an intersection.
   pub fn shape(self: &Types, t: Type) -> Shape {
-    return self.shapes[self.records[t.number()].shape];
+    return self.shapes.get(self.records[t.number()].shape);
   }
 
   pub fn edit_shape(self: &mut Types, t: Type) -> &mut Shape {
@@ -724,7 +725,7 @@ impl Types {
 
   /// The generic type that an object type is an instance of, or none.
   pub fn target(self: &Types, t: Type) -> Type {
-    let record = self.records[t.number()];
+    let record = self.records.get(t.number());
     if record.flags & TYPE_OBJECT != 0 {
       return self.shapes[record.shape].target;
     }
@@ -739,7 +740,7 @@ impl Types {
 
   /// What the type parameters of the target stand for.
   pub fn mapper(self: &Types, t: Type) -> Mapper {
-    let record = self.records[t.number()];
+    let record = self.records.get(t.number());
     if record.flags & TYPE_OBJECT != 0 {
       return self.shapes[record.shape].mapper;
     }
@@ -754,7 +755,7 @@ impl Types {
 
   /// The types of a union, an intersection or a template.
   pub fn types_of(self: &Types, t: Type) -> TypeList {
-    let record = self.records[t.number()];
+    let record = self.records.get(t.number());
     if record.flags & TYPE_UNION_OR_INTERSECTION != 0 {
       return self.unions[record.more].types;
     }
@@ -766,7 +767,7 @@ impl Types {
 
   /// The name of a type such as `string`, or of a `unique symbol`.
   pub fn name(self: &Types, t: Type) -> Name {
-    return self.names[self.records[t.number()].more];
+    return self.names.get(self.records[t.number()].more);
   }
 
   fn add(self: &mut Types, flags: i32, object_flags: i32, symbol: Symbol, more: i32) -> Type {
@@ -825,15 +826,15 @@ impl Types {
       self.interfaces.push(no_interface());
     } else if object_flags & OBJECT_REVERSE_MAPPED != 0 {
       more = self.reverse_mapped_types.len();
-      let nothing = self.reverse_mapped_types[0];
+      let nothing = self.reverse_mapped_types.get(0);
       self.reverse_mapped_types.push(nothing);
     } else if object_flags & OBJECT_MAPPED != 0 {
       more = self.mapped_types.len();
-      let nothing = self.mapped_types[0];
+      let nothing = self.mapped_types.get(0);
       self.mapped_types.push(nothing);
     } else if object_flags & OBJECT_EVOLVING_ARRAY != 0 {
       more = self.evolving_arrays.len();
-      let nothing = self.evolving_arrays[0];
+      let nothing = self.evolving_arrays.get(0);
       self.evolving_arrays.push(nothing);
     }
     return self.add(TYPE_OBJECT, object_flags, symbol, more);
@@ -875,22 +876,22 @@ impl Types {
 
   /// What is special about a tuple type. `t` is the target.
   pub fn tuple(self: &Types, t: Type) -> TupleType {
-    return self.tuples[self.interfaces[self.records[t.number()].more].tuple];
+    return self.tuples.get(self.interfaces[self.records[t.number()].more].tuple);
   }
 
   pub fn tuple_element(self: &Types, tuple: TupleType, index: i32) -> TupleElement {
-    return self.tuple_elements[tuple.first + index];
+    return self.tuple_elements.get(tuple.first + index);
   }
 
   pub fn add_union(self: &mut Types, flags: i32, object_flags: i32, types: TypeList) -> Type {
-    let mut record = self.unions[0];
+    let mut record = self.unions.get(0);
     record.types = types;
     self.unions.push(record);
     return self.add(flags, object_flags, Symbol::none(), self.unions.len() - 1);
   }
 
   pub fn add_type_parameter(self: &mut Types, symbol: Symbol) -> Type {
-    let nothing = self.parameters[0];
+    let nothing = self.parameters.get(0);
     self.parameters.push(nothing);
     return self.add(TYPE_TYPE_PARAMETER, OBJECT_NONE, symbol, self.parameters.len() - 1);
   }
@@ -935,7 +936,7 @@ impl Types {
     mapper: Mapper,
     combined_mapper: Mapper
   ) -> Type {
-    let mut record = self.conditionals[0];
+    let mut record = self.conditionals.get(0);
     record.root = root;
     record.check = check;
     record.extended = extended;
@@ -946,7 +947,7 @@ impl Types {
   }
 
   pub fn root(self: &Types, root: ConditionalRoot) -> RootRecord {
-    return self.roots[root.number()];
+    return self.roots.get(root.number());
   }
 
   pub fn add_root(self: &mut Types, record: RootRecord) -> ConditionalRoot {
@@ -982,7 +983,7 @@ impl Types {
   // Signatures.
 
   pub fn signature(self: &Types, signature: Signature) -> SignatureRecord {
-    return self.signatures[signature.number()];
+    return self.signatures.get(signature.number());
   }
 
   pub fn edit_signature(self: &mut Types, signature: Signature) -> &mut SignatureRecord {
@@ -1002,7 +1003,7 @@ impl Types {
   // Index signatures.
 
   pub fn info(self: &Types, info: IndexInfo) -> IndexInfoRecord {
-    return self.infos[info.number()];
+    return self.infos.get(info.number());
   }
 
   pub fn edit_info(self: &mut Types, info: IndexInfo) -> &mut IndexInfoRecord {
@@ -1031,7 +1032,7 @@ impl Types {
   // Type predicates.
 
   pub fn predicate(self: &Types, predicate: TypePredicate) -> PredicateRecord {
-    return self.predicates[predicate.number()];
+    return self.predicates.get(predicate.number());
   }
 
   pub fn add_predicate(
@@ -1053,7 +1054,7 @@ impl Types {
   // Mappers.
 
   pub fn mapper_record(self: &Types, mapper: Mapper) -> MapperRecord {
-    return self.mappers[mapper.number()];
+    return self.mappers.get(mapper.number());
   }
 
   fn add_mapper(self: &mut Types, record: MapperRecord) -> Mapper {
@@ -1134,7 +1135,7 @@ macro_rules table_of_kind {
   ($record : ident , $table : ident , $get : ident , $edit : ident) => {
     impl Types {
       pub fn $get(self : &Types, t : Type) -> $record {
-        return self.$table[self.records[t.number()].more];
+        return self.$table.get(self.records[t.number()].more);
       }
 
       pub fn $edit(self : &mut Types, t : Type) -> &mut $record {

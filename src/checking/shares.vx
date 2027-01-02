@@ -3,15 +3,46 @@
 // Files that import each other should have the same checker, because it finds out about their types only once.
 // But each checker should have about as much to do as the others. This is the method of TypeScript, with the same
 // numbers: FENNEL, by Tsourakakis and others (WSDM 2014, https://doi.org/10.1145/2556195.2556213).
+//
+// TypeScript only shares whole files. Here several checkers can work on a very large one: see `file_parts.vx`. There
+// are also other numbers of checkers, and nobody has the files without errors to look for. Only a few errors depend on
+// which files a checker had before, and for these there is `usual_shares`.
 import core::convert;
 import core::num;
+import std::sync::jobs;
 import std::vec;
+import tsvx::checking::file_parts;
+import tsvx::memory::limits;
 import tsvx::options::option_table;
+import tsvx::options::settings;
+import tsvx::program::file_errors;
 import tsvx::program::program;
+import tsvx::syntax::tree;
 
-/// How many checkers there are when the user does not say it.
-const USUAL_CHECKERS : i32 = 4;
+/// The most checkers when the user does not say how many. More of them need more time together, because each finds
+/// out about the types that many files use.
+const ENOUGH_CHECKERS : i32 = 8;
 const MOST_CHECKERS : i32 = 256;
+
+/// Instead of the number of a checker.
+const NOBODY : i32 = -1;
+
+/// How many checkers TypeScript has when the user does not say it.
+const USUAL_CHECKERS : i32 = 4;
+
+/// A large program needs about so much of the address space for each checker. This only matters when that is limited.
+const SPACE_FOR_CHECKER : i64 = 3221225472i64;
+
+/// How much memory a program needs for each of its nodes, and how much each checker adds to that.
+const MEMORY_FOR_NODE : i64 = 330i64;
+const MEMORY_FOR_CHECKER : i64 = 82i64;
+
+/// So much work, in nodes, is worth another checker when the user does not say how many. With less, it takes longer
+/// to start the checker than to do its work.
+const WORK_FOR_CHECKER : i64 = 8000;
+
+/// The pieces of a large file are a fourth of the work of one checker.
+const PIECES_FOR_CHECKER : i64 = 4;
 
 /// As many bytes of text are as much work as one node of the syntax tree.
 const BYTES_PER_NODE : i32 = 100;
@@ -26,8 +57,161 @@ const WEIGHT_OF_SOURCE : i32 = 4;
 const COST_WITH_DECLARATIONS : i32 = 16;
 const COST_WITH_FEW_DECLARATIONS : i32 = 12;
 
-/// How many checkers the program gets.
-pub fn count_checkers(program: &Program) -> i32 {
+/// Which checker has which file.
+pub struct Shares {
+  pub count: i32,
+  // The number of the checker for each file of the program, and after them for each of the parts.
+  pub checkers: Vec<i32>,
+  // Functions of large files that another checker looks at than the one of the file. Of one file, a checker has only
+  // one part.
+  pub parts: Vec<FilePart>,
+}
+
+impl Shares {
+  /// Whether the checkers have the same of these files together as in `other`, which has no parts.
+  pub fn is_same_for(self: &Shares, files: &Vec<i32>, other: &Shares) -> bool {
+    if !self.parts.is_empty() {
+      return false;
+    }
+    let mut others = same_numbers(self.count, NOBODY);
+    let mut own = same_numbers(other.count, NOBODY);
+    for file in files.iter() {
+      let a = self.checkers[*file];
+      let b = other.checkers[*file];
+      if others[a] == NOBODY && own[b] == NOBODY {
+        others[a] = b;
+        own[b] = a;
+      } else if others[a] != b {
+        return false;
+      }
+    }
+    return true;
+  }
+}
+
+/// How many checkers so much work is good for.
+fn count_checkers(settings: &Settings, work: i64) -> i32 {
+  let mut wanted = 1;
+  if settings.is_on(OPTION_SINGLE_THREADED) {
+    return 1;
+  }
+  if settings.has(OPTION_CHECKERS) {
+    wanted = settings.number(OPTION_CHECKERS);
+  } else if work > WORK_FOR_CHECKER {
+    let useful = work / WORK_FOR_CHECKER + 1;
+    let processors = available_parallelism();
+    let most = if useful < processors { useful } else { processors };
+    let enough = share_of_space(i64::from(ENOUGH_CHECKERS), SPACE_FOR_CHECKER);
+    wanted = (if most < enough { most } else { enough }) as i32;
+    if wanted > USUAL_CHECKERS {
+      let fitting = checkers_in_memory(work);
+      wanted = if i64::from(wanted) < fitting { wanted } else { fitting as i32 };
+    }
+  }
+  return at_least_one(if wanted < MOST_CHECKERS { wanted } else { MOST_CHECKERS });
+}
+
+/// How many checkers have room in the memory with so much work, but not fewer than those of TypeScript.
+fn checkers_in_memory(work: i64) -> i64 {
+  // A fourth of the memory is for other programs.
+  let for_node = memory_size() / 4i64 * 3i64 / work;
+  let count = (for_node - MEMORY_FOR_NODE) / MEMORY_FOR_CHECKER;
+  let least = i64::from(USUAL_CHECKERS);
+  return if count > least { count } else { least };
+}
+
+fn at_least_one(count: i32) -> i32 {
+  return if count > 1 { count } else { 1 };
+}
+
+/// How many nodes a file of the program has.
+fn count_nodes(program: &Program, file: &ProgramFile) -> i32 {
+  return match &program.library {
+    Option::Some(library) => {
+      if file.is_prepared() {
+        library.file(file.prepared).nodes
+      } else {
+        file.bound.file.tree.len()
+      }
+    },
+    Option::None => {
+      file.bound.file.tree.len()
+    }
+  };
+}
+
+/// All files of a program with so many of them for the first checker.
+pub fn for_one_checker(size: i32) -> Shares {
+  return Shares {
+    count: 1,
+    checkers: same_numbers(size, 0),
+    parts: Vec<FilePart>::new()
+  };
+}
+
+/// Whether nobody looks for errors in this file. With `skips_library`, the prepared library is known to have none.
+fn is_skipped(program: &Program, number: i32, skips_library: bool) -> bool {
+  let file = program.files.get_ref(number);
+  return file.bound.file.options.is_declaration && (skips_library && file.is_prepared() || never_checks(program, number));
+}
+
+/// How much work the files of a program are, each and together.
+struct Work {
+  // The files without work have 0.
+  weights: Vec<i64>,
+  all: i64,
+  // The part of declaration files.
+  declared: i64,
+  // The number of files with work.
+  files: i32,
+}
+
+/// `counts` says which files have work, when these are not all.
+fn work_of_files(program: &Program, counts: Option<&Vec<bool>>) -> Work {
+  let mut work = Work {
+    weights: Vec<i64>::with_capacity(program.files.len()),
+    all: 0,
+    declared: 0,
+    files: 0
+  };
+  for i in 0..program.files.len() {
+    if !is_wanted(counts, i) {
+      work.weights.push(0);
+      continue;
+    }
+    let file = program.files.get_ref(i);
+    let weight = i64::from(count_nodes(program, file) + file.text.len() / BYTES_PER_NODE);
+    work.files += 1;
+    work.all += weight;
+    if file.bound.file.options.is_declaration {
+      work.declared += weight;
+    }
+    work.weights.push(weight);
+  }
+  return work;
+}
+
+/// Chooses the checker for each file of the program. `has_work` says for which files there is something to do, when
+/// that is not so for all of them.
+pub fn share_files(program: &Program, skips_library: bool, has_work: Option<&Vec<bool>>) -> Shares {
+  let mut counts = Vec<bool>::with_capacity(program.files.len());
+  for i in 0..program.files.len() {
+    counts.push(!is_skipped(program, i, skips_library) && is_wanted(has_work, i));
+  }
+  let work = work_of_files(program, Option<&Vec<bool>>::Some(&counts));
+  let wanted = count_checkers(&program.settings, work.all);
+  let pieces = if wanted == 1 {
+    Vec<Piece>::new()
+  } else {
+    pieces_of_large_files(program, &work.weights, work.all / i64::from(wanted))
+  };
+  let most = work.files + pieces.len();
+  let count = at_least_one(if wanted < most { wanted } else { most });
+  return share_between(program, work, pieces, count, has_work);
+}
+
+/// The checkers for the files as TypeScript chooses them.
+pub fn usual_shares(program: &Program) -> Shares {
   let settings = &program.settings;
   let wanted = if settings.is_on(OPTION_SINGLE_THREADED) {
     1
@@ -37,28 +221,26 @@ pub fn count_checkers(program: &Program) -> i32 {
     USUAL_CHECKERS
   };
   let most = if program.files.len() < MOST_CHECKERS { program.files.len() } else { MOST_CHECKERS };
-  let count = if wanted < most { wanted } else { most };
-  return if count > 1 { count } else { 1 };
+  let count = at_least_one(if wanted < most { wanted } else { most });
+  let work = work_of_files(program, Option<&Vec<bool>>::None);
+  return share_between(program, work, Vec<Piece>::new(), count, Option<&Vec<bool>>::None);
 }
 
-/// The number of the checker for each file of the program.
-pub fn share_files(program: &Program, count: i32) -> Vec<i32> {
+/// Shares the files and these pieces of some of them between so many checkers.
+fn share_between(
+  program: &Program,
+  work: Work,
+  pieces: Vec<Piece>,
+  count: i32,
+  has_work: Option<&Vec<bool>>
+) -> Shares {
   let size = program.files.len();
   if count == 1 {
-    return same_numbers(size, 0);
+    return for_one_checker(size);
   }
-  let mut weights = Vec<i64>::with_capacity(size);
-  let mut all : i64 = 0;
-  let mut declared : i64 = 0;
-  for i in 0..size {
-    let file = program.files.get_ref(i);
-    let weight = i64::from(file.bound.file.tree.len() + file.text.len() / BYTES_PER_NODE);
-    all += weight;
-    if file.bound.file.options.is_declaration {
-      declared += weight;
-    }
-    weights.push(weight);
-  }
+  let all = work.all;
+  let declared = work.declared;
+  let mut weights = work.weights;
   let has_few_declarations = declared * i64::from(count) * 2 <= all;
   let has_many = !has_few_declarations && count >= MANY_CHECKERS;
   if has_many {
@@ -68,11 +250,23 @@ pub fn share_files(program: &Program, count: i32) -> Vec<i32> {
       }
     }
   }
-  add_weight_of_imports(program, &mut weights);
+  add_weight_of_imports(program, &mut weights, has_work);
+  let mut near = neighbors(program, has_work);
+  // The pieces come after the files. Each has the neighbors of its file.
+  for piece in pieces.iter() {
+    let share = share_of_piece(program, piece, weights[piece.file]);
+    weights.push(share);
+    let own = copy_numbers(near.get_ref(piece.file));
+    near.push(own);
+  }
+  for i in 0..pieces.len() {
+    let file = pieces.get_ref(i).file;
+    weights[file] = weights[file] - weights[size + i];
+  }
   let order = if has_few_declarations {
     heaviest_first(program, &weights)
   } else {
-    numbers_to(size)
+    numbers_to(weights.len())
   };
   let cost = if has_few_declarations {
     COST_WITH_FEW_DECLARATIONS
@@ -81,7 +275,65 @@ pub fn share_files(program: &Program, count: i32) -> Vec<i32> {
   } else {
     1
   };
-  return share_in_order(&weights, &neighbors(program), &order, count, cost);
+  let mut checkers = share_in_order(&weights, &near, &order, count, cost);
+  let mut parts = Vec<FilePart>::new();
+  let mut checkers_of_parts = Vec<i32>::new();
+  for i in 0..pieces.len() {
+    let file = pieces.get_ref(i).file;
+    let checker = checkers[size + i];
+    if checker == checkers[file] {
+      continue;
+    }
+    let mut place = 0;
+    while place < parts.len() && (parts.get_ref(place).file != file || checkers_of_parts[place] != checker) {
+      place += 1;
+    }
+    if place == parts.len() {
+      parts.push(FilePart { file: file, functions: Vec<Node>::new() });
+      checkers_of_parts.push(checker);
+    }
+    for function in pieces.get_ref(i).functions.iter() {
+      parts[place].functions.push(*function);
+    }
+  }
+  checkers.truncate(size);
+  for checker in checkers_of_parts.iter() {
+    checkers.push(*checker);
+  }
+  return Shares {
+    count: count,
+    checkers: checkers,
+    parts: parts
+  };
+}
+
+/// The pieces of all files with more work than a checker should have.
+fn pieces_of_large_files(program: &Program, weights: &Vec<i64>, average: i64) -> Vec<Piece> {
+  let mut pieces = Vec<Piece>::new();
+  let usual = average / PIECES_FOR_CHECKER;
+  let work = if usual > WORK_FOR_CHECKER { usual } else { WORK_FOR_CHECKER };
+  for i in 0..weights.len() {
+    if weights[i] > average && weights[i] > work * PIECES_FOR_CHECKER && !never_checks(program, i) {
+      let length = i64::from(program.files.get_ref(i).text.len()) * work / weights[i];
+      for piece in pieces_of(program, i, length as i32).into_iter() {
+        pieces.push(piece);
+      }
+    }
+  }
+  return pieces;
+}
+
+/// How much of the work of its file a piece has.
+fn share_of_piece(program: &Program, piece: &Piece, weight: i64) -> i64 {
+  return weight * i64::from(piece.length) / i64::from(program.files.get_ref(piece.file).text.len());
+}
+
+fn copy_numbers(list: &Vec<i32>) -> Vec<i32> {
+  let mut copy = Vec<i32>::with_capacity(list.len());
+  for number in list.iter() {
+    copy.push(*number);
+  }
+  return copy;
 }
 
 fn same_numbers(count: i32, number: i32) -> Vec<i32> {
@@ -100,34 +352,62 @@ fn numbers_to(end: i32) -> Vec<i32> {
   return list;
 }
 
+/// Whether there is something to do for the file.
+fn is_wanted(has_work: Option<&Vec<bool>>, file: i32) -> bool {
+  return match has_work {
+    Option::Some(marks) => {
+      marks[file]
+    },
+    Option::None => {
+      true
+    }
+  };
+}
+
+/// The number of imports in a file for which there is something to do.
+fn imports_of(program: &Program, file: i32, has_work: Option<&Vec<bool>>) -> i64 {
+  return if is_wanted(has_work, file) {
+    i64::from(program.files.get_ref(file).uses.imports.len())
+  } else {
+    0
+  };
+}
+
 // All imports together are as much work as all nodes and texts.
-fn add_weight_of_imports(program: &Program, weights: &mut Vec<i64>) -> void {
+fn add_weight_of_imports(
+  program: &Program,
+  weights: &mut Vec<i64>,
+  has_work: Option<&Vec<bool>>
+) -> void {
   let mut all : i64 = 0;
   let mut imports : i64 = 0;
   for i in 0..weights.len() {
     all += weights[i];
-    imports += i64::from(program.files.get_ref(i).uses.imports.len());
+    imports += imports_of(program, i, has_work);
   }
   if imports == 0 {
     return;
   }
   let each = if all / imports > 1 { all / imports } else { 1 };
   for i in 0..weights.len() {
-    weights[i] = weights[i] + each * i64::from(program.files.get_ref(i).uses.imports.len());
+    weights[i] = weights[i] + each * imports_of(program, i, has_work);
   }
 }
 
-/// For each file, the files that it imports and those that import it.
-fn neighbors(program: &Program) -> Vec<Vec<i32>> {
+/// For each file, the files that it imports and those that import it, as far as there is something to do for them.
+fn neighbors(program: &Program, has_work: Option<&Vec<bool>>) -> Vec<Vec<i32>> {
   let mut near = Vec<Vec<i32>>::with_capacity(program.files.len());
   for _i in 0..program.files.len() {
     near.push(Vec<i32>::new());
   }
   for i in 0..program.files.len() {
+    if !is_wanted(has_work, i) {
+      continue;
+    }
     let modules = &program.files.get_ref(i).modules;
     for j in 0..modules.len() {
-      let other = program.number_of(&modules.get_ref(j).answer.found.path);
-      if other >= 0 && other != i {
+      let other = modules.get_ref(j).file;
+      if other >= 0 && other != i && is_wanted(has_work, other) {
         near[i].push(other);
         near[other].push(i);
       }
@@ -179,11 +459,16 @@ fn join_parts(
 }
 
 fn comes_before(program: &Program, weights: &Vec<i64>, a: i32, b: i32) -> bool {
-  let is_declaration = program.files.get_ref(a).bound.file.options.is_declaration;
-  if is_declaration != program.files.get_ref(b).bound.file.options.is_declaration {
+  let is_declaration = is_declaration_file(program, a);
+  if is_declaration != is_declaration_file(program, b) {
     return !is_declaration;
   }
   return weights[a] > weights[b];
+}
+
+/// Pieces of files, whose numbers are after those of the files, are never from a declaration file.
+fn is_declaration_file(program: &Program, number: i32) -> bool {
+  return number < program.files.len() && program.files.get_ref(number).bound.file.options.is_declaration;
 }
 
 /// Gives each file to the checker that has the most of its neighbors, but not to one that has much to do already.

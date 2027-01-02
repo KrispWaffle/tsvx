@@ -1,0 +1,126 @@
+// Work that is split between tasks.
+import core::marker;
+import core::option;
+import core::result;
+import core::sync::atomic;
+import std::sync::channel;
+import std::sync::jobs;
+import std::vec;
+import tsvx::memory::large_stack;
+
+/// How many tasks can work at the same time, or 1 when the user does not want more than one.
+pub fn most_workers(is_single_threaded: bool) -> i32 {
+  return if is_single_threaded { 1 } else { available_parallelism() as i32 };
+}
+
+/// Calls `work` once for each number from 0 up to `count`. With `workers` above 1, so many tasks do this at the
+/// same time, in any order.
+pub fn for_each_number<F: Sync>(count: i32, workers: i32, work: F) -> void {
+  if workers <= 1 || count <= 1 {
+    for i in 0..count {
+      work(i);
+    }
+    return;
+  }
+  let next = AtomicI32::new(0);
+  tasks {
+    for _i in 1..(if workers < count { workers } else { count }) {
+      spawn {
+        loop {
+          let own = next.fetch_add(1, AtomicOrdering::Relaxed);
+          if own >= count {
+            return;
+          }
+          work(own);
+        }
+      };
+    }
+    loop {
+      let own = next.fetch_add(1, AtomicOrdering::Relaxed);
+      if own >= count {
+        break;
+      }
+      work(own);
+    }
+  };
+}
+
+/// Something that was made for a number.
+struct Made<R> {
+  number: i32,
+  value: R,
+}
+
+/// What `work` gives for the numbers that one task takes, until there is none left.
+fn part_of_values<R: Send + Owned, F: Sync>(
+  next: &AtomicI32,
+  count: i32,
+  work: &F
+) -> Vec<Made<R>> {
+  let mut part = Vec<Made<R>>::new();
+  loop {
+    let own = next.fetch_add(1, AtomicOrdering::Relaxed);
+    if own >= count {
+      break;
+    }
+    let value: R = work(own);
+    part.push(Made<R> { number: own, value: value });
+  }
+  return part;
+}
+
+/// What `work` gives for each number from 0 up to `count`, in the order of the numbers. With `workers` above 1, so
+/// many tasks do this at the same time. Each has a large stack, so `work` can look at code that is nested deeply.
+pub fn values_for_each<R: Send + Owned, F: Sync>(count: i32, workers: i32, work: F) -> Vec<R> {
+  let mut values = Vec<R>::with_capacity(count);
+  if workers <= 1 || count <= 1 {
+    for i in 0..count {
+      values.push(work(i));
+    }
+    return values;
+  }
+  let most = if workers < count { workers } else { count };
+  let mut slots = Vec<Option<R>>::with_capacity(count);
+  for _i in 0..count {
+    slots.push(Option<R>::None);
+  }
+  let next = AtomicI32::new(0);
+  let (sender, parts) = channel<Vec<Made<R>>>(i64::from(most));
+  tasks {
+    for _i in 1..most {
+      let own_sender = sender.clone();
+      spawn {
+        let make = &work;
+        let part: Vec<Made<R>> = on_large_stack(|| -> Vec<Made<R>> {
+          return part_of_values(&next, count, make);
+        });
+        let _sent = own_sender.send(part);
+      };
+    }
+    drop(sender);
+    loop {
+      let own = next.fetch_add(1, AtomicOrdering::Relaxed);
+      if own >= count {
+        break;
+      }
+      let value: R = work(own);
+      slots.set(own, Option<R>::Some(value));
+    }
+    loop {
+      match parts.recv() {
+        Result::Ok(part) => {
+          for made in part.into_iter() {
+            slots.set(made.number, Option<R>::Some(made.value));
+          }
+        },
+        Result::Err(_) => {
+          break;
+        }
+      }
+    }
+  };
+  for slot in slots.into_iter() {
+    values.push(slot.expect("each number has its value"));
+  }
+  return values;
+}

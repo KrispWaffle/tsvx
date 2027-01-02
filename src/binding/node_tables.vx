@@ -1,9 +1,9 @@
 // What the binder finds out about the nodes of a source file, by the numbers of the nodes.
 import core::marker;
-import std::vec;
 import tsvx::binding::flow;
 import tsvx::binding::offsets;
 import tsvx::binding::symbols;
+import tsvx::memory::table;
 import tsvx::syntax::tree;
 
 /// What is known about a node with a scope of its own, or with an end that the type checker asks for.
@@ -21,45 +21,154 @@ struct ScopeNode {
 
 impl Copy for ScopeNode {}
 
+fn no_scope_node() -> ScopeNode {
+  return ScopeNode {
+    locals: Scope::none(),
+    next: Node::none(),
+    local_symbol: Symbol::none(),
+    end_flow: Flow::none(),
+    return_flow: Flow::none()
+  };
+}
+
 pub struct NodeTables {
-  symbols: Vec<Symbol>,
-  flows: Vec<Flow>,
+  symbols: Table<Symbol>,
+  flows: Table<Flow>,
   // The place of the node in `scope_nodes`, or 0. Few nodes have one.
-  places: Vec<i32>,
-  scope_nodes: Vec<ScopeNode>,
+  places: Table<i32>,
+  scope_nodes: Table<ScopeNode>,
+}
+
+/// How many nodes the tables are for, and how many of these have a scope.
+pub struct NodeTablesSize {
+  nodes: i32,
+  scope_nodes: i32,
+}
+
+impl Copy for NodeTablesSize {}
+
+impl NodeTablesSize {
+  /// The size of tables that have the records of both. They share those for "none".
+  pub fn with(self: NodeTablesSize, other: NodeTablesSize) -> NodeTablesSize {
+    return NodeTablesSize {
+      nodes: self.nodes + other.nodes - 1,
+      scope_nodes: self.scope_nodes + other.scope_nodes - 1
+    };
+  }
+}
+
+/// Where the tables of a whole program are in the shared memory.
+pub struct NodeTablesPlaces {
+  symbols: TablePlace,
+  flows: TablePlace,
+  places: TablePlace,
+  scope_nodes: TablePlace,
+}
+
+impl Copy for NodeTablesPlaces {}
+
+impl NodeTablesPlaces {
+  /// Places for tables of this size.
+  pub fn new(layout: &mut Layout, size: NodeTablesSize) -> NodeTablesPlaces {
+    return NodeTablesPlaces {
+      symbols: Table<Symbol>::place_in(layout, size.nodes),
+      flows: Table<Flow>::place_in(layout, size.nodes),
+      places: Table<i32>::place_in(layout, size.nodes),
+      scope_nodes: Table<ScopeNode>::place_in(layout, size.scope_nodes)
+    };
+  }
 }
 
 impl NodeTables {
+  /// Tables for a file whose nodes are somewhere else.
+  pub fn nothing() -> NodeTables {
+    return NodeTables {
+      symbols: Table<Symbol>::large(),
+      flows: Table<Flow>::large(),
+      places: Table<i32>::large(),
+      scope_nodes: Table<ScopeNode>::large()
+    };
+  }
+
   /// Tables for a tree with `count` nodes.
   pub fn new(count: i32) -> NodeTables {
     let mut tables = NodeTables {
-      symbols: Vec<Symbol>::with_capacity(count),
-      flows: Vec<Flow>::with_capacity(count),
-      places: Vec<i32>::with_capacity(count),
-      scope_nodes: Vec<ScopeNode>::new()
+      symbols: Table<Symbol>::with_capacity(count),
+      flows: Table<Flow>::with_capacity(count),
+      places: Table<i32>::with_capacity(count),
+      scope_nodes: Table<ScopeNode>::new()
     };
-    for _i in 0..count {
-      tables.symbols.push(Symbol::none());
-      tables.flows.push(Flow::none());
-      tables.places.push(0);
+    // The number 0 stands for no symbol, no step and no place.
+    unsafe {
+      tables.symbols.fill_with_zeros(count);
+      tables.flows.fill_with_zeros(count);
+      tables.places.fill_with_zeros(count);
     }
-    tables.add_scope_node();
+    tables.scope_nodes.push(no_scope_node());
     return tables;
   }
 
-  /// Adds the tables of another tree, whose nodes, symbols, scopes and steps come after those that are
-  /// there already.
-  pub fn append(self: &mut NodeTables, other: &NodeTables, start: &Offsets) -> void {
-    let first = self.scope_nodes.len() - 1;
-    for i in 1..other.symbols.len() {
-      self.symbols.push(start.symbol(other.symbols[i]));
-      self.flows.push(start.flow(other.flows[i]));
-      let place = other.places[i];
-      self.places.push(if place == 0 { 0 } else { place + first });
+  pub fn size(self: &NodeTables) -> NodeTablesSize {
+    return NodeTablesSize {
+      nodes: self.symbols.len(),
+      scope_nodes: self.scope_nodes.len()
+    };
+  }
+
+  /// The tables in the shared memory. What is changed in them does not change the shared memory.
+  pub fn copy_of(memory: &SharedMemory, places: &NodeTablesPlaces) -> NodeTables {
+    return NodeTables {
+      symbols: Table<Symbol>::copy_of(memory, places.symbols),
+      flows: Table<Flow>::copy_of(memory, places.flows),
+      places: Table<i32>::copy_of(memory, places.places),
+      scope_nodes: Table<ScopeNode>::copy_of(memory, places.scope_nodes)
+    };
+  }
+
+  /// Writes the record for "none", with which the tables in the shared memory start. All else there is zero.
+  pub unsafe fn start_shared(memory: &SharedMemory, places: &NodeTablesPlaces) -> void {
+    let mut scope_nodes = unsafe {
+      Table<ScopeNode>::part_of(memory, places.scope_nodes, 0, 1)
+    };
+    scope_nodes.push(no_scope_node());
+  }
+
+  /// Writes the tables of a file into the shared memory, after tables of the size `before`. Several tasks can
+  /// do this for different files.
+  pub unsafe fn write_shared(
+    self: &NodeTables,
+    memory: &SharedMemory,
+    all: &NodeTablesPlaces,
+    before: NodeTablesSize,
+    start: &Offsets
+  ) -> void {
+    let first = before.scope_nodes - 1;
+    let count = self.symbols.len() - 1;
+    let mut symbols = unsafe {
+      Table<Symbol>::part_of(memory, all.symbols, before.nodes, count)
+    };
+    for i in 1..self.symbols.len() {
+      symbols.push(start.symbol(self.symbols[i]));
     }
-    for i in 1..other.scope_nodes.len() {
-      let record = other.scope_nodes[i];
-      self.scope_nodes.push(ScopeNode {
+    let mut flows = unsafe {
+      Table<Flow>::part_of(memory, all.flows, before.nodes, count)
+    };
+    for i in 1..self.flows.len() {
+      flows.push(start.flow(self.flows[i]));
+    }
+    let mut places = unsafe {
+      Table<i32>::part_of(memory, all.places, before.nodes, count)
+    };
+    for i in 1..self.places.len() {
+      let place = self.places.get(i);
+      places.push(if place == 0 { 0 } else { place + first });
+    }
+    let mut scope_nodes = unsafe {
+      Table<ScopeNode>::part_of(memory, all.scope_nodes, before.scope_nodes, self.scope_nodes.len() - 1)
+    };
+    for i in 1..self.scope_nodes.len() {
+      let record = self.scope_nodes.get(i);
+      scope_nodes.push(ScopeNode {
         locals: start.scope(record.locals),
         next: start.node(record.next),
         local_symbol: start.symbol(record.local_symbol),
@@ -148,18 +257,8 @@ impl NodeTables {
   fn place_for(self: &mut NodeTables, node: Node) -> i32 {
     if self.places[node.index()] == 0 {
       self.places[node.index()] = self.scope_nodes.len();
-      self.add_scope_node();
+      self.scope_nodes.push(no_scope_node());
     }
     return self.places[node.index()];
-  }
-
-  fn add_scope_node(self: &mut NodeTables) -> void {
-    self.scope_nodes.push(ScopeNode {
-      locals: Scope::none(),
-      next: Node::none(),
-      local_symbol: Symbol::none(),
-      end_flow: Flow::none(),
-      return_flow: Flow::none()
-    });
   }
 }

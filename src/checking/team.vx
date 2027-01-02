@@ -5,14 +5,20 @@
 // order. So the result does not depend on which one is faster.
 import core::clone;
 import core::marker;
+import core::mem;
 import core::option;
 import core::result;
 import std::sync::arc;
 import std::sync::channel;
 import std::vec;
 import tsvx::checking::checker;
+import tsvx::checking::file_parts;
+import tsvx::checking::known_library;
 import tsvx::checking::shares;
 import tsvx::checking::start_checker;
+import tsvx::checking::whole_program;
+import tsvx::memory::large_stack;
+import tsvx::memory::shared;
 import tsvx::program::program;
 
 /// A checker that works together with the first one.
@@ -22,13 +28,31 @@ struct Helper {
 }
 
 pub struct Team {
+  // The files of the program, for checkers that start later.
+  tables: Arc<WholeProgram>,
   // This one also answers all questions that are not about one file. Its number is 0.
   pub first: Checker,
   // Those that had something to do already.
   helpers: Vec<Helper>,
-  // How many there can be, and the number of the checker for each file.
-  count: i32,
-  shares: Vec<i32>,
+  shares: Shares,
+  // Functions of large files, for other checkers than those of the files.
+  pub parts: Arc<Vec<FilePart>>,
+  // Whether nobody has to look for errors in the files of the prepared library.
+  pub get skips_library: bool,
+}
+
+/// The parts with the numbers that the nodes have in the program.
+fn parts_of_program(parts: &Vec<FilePart>, tables: &WholeProgram) -> Vec<FilePart> {
+  let mut list = Vec<FilePart>::with_capacity(parts.len());
+  for part in parts.iter() {
+    let start = tables.file(part.file).start;
+    let mut functions = Vec<Node>::with_capacity(part.functions.len());
+    for function in part.functions.iter() {
+      functions.push(start.node(*function));
+    }
+    list.push(FilePart { file: part.file, functions: functions });
+  }
+  return list;
 }
 
 /// What a checker found, and the place of the file in the list.
@@ -38,28 +62,101 @@ struct Finding<R> {
 }
 
 impl Team {
-  pub fn new(program: Program) -> Team {
-    let count = count_checkers(&program);
-    let shares = share_files(&program, count);
+  /// A team for a program. With `has_all` there is something to do for all its files. Otherwise the first checker is
+  /// alone until `share_work` says for which.
+  pub fn new(program: Program, has_all: bool) -> Team {
+    let mut program = program;
+    let ahead = program.memory.take();
+    let skips_library = is_library_fine(&program);
+    let shares = if has_all {
+      share_files(&program, skips_library, Option<&Vec<bool>>::None)
+    } else {
+      for_one_checker(program.files.len())
+    };
+    let tables = Arc<WholeProgram>::new(put_together(&program, ahead));
+    let parts = parts_of_program(&shares.parts, tables.get());
+    let first = start_checker(Arc<Program>::new(program), tables.get());
     return Team {
-      first: start_checker(Arc<Program>::new(program)),
+      tables: tables,
+      first: first,
       helpers: Vec<Helper>::new(),
-      count: count,
-      shares: shares
+      shares: shares,
+      parts: Arc<Vec<FilePart>>::new(parts),
+      skips_library: skips_library
     };
   }
 
-  /// The program, when the checkers are not needed any more.
-  pub fn into_program(self: Team) -> Program {
+  /// Shares the work again, for these files only.
+  pub fn share_work(self: &mut Team, files: &Vec<i32>) -> void {
     let program = self.first.program.clone();
-    drop(self.helpers);
-    drop(self.first);
+    let mut has_work = Vec<bool>::with_capacity(program.get().files.len());
+    for _i in 0..program.get().files.len() {
+      has_work.push(false);
+    }
+    for file in files.iter() {
+      has_work[*file] = true;
+    }
+    self.shares = share_files(program.get(), self.skips_library, Option<&Vec<bool>>::Some(&has_work));
+    self.parts = Arc<Vec<FilePart>>::new(parts_of_program(&self.shares.parts, self.tables.get()));
+  }
+
+  /// Whether one of the checkers does not follow the flow of the code any more, because it once was too long.
+  pub fn has_given_up_flow(self: &Team) -> bool {
+    for i in 0..self.helpers.len() {
+      if self.helpers.get_ref(i).checker.is_flow_given_up {
+        return true;
+      }
+    }
+    return self.first.is_flow_given_up;
+  }
+
+  /// Has new checkers, which know nothing about the program yet, share these files as those of TypeScript do. Does
+  /// nothing when they already did so, and says that.
+  pub fn start_as_usual(self: &mut Team, files: &Vec<i32>) -> bool {
+    let program = self.first.program.clone();
+    let usual = usual_shares(program.get());
+    if self.shares.is_same_for(files, &usual) {
+      return false;
+    }
+    self.shares = usual;
+    self.parts = Arc<Vec<FilePart>>::new(Vec<FilePart>::new());
+    self.helpers.clear();
+    let first = self.new_checker();
+    self.first = first;
+    return true;
+  }
+
+  /// The program, when the checkers are not needed any more. `is_last_run` says that the process ends soon. Then
+  /// the system takes back what the first one has, because that is faster than to free each part of it. But the system
+  /// does so with one thread, so the others free their tables before that, all at once.
+  pub fn into_program(self: Team, is_last_run: bool) -> Program {
+    let mut team = self;
+    let mut helpers = replace(&mut team.helpers, Vec<Helper>::new());
+    if helpers.len() > 1 {
+      tasks {
+        while !helpers.is_empty() {
+          let helper = helpers.pop().expect("there is another helper");
+          spawn {
+            drop(helper);
+          };
+        }
+      };
+    } else {
+      drop(helpers);
+    }
+    let program = team.first.program.clone();
+    if is_last_run {
+      // Nobody uses this team or frees something of it after this, so the program has only one owner.
+      forget(team);
+      return core_arc_take(program);
+    }
+    drop(team);
     return program.into_inner().expect("no checker is left that has the program");
   }
 
   fn has_work(self: &Team, files: &Vec<i32>, number: i32) -> bool {
     for file in files.iter() {
-      if self.shares[*file] == number {
+      if self.shares.checkers[*file] == number {
         return true;
       }
     }
@@ -78,15 +175,56 @@ impl Team {
     return Option<Helper>::None;
   }
 
-  /// Calls `work` for each file with the checker for it, and gives the results in the order of the files.
+  /// These files, and after each one its parts for other checkers. The numbers of the parts start after those of all
+  /// files of the program.
+  pub fn files_and_parts(self: &Team, files: &Vec<i32>) -> Vec<i32> {
+    let mut list = Vec<i32>::with_capacity(files.len());
+    let parts = self.parts.get();
+    let first = self.shares.checkers.len() - parts.len();
+    for file in files.iter() {
+      list.push(*file);
+      for i in 0..parts.len() {
+        if parts.get_ref(i).file == *file {
+          list.push(first + i);
+        }
+      }
+    }
+    return list;
+  }
+
+  /// A checker that knows nothing about the program yet.
+  pub fn new_checker(self: &Team) -> Checker {
+    return start_checker(self.first.program.clone(), self.tables.get());
+  }
+
+  /// The checker of the file, when it had something to do already.
+  pub fn checker_of(self: &mut Team, file: i32) -> &mut Checker {
+    let number = self.shares.checkers[file];
+    for i in 0..self.helpers.len() {
+      if self.helpers.get_ref(i).number == number {
+        return &mut self.helpers[i].checker;
+      }
+    }
+    return &mut self.first;
+  }
+
+  /// Calls `work` for each file with the checker for it, and gives the results in the order of the files. The list can
+  /// also have parts of files.
   pub fn for_files<R: Send + Owned, F: Sync>(self: &mut Team, files: &Vec<i32>, work: F) -> Vec<R> {
+    if self.shares.count == 1 {
+      let mut list = Vec<R>::with_capacity(files.len());
+      for file in files.iter() {
+        list.push(work(&mut self.first, *file));
+      }
+      return list;
+    }
     let mut slots = Vec<Option<R>>::with_capacity(files.len());
     for _i in 0..files.len() {
       slots.push(Option<R>::None);
     }
     let mut helpers = Vec<Option<Helper>>::new();
     let mut numbers = Vec<i32>::new();
-    for number in 1..self.count {
+    for number in 1..self.shares.count {
       if self.has_work(files, number) {
         numbers.push(number);
         helpers.push(self.take_helper(number));
@@ -94,9 +232,10 @@ impl Team {
     }
     // With room for all results, nobody waits until the first checker is done and takes them.
     let (sender, results) = channel<Finding<R>>(i64::from(files.len() + 1));
-    let (way_back, returned) = channel<Helper>(i64::from(self.count));
+    let (way_back, returned) = channel<Helper>(i64::from(self.shares.count));
     let program = self.first.program.clone();
-    let shares = &self.shares;
+    let tables = self.tables.clone();
+    let shares = &self.shares.checkers;
     tasks {
       while !numbers.is_empty() {
         let number = numbers.pop().expect("there is another number");
@@ -104,6 +243,7 @@ impl Team {
         let own_sender = sender.clone();
         let own_way_back = way_back.clone();
         let own_program = program.clone();
+        let own_tables = tables.clone();
         spawn {
           let mut helper = match known {
             Option::Some(helper) => {
@@ -112,13 +252,17 @@ impl Team {
             Option::None => {
               Helper {
                 number: number,
-                checker: start_checker(own_program)
+                checker: start_checker(own_program, own_tables.get())
               }
             }
           };
+          let mut stack = LargeStack::new();
+          let make = &work;
           for i in 0..files.len() {
             if shares[files[i]] == number {
-              let value: R = work(&mut helper.checker, files[i]);
+              let value: R = stack.result_of(|| -> R {
+                return make(&mut helper.checker, files[i]);
+              });
               if own_sender.send(Finding<R> { place: i, value: value }).is_err() {
                 return;
               }

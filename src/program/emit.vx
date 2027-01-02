@@ -16,6 +16,7 @@ import tsvx::diagnostics::messages;
 import tsvx::files::disk;
 import tsvx::files::path;
 import tsvx::files::write;
+import tsvx::memory::large_stack;
 import tsvx::options::compiler_options;
 import tsvx::options::option_table;
 import tsvx::options::settings;
@@ -28,6 +29,7 @@ import tsvx::output::printer;
 import tsvx::output::rewrite;
 import tsvx::output::transform_file;
 import tsvx::output::writer;
+import tsvx::program::leads;
 import tsvx::program::output_paths;
 import tsvx::program::program;
 import tsvx::syntax::jsx_settings;
@@ -226,7 +228,7 @@ impl Emitted {
   /// Writes one file, or notes why that is not possible. `script` is the output that it belongs to.
   pub fn write(
     self: &mut Emitted,
-    files: &Files,
+    files: &Disk,
     path: Vec<u8>,
     text: &Vec<u8>,
     script: &Vec<u8>
@@ -247,7 +249,7 @@ impl Emitted {
   /// Writes the JavaScript of one file, and its source map.
   fn write_script(
     self: &mut Emitted,
-    files: &Files,
+    files: &Disk,
     plan: &Plan,
     file: ProgramFile,
     answers: Answers,
@@ -256,7 +258,8 @@ impl Emitted {
     let settings = &plan.settings;
     let format = file.format;
     let path = file.path;
-    let text = file.text;
+    let mut file_text = file.text;
+    let text = file_text.take();
     let bound = file.bound;
     let has_map = !format.is_json && (settings.is_on(OPTION_SOURCE_MAP) || settings.is_on(OPTION_INLINE_SOURCE_MAP));
     let source_text = if has_map && settings.is_on(OPTION_INLINE_SOURCES) {
@@ -292,7 +295,7 @@ impl Emitted {
   /// Writes the declarations of the file with the path `path`, and their source map.
   fn write_declarations(
     self: &mut Emitted,
-    files: &Files,
+    files: &Disk,
     plan: &Plan,
     path: &Vec<u8>,
     made: &DeclarationText,
@@ -363,7 +366,7 @@ fn count_writers(settings: &Settings, jobs: i32) -> i32 {
 
 /// Writes the output of one file, except to the paths that are blocked.
 fn emit_file(
-  files: &Files,
+  files: &Disk,
   plan: &Plan,
   job: EmitJob,
   made: &DeclarationText,
@@ -395,20 +398,20 @@ fn emit_file(
 }
 
 /// Writes the output of a program, except to the paths that are blocked. The lists have one entry for each file.
-/// `parts` says what to write of it, and only for that the others have to be right.
+/// `parts` says what to write of it, and only for that the others have to be right. The files with output are used up.
 pub fn emit_program(
-  files: &Files,
-  program: Program,
+  files: &Disk,
+  program: &mut Program,
   answers: Vec<Answers>,
   declarations: Vec<DeclarationText>,
   parts: &Vec<FileOutput>,
   blocked: &Vec<Vec<u8>>
 ) -> Emitted {
-  let sources = source_folder(&program);
+  let sources = source_folder(program);
   let mut paths = Vec<OutputPaths>::new();
   for i in 0..program.files.len() {
-    paths.push(if is_written_out(&program, i) {
-      output_paths(&program, i, &sources)
+    paths.push(if is_written_out(program, i) {
+      output_paths(program, i, &sources)
     } else {
       OutputPaths::none()
     });
@@ -417,22 +420,26 @@ pub fn emit_program(
     options: program.options,
     jsx_names: JsxNames::of(&program.settings),
     print: print_options_of(&program.settings),
-    settings: program.settings,
-    folder: program.folder,
+    settings: program.settings.copy(),
+    folder: copy_bytes(&program.folder),
     sources: sources,
     paths: paths
   };
-  let mut rest = program.files;
+  let is_watched = program.settings.is_on(OPTION_WATCH);
   let mut rest_of_answers = answers;
-  let count = rest.len();
+  let count = program.files.len();
   let mut reports = Vec<Option<Emitted>>::with_capacity(count);
   let mut jobs = Vec<EmitJob>::new();
   for i in 0..count {
     reports.push(Option<Emitted>::None);
     let place = count - 1 - i;
-    let file = rest.pop().expect("the list is not empty");
     let known = rest_of_answers.pop().expect("each file has its answers");
     if parts[place].has_script || parts[place].has_declaration {
+      if is_watched {
+        let leads = text_of_leads(program.files.get_ref(place));
+        program.used.push(UsedFile { file: place, leads: leads });
+      }
+      let file = program.files[place].take_for_output();
       jobs.push(EmitJob { place: place, file: file, answers: known });
     }
   }
@@ -445,11 +452,16 @@ pub fn emit_program(
       let own_waiting = waiting.clone();
       let own_sender = sender.clone();
       spawn {
+        let mut stack = LargeStack::new();
         loop {
           match own_waiting.recv() {
             Result::Ok(job) => {
               let place = job.place;
-              let emitted = emit_file(files, &plan, job, declarations.get_ref(place), parts[place], blocked);
+              let mut given = Option<EmitJob>::Some(job);
+              let emitted: Emitted = stack.result_of(|| -> Emitted {
+                let own = given.take().expect("this runs once");
+                return emit_file(files, &plan, own, declarations.get_ref(place), parts[place], blocked);
+              });
               if own_sender.send(EmitReport { place: place, emitted: emitted }).is_err() {
                 return;
               }

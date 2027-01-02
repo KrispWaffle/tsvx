@@ -7,7 +7,6 @@
 // writes the types of the library instead, `relations` compares the types of each file with each other,
 // `expressions` writes the types of all expressions, and `errors` writes what is wrong in each file.
 import core::option;
-import std::fs;
 import std::root;
 import std::string;
 import std::sync::arc;
@@ -25,17 +24,23 @@ import tsvx::checking::start_checker;
 import tsvx::checking::symbol_types;
 import tsvx::checking::type_nodes;
 import tsvx::checking::type_text;
+import tsvx::checking::whole_program;
 import tsvx::diagnostics::diagnostic;
 import tsvx::diagnostics::messages;
 import tsvx::diagnostics::print;
 import tsvx::diagnostics::sources;
+import tsvx::diagnostics::words;
+import tsvx::files::disk;
 import tsvx::files::path;
 import tsvx::files::read;
 import tsvx::options::command_line;
 import tsvx::options::config_file;
+import tsvx::memory::shared;
 import tsvx::options::option_table;
+import tsvx::program::known_files;
 import tsvx::program::loader;
 import tsvx::program::program;
+import tsvx::program::referenced_projects;
 import tsvx::syntax::kind;
 import tsvx::syntax::node_groups;
 import tsvx::syntax::tree;
@@ -46,13 +51,13 @@ import tsvx::text::number;
 import tsvx::types::numbers;
 import tsvx::types::relation;
 
-fn wish_for(files: &Files, parts: &Vec<Vec<u8>>) -> Wish {
+fn wish_for(disk: &Disk, parts: &Vec<Vec<u8>>) -> Wish {
   let mut arguments = Vec<Vec<u8>>::new();
   for i in 1..parts.len() {
     arguments.push(copy_bytes(parts.get_ref(i)));
   }
   let folder = copy_bytes(parts.get_ref(0));
-  let command = read_command_line(files, &arguments, copy_bytes(&folder));
+  let command = read_command_line(disk, &arguments, copy_bytes(&folder));
   if !command.settings.has_text(OPTION_PROJECT) {
     let mut paths = Vec<Vec<u8>>::new();
     for i in 0..command.files.len() {
@@ -64,19 +69,24 @@ fn wish_for(files: &Files, parts: &Vec<Vec<u8>>) -> Wish {
       folder: folder,
       files: paths,
       written: written,
-      project: Option<Project>::None
+      project: Option<Project>::None,
+      referenced: ReferencedProjects::new(),
+      parsed: KnownFiles::none()
     };
   }
   let project = command.settings.text(OPTION_PROJECT);
   let mut sources = Sources::new();
   let mut errors = Vec<Diagnostic>::new();
-  let config = read_config_file(files, &project, &command.settings, &mut sources, &mut errors).expect("cannot read the project");
+  let config = read_config_file(disk, &project, &command.settings, &mut sources, &mut errors).expect("cannot read the project");
+  let referenced = read_referenced_projects(disk, &config.project, &Settings::new(), &mut sources);
   return Wish {
     settings: config.settings,
     folder: copy_bytes(&config.project.source.folder),
     files: copy_texts(&config.files),
     written: config.files,
-    project: Option<Project>::Some(config.project)
+    project: Option<Project>::Some(config.project),
+    referenced: referenced,
+    parsed: KnownFiles::none()
   };
 }
 
@@ -196,7 +206,7 @@ fn push_error(out: &mut Vec<u8>, error: &Diagnostic, depth: i32) -> void {
   }
   push_decimal(out, error.message.code() as u64, 1);
   out.push(SPACE as u8);
-  push_message(out, error.message, &error.arguments);
+  push_message(out, &Words::english(), error.message, &error.arguments);
   out.push(LINE_FEED as u8);
   for i in 0..error.details.len() {
     push_error(out, error.details.get_ref(i), depth + 1);
@@ -266,7 +276,8 @@ fn push_program(out: &mut Vec<u8>, program: Program, mode: &Vec<u8>) -> void {
     paths.push(copy_bytes(&program.files.get_ref(i).path));
   }
   let shows_library = is_text(mode, "library");
-  let mut c = start_checker(Arc<Program>::new(program));
+  let tables = put_together(&program, Option<MemoryAhead>::None);
+  let mut c = start_checker(Arc<Program>::new(program), &tables);
   for i in 0..paths.len() {
     let root = c.files.get_ref(i).root;
     if c.files.get_ref(i).is_library == shows_library {
@@ -299,7 +310,8 @@ fn main(root: Root, args: Vec<String>) -> i32 {
     eprintln!("Use: types <list> <folder with the library>");
     return 2;
   }
-  let list = read_file(&root.files, args.get_ref(1)).expect("cannot read the list");
+  let disk = Disk::new(root.files);
+  let list = read_file(&disk, args.get_ref(1)).expect("cannot read the list");
   let library = args.get_ref(2).to_bytes();
   let lines = split_at_code(&list, LINE_FEED);
   let mode = if args.len() > 3 { args.get_ref(3).to_bytes() } else { Vec<u8>::new() };
@@ -312,7 +324,7 @@ fn main(root: Root, args: Vec<String>) -> i32 {
     let mut out = bytes_of("== ");
     push_all(&mut out, lines.get_ref(i));
     out.push(LINE_FEED as u8);
-    let program = load_program(&root.files, wish_for(&root.files, &parts), copy_bytes(&library));
+    let program = load_program(&disk, wish_for(&disk, &parts), copy_bytes(&library));
     push_program(&mut out, program, &mode);
     output.write_all(&out).expect("cannot write the output");
   }

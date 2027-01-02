@@ -1,0 +1,134 @@
+// Whether the files of the library have no errors, without a look at them.
+//
+// The library is large, and it is the same in all programs. So the one who prepares it checks it once with all
+// options that matter. That counts for a program that does not change what the library says.
+import core::option;
+import std::vec;
+import tsvx::binding::symbols;
+import tsvx::options::compiler_options;
+import tsvx::options::option_table;
+import tsvx::options::settings;
+import tsvx::program::prepared_library;
+import tsvx::program::program;
+import tsvx::syntax::declarations;
+import tsvx::syntax::tree;
+import tsvx::text::names;
+
+/// How many options change what is an error in the library.
+pub const LIBRARY_OPTIONS : i32 = 6;
+
+/// The option with this number.
+pub fn library_option(number: i32) -> i32 {
+  return match number {
+    0 => {
+      OPTION_STRICT_NULL_CHECKS
+    },
+    1 => {
+      OPTION_STRICT_FUNCTION_TYPES
+    },
+    2 => {
+      OPTION_STRICT_BIND_CALL_APPLY
+    },
+    3 => {
+      OPTION_STRICT_BUILTIN_ITERATOR_RETURN
+    },
+    4 => {
+      OPTION_NO_IMPLICIT_ANY
+    },
+    _ => {
+      OPTION_EXACT_OPTIONAL_PROPERTY_TYPES
+    }
+  };
+}
+
+/// A number for how the options are set that matter for the library.
+///
+/// All other options are about code that the library does not have: it has no imports, no expressions and no
+/// functions with a body.
+pub fn library_options(settings: &Settings) -> i32 {
+  let options = CompilerOptions::of(settings);
+  let mut number = 0;
+  for i in 0..LIBRARY_OPTIONS {
+    let option = library_option(i);
+    let is_on = if option == OPTION_EXACT_OPTIONAL_PROPERTY_TYPES {
+      settings.is_on(option)
+    } else {
+      options.is_strict(settings.choice(option))
+    };
+    if is_on {
+      number = number | 1 << i;
+    }
+  }
+  return number;
+}
+
+/// Whether one of the names in the scope matters for the library.
+fn has_name_in(library: &PreparedLibrary, file: &ProgramFile, scope: Scope) -> bool {
+  for entry in file.bound.symbols.entries(scope) {
+    if library.has_name(&file.names().bytes(entry.name)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// Whether the file declares something for all files that the library declares or uses too.
+fn changes_library(library: &PreparedLibrary, file: &ProgramFile) -> bool {
+  let bound = &file.bound;
+  let source = &bound.file;
+  let is_module = source.module_mark.exists() || source.commonjs_mark.exists();
+  if !is_module && has_name_in(library, file, bound.nodes.locals(source.root)) || has_name_in(library, file, bound.global_exports) {
+    return true;
+  }
+  for name in file.uses.additions.iter() {
+    let module = source.tree.parent(*name);
+    if is_global_augmentation(&source.tree, module) && has_name_in(library, file, bound.symbols.exports(bound.nodes.symbol(module))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// The files of the prepared library that the program has, or none when it has another library too.
+pub fn library_files(library: &PreparedLibrary, program: &Program) -> Option<FileBits> {
+  let mut together = FileBits::none();
+  for file in program.files.iter() {
+    if file.is_prepared() {
+      if library.file(file.prepared).has_names {
+        together.add(file.prepared);
+      }
+    } else if file.is_library {
+      return Option<FileBits>::None;
+    }
+  }
+  return Option<FileBits>::Some(together);
+}
+
+/// Whether the files of the library in the program are known to have no errors.
+pub fn is_library_fine(program: &Program) -> bool {
+  let library = match &program.library {
+    Option::Some(library) => {
+      library
+    },
+    Option::None => {
+      return false;
+    }
+  };
+  let together = match library_files(library, program) {
+    Option::Some(together) => {
+      together
+    },
+    Option::None => {
+      return false;
+    }
+  };
+  if !library.is_fine(together, library_options(&program.settings)) {
+    return false;
+  }
+  for file in program.files.iter() {
+    if !file.is_prepared() && changes_library(library, file) {
+      return false;
+    }
+  }
+  return true;
+}

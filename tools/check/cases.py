@@ -85,7 +85,7 @@ def execute(tsc, base, args, limit):
             for n in names:
                 before[os.path.join(d, n)] = open(os.path.join(d, n), 'rb').read()
         try:
-            r = subprocess.run([tsc, '--pretty', 'false'] + args, cwd=work, stdin=subprocess.DEVNULL, capture_output=True, timeout=limit)
+            r = subprocess.run([tsc, '--pretty', 'false'] + args, cwd=work, env={**os.environ, 'TSVX_CACHE': ''}, stdin=subprocess.DEVNULL, capture_output=True, timeout=limit)
             code, text = r.returncode, r.stdout.decode('utf-8', 'replace')
             err = r.stderr.decode('utf-8', 'replace')[:2000]
         except subprocess.TimeoutExpired:
