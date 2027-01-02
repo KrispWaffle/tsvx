@@ -95,7 +95,8 @@ has, and with the same files for each. So a program with such an error takes up 
 Each task has a stack of 1 GB, of which the system only gives what is used: see
 `src/memory/large_stack.vx`. So code can be nested deeply, such as an expression with 200,000 terms.
 Tables take such parts of the address space too. When that is limited, for example with `ulimit -v`, all of
-them take less: see `src/memory/limits.vx`.
+them take less: see `src/memory/limits.vx`. The shared tables are in a file in memory. When `ulimit -f` does
+not allow one of that size, each checker has a copy of them, which takes more memory.
 
 ## Waiting for changes
 
@@ -113,8 +114,10 @@ With `--watch`, the compiler keeps the program of the last run:
 
 - `library.tables`, beside the compiler, has the types of the language as they are after the parser and
   the binder, and says which of these files have no errors. `tsvx --prepareLibrary` writes it once, and
-  it only fits the program that wrote it. Without it the compiler does the same, but small programs take
-  about 100 ms more. Large ones take as long as with it
+  it only fits the build that wrote it. Without it the compiler does the same, but small programs take
+  about 100 ms more. Large ones take as long as with it. When you copy the folder, keep the times of the
+  files, as `cp -a` and `tar` do. With other times each run has to read these files to see whether they
+  are right, which takes about 8 ms
 - Notes about the last run, in `$XDG_CACHE_HOME/tsvx` or `~/.cache/tsvx`. Runs with `--incremental`,
   `composite` or `--build` leave the state of each file and folder that they looked at, and their messages.
   When nothing has changed, the next run with the same arguments shows the same messages without reading
@@ -174,6 +177,11 @@ optional: see above.
 
 `tools/check/cases.py` runs it on the test cases of TypeScript, and compares the messages and all
 files with those of Microsoft's compiler.
+
+`tools/check/runs.py` checks what those cases do not reach: notes of the last run, `--watch`, the prepared
+library, files that are split between checkers, and limits such as `ulimit -f`. It takes some seconds:
+
+    python3 tools/check/runs.py out/tsvx
 
 The programs of `tests/` print what one part of the compiler does. Each has a partner in
 `tools/check/oracle/`, which prints the same things as Microsoft's code finds them. To build one, copy

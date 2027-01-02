@@ -20,6 +20,7 @@ import tsvx::files::disk;
 import tsvx::files::path;
 import tsvx::files::write;
 import tsvx::incremental::start_state;
+import tsvx::memory::limits;
 import tsvx::memory::parallel;
 import tsvx::memory::shared;
 import tsvx::memory::table;
@@ -155,7 +156,7 @@ impl RunKey {
       push_part(&mut text, arguments.get_ref(i));
     }
     let mut name = hash_text(&text);
-    push_all(&mut name, &bytes_of(".notes"));
+    push_all(&mut name, &end_of_notes());
     return RunKey {
       path: joined(&notes.path, &name),
       text: text,
@@ -305,13 +306,14 @@ pub fn repeat_last_run(screen: &mut Screen, key: &RunKey) -> Option<i32> {
 struct NoteWriter {
   places: Vec<NotedPlace>,
   paths: Vec<u8>,
-  // The folders that were looked at for the notes: whether they are there.
+  // The places around others that were looked at for the notes: whether something is there.
   folders: TextNumbers,
   // The places that are missing, each once.
   missing: TextNumbers,
 }
 
 const FOLDER_IS_MISSING : i32 = 0;
+/// A folder, or a file where a path needs a folder.
 const FOLDER_IS_THERE : i32 = 1;
 /// The notes say that no name in this folder has changed.
 const FOLDER_IS_NOTED : i32 = 2;
@@ -338,7 +340,7 @@ impl NoteWriter {
       },
       Option::None => {}
     }
-    let state = if facts_of(disk, path).is_folder { FOLDER_IS_THERE } else { FOLDER_IS_MISSING };
+    let state = if facts_of(disk, path).size >= 0i64 { FOLDER_IS_THERE } else { FOLDER_IS_MISSING };
     self.folders.put(path, state);
     return state;
   }
@@ -354,10 +356,11 @@ impl NoteWriter {
           break;
         }
         let state = self.state_of_folder(disk, &around);
-        if state == FOLDER_IS_NOTED {
+        // The folder does not change when something comes to where a link in it leads.
+        if state == FOLDER_IS_NOTED && !has_entry(disk, &missing) {
           return;
         }
-        if state == FOLDER_IS_THERE {
+        if state != FOLDER_IS_MISSING {
           break;
         }
         missing = around;
@@ -452,15 +455,41 @@ pub fn note_run(disk: &Disk, screen: &Screen, key: &RunKey, code: i32, written: 
   while bytes.len() < 4096 {
     bytes.push(0);
   }
-  if write_whole_file(disk, &key.path, &bytes) {
+  // The system ends a program that writes a larger file than it may.
+  if i64::from(bytes.len()) <= largest_file() && write_whole_file(disk, &key.path, &bytes) {
     leave_newest(disk, &folder_of(&key.path));
   }
+}
+
+/// How the names of the files with notes end, after a hash.
+fn end_of_notes() -> Vec<u8> {
+  return bytes_of(".notes");
+}
+
+/// Whether a file has the name of one with notes. The user can have other files in the same folder.
+fn is_name_of_notes(name: &Vec<u8>) -> bool {
+  let end = end_of_notes();
+  if name.len() != LENGTH_OF_HASH_TEXT + end.len() || !ends_with_text(name, &end) {
+    return false;
+  }
+  for i in 0..LENGTH_OF_HASH_TEXT {
+    let code = code_at(name, i);
+    if !is_digit(code) && (code < LOWER_A || code > LOWER_A + 5) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /// Deletes the oldest files with notes when there are many.
 fn leave_newest(disk: &Disk, folder: &Vec<u8>) -> void {
   let listing = list_folder(disk, folder);
-  let names = &listing.files;
+  let mut names = Vec<Vec<u8>>::new();
+  for name in listing.files.into_iter() {
+    if is_name_of_notes(&name) {
+      names.push(name);
+    }
+  }
   if names.len() <= MOST_NOTES {
     return;
   }

@@ -2,9 +2,11 @@
 //
 // A checker that has a much larger file than the others is still at work when they are done. So the checker of such
 // a file gives some of its functions and methods to other checkers, and does the rest itself. What is in a function
-// does not matter for the code around it, apart from the names that it uses. The checker of the file gets to know
-// these at the end, and then finds the names that nothing uses.
+// does not matter for the code around it, apart from the names that it uses and the helpers that its output needs. The
+// checker of the file gets to know these at the end. Then it finds the names that nothing uses, and those that a helper
+// needs for itself.
 import core::convert;
+import core::mem;
 import std::vec;
 import tsvx::binding::bound_file;
 import tsvx::binding::node_tables;
@@ -14,6 +16,8 @@ import tsvx::checking::check_element;
 import tsvx::checking::checker;
 import tsvx::checking::late_members;
 import tsvx::checking::merge_symbols;
+import tsvx::checking::name_collisions;
+import tsvx::checking::unused_names;
 import tsvx::diagnostics::diagnostic;
 import tsvx::diagnostics::messages;
 import tsvx::options::option_table;
@@ -138,14 +142,58 @@ struct UsedSymbol {
 
 impl Copy for UsedSymbol {}
 
-/// What the checker of the file has to know about a part that another one looked at.
+/// A scope around a function, and what the function does to it.
+struct NotedScope {
+  scope: Node,
+  // What `helper_flags_of` gives.
+  flags: i32,
+}
+
+impl Copy for NotedScope {}
+
+/// What the checker of the file has to know about a part that another one looked at, or about the rest that it looked at
+/// itself.
 pub struct PartNotes {
   used: Vec<UsedSymbol>,
   // The places with names that something has to use.
   places: Vec<Node>,
+  // The declarations with names that a helper can need for itself. The code in this part does not need that helper.
+  names_of_helpers: Vec<Node>,
+  scopes: Vec<NotedScope>,
 }
 
 impl PartNotes {
+  /// Notes for the names that `c` has just looked at.
+  fn of_checked(c: &mut Checker) -> PartNotes {
+    return PartNotes {
+      used: Vec<UsedSymbol>::new(),
+      places: Vec<Node>::new(),
+      names_of_helpers: replace(&mut c.names_of_helpers, Vec<Node>::new()),
+      scopes: Vec<NotedScope>::new()
+    };
+  }
+
+  /// Notes what the functions do to the scopes around them.
+  fn add_scopes(self: &mut PartNotes, c: &Checker, functions: &Vec<Node>) -> void {
+    let mut last = Node::none();
+    for function in functions.iter() {
+      let nearest = block_scope_around(&c.tree, *function);
+      // Most functions have the same scope as the one before.
+      if nearest == last {
+        continue;
+      }
+      last = nearest;
+      let mut scope = nearest;
+      while scope.exists() {
+        let flags = helper_flags_of(c, scope);
+        if flags != 0 {
+          self.scopes.push(NotedScope { scope: scope, flags: flags });
+        }
+        scope = block_scope_around(&c.tree, scope);
+      }
+    }
+  }
+
   /// Notes how `followed` is used, which is what the checker has for this symbol.
   fn add_uses(self: &mut PartNotes, c: &Checker, symbol: Symbol, followed: Symbol) -> void {
     let meanings = c.references.get(followed);
@@ -169,10 +217,8 @@ pub fn check_part(c: &mut Checker, part: &FilePart) -> PartNotes {
   }
   check_waiting(c, part.file);
   check_noted(c, part.file);
-  let mut notes = PartNotes {
-    used: Vec<UsedSymbol>::new(),
-    places: Vec<Node>::new()
-  };
+  let mut notes = PartNotes::of_checked(c);
+  notes.add_scopes(c, &part.functions);
   let start = c.files.get_ref(part.file).start.symbols;
   let count = c.program.get().files.get_ref(part.file).bound.symbols.len();
   for i in start + 1..start + count {
@@ -190,7 +236,20 @@ pub fn check_part(c: &mut Checker, part: &FilePart) -> PartNotes {
   return notes;
 }
 
-/// Tells the checker of a file what is known about a part of it.
+/// Checks a file without the functions of its parts.
+pub fn check_around_parts(c: &mut Checker, file: i32, parts: &Vec<FilePart>) -> PartNotes {
+  check_rest_of_file(c, file, parts);
+  return PartNotes::of_checked(c);
+}
+
+/// Reports what the checker of a file only knows after `add_notes` for the rest and for all parts.
+pub fn finish_parts(c: &mut Checker, file: i32) -> void {
+  check_names_of_helpers(c);
+  c.names_of_helpers.clear();
+  check_unused_names(c, file);
+}
+
+/// Tells the checker of a file what is known about a part of it, or about the rest.
 pub fn add_notes(c: &mut Checker, file: i32, notes: &PartNotes) -> void {
   for used in notes.used.iter() {
     let mut symbol = used.symbol;
@@ -209,13 +268,20 @@ pub fn add_notes(c: &mut Checker, file: i32, notes: &PartNotes) -> void {
   for node in notes.places.iter() {
     c.names_to_check[file].push(*node);
   }
+  for node in notes.names_of_helpers.iter() {
+    c.names_of_helpers.push(*node);
+  }
+  for noted in notes.scopes.iter() {
+    c.node_links.edit(noted.scope).add_flags(noted.flags);
+  }
 }
 
 /// Whether some of these errors depend on what the checker looked at before. That is so for types that need themselves,
 /// and for those that are too much work.
 pub fn depend_on_order(errors: &Vec<Diagnostic>) -> bool {
   for i in 0..errors.len() {
-    if depends_on_order(errors.get_ref(i).message) {
+    let error = errors.get_ref(i);
+    if depends_on_order(error.message) || depend_on_order(&error.details) {
       return true;
     }
   }
@@ -252,6 +318,18 @@ fn depends_on_order(message: Message) -> bool {
       true
     },
     Message::Expression_produces_a_union_type_that_is_too_complex_to_represent => {
+      true
+    },
+    Message::Type_produces_a_tuple_type_that_is_too_large_to_represent => {
+      true
+    },
+    Message::Expression_produces_a_tuple_type_that_is_too_large_to_represent => {
+      true
+    },
+    Message::Excessive_complexity_comparing_types_0_and_1 => {
+      true
+    },
+    Message::Circular_definition_of_import_alias_0 => {
       true
     },
     Message::Type_of_property_0_circularly_references_itself_in_mapped_type_1 => {

@@ -12,6 +12,7 @@ import std::mmap;
 import std::sync::arc;
 import std::vec;
 import tsvx::memory::heap;
+import tsvx::memory::limits;
 import tsvx::memory::parallel;
 
 extern "C" {
@@ -332,6 +333,9 @@ impl Drop for MemoryAhead {
 
 /// A file that is only in memory, or a number below 0.
 fn new_memory_file(size: i64) -> i32 {
+  if size > largest_file() {
+    return -1;
+  }
   let mut file = unsafe { memfd_create("tsvx", 1) };
   if file < 0 {
     // Some systems for containers do not have such files. One without a name is almost the same there.
@@ -362,7 +366,11 @@ fn map_whole_file(file: i32, size: i64) -> *mut i8 {
   let data = unsafe {
     mmap(space, size, READ_AND_WRITE, FOR_ALL | AT_THIS_PLACE, file, 0i64)
   };
-  return if mapping_failed(data) { null_mut<i8>() } else { data };
+  if mapping_failed(data) {
+    let _unmapped = unsafe { munmap(space, whole_large_pages(size)) };
+    return null_mut<i8>();
+  }
+  return data;
 }
 
 /// The start of memory of which each task makes other pages.
@@ -391,6 +399,7 @@ unsafe fn make_large_pages(data: *mut i8, size: i64, workers: i32) -> void {
 
 /// Memory that the tables of all tasks can start with.
 pub struct SharedMemory {
+  // The file in memory that has the tables. Without one this is -1, and each copy of a table has all of its bytes.
   file: i32,
   data: *mut i8,
   // The size of the part that has tables, and that of its part of the address space.
@@ -408,12 +417,13 @@ impl SharedMemory {
   /// memory. With several workers it is worth it to have large pages. Some of them can be there already, in `ahead`.
   pub fn new(layout: Layout, workers: i32, ahead: Option<MemoryAhead>) -> SharedMemory {
     let size = layout.size + PAGE;
-    let file = match ahead {
+    let mut file = match ahead {
       Option::Some(ahead) => {
         let file = ahead.into_file();
-        if unsafe { ftruncate(file, size) } == 0 {
+        if size <= largest_file() && unsafe { ftruncate(file, size) } == 0 {
           file
         } else {
+          let _closed = unsafe { close(file) };
           -1
         }
       },
@@ -421,7 +431,15 @@ impl SharedMemory {
         new_memory_file(size)
       }
     };
-    let data = if file < 0 { null_mut<i8>() } else { map_whole_file(file, size) };
+    let mut data = if file < 0 { null_mut<i8>() } else { map_whole_file(file, size) };
+    if is_null_mut(data) {
+      // The system does not give a file, for example when `ulimit -f` allows only small ones.
+      if file >= 0 {
+        let _closed = unsafe { close(file) };
+        file = -1;
+      }
+      data = address_space(whole_large_pages(size));
+    }
     if is_null_mut(data) {
       panic("there is no memory for the program");
     }
@@ -478,8 +496,8 @@ impl SharedMemory {
     };
   }
 
-  /// Has the memory from `data` on start with a table of `size` bytes, as a copy that costs nothing. Says whether
-  /// that worked.
+  /// Has the memory from `data` on start with a table of `size` bytes, as a copy that costs nothing when the tables are
+  /// in a file. Says whether that worked. `data` is new address space for at least as many bytes.
   pkg unsafe fn map_copy(
     self: &SharedMemory,
     place: &TablePlace,
@@ -508,6 +526,13 @@ impl SharedMemory {
       return true;
     }
     let after = unsafe { offset_mut(data, place.prepared) };
+    if self.file < 0 {
+      // Nobody writes into the tables any more, and both parts have so many bytes.
+      unsafe {
+        copy_nonoverlapping(offset_mut(self.data, place.start) as *const i8, after, (size - place.prepared) as usize);
+      }
+      return true;
+    }
     return !mapping_failed(unsafe {
       mmap(after, rest, READ_AND_WRITE, how, self.file, place.start)
     });
@@ -517,6 +542,8 @@ impl SharedMemory {
 impl Drop for SharedMemory {
   fn drop(self: &mut SharedMemory) -> void {
     let _unmapped = unsafe { munmap(self.data, self.size) };
-    let _closed = unsafe { close(self.file) };
+    if self.file >= 0 {
+      let _closed = unsafe { close(self.file) };
+    }
   }
 }

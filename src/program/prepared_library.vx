@@ -10,6 +10,7 @@
 import core::cmp;
 import core::marker;
 import core::option;
+import core::ptr;
 import core::result;
 import std::fs;
 import std::sync::arc;
@@ -26,6 +27,7 @@ import tsvx::memory::table;
 import tsvx::syntax::file_comments;
 import tsvx::syntax::tree;
 import tsvx::text::bytes;
+import tsvx::text::hash;
 import tsvx::text::names;
 
 /// The name of the file.
@@ -35,13 +37,24 @@ pub fn name_of_prepared_library() -> Vec<u8> {
 
 /// With what the file starts: the bytes `tsvxlibr`, and the number of its format.
 const MARK : i64 = 8242266182639842164i64;
-const FORMAT : i64 = 1i64;
+const FORMAT : i64 = 2i64;
 
-/// The first page of the file has numbers: the mark, the format, the size of the program that made it, the size of
-/// the file and the number of tables. Then each table has its start and its length.
+/// The first page of the file has these numbers. Then each table has its start and its length.
+const AT_MARK : i32 = 0;
+/// The sum of all numbers in the file that come after this one.
+const AT_SUM : i32 = 1;
+const AT_FORMAT : i32 = 2;
+/// What tells the program that made the file from all others.
+const AT_PROGRAM : i32 = 3;
+const AT_FILE_SIZE : i32 = 4;
+/// When the one who made the file began to read the library. The file itself gets this time too. With another time
+/// somebody has changed it, or it is a copy.
+const AT_TIME : i32 = 5;
+const AT_TABLE_COUNT : i32 = 6;
+const NUMBERS_BEFORE_PLACES : i32 = 7;
 pub const DIRECTORY_SIZE : i32 = 4096;
 const DIRECTORY_NUMBERS : i32 = 512;
-const NUMBERS_BEFORE_PLACES : i32 = 5;
+const SIZE_OF_NUMBER : i32 = 8;
 
 /// How many tables a program has: see `put_together`.
 pub const PROGRAM_TABLES : i32 = 19;
@@ -177,7 +190,7 @@ pub struct PreparedLibrary {
   sets: Table<LibrarySet>,
   comments: Table<CommentAbout>,
   folder: Vec<u8>,
-  // When the file was made.
+  // A file of the library that has not changed since this time is the one that was prepared.
   time: i64,
 }
 
@@ -188,18 +201,72 @@ fn numbers_of(memory: &PreparedMemory) -> Table<i64> {
   };
 }
 
-/// The size of the program that runs. Another program can have other tables.
-fn size_of_program(files: &Disk) -> i64 {
-  return facts_of(files, &bytes_of("/proc/self/exe")).size;
+/// A number for the program that runs, or 0 when nobody can read it. Another program can have other tables.
+///
+/// The first page of a program says where all of its parts are and how long they are. The linker also puts a number for
+/// everything in the program there. Without that number, two programs can have the same first page. Then the time of the
+/// program counts too, so that a copy of it needs a file of its own.
+fn number_of_program(files: &Disk) -> i64 {
+  let path = bytes_of("/proc/self/exe");
+  let mut text = copy_bytes(&path);
+  text.push(0);
+  let program = match PreparedMemory::open_file(&text) {
+    Option::Some(program) => {
+      program
+    },
+    Option::None => {
+      return 0i64;
+    }
+  };
+  // The file has at least one page, and any bytes are bytes.
+  let page = unsafe {
+    Table<u8>::prepared(&program, TablePlace::at(0i64, DIRECTORY_SIZE))
+  };
+  let mut known = page.part(0, page.len());
+  push_number(&mut known, program.size());
+  if find_text(&known, &mark_of_build_number(), 0) < 0 {
+    push_number(&mut known, time_of(files, &path));
+  }
+  return hash_of(&known).low as i64;
 }
 
-/// The first page of the file for tables at these places.
-pub fn directory_of(files: &Disk, places: &Vec<TablePlace>, size: i64) -> Vec<u8> {
+/// What comes before the number that the linker makes: its kind, which is 3, and the name `GNU`.
+fn mark_of_build_number() -> Vec<u8> {
+  let mut mark = Vec<u8>::new();
+  mark.push(3);
+  for _ in 0..3 {
+    mark.push(0);
+  }
+  push_all(&mut mark, &bytes_of("GNU"));
+  mark.push(0);
+  return mark;
+}
+
+fn push_number(out: &mut Vec<u8>, number: i64) -> void {
+  let mut rest = number as u64;
+  for _ in 0..SIZE_OF_NUMBER {
+    out.push((rest & 255u64) as u8);
+    rest = rest >> 8u64;
+  }
+}
+
+/// The file with these tables, which are at these places in it. `time` is when the one who made them began to read the
+/// library.
+pub fn file_with_tables(
+  files: &Disk,
+  places: &Vec<TablePlace>,
+  tables: &Vec<u8>,
+  time: i64
+) -> Vec<u8> {
+  let size = DIRECTORY_SIZE + tables.len();
   let mut numbers = Vec<i64>::with_capacity(DIRECTORY_NUMBERS);
   numbers.push(MARK);
+  // The sum comes at the end.
+  numbers.push(0i64);
   numbers.push(FORMAT);
-  numbers.push(size_of_program(files));
-  numbers.push(size);
+  numbers.push(number_of_program(files));
+  numbers.push(i64::from(size));
+  numbers.push(time);
   numbers.push(i64::from(places.len()));
   for i in 0..places.len() {
     numbers.push(places[i].start());
@@ -208,15 +275,44 @@ pub fn directory_of(files: &Disk, places: &Vec<TablePlace>, size: i64) -> Vec<u8
   while numbers.len() < DIRECTORY_NUMBERS {
     numbers.push(0i64);
   }
-  let mut bytes = Vec<u8>::with_capacity(DIRECTORY_SIZE);
+  let mut bytes = Vec<u8>::with_capacity(size);
   for i in 0..numbers.len() {
-    let mut number = numbers[i] as u64;
-    for _ in 0..8 {
-      bytes.push((number & 255u64) as u8);
-      number = number >> 8u64;
-    }
+    push_number(&mut bytes, numbers[i]);
+  }
+  push_all(&mut bytes, tables);
+  let start = (AT_SUM + 1) * SIZE_OF_NUMBER;
+  let first: *const u8 = bytes.as_mut_ptr() as *const u8;
+  // The block of a vector starts where a number can be, and the file has so many of them.
+  let sum = unsafe {
+    sum_of_bytes(add(first, start as usize), i64::from(size - start))
+  };
+  let mut text = Vec<u8>::with_capacity(SIZE_OF_NUMBER);
+  push_number(&mut text, sum);
+  for i in 0..SIZE_OF_NUMBER {
+    bytes.set(AT_SUM * SIZE_OF_NUMBER + i, text[i]);
   }
   return bytes;
+}
+
+/// The sum of the numbers in `size` bytes from `first` on, where a number can be.
+unsafe fn sum_of_bytes(first: *const u8, size: i64) -> i64 {
+  let bytes: *const i8 = first;
+  let numbers: *const u64 = bytes;
+  return unsafe { sum_of_words(numbers, size / i64::from(SIZE_OF_NUMBER)) } as i64;
+}
+
+/// Whether the file is as it was when it was made. To find this out, all of it has to be read.
+fn has_right_sum(memory: &PreparedMemory, sum: i64) -> bool {
+  let start = (AT_SUM + 1) * SIZE_OF_NUMBER;
+  let size = memory.size() - i64::from(start);
+  if size > 2147483647i64 {
+    return false;
+  }
+  // The file has so many bytes, and any bytes are bytes.
+  let rest = unsafe {
+    Table<u8>::prepared(memory, TablePlace::at(i64::from(start), size as i32))
+  };
+  return unsafe { sum_of_bytes(rest.address(0, rest.len()), size) } == sum;
 }
 
 impl PreparedLibrary {
@@ -234,8 +330,13 @@ impl PreparedLibrary {
       }
     };
     let numbers = numbers_of(memory.get());
-    let is_right = numbers[0] == MARK && numbers[1] == FORMAT && numbers[2] == size_of_program(files) && numbers[3] == memory.get().size() && numbers[4] == i64::from(ALL_TABLES);
-    if !is_right {
+    let is_known = numbers[AT_MARK] == MARK && numbers[AT_FORMAT] == FORMAT && numbers[AT_FILE_SIZE] == memory.get().size() && numbers[AT_TABLE_COUNT] == i64::from(ALL_TABLES);
+    if !is_known || numbers[AT_PROGRAM] != number_of_program(files) {
+      return Option<PreparedLibrary>::None;
+    }
+    // Nobody can write into the file and leave its time as it is without wanting that.
+    let time = numbers[AT_TIME];
+    if time_of(files, &path) != time && !has_right_sum(memory.get(), numbers[AT_SUM]) {
       return Option<PreparedLibrary>::None;
     }
     let mut places = Vec<TablePlace>::with_capacity(ALL_TABLES);
@@ -243,7 +344,7 @@ impl PreparedLibrary {
       let at = NUMBERS_BEFORE_PLACES + i * 2;
       places.push(TablePlace::at(numbers[at], numbers[at + 1] as i32));
     }
-    // The program that wrote these tables is this one, so they have records of these types.
+    // The program that wrote these tables is this one, so they have records of these types and are inside of the file.
     let sizes = unsafe {
       Table<ProgramSize>::prepared(memory.get(), places[SIZES])
     };
@@ -279,7 +380,7 @@ impl PreparedLibrary {
       sets: sets,
       comments: comments,
       folder: copy_bytes(folder),
-      time: time_of(files, &path)
+      time: time
     });
   }
 

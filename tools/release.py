@@ -62,7 +62,7 @@ def build(vxc, out, work, flags, counts):
     made = os.path.join(work, 'tsvx.o')
     must('build', [*common, '--action', 'emit-obj', '-o', made, 'src/main.vx'], cwd=ROOT)
     link = ['clang', '-fuse-ld=lld', made, runtime, *(counting_flags() if counts else [])]
-    must('link', [*link, '-lm', '-lpthread', '-ldl', '-Wl,--gc-sections', '-o', out])
+    must('link', [*link, '-lm', '-lpthread', '-ldl', '-Wl,--gc-sections', '-Wl,--build-id', '-o', out])
 
 
 def train(program, projects, work):

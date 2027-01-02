@@ -164,8 +164,13 @@ fn write_records<T: Copy>(memory: &SharedMemory, place: TablePlace, list: &Vec<T
   part.push_part(list, 0, list.len());
 }
 
-/// All bytes of the file for these tables.
-fn bytes_of_library(files: &Disk, whole: &WholeProgram, tables: &LibraryTables) -> Vec<u8> {
+/// All bytes of the file for these tables. `time` is when this program began to read the library.
+fn bytes_of_library(
+  files: &Disk,
+  whole: &WholeProgram,
+  tables: &LibraryTables,
+  time: i64
+) -> Vec<u8> {
   let mut sizes = Vec<ProgramSize>::new();
   sizes.push(whole.size);
   let mut layout = Layout::new();
@@ -185,10 +190,10 @@ fn bytes_of_library(files: &Disk, whole: &WholeProgram, tables: &LibraryTables) 
   write_records(&more, marks_place, &tables.name_marks);
   write_records(&more, sets_place, &tables.sets);
   write_records(&more, comments_place, &tables.comments);
-  let first = whole.memory.bytes();
+  let mut all = whole.memory.bytes();
   let second = more.bytes();
   let first_start = i64::from(DIRECTORY_SIZE);
-  let second_start = first_start + i64::from(first.len());
+  let second_start = first_start + i64::from(all.len());
   let mut places = Vec<TablePlace>::new();
   for place in whole.places.iter() {
     places.push(TablePlace::at(first_start + place.start(), place.len));
@@ -196,10 +201,8 @@ fn bytes_of_library(files: &Disk, whole: &WholeProgram, tables: &LibraryTables) 
   for place in more_places.iter() {
     places.push(TablePlace::at(second_start + place.start(), place.len));
   }
-  let mut bytes = directory_of(files, &places, second_start + i64::from(second.len()));
-  push_all(&mut bytes, &first);
-  push_all(&mut bytes, &second);
-  return bytes;
+  push_all(&mut all, &second);
+  return file_with_tables(files, &places, &all, time);
 }
 
 // The library without errors.
@@ -284,8 +287,9 @@ fn try_library(files: &Disk, folder: &Vec<u8>, trial: &Trial) -> TrialResult {
   };
 }
 
-/// Finds out which files of the library have no errors together, for all options that matter.
-fn find_fine_libraries(files: &Disk, folder: &Vec<u8>) -> Vec<LibrarySet> {
+/// Finds out which files of the library have no errors together, for all options that matter. Gives what is wrong when
+/// that is not possible.
+fn find_fine_libraries(files: &Disk, folder: &Vec<u8>) -> Result<Vec<LibrarySet>, Vec<u8>> {
   let mut trials = Vec<Trial>::new();
   for libraries in usual_libraries().iter() {
     for options in 0..(1 << LIBRARY_OPTIONS) {
@@ -304,7 +308,7 @@ fn find_fine_libraries(files: &Disk, folder: &Vec<u8>) -> Vec<LibrarySet> {
       results
     },
     Result::Err(_) => {
-      return sets;
+      return Result<Vec<LibrarySet>, Vec<u8>>::Err(bytes_of("the library cannot be checked"));
     }
   };
   for i in 0..results.len() {
@@ -323,12 +327,17 @@ fn find_fine_libraries(files: &Disk, folder: &Vec<u8>) -> Vec<LibrarySet> {
     let known = sets[place].is_fine;
     sets.set(place, LibrarySet { files: together, is_fine: known | bit });
   }
-  return sets;
+  if sets.is_empty() {
+    return Result<Vec<LibrarySet>, Vec<u8>>::Err(bytes_of("the library has errors with all options"));
+  }
+  return Result<Vec<LibrarySet>, Vec<u8>>::Ok(sets);
 }
 
 /// Writes the prepared library into the folder with the library. Gives what is wrong, or nothing. Without checks it
 /// is ready soon, but does not say which files have no errors, so that each program has to check them again.
 pub fn prepare_library(files: &Disk, folder: &Vec<u8>, has_checks: bool) -> Option<Vec<u8>> {
+  // A file that changes while this program works has to count as newer. Copies of files only keep the second.
+  let time = time_now(files) / NANOSECONDS * NANOSECONDS;
   let names = names_of_library(files, folder);
   let program = load_library(files, &Settings::new(), names, copy_bytes(folder), Option<PreparedLibrary>::None);
   if program.files.is_empty() || program.files.len() > MOST_FILES {
@@ -348,10 +357,17 @@ pub fn prepare_library(files: &Disk, folder: &Vec<u8>, has_checks: bool) -> Opti
   };
   let path = joined(folder, &name_of_prepared_library());
   // The first file does not say yet which files have no errors. The checks that find it out start with it.
-  let mut has_file = replace_file(files, &path, &bytes_of_library(files, &whole, &tables));
+  let mut has_file = put_file(files, &path, &bytes_of_library(files, &whole, &tables, time), time);
   if has_file && has_checks {
-    tables.sets = find_fine_libraries(files, folder);
-    has_file = replace_file(files, &path, &bytes_of_library(files, &whole, &tables));
+    match find_fine_libraries(files, folder) {
+      Result::Ok(sets) => {
+        tables.sets = sets;
+      },
+      Result::Err(problem) => {
+        return Option<Vec<u8>>::Some(problem);
+      }
+    }
+    has_file = put_file(files, &path, &bytes_of_library(files, &whole, &tables, time), time);
   }
   if has_file {
     return Option<Vec<u8>>::None;
@@ -361,8 +377,13 @@ pub fn prepare_library(files: &Disk, folder: &Vec<u8>, has_checks: bool) -> Opti
   return Option<Vec<u8>>::Some(problem);
 }
 
-/// Writes a new file at the path. A program that has the old one open keeps it. Says whether it worked.
-fn replace_file(files: &Disk, path: &Vec<u8>, bytes: &Vec<u8>) -> bool {
-  let _deleted = delete_file(files, path);
-  return write_file(files, path, bytes).is_ok();
+/// Puts a whole new file with this time at the path. A program that has the old one open keeps it. Says whether it
+/// worked.
+fn put_file(files: &Disk, path: &Vec<u8>, bytes: &Vec<u8>, time: i64) -> bool {
+  if !write_whole_file(files, path, bytes) {
+    return false;
+  }
+  // With another time, each program reads all of the file to see whether it is right.
+  let _is_set = set_time(files, path, time);
+  return true;
 }
